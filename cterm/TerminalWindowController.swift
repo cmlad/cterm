@@ -1,0 +1,788 @@
+import AppKit
+import GhosttyKit
+
+@MainActor
+final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
+    @MainActor
+    final class TerminalTab {
+        let paneTree: PaneTree<GhosttySurfaceView>
+        weak var focusedSurface: GhosttySurfaceView?
+        var autoTitle: String
+        var customTitle: String?
+        var title: String { customTitle ?? autoTitle }
+
+        init(surface: GhosttySurfaceView) {
+            paneTree = PaneTree(root: surface)
+            focusedSurface = surface
+            autoTitle = surface.displayTitle
+        }
+    }
+
+    unowned let appDelegate: AppDelegate
+    let runtime: GhosttyRuntime
+    private(set) var tabs: [TerminalTab]
+    private(set) var selectedTabIndex: Int = 0
+
+    private let rootViewController: NSViewController
+    private let paneContainerController: NSViewController
+    private let tabBarView: TabBarView
+    private let tabBarAccessory: TabBarAccessoryViewController
+
+    private var titleRefreshTimer: Timer?
+    private var baseTrafficLightOrigin: [NSWindow.ButtonType: NSPoint] = [:]
+    private var trafficLightObservers: [NSObjectProtocol] = []
+    private var adjustingTrafficLights = false
+
+    var selectedTab: TerminalTab { tabs[selectedTabIndex] }
+
+    var canMutatePanes: Bool {
+        !tabs.isEmpty && selectedTab.focusedSurface != nil
+    }
+
+    convenience init(
+        runtime: GhosttyRuntime,
+        appDelegate: AppDelegate,
+        initialContext: ghostty_surface_context_e
+    ) throws {
+        let surface = try GhosttySurfaceView(
+            runtime: runtime,
+            workingDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
+            context: initialContext
+        )
+        self.init(runtime: runtime, appDelegate: appDelegate, existingTab: TerminalTab(surface: surface), windowOrigin: nil)
+    }
+
+    init(
+        runtime: GhosttyRuntime,
+        appDelegate: AppDelegate,
+        existingTab initialTab: TerminalTab,
+        windowOrigin: NSPoint?
+    ) {
+        self.runtime = runtime
+        self.appDelegate = appDelegate
+        tabs = [initialTab]
+
+        let initialSize = NSSize(width: 920, height: 620)
+        let rootViewController = NSViewController()
+        let rootView = NSView(frame: NSRect(origin: .zero, size: initialSize))
+        rootView.wantsLayer = true
+        rootView.layer?.backgroundColor = NSColor.black.cgColor
+        rootViewController.view = rootView
+        self.rootViewController = rootViewController
+
+        let paneContainerController = NSViewController()
+        paneContainerController.view = NSView(frame: NSRect(origin: .zero, size: initialSize))
+        self.paneContainerController = paneContainerController
+
+        let tabBarView = TabBarView(frame: NSRect(x: 0, y: 0, width: TabBarView.maxTabWidth, height: 28))
+        self.tabBarView = tabBarView
+        self.tabBarAccessory = TabBarAccessoryViewController(tabBarView: tabBarView)
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: initialSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.title = initialTab.title
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.backgroundColor = .black
+        window.tabbingMode = .disallowed
+        window.isRestorable = false
+        window.minSize = NSSize(width: 360, height: 240)
+        window.contentViewController = rootViewController
+        window.setContentSize(initialSize)
+        if let windowOrigin {
+            window.setFrameOrigin(windowOrigin)
+        } else if let visibleFrame = (NSApp.keyWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+            let frameSize = window.frame.size
+            let origin = NSPoint(
+                x: floor(visibleFrame.midX - frameSize.width / 2),
+                y: floor(visibleFrame.midY - frameSize.height / 2)
+            )
+            window.setFrameOrigin(origin)
+        } else {
+            window.center()
+        }
+        window.setFrameAutosaveName("")
+        let titlebarHeightSpacer = NSTitlebarAccessoryViewController()
+        titlebarHeightSpacer.layoutAttribute = .bottom
+        titlebarHeightSpacer.automaticallyAdjustsSize = false
+        titlebarHeightSpacer.view = NSView(frame: NSRect(x: 0, y: 0, width: initialSize.width, height: 1))
+        window.addTitlebarAccessoryViewController(titlebarHeightSpacer)
+        window.addTitlebarAccessoryViewController(tabBarAccessory)
+        let topSeparator = NSView()
+        topSeparator.wantsLayer = true
+        topSeparator.layer?.backgroundColor = NSColor(
+            srgbRed: 0x33 / 255.0,
+            green: 0x33 / 255.0,
+            blue: 0x33 / 255.0,
+            alpha: 1.0
+        ).cgColor
+        topSeparator.translatesAutoresizingMaskIntoConstraints = false
+        rootView.addSubview(topSeparator)
+
+        rootViewController.addChild(paneContainerController)
+        paneContainerController.view.translatesAutoresizingMaskIntoConstraints = false
+        rootView.addSubview(paneContainerController.view)
+
+        if let contentGuide = window.contentLayoutGuide as? NSLayoutGuide {
+            NSLayoutConstraint.activate([
+                topSeparator.topAnchor.constraint(equalTo: contentGuide.topAnchor),
+                topSeparator.leadingAnchor.constraint(equalTo: contentGuide.leadingAnchor),
+                topSeparator.trailingAnchor.constraint(equalTo: contentGuide.trailingAnchor),
+                topSeparator.heightAnchor.constraint(equalToConstant: 1),
+                paneContainerController.view.topAnchor.constraint(equalTo: topSeparator.bottomAnchor),
+                paneContainerController.view.leadingAnchor.constraint(equalTo: contentGuide.leadingAnchor),
+                paneContainerController.view.trailingAnchor.constraint(equalTo: contentGuide.trailingAnchor),
+                paneContainerController.view.bottomAnchor.constraint(equalTo: contentGuide.bottomAnchor),
+            ])
+        } else {
+            NSLayoutConstraint.activate([
+                topSeparator.topAnchor.constraint(equalTo: rootView.topAnchor),
+                topSeparator.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+                topSeparator.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+                topSeparator.heightAnchor.constraint(equalToConstant: 1),
+                paneContainerController.view.topAnchor.constraint(equalTo: topSeparator.bottomAnchor),
+                paneContainerController.view.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+                paneContainerController.view.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+                paneContainerController.view.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+            ])
+        }
+
+        super.init(window: window)
+        tabBarView.onSelectTab = { [weak self] index in
+            self?.selectTab(at: index)
+        }
+        tabBarView.onCloseTab = { [weak self] index in
+            self?.closeTab(at: index)
+        }
+        tabBarView.onMoveTab = { [weak self] from, to in
+            self?.moveTab(from: from, to: to)
+        }
+        tabBarView.onDragUpdate = { [weak self] _, screenPoint in
+            guard let self else { return }
+            self.appDelegate.updateTabDrag(from: self, screenPoint: screenPoint)
+        }
+        tabBarView.onDragEnd = { [weak self] index, screenPoint, detached in
+            guard let self else { return }
+            self.appDelegate.finishTabDrag(from: self, tabIndex: index, screenPoint: screenPoint, detached: detached)
+        }
+        for surface in initialTab.paneTree.leaves {
+            surface.owner = self
+        }
+        installPaneRoot()
+        window.delegate = self
+        window.layoutIfNeeded()
+        installTrafficLightObservers()
+        adjustTrafficLights()
+        refreshTabBar()
+        titleRefreshTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshTabTitlesFromForegroundProcesses()
+            }
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    private func makeSurface(context: ghostty_surface_context_e) throws -> GhosttySurfaceView {
+        let surface = try GhosttySurfaceView(
+            runtime: runtime,
+            workingDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
+            context: context
+        )
+        surface.owner = self
+        return surface
+    }
+
+    func addNewTab() {
+        do {
+            let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_TAB)
+            let tab = TerminalTab(surface: surface)
+            tabs.append(tab)
+            selectTab(at: tabs.count - 1)
+        } catch {
+            presentSurfaceError(error)
+        }
+    }
+
+    func selectTab(at index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        selectedTabIndex = index
+        mountSelectedTab()
+    }
+
+    func closeTab(at index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        let tab = tabs[index]
+        for surface in tab.paneTree.leaves {
+            surface.cancelPendingClipboardRequest()
+            surface.owner = nil
+            surface.shutdown()
+        }
+        tab.focusedSurface = nil
+        let wasSelected = index == selectedTabIndex
+        tabs.remove(at: index)
+        if tabs.isEmpty {
+            window?.close()
+            return
+        }
+        if wasSelected {
+            selectedTabIndex = min(index, tabs.count - 1)
+            mountSelectedTab()
+        } else {
+            if index < selectedTabIndex {
+                selectedTabIndex -= 1
+            }
+            refreshTabBar()
+        }
+    }
+
+    func moveTab(from sourceIndex: Int, to destinationIndex: Int) {
+        guard tabs.indices.contains(sourceIndex),
+              tabs.indices.contains(destinationIndex),
+              sourceIndex != destinationIndex else { return }
+        let moved = tabs.remove(at: sourceIndex)
+        tabs.insert(moved, at: destinationIndex)
+        selectedTabIndex = destinationIndex
+        refreshTabBar()
+    }
+
+    func detachTab(at index: Int) -> TerminalTab? {
+        guard tabs.indices.contains(index) else { return nil }
+        let wasSelected = index == selectedTabIndex
+        let tab = tabs.remove(at: index)
+        if wasSelected, let root = tab.paneTree.rootViewController {
+            root.view.removeFromSuperview()
+            root.removeFromParent()
+        }
+        if !tabs.isEmpty {
+            if wasSelected {
+                selectedTabIndex = min(index, tabs.count - 1)
+                mountSelectedTab()
+            } else {
+                if index < selectedTabIndex {
+                    selectedTabIndex -= 1
+                }
+                refreshTabBar()
+            }
+        }
+        return tab
+    }
+
+    func insertExistingTab(_ tab: TerminalTab, at index: Int) {
+        let clamped = max(0, min(tabs.count, index))
+        for surface in tab.paneTree.leaves {
+            surface.owner = self
+        }
+        tabs.insert(tab, at: clamped)
+        selectedTabIndex = clamped
+        mountSelectedTab()
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func dropInsertionIndex(at screenPoint: NSPoint) -> Int? {
+        guard let window, window.isVisible else { return nil }
+        let frame = window.frame
+        guard screenPoint.x >= frame.minX,
+              screenPoint.x <= frame.maxX,
+              screenPoint.y >= frame.maxY - 44,
+              screenPoint.y <= frame.maxY + 12 else { return nil }
+        return tabBarView.insertionIndex(for: screenPoint)
+    }
+
+    func setDropIndicator(at index: Int?) {
+        tabBarView.setDropIndicator(at: index)
+    }
+
+    @IBAction func selectPreviousTab(_ sender: Any?) {
+        guard tabs.count > 1 else { return }
+        selectTab(at: (selectedTabIndex - 1 + tabs.count) % tabs.count)
+    }
+
+    @IBAction func selectNextTab(_ sender: Any?) {
+        guard tabs.count > 1 else { return }
+        selectTab(at: (selectedTabIndex + 1) % tabs.count)
+    }
+
+    @IBAction func renameTab(_ sender: Any?) {
+        guard !tabs.isEmpty, let window else { return }
+        let tab = selectedTab
+        let alert = NSAlert()
+        alert.messageText = "Rename Tab"
+        alert.informativeText = "Leave blank to use the automatic title."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        input.stringValue = tab.customTitle ?? ""
+        input.placeholderString = tab.autoTitle
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+
+        alert.beginSheetModal(for: window) { [weak self, weak tab] response in
+            MainActor.assumeIsolated {
+                guard let self, let tab, response == .alertFirstButtonReturn else { return }
+                let trimmed = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                tab.customTitle = trimmed.isEmpty ? nil : trimmed
+                if !self.tabs.isEmpty, self.selectedTab === tab {
+                    self.window?.title = tab.title
+                }
+                self.refreshTabBar()
+            }
+        }
+    }
+
+    @IBAction func splitRight(_ sender: Any?) {
+        splitFocusedPane(axis: .sideBySide)
+    }
+
+    @IBAction func splitDown(_ sender: Any?) {
+        splitFocusedPane(axis: .stacked)
+    }
+
+    private func splitFocusedPane(axis: PaneTree<GhosttySurfaceView>.Axis) {
+        guard canMutatePanes, let focused = selectedTab.focusedSurface else { return }
+        let tab = selectedTab
+        if tab.paneTree.zoomedLeaf != nil { restoreZoom() }
+        do {
+            let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_SPLIT)
+            switch tab.paneTree.split(focused, with: surface, axis: axis) {
+            case .notFound:
+                surface.owner = nil
+                surface.shutdown()
+            case .updated:
+                installPaneRoot()
+                tab.focusedSurface = surface
+                tab.autoTitle = surface.displayTitle
+                window?.contentView?.layoutSubtreeIfNeeded()
+                window?.makeFirstResponder(surface)
+                synchronizeSurfaceState()
+                tab.paneTree.updateDimming(activeLeaf: surface, enabled: true)
+                window?.title = tab.title
+                refreshTabBar()
+            }
+        } catch {
+            presentSurfaceError(error)
+        }
+    }
+
+    @IBAction func toggleMaximizePane(_ sender: Any?) {
+        guard !tabs.isEmpty else { return }
+        let tab = selectedTab
+        guard let focused = tab.focusedSurface,
+              tab.paneTree.leaves.count > 1 || tab.paneTree.zoomedLeaf != nil else {
+            return
+        }
+        if tab.paneTree.zoomedLeaf != nil {
+            restoreZoom()
+        } else {
+            tab.paneTree.setZoomed(focused)
+            synchronizeSurfaceState()
+            tab.paneTree.updateDimming(activeLeaf: focused, enabled: true)
+            refreshTabBar()
+        }
+    }
+
+    @IBAction func equalizePanes(_ sender: Any?) {
+        guard !tabs.isEmpty else { return }
+        let tab = selectedTab
+        guard tab.paneTree.leaves.count > 1, tab.paneTree.zoomedLeaf == nil else { return }
+        tab.paneTree.equalizeAllPanes()
+    }
+
+    private func restoreZoom() {
+        guard !tabs.isEmpty else { return }
+        let tab = selectedTab
+        tab.paneTree.setZoomed(nil)
+        synchronizeSurfaceState()
+        tab.paneTree.updateDimming(activeLeaf: tab.focusedSurface, enabled: true)
+        refreshTabBar()
+    }
+
+    @IBAction func focusPaneLeft(_ sender: Any?) { focusPane(direction: .left) }
+    @IBAction func focusPaneRight(_ sender: Any?) { focusPane(direction: .right) }
+    @IBAction func focusPaneUp(_ sender: Any?) { focusPane(direction: .up) }
+    @IBAction func focusPaneDown(_ sender: Any?) { focusPane(direction: .down) }
+
+    private func focusPane(direction: PaneTree<GhosttySurfaceView>.Direction) {
+        guard !tabs.isEmpty else { return }
+        let tab = selectedTab
+        guard tab.paneTree.zoomedLeaf == nil,
+              let focused = tab.focusedSurface,
+              let window else { return }
+        var rects: [ObjectIdentifier: CGRect] = [:]
+        for surface in tab.paneTree.leaves {
+            rects[ObjectIdentifier(surface)] = surface.convert(surface.bounds, to: nil)
+        }
+        guard let neighbor = tab.paneTree.neighbor(of: focused, direction: direction, rects: rects) else {
+            return
+        }
+        window.makeFirstResponder(neighbor)
+    }
+
+    func focusInitialSurface() {
+        guard !tabs.isEmpty, let surface = selectedTab.paneTree.leaves.first else { return }
+        selectedTab.focusedSurface = surface
+        window?.makeFirstResponder(surface)
+        surfaceDidFocus(surface)
+        synchronizeSurfaceState()
+        refreshTabBar()
+    }
+
+    func closeFocusedPane(_ sender: Any?) {
+        guard canMutatePanes, let surface = selectedTab.focusedSurface else { return }
+        surface.requestClose()
+    }
+
+    func shutdown() {
+        titleRefreshTimer?.invalidate()
+        titleRefreshTimer = nil
+        for observer in trafficLightObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        trafficLightObservers.removeAll()
+        for tab in tabs {
+            for surface in tab.paneTree.leaves {
+                surface.owner = nil
+                surface.shutdown()
+            }
+            tab.focusedSurface = nil
+        }
+    }
+
+    func surfaceDidRequestClose(_ surface: GhosttySurfaceView, processAlive: Bool) {
+        removeSurface(surface)
+    }
+
+    private func removeSurface(_ surface: GhosttySurfaceView) {
+        guard let tabIdx = tabIndex(containing: surface) else { return }
+        surface.cancelPendingClipboardRequest()
+        let tab = tabs[tabIdx]
+        let wasSelectedTab = tabIdx == selectedTabIndex
+        let previouslyFocused = tab.focusedSurface
+        if tab.paneTree.zoomedLeaf != nil {
+            tab.paneTree.setZoomed(nil)
+        }
+        switch tab.paneTree.remove(surface) {
+        case .notFound:
+            return
+        case .emptied:
+            surface.owner = nil
+            surface.shutdown()
+            tab.focusedSurface = nil
+            tabs.remove(at: tabIdx)
+            if tabs.isEmpty {
+                window?.close()
+                return
+            }
+            if wasSelectedTab {
+                selectedTabIndex = min(tabIdx, tabs.count - 1)
+                mountSelectedTab()
+            } else {
+                if tabIdx < selectedTabIndex {
+                    selectedTabIndex -= 1
+                }
+                refreshTabBar()
+            }
+        case .surviving(let survivor):
+            surface.owner = nil
+            surface.shutdown()
+            let nextFocus: GhosttySurfaceView
+            if let previouslyFocused,
+               previouslyFocused !== surface,
+               tab.paneTree.contains(previouslyFocused) {
+                nextFocus = previouslyFocused
+            } else {
+                nextFocus = survivor
+            }
+            tab.focusedSurface = nextFocus
+            tab.autoTitle = nextFocus.displayTitle
+            if wasSelectedTab {
+                installPaneRoot()
+                window?.contentView?.layoutSubtreeIfNeeded()
+                window?.makeFirstResponder(nextFocus)
+                synchronizeSurfaceState()
+                tab.paneTree.updateDimming(activeLeaf: nextFocus, enabled: true)
+                window?.title = tab.title
+            }
+            refreshTabBar()
+        }
+    }
+
+    func surfaceDidFocus(_ surface: GhosttySurfaceView) {
+        guard let tabIdx = tabIndex(containing: surface) else { return }
+        let tab = tabs[tabIdx]
+        tab.focusedSurface = surface
+        tab.autoTitle = surface.displayTitle
+        tab.paneTree.updateDimming(activeLeaf: surface, enabled: true)
+        if tabIdx == selectedTabIndex {
+            window?.title = tab.title
+        }
+        refreshTabBar()
+    }
+
+    func surfaceTitleDidChange(_ surface: GhosttySurfaceView) {
+        guard let tabIdx = tabIndex(containing: surface) else { return }
+        let tab = tabs[tabIdx]
+        guard tab.focusedSurface === surface else { return }
+        tab.autoTitle = surface.displayTitle
+        if tabIdx == selectedTabIndex {
+            window?.title = tab.title
+        }
+        refreshTabBar()
+    }
+
+    func surfaceHoveredURLDidChange(_ surface: GhosttySurfaceView, url: String?) {
+        guard let tabIdx = tabIndex(containing: surface) else { return }
+        tabs[tabIdx].paneTree.setLinkPreview(url, for: surface)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        true
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        adjustTrafficLights()
+        synchronizeSurfaceState()
+        if !tabs.isEmpty, let focused = selectedTab.focusedSurface {
+            selectedTab.paneTree.updateDimming(activeLeaf: focused, enabled: true)
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        synchronizeSurfaceState()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        synchronizeSurfaceState()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        adjustTrafficLights()
+        refreshTabBar()
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        refreshTabBar()
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        adjustTrafficLights()
+        DispatchQueue.main.async { [weak self] in
+            self?.adjustTrafficLights()
+        }
+        refreshTabBar()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        shutdown()
+        appDelegate.unregister(self)
+    }
+
+    private func tabIndex(containing surface: GhosttySurfaceView) -> Int? {
+        tabs.firstIndex { $0.paneTree.contains(surface) }
+    }
+
+    private func mountSelectedTab() {
+        guard !tabs.isEmpty else { return }
+        let tab = selectedTab
+        installPaneRoot()
+        window?.contentView?.layoutSubtreeIfNeeded()
+        if let target = tab.focusedSurface ?? tab.paneTree.leaves.first {
+            tab.focusedSurface = target
+            window?.makeFirstResponder(target)
+            tab.paneTree.updateDimming(activeLeaf: target, enabled: true)
+        }
+        window?.title = tab.title
+        synchronizeSurfaceState()
+        refreshTabBar()
+    }
+
+    private func refreshTabTitlesFromForegroundProcesses() {
+        guard !tabs.isEmpty else { return }
+        var changed = false
+        for (index, tab) in tabs.enumerated() {
+            guard let surface = tab.focusedSurface else { continue }
+            if surface.refreshForegroundProcess() {
+                tab.autoTitle = surface.displayTitle
+                if index == selectedTabIndex {
+                    window?.title = tab.title
+                }
+                changed = true
+            }
+        }
+        if changed {
+            refreshTabBar()
+        }
+    }
+
+    private func installTrafficLightObservers() {
+        guard let window else { return }
+        var observedViews: [NSView] = []
+        for type: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            if let button = window.standardWindowButton(type) {
+                observedViews.append(button)
+            }
+        }
+        if let titlebarView = window.standardWindowButton(.closeButton)?.superview {
+            observedViews.append(titlebarView)
+        }
+        if let clipView = tabBarView.superview {
+            observedViews.append(clipView)
+        }
+        for view in observedViews {
+            view.postsFrameChangedNotifications = true
+            let observer = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification,
+                object: view,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.adjustTrafficLights()
+                }
+            }
+            trafficLightObservers.append(observer)
+        }
+    }
+
+    private func adjustTrafficLights() {
+        guard !adjustingTrafficLights, let window else { return }
+        adjustingTrafficLights = true
+        defer { adjustingTrafficLights = false }
+
+        adjustTabBarHeight()
+
+        guard !window.styleMask.contains(.fullScreen) else { return }
+        for type: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            guard let button = window.standardWindowButton(type) else { continue }
+            let baseOrigin: NSPoint
+            if let recorded = baseTrafficLightOrigin[type] {
+                baseOrigin = recorded
+            } else {
+                baseOrigin = button.frame.origin
+                baseTrafficLightOrigin[type] = baseOrigin
+            }
+            let deltaY: CGFloat = (button.superview?.isFlipped ?? false) ? 1 : -1
+            let targetOrigin = NSPoint(x: baseOrigin.x + 4, y: baseOrigin.y + deltaY)
+            if abs(button.frame.origin.x - targetOrigin.x) > 0.1
+                || abs(button.frame.origin.y - targetOrigin.y) > 0.1 {
+                button.setFrameOrigin(targetOrigin)
+            }
+        }
+    }
+
+    private func adjustTabBarHeight() {
+        guard let clipView = tabBarView.superview,
+              let titlebarView = clipView.superview else { return }
+        let targetHeight = titlebarView.bounds.height
+        guard targetHeight > 0 else { return }
+        if abs(clipView.frame.origin.y) > 0.1 || abs(clipView.frame.size.height - targetHeight) > 0.1 {
+            var frame = clipView.frame
+            frame.origin.y = 0
+            frame.size.height = targetHeight
+            clipView.frame = frame
+        }
+        if abs(tabBarView.frame.origin.y) > 0.1 || abs(tabBarView.frame.size.height - targetHeight) > 0.1 {
+            var frame = tabBarView.frame
+            frame.origin.y = 0
+            frame.size.height = targetHeight
+            tabBarView.frame = frame
+            tabBarView.needsLayout = true
+            tabBarView.layoutSubtreeIfNeeded()
+        }
+    }
+    private func refreshTabBar() {
+        let items = tabs.enumerated().map { index, tab in
+            TabBarView.Item(
+                title: tab.title,
+                isSelected: index == selectedTabIndex,
+                isMaximized: tab.paneTree.zoomedLeaf != nil
+            )
+        }
+        tabBarView.update(items: items, availableWidth: availableTabBarWidth())
+        adjustTrafficLights()
+    }
+
+    private func availableTabBarWidth() -> CGFloat {
+        guard let window else { return TabBarView.maxTabWidth }
+        let leadingInset: CGFloat
+        if window.styleMask.contains(.fullScreen) {
+            leadingInset = 12
+        } else {
+            let zoomMaxX = window.standardWindowButton(.zoomButton)?.frame.maxX ?? 72
+            leadingInset = zoomMaxX + 16
+        }
+        return max(80, window.frame.width - leadingInset - 16)
+    }
+
+    private func synchronizeSurfaceState() {
+        guard let window else { return }
+        let windowOccluded = !window.isVisible || !window.occlusionState.contains(.visible)
+        for (index, tab) in tabs.enumerated() {
+            let isSelected = index == selectedTabIndex
+            for surface in tab.paneTree.leaves {
+                if !isSelected {
+                    surface.setOccluded(true)
+                    surface.synchronizeWindowFocus(false)
+                } else {
+                    let hiddenByZoom = tab.paneTree.zoomedLeaf != nil && tab.paneTree.zoomedLeaf !== surface
+                    surface.setOccluded(windowOccluded || hiddenByZoom)
+                    surface.synchronizeWindowFocus(window.isKeyWindow)
+                }
+            }
+        }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard !tabs.isEmpty else { return false }
+        let tab = selectedTab
+        switch menuItem.action {
+        case #selector(splitRight(_:)), #selector(splitDown(_:)):
+            return canMutatePanes
+        case #selector(toggleMaximizePane(_:)):
+            return tab.paneTree.leaves.count > 1 || tab.paneTree.zoomedLeaf != nil
+        case #selector(equalizePanes(_:)):
+            return tab.paneTree.leaves.count > 1 && tab.paneTree.zoomedLeaf == nil
+        case #selector(focusPaneLeft(_:)), #selector(focusPaneRight(_:)),
+             #selector(focusPaneUp(_:)), #selector(focusPaneDown(_:)):
+            return tab.paneTree.leaves.count > 1 && tab.paneTree.zoomedLeaf == nil
+        case #selector(selectPreviousTab(_:)), #selector(selectNextTab(_:)):
+            return tabs.count > 1
+        default:
+            return true
+        }
+    }
+
+    private func installPaneRoot() {
+        guard !tabs.isEmpty, let root = selectedTab.paneTree.rootViewController else { return }
+        if paneContainerController.children.count == 1,
+           paneContainerController.children[0] === root {
+            return
+        }
+        for child in paneContainerController.children {
+            child.view.removeFromSuperview()
+            child.removeFromParent()
+        }
+        paneContainerController.addChild(root)
+        root.view.translatesAutoresizingMaskIntoConstraints = false
+        paneContainerController.view.addSubview(root.view)
+        NSLayoutConstraint.activate([
+            root.view.leadingAnchor.constraint(equalTo: paneContainerController.view.leadingAnchor),
+            root.view.trailingAnchor.constraint(equalTo: paneContainerController.view.trailingAnchor),
+            root.view.topAnchor.constraint(equalTo: paneContainerController.view.topAnchor),
+            root.view.bottomAnchor.constraint(equalTo: paneContainerController.view.bottomAnchor),
+        ])
+    }
+
+    private func presentSurfaceError(_ error: Error) {
+        let alert = NSAlert(error: error)
+        if let window { alert.beginSheetModal(for: window) }
+        else { alert.runModal() }
+    }
+}

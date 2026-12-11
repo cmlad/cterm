@@ -1,0 +1,410 @@
+import AppKit
+
+@MainActor
+final class TabBarAccessoryViewController: NSTitlebarAccessoryViewController {
+    let tabBarView: TabBarView
+
+    init(tabBarView: TabBarView) {
+        self.tabBarView = tabBarView
+        super.init(nibName: nil, bundle: nil)
+        layoutAttribute = .leading
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func loadView() {
+        view = tabBarView
+    }
+}
+
+@MainActor
+final class TabBarView: NSView {
+    static let maxTabWidth: CGFloat = 200
+    static let leadingPadding: CGFloat = 6
+    struct Item: Equatable {
+        let title: String
+        let isSelected: Bool
+        let isMaximized: Bool
+    }
+
+    var onSelectTab: ((Int) -> Void)?
+    var onCloseTab: ((Int) -> Void)?
+    var onMoveTab: ((Int, Int) -> Void)?
+    var onDragUpdate: ((Int, NSPoint) -> Void)?
+    var onDragEnd: ((Int, NSPoint, Bool) -> Void)?
+    private var items: [Item] = []
+    private var itemViews: [TabItemView] = []
+    private var currentTabWidth: CGFloat = maxTabWidth
+    private let dropIndicator: NSView
+    private var dropIndicatorIndex: Int?
+
+    override init(frame frameRect: NSRect) {
+        dropIndicator = NSView()
+        dropIndicator.wantsLayer = true
+        dropIndicator.layer?.backgroundColor = NSColor(
+            srgbRed: 0x57 / 255.0,
+            green: 0x83 / 255.0,
+            blue: 0xdd / 255.0,
+            alpha: 1.0
+        ).cgColor
+        dropIndicator.isHidden = true
+        super.init(frame: frameRect)
+        wantsLayer = true
+        addSubview(dropIndicator)
+    }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    static func tabWidth(count: Int, availableWidth: CGFloat) -> CGFloat {
+        guard count > 0, availableWidth > 0 else { return 0 }
+        return min(maxTabWidth, floor(availableWidth / CGFloat(count)))
+    }
+
+    func update(items: [Item], availableWidth: CGFloat) {
+        self.items = items
+        let usableWidth = max(0, availableWidth - Self.leadingPadding)
+        let width = Self.tabWidth(count: items.count, availableWidth: usableWidth)
+        currentTabWidth = width
+
+        while itemViews.count < items.count {
+            let index = itemViews.count
+            let itemView = TabItemView()
+            itemView.onMouseDown = { [weak self] event in
+                self?.trackDrag(from: index, downEvent: event)
+            }
+            itemView.onClose = { [weak self] in
+                self?.onCloseTab?(index)
+            }
+            addSubview(itemView, positioned: .below, relativeTo: dropIndicator)
+            itemViews.append(itemView)
+        }
+        while itemViews.count > items.count {
+            itemViews.removeLast().removeFromSuperview()
+        }
+
+        for (index, item) in items.enumerated() {
+            itemViews[index].configure(
+                title: item.title,
+                isSelected: item.isSelected,
+                isMaximized: item.isMaximized
+            )
+        }
+
+        let targetWidth = max(1, Self.leadingPadding + width * CGFloat(items.count))
+        if abs(frame.size.width - targetWidth) > 0.5 {
+            var updatedFrame = frame
+            updatedFrame.size.width = targetWidth
+            frame = updatedFrame
+        }
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+
+    func insertionIndex(for screenPoint: NSPoint) -> Int {
+        guard let window, !items.isEmpty else { return 0 }
+        let windowPoint = window.convertPoint(fromScreen: screenPoint)
+        let localX = convert(windowPoint, from: nil).x - Self.leadingPadding
+        let width = max(1, currentTabWidth)
+        let raw = Int(round(localX / width))
+        return max(0, min(items.count, raw))
+    }
+
+    func setDropIndicator(at index: Int?) {
+        dropIndicatorIndex = index
+        updateDropIndicatorFrame()
+    }
+
+    override func layout() {
+        super.layout()
+        guard !itemViews.isEmpty else { return }
+        let height = bounds.height
+        let usableWidth = max(0, bounds.width - Self.leadingPadding)
+        let width = currentTabWidth > 0
+            ? min(currentTabWidth, usableWidth / CGFloat(itemViews.count))
+            : usableWidth / CGFloat(itemViews.count)
+        for (index, itemView) in itemViews.enumerated() {
+            itemView.frame = NSRect(
+                x: Self.leadingPadding + floor(CGFloat(index) * width),
+                y: 0,
+                width: floor(width),
+                height: height
+            )
+        }
+        updateDropIndicatorFrame()
+    }
+
+    private func updateDropIndicatorFrame() {
+        guard let index = dropIndicatorIndex else {
+            dropIndicator.isHidden = true
+            return
+        }
+        let width = max(1, currentTabWidth)
+        let x = Self.leadingPadding + floor(CGFloat(index) * width) - 1
+        dropIndicator.frame = NSRect(x: max(0, min(bounds.width - 2, x)), y: 2, width: 2, height: max(0, bounds.height - 4))
+        dropIndicator.isHidden = false
+    }
+
+    private func trackDrag(from initialIndex: Int, downEvent: NSEvent) {
+        guard items.indices.contains(initialIndex), let window else { return }
+        onSelectTab?(initialIndex)
+        let startPoint = NSEvent.mouseLocation
+        var currentIndex = initialIndex
+        var dragStarted = false
+        var detached = false
+        var previewWindow: NSWindow?
+        var finalScreenPoint = startPoint
+
+        window.trackEvents(
+            matching: [.leftMouseDragged, .leftMouseUp],
+            timeout: .greatestFiniteMagnitude,
+            mode: .eventTracking
+        ) { [weak self] event, stop in
+            guard let self, let event else {
+                previewWindow?.orderOut(nil)
+                stop.pointee = true
+                return
+            }
+            let screenPoint = NSEvent.mouseLocation
+            switch event.type {
+            case .leftMouseDragged:
+                if !dragStarted {
+                    guard hypot(screenPoint.x - startPoint.x, screenPoint.y - startPoint.y) >= 6 else { return }
+                    dragStarted = true
+                }
+                let inSourceBar = abs(screenPoint.y - startPoint.y) < 36
+                    && screenPoint.x >= window.frame.minX - 16
+                    && screenPoint.x <= window.frame.maxX + 16
+                if inSourceBar {
+                    if detached {
+                        detached = false
+                        previewWindow?.orderOut(nil)
+                        self.onDragUpdate?(currentIndex, NSPoint(x: -1e9, y: -1e9))
+                    }
+                    let localX = self.convert(window.convertPoint(fromScreen: screenPoint), from: nil).x - Self.leadingPadding
+                    let width = max(1, self.currentTabWidth)
+                    let target = max(0, min(self.items.count - 1, Int(floor(localX / width))))
+                    if target != currentIndex {
+                        self.onMoveTab?(currentIndex, target)
+                        currentIndex = target
+                    }
+                } else {
+                    detached = true
+                    if previewWindow == nil, self.items.indices.contains(currentIndex) {
+                        previewWindow = Self.makeDragPreviewWindow(title: self.items[currentIndex].title)
+                    }
+                    if let preview = previewWindow {
+                        let origin = NSPoint(
+                            x: floor(screenPoint.x - preview.frame.width / 2),
+                            y: floor(screenPoint.y - preview.frame.height / 2)
+                        )
+                        preview.setFrameOrigin(origin)
+                        preview.orderFront(nil)
+                    }
+                    self.onDragUpdate?(currentIndex, screenPoint)
+                }
+            case .leftMouseUp:
+                finalScreenPoint = screenPoint
+                previewWindow?.orderOut(nil)
+                stop.pointee = true
+            default:
+                break
+            }
+        }
+
+        previewWindow?.orderOut(nil)
+        previewWindow = nil
+        if dragStarted {
+            onDragEnd?(currentIndex, finalScreenPoint, detached)
+        }
+    }
+
+    private static func makeDragPreviewWindow(title: String) -> NSWindow {
+        let size = NSSize(width: 180, height: 28)
+        let panel = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.ignoresMouseEvents = true
+        panel.hasShadow = true
+        panel.alphaValue = 0.92
+        let content = NSView(frame: NSRect(origin: .zero, size: size))
+        content.wantsLayer = true
+        content.layer?.backgroundColor = NSColor(srgbRed: 0x26 / 255.0, green: 0x26 / 255.0, blue: 0x26 / 255.0, alpha: 1.0).cgColor
+        content.layer?.cornerRadius = 6
+        content.layer?.borderColor = NSColor(srgbRed: 0x55 / 255.0, green: 0x55 / 255.0, blue: 0x55 / 255.0, alpha: 1.0).cgColor
+        content.layer?.borderWidth = 1
+
+        let label = NSTextField(labelWithString: title)
+        label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        label.textColor = NSColor(srgbRed: 0xe0 / 255.0, green: 0xe0 / 255.0, blue: 0xe0 / 255.0, alpha: 1.0)
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 10),
+            label.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -10),
+            label.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+        ])
+        panel.contentView = content
+        return panel
+    }
+}
+
+@MainActor
+private final class NonInteractiveImageView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+private final class TabItemView: NSView {
+    private static let activeBackground = NSColor(
+        srgbRed: 0x36 / 255.0,
+        green: 0x36 / 255.0,
+        blue: 0x36 / 255.0,
+        alpha: 1.0
+    ).cgColor
+    private static let inactiveBackground = NSColor(
+        srgbRed: 0x13 / 255.0,
+        green: 0x13 / 255.0,
+        blue: 0x13 / 255.0,
+        alpha: 1.0
+    ).cgColor
+    private static let activeTextColor = NSColor(
+        srgbRed: 0xf2 / 255.0,
+        green: 0xf2 / 255.0,
+        blue: 0xf2 / 255.0,
+        alpha: 1.0
+    )
+    private static let inactiveTextColor = NSColor(
+        srgbRed: 0x88 / 255.0,
+        green: 0x88 / 255.0,
+        blue: 0x88 / 255.0,
+        alpha: 1.0
+    )
+    private static let separatorColor = NSColor(
+        srgbRed: 0x33 / 255.0,
+        green: 0x33 / 255.0,
+        blue: 0x33 / 255.0,
+        alpha: 1.0
+    ).cgColor
+
+    var onMouseDown: ((NSEvent) -> Void)?
+    var onClose: (() -> Void)?
+
+    private let titleField: NSTextField
+    private let maximizeIndicator: NonInteractiveImageView
+    private let closeButton: NSButton
+    private let rightSeparator: NSView
+    private var titleToCloseConstraint: NSLayoutConstraint!
+    private var titleToMaximizeConstraint: NSLayoutConstraint!
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override init(frame frameRect: NSRect) {
+        titleField = NSTextField(labelWithString: "")
+        titleField.lineBreakMode = .byTruncatingTail
+        titleField.maximumNumberOfLines = 1
+        titleField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleField.translatesAutoresizingMaskIntoConstraints = false
+        maximizeIndicator = NonInteractiveImageView()
+        maximizeIndicator.imageScaling = .scaleNone
+        if let symbol = NSImage(systemSymbolName: "square.on.square", accessibilityDescription: nil) {
+            let config = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+            maximizeIndicator.image = symbol.withSymbolConfiguration(config) ?? symbol
+        }
+        maximizeIndicator.isHidden = true
+        maximizeIndicator.translatesAutoresizingMaskIntoConstraints = false
+
+        closeButton = NSButton()
+        closeButton.isBordered = false
+        closeButton.bezelStyle = .inline
+        closeButton.focusRingType = .none
+        closeButton.imagePosition = .imageOnly
+        if let symbol = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Tab") {
+            let config = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+            closeButton.image = symbol.withSymbolConfiguration(config) ?? symbol
+        } else {
+            closeButton.title = "×"
+            closeButton.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        }
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+
+        rightSeparator = NSView()
+        rightSeparator.wantsLayer = true
+        rightSeparator.layer?.backgroundColor = Self.separatorColor
+        rightSeparator.translatesAutoresizingMaskIntoConstraints = false
+
+        super.init(frame: frameRect)
+        wantsLayer = true
+        closeButton.target = self
+        closeButton.action = #selector(closeClicked)
+        addSubview(titleField)
+        addSubview(maximizeIndicator)
+        addSubview(closeButton)
+        addSubview(rightSeparator)
+
+        titleToCloseConstraint = titleField.trailingAnchor.constraint(
+            equalTo: closeButton.leadingAnchor,
+            constant: -4
+        )
+        titleToMaximizeConstraint = titleField.trailingAnchor.constraint(
+            equalTo: maximizeIndicator.leadingAnchor,
+            constant: -4
+        )
+
+        NSLayoutConstraint.activate([
+            titleField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            titleToCloseConstraint,
+            titleField.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 1),
+            maximizeIndicator.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -2),
+            maximizeIndicator.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 1),
+            maximizeIndicator.widthAnchor.constraint(equalToConstant: 12),
+            maximizeIndicator.heightAnchor.constraint(equalToConstant: 12),
+            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            closeButton.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 1),
+            closeButton.widthAnchor.constraint(equalToConstant: 16),
+            closeButton.heightAnchor.constraint(equalToConstant: 16),
+            rightSeparator.trailingAnchor.constraint(equalTo: trailingAnchor),
+            rightSeparator.topAnchor.constraint(equalTo: topAnchor),
+            rightSeparator.bottomAnchor.constraint(equalTo: bottomAnchor),
+            rightSeparator.widthAnchor.constraint(equalToConstant: 1),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func configure(title: String, isSelected: Bool, isMaximized: Bool) {
+        titleField.stringValue = title
+        titleField.font = NSFont.systemFont(ofSize: 12, weight: isSelected ? .medium : .regular)
+        titleField.textColor = isSelected ? Self.activeTextColor : Self.inactiveTextColor
+        let iconTint = isSelected ? Self.activeTextColor.withAlphaComponent(0.7) : Self.inactiveTextColor
+        maximizeIndicator.contentTintColor = iconTint
+        maximizeIndicator.isHidden = !isMaximized
+        titleToCloseConstraint.isActive = !isMaximized
+        titleToMaximizeConstraint.isActive = isMaximized
+        closeButton.contentTintColor = iconTint
+        layer?.backgroundColor = isSelected ? Self.activeBackground : Self.inactiveBackground
+    }
+
+    @objc private func closeClicked() {
+        onClose?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onMouseDown?(event)
+    }
+}

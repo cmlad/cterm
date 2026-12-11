@@ -1,0 +1,730 @@
+import AppKit
+
+@MainActor
+private final class TerminalSplitView: NSSplitView {
+    private static let lineColor = NSColor(
+        srgbRed: 0x2a / 255.0,
+        green: 0x2a / 255.0,
+        blue: 0x2a / 255.0,
+        alpha: 1.0
+    )
+
+    override var dividerColor: NSColor { Self.lineColor }
+}
+
+@MainActor
+private final class MaximizedBadgeView: NSView {
+    private static let fillColor = NSColor(
+        srgbRed: 0x26 / 255.0,
+        green: 0x26 / 255.0,
+        blue: 0x26 / 255.0,
+        alpha: 0.85
+    ).cgColor
+    private static let borderColor = NSColor(
+        srgbRed: 0x55 / 255.0,
+        green: 0x55 / 255.0,
+        blue: 0x55 / 255.0,
+        alpha: 1.0
+    ).cgColor
+    private static let iconTint = NSColor(
+        srgbRed: 0xe0 / 255.0,
+        green: 0xe0 / 255.0,
+        blue: 0xe0 / 255.0,
+        alpha: 1.0
+    )
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        let iconView = NSImageView()
+        iconView.imageScaling = .scaleNone
+        if let symbol = NSImage(systemSymbolName: "square.on.square", accessibilityDescription: nil) {
+            let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            iconView.image = symbol.withSymbolConfiguration(config) ?? symbol
+        }
+        iconView.contentTintColor = Self.iconTint
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+        NSLayoutConstraint.activate([
+            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func updateLayer() {
+        layer?.backgroundColor = Self.fillColor
+        layer?.borderColor = Self.borderColor
+        layer?.borderWidth = 1
+        layer?.cornerRadius = 5
+        layer?.zPosition = 2
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+private final class LinkPreviewView: NSView {
+    private static let fillColor = NSColor(
+        srgbRed: 0x1e / 255.0,
+        green: 0x1e / 255.0,
+        blue: 0x1e / 255.0,
+        alpha: 0.92
+    ).cgColor
+    private static let borderColor = NSColor(
+        srgbRed: 0x4a / 255.0,
+        green: 0x4a / 255.0,
+        blue: 0x4a / 255.0,
+        alpha: 1.0
+    ).cgColor
+    private static let textColor = NSColor(
+        srgbRed: 0xd8 / 255.0,
+        green: 0xd8 / 255.0,
+        blue: 0xd8 / 255.0,
+        alpha: 1.0
+    )
+
+    private let label: NSTextField
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        label = NSTextField(labelWithString: "")
+        label.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        label.textColor = Self.textColor
+        label.lineBreakMode = .byTruncatingMiddle
+        label.maximumNumberOfLines = 1
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        super.init(frame: frameRect)
+        wantsLayer = true
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func update(url: String?) {
+        if let url, !url.isEmpty {
+            label.stringValue = url
+            isHidden = false
+        } else {
+            label.stringValue = ""
+            isHidden = true
+        }
+    }
+
+    override func updateLayer() {
+        layer?.backgroundColor = Self.fillColor
+        layer?.borderColor = Self.borderColor
+        layer?.borderWidth = 1
+        layer?.cornerRadius = 4
+        layer?.zPosition = 2
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+final class PaneTree<Leaf: NSView> {
+    enum Axis {
+        case sideBySide
+        case stacked
+    }
+
+    enum Direction {
+        case left
+        case right
+        case up
+        case down
+    }
+
+    @MainActor
+    class Node {
+        weak var parent: BranchNode?
+        let viewController: NSViewController
+
+        init(viewController: NSViewController) {
+            self.viewController = viewController
+        }
+
+        func detachViewControllerForReparenting() {
+            if let splitController = viewController.parent as? NSSplitViewController,
+               let item = splitController.splitViewItems.first(where: {
+                   $0.viewController === viewController
+               }) {
+                splitController.removeSplitViewItem(item)
+            }
+            viewController.view.removeFromSuperview()
+            viewController.removeFromParent()
+        }
+    }
+
+    final class LeafNode: Node {
+        let leaf: Leaf
+        let dimmingView: DimmingView
+        private let maximizedBadge: MaximizedBadgeView
+        private let linkPreview: LinkPreviewView
+
+        var isMaximizedBadgeVisible: Bool {
+            get { !maximizedBadge.isHidden }
+            set { maximizedBadge.isHidden = !newValue }
+        }
+
+        func setLinkPreview(_ url: String?) {
+            linkPreview.update(url: url)
+        }
+
+        init(leaf: Leaf) {
+            self.leaf = leaf
+            let controller = NSViewController()
+            let container = NSView()
+            container.wantsLayer = true
+            controller.view = container
+
+            leaf.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(leaf)
+
+            let overlay = DimmingView()
+            overlay.translatesAutoresizingMaskIntoConstraints = false
+            overlay.wantsLayer = true
+            overlay.isHidden = true
+            container.addSubview(overlay)
+
+            let badge = MaximizedBadgeView()
+            badge.translatesAutoresizingMaskIntoConstraints = false
+            badge.isHidden = true
+            container.addSubview(badge)
+
+            let preview = LinkPreviewView()
+            preview.translatesAutoresizingMaskIntoConstraints = false
+            preview.isHidden = true
+            container.addSubview(preview)
+
+            NSLayoutConstraint.activate([
+                leaf.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                leaf.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                leaf.topAnchor.constraint(equalTo: container.topAnchor),
+                leaf.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+                overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                overlay.topAnchor.constraint(equalTo: container.topAnchor),
+                overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+                badge.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
+                badge.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
+                badge.widthAnchor.constraint(equalToConstant: 22),
+                badge.heightAnchor.constraint(equalToConstant: 22),
+                preview.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
+                preview.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
+                preview.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -6),
+            ])
+            dimmingView = overlay
+            maximizedBadge = badge
+            linkPreview = preview
+            super.init(viewController: controller)
+        }
+    }
+
+    static var minPaneThickness: CGFloat { 80 }
+
+    final class BranchNode: Node {
+        private enum DividerWrite {
+            case position(CGFloat)
+            case midpoint
+        }
+
+        let axis: Axis
+        var first: Node
+        var second: Node
+        let splitController: NSSplitViewController
+        private var dividerWriteGeneration: UInt = 0
+
+        init(axis: Axis, first: Node, second: Node) {
+            self.axis = axis
+            self.first = first
+            self.second = second
+            let controller = NSSplitViewController()
+            let splitView = TerminalSplitView()
+            splitView.isVertical = axis == .sideBySide
+            splitView.dividerStyle = .thin
+            controller.splitView = splitView
+            first.detachViewControllerForReparenting()
+            second.detachViewControllerForReparenting()
+
+            let firstItem = NSSplitViewItem(viewController: first.viewController)
+            firstItem.canCollapse = false
+            firstItem.minimumThickness = PaneTree.minPaneThickness
+            let secondItem = NSSplitViewItem(viewController: second.viewController)
+            secondItem.canCollapse = false
+            secondItem.minimumThickness = PaneTree.minPaneThickness
+            controller.addSplitViewItem(firstItem)
+            controller.addSplitViewItem(secondItem)
+            splitController = controller
+            super.init(viewController: controller)
+            first.parent = self
+            second.parent = self
+        }
+
+        func childIndex(_ node: Node) -> Int? {
+            if first === node { return 0 }
+            if second === node { return 1 }
+            return nil
+        }
+
+        func replace(_ old: Node, with new: Node) {
+            guard let index = childIndex(old) else { return }
+            invalidateDividerWrites()
+            if let oldItem = splitController.splitViewItems.first(where: {
+                $0.viewController === old.viewController
+            }) {
+                splitController.removeSplitViewItem(oldItem)
+                old.viewController.view.removeFromSuperview()
+                old.viewController.removeFromParent()
+            }
+            new.detachViewControllerForReparenting()
+            let item = NSSplitViewItem(viewController: new.viewController)
+            item.canCollapse = false
+            item.minimumThickness = PaneTree.minPaneThickness
+            splitController.insertSplitViewItem(item, at: index)
+            if index == 0 { first = new } else { second = new }
+            new.parent = self
+            old.parent = nil
+        }
+
+        func item(for node: Node) -> NSSplitViewItem? {
+            guard let index = childIndex(node) else { return nil }
+            return splitController.splitViewItems[index]
+        }
+
+        var dividerPosition: CGFloat {
+            let splitView = splitController.splitView
+            guard let firstView = splitView.arrangedSubviews.first else { return 0 }
+            return splitView.isVertical ? firstView.frame.maxX : firstView.frame.maxY
+        }
+
+        func invalidateDividerWrites() {
+            dividerWriteGeneration &+= 1
+        }
+
+        func setDividerPosition(_ position: CGFloat) {
+            scheduleDividerWrite(.position(position))
+        }
+
+        func setEqualDivider() {
+            scheduleDividerWrite(.midpoint)
+        }
+
+        func invalidateAndIncrementGeneration() -> UInt {
+            invalidateDividerWrites()
+            return dividerWriteGeneration
+        }
+
+        func matchesGeneration(_ generation: UInt) -> Bool {
+            dividerWriteGeneration == generation
+        }
+
+        private func scheduleDividerWrite(_ write: DividerWrite) {
+            invalidateDividerWrites()
+            let generation = dividerWriteGeneration
+            applyDividerWrite(write)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.dividerWriteGeneration == generation else { return }
+                self.applyDividerWrite(write)
+            }
+        }
+
+        private func applyDividerWrite(_ write: DividerWrite) {
+            let splitView = splitController.splitView
+            splitController.view.layoutSubtreeIfNeeded()
+            let dimension = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
+            guard dimension > 0 else { return }
+            let position: CGFloat
+            switch write {
+            case .position(let value):
+                position = value
+            case .midpoint:
+                position = dimension / 2
+            }
+            splitView.setPosition(position, ofDividerAt: 0)
+        }
+    }
+
+    @MainActor
+    final class DimmingView: NSView {
+        override var wantsUpdateLayer: Bool { true }
+
+        override func updateLayer() {
+            layer?.backgroundColor = NSColor(
+                srgbRed: 0x55 / 255.0,
+                green: 0x55 / 255.0,
+                blue: 0x55 / 255.0,
+                alpha: 0.30
+            ).cgColor
+            layer?.zPosition = 1
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    enum Mutation: Equatable {
+        case notFound
+        case updated
+    }
+
+    enum Removal {
+        case notFound
+        case emptied
+        case surviving(Leaf)
+    }
+
+    private struct ZoomCollapse {
+        let branch: BranchNode
+        let item: NSSplitViewItem
+        let dividerPosition: CGFloat
+    }
+
+    private struct NeighborCandidate {
+        let leaf: Leaf
+        let distance: CGFloat
+        let overlap: CGFloat
+        let centerDistance: CGFloat
+    }
+
+    private(set) var root: Node?
+    var rootViewController: NSViewController? { root?.viewController }
+    private(set) var zoomedLeaf: Leaf?
+    private var zoomCollapses: [ZoomCollapse] = []
+
+    init(root leaf: Leaf) {
+        root = LeafNode(leaf: leaf)
+    }
+
+    var leaves: [Leaf] {
+        guard let root else { return [] }
+        var result: [Leaf] = []
+        collectLeaves(root, into: &result)
+        return result
+    }
+
+    func contains(_ leaf: Leaf) -> Bool {
+        leafNode(for: leaf) != nil
+    }
+
+    func split(_ leaf: Leaf, with newLeaf: Leaf, axis: Axis) -> Mutation {
+        guard let existing = leafNode(for: leaf) else { return .notFound }
+        let oldParent = existing.parent
+        let oldDividerPosition = oldParent?.dividerPosition
+        let replacement = BranchNode(
+            axis: axis,
+            first: existing,
+            second: LeafNode(leaf: newLeaf)
+        )
+
+        if let oldParent {
+            oldParent.replace(existing, with: replacement)
+            replacement.first.parent = replacement
+            replacement.second.parent = replacement
+            if let oldDividerPosition {
+                oldParent.setDividerPosition(oldDividerPosition)
+            }
+        } else {
+            root = replacement
+            replacement.parent = nil
+        }
+
+        var topSameAxis = replacement
+        while let parent = topSameAxis.parent, parent.axis == axis {
+            topSameAxis = parent
+        }
+        updateMinimumThicknesses(in: topSameAxis, axis: axis)
+        replacement.setEqualDivider()
+        return .updated
+    }
+
+    private func updateMinimumThicknesses(in branch: BranchNode, axis: Axis) {
+        let divider = branch.splitController.splitView.dividerThickness
+        let firstWeight = sameAxisWeight(branch.first, axis: axis)
+        let secondWeight = sameAxisWeight(branch.second, axis: axis)
+        if let firstItem = branch.item(for: branch.first) {
+            firstItem.minimumThickness =
+                CGFloat(firstWeight) * Self.minPaneThickness + CGFloat(max(0, firstWeight - 1)) * divider
+        }
+        if let secondItem = branch.item(for: branch.second) {
+            secondItem.minimumThickness =
+                CGFloat(secondWeight) * Self.minPaneThickness + CGFloat(max(0, secondWeight - 1)) * divider
+        }
+        if let firstBranch = branch.first as? BranchNode, firstBranch.axis == axis {
+            updateMinimumThicknesses(in: firstBranch, axis: axis)
+        }
+        if let secondBranch = branch.second as? BranchNode, secondBranch.axis == axis {
+            updateMinimumThicknesses(in: secondBranch, axis: axis)
+        }
+    }
+
+    func equalizeAllPanes() {
+        guard zoomedLeaf == nil, let rootBranch = root as? BranchNode else { return }
+        invalidateAllDividerWrites(in: rootBranch)
+        let generation = rootBranch.invalidateAndIncrementGeneration()
+        applyFullBalance(rootBranch)
+        DispatchQueue.main.async { [weak self, weak rootBranch] in
+            guard let self, let rootBranch, self.zoomedLeaf == nil,
+                  rootBranch.matchesGeneration(generation) else { return }
+            self.applyFullBalance(rootBranch)
+        }
+    }
+
+    private func invalidateAllDividerWrites(in branch: BranchNode) {
+        branch.invalidateDividerWrites()
+        if let firstBranch = branch.first as? BranchNode {
+            invalidateAllDividerWrites(in: firstBranch)
+        }
+        if let secondBranch = branch.second as? BranchNode {
+            invalidateAllDividerWrites(in: secondBranch)
+        }
+    }
+
+    private func sameAxisWeight(_ node: Node, axis: Axis) -> Int {
+        guard let branch = node as? BranchNode, branch.axis == axis else { return 1 }
+        return sameAxisWeight(branch.first, axis: axis) + sameAxisWeight(branch.second, axis: axis)
+    }
+
+    private func applyFullBalance(_ branch: BranchNode) {
+        let axis = branch.axis
+        let firstWeight = sameAxisWeight(branch.first, axis: axis)
+        let secondWeight = sameAxisWeight(branch.second, axis: axis)
+        let totalWeight = firstWeight + secondWeight
+        let splitView = branch.splitController.splitView
+        branch.splitController.view.layoutSubtreeIfNeeded()
+        let dimension = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
+        if dimension > 0, totalWeight > 0 {
+            let divider = splitView.dividerThickness
+            let usable = max(0, dimension - CGFloat(totalWeight - 1) * divider)
+            let slot = usable / CGFloat(totalWeight)
+            let position = round(CGFloat(firstWeight) * slot + CGFloat(firstWeight - 1) * divider)
+            splitView.setPosition(position, ofDividerAt: 0)
+            branch.splitController.view.layoutSubtreeIfNeeded()
+        }
+        if let firstBranch = branch.first as? BranchNode {
+            applyFullBalance(firstBranch)
+        }
+        if let secondBranch = branch.second as? BranchNode {
+            applyFullBalance(secondBranch)
+        }
+    }
+
+    func remove(_ leaf: Leaf) -> Removal {
+        guard let node = leafNode(for: leaf) else { return .notFound }
+        guard let parent = node.parent else {
+            root = nil
+            zoomedLeaf = nil
+            zoomCollapses.removeAll()
+            return .emptied
+        }
+
+        let sibling = parent.first === node ? parent.second : parent.first
+        let focusLeaf = nearestLeaf(in: sibling)
+        if let grandparent = parent.parent {
+            let dividerPosition = grandparent.dividerPosition
+            grandparent.replace(parent, with: sibling)
+            var topSameAxis = grandparent
+            while let ancestor = topSameAxis.parent, ancestor.axis == grandparent.axis {
+                topSameAxis = ancestor
+            }
+            updateMinimumThicknesses(in: topSameAxis, axis: grandparent.axis)
+            grandparent.setDividerPosition(dividerPosition)
+            return .surviving(focusLeaf)
+        }
+
+        sibling.detachViewControllerForReparenting()
+        parent.first.parent = nil
+        parent.second.parent = nil
+        sibling.parent = nil
+        root = sibling
+        return .surviving(focusLeaf)
+    }
+
+    @discardableResult
+    func setZoomed(_ leaf: Leaf?) -> [Leaf] {
+        if leaf == nil {
+            restoreZoom()
+            return []
+        }
+        guard let leaf, leaves.count > 1, let node = leafNode(for: leaf) else { return [] }
+        if zoomedLeaf === leaf {
+            var hidden: [Leaf] = []
+            for collapse in zoomCollapses {
+                let sibling = collapse.branch.first.viewController === collapse.item.viewController
+                    ? collapse.branch.first : collapse.branch.second
+                collectLeaves(sibling, into: &hidden)
+            }
+            return hidden
+        }
+        restoreZoom()
+
+        var hidden: [Leaf] = []
+        var current: Node = node
+        while let parent = current.parent {
+            let sibling = parent.first === current ? parent.second : parent.first
+            if let item = parent.item(for: sibling) {
+                zoomCollapses.append(ZoomCollapse(
+                    branch: parent,
+                    item: item,
+                    dividerPosition: parent.dividerPosition
+                ))
+                parent.invalidateDividerWrites()
+                item.isCollapsed = true
+                collectLeaves(sibling, into: &hidden)
+            }
+            current = parent
+        }
+        zoomedLeaf = leaf
+        updateZoomIndicator()
+        return hidden
+    }
+
+    func neighbor(
+        of leaf: Leaf,
+        direction: Direction,
+        rects: [ObjectIdentifier: CGRect]
+    ) -> Leaf? {
+        guard let source = rects[ObjectIdentifier(leaf)] else { return nil }
+        var best: NeighborCandidate?
+        for candidate in leaves where candidate !== leaf {
+            guard let rect = rects[ObjectIdentifier(candidate)] else { continue }
+            let perpendicularOverlap: CGFloat
+            let axisDistance: CGFloat
+            let centerDistance: CGFloat
+            switch direction {
+            case .left:
+                guard rect.maxX <= source.minX + 0.5 else { continue }
+                perpendicularOverlap = min(source.maxY, rect.maxY) - max(source.minY, rect.minY)
+                axisDistance = source.minX - rect.maxX
+                centerDistance = abs(source.midY - rect.midY)
+            case .right:
+                guard rect.minX >= source.maxX - 0.5 else { continue }
+                perpendicularOverlap = min(source.maxY, rect.maxY) - max(source.minY, rect.minY)
+                axisDistance = rect.minX - source.maxX
+                centerDistance = abs(source.midY - rect.midY)
+            case .up:
+                guard rect.minY >= source.maxY - 0.5 else { continue }
+                perpendicularOverlap = min(source.maxX, rect.maxX) - max(source.minX, rect.minX)
+                axisDistance = rect.minY - source.maxY
+                centerDistance = abs(source.midX - rect.midX)
+            case .down:
+                guard rect.maxY <= source.minY + 0.5 else { continue }
+                perpendicularOverlap = min(source.maxX, rect.maxX) - max(source.minX, rect.minX)
+                axisDistance = source.minY - rect.maxY
+                centerDistance = abs(source.midX - rect.midX)
+            }
+            guard perpendicularOverlap > 0 else { continue }
+            let value = NeighborCandidate(
+                leaf: candidate,
+                distance: max(0, axisDistance),
+                overlap: perpendicularOverlap,
+                centerDistance: centerDistance
+            )
+            if best.map({ isBetterNeighbor(value, than: $0) }) ?? true {
+                best = value
+            }
+        }
+        return best?.leaf
+    }
+
+    private func isBetterNeighbor(
+        _ candidate: NeighborCandidate,
+        than current: NeighborCandidate
+    ) -> Bool {
+        if abs(candidate.distance - current.distance) > 0.5 {
+            return candidate.distance < current.distance
+        }
+        if abs(candidate.overlap - current.overlap) > 0.5 {
+            return candidate.overlap > current.overlap
+        }
+        return candidate.centerDistance < current.centerDistance
+    }
+
+    func updateDimming(activeLeaf: Leaf?, enabled: Bool) {
+        let shouldDim = enabled && zoomedLeaf == nil && leaves.count > 1
+        for node in leafNodes() {
+            node.dimmingView.isHidden = !(shouldDim && node.leaf !== activeLeaf)
+        }
+    }
+
+    func isDimmed(_ leaf: Leaf) -> Bool {
+        guard let node = leafNode(for: leaf) else { return false }
+        return !node.dimmingView.isHidden
+    }
+
+    func isMaximizedBadgeVisible(_ leaf: Leaf) -> Bool {
+        guard let node = leafNode(for: leaf) else { return false }
+        return node.isMaximizedBadgeVisible
+    }
+
+    func setLinkPreview(_ url: String?, for leaf: Leaf) {
+        leafNode(for: leaf)?.setLinkPreview(url)
+    }
+
+    private func updateZoomIndicator() {
+        for node in leafNodes() {
+            node.isMaximizedBadgeVisible = zoomedLeaf != nil && node.leaf === zoomedLeaf
+        }
+    }
+
+    private func restoreZoom() {
+        for collapse in zoomCollapses.reversed() {
+            collapse.item.isCollapsed = false
+            collapse.branch.setDividerPosition(collapse.dividerPosition)
+        }
+        zoomCollapses.removeAll()
+        zoomedLeaf = nil
+        updateZoomIndicator()
+    }
+    private func leafNode(for leaf: Leaf) -> LeafNode? {
+        leafNodes().first { $0.leaf === leaf }
+    }
+
+    private func leafNodes() -> [LeafNode] {
+        guard let root else { return [] }
+        var result: [LeafNode] = []
+        collectLeafNodes(root, into: &result)
+        return result
+    }
+
+    private func collectLeafNodes(_ node: Node, into result: inout [LeafNode]) {
+        if let leaf = node as? LeafNode {
+            result.append(leaf)
+        } else if let branch = node as? BranchNode {
+            collectLeafNodes(branch.first, into: &result)
+            collectLeafNodes(branch.second, into: &result)
+        }
+    }
+
+    private func collectLeaves(_ node: Node, into result: inout [Leaf]) {
+        if let leaf = node as? LeafNode {
+            result.append(leaf.leaf)
+        } else if let branch = node as? BranchNode {
+            collectLeaves(branch.first, into: &result)
+            collectLeaves(branch.second, into: &result)
+        }
+    }
+
+    private func nearestLeaf(in node: Node) -> Leaf {
+        if let leaf = node as? LeafNode { return leaf.leaf }
+        return nearestLeaf(in: (node as! BranchNode).first)
+    }
+}

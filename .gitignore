@@ -1,0 +1,14 @@
+.build/
+build/
+DerivedData/
+xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcuserstate
+*.xccheckout
+*.moved-aside
+Vendor/ghostty/
+.DS_Store
+.env
+.env.*
