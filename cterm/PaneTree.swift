@@ -707,6 +707,7 @@ final class PaneTree<Leaf: NSView> {
         let searchBar: SearchBarView
         let progressBar: ProgressBarView
         let scroller: PaneScrollerView
+        private(set) var tspOverlay: NSView?
         private let searchBarTrailingConstraint: NSLayoutConstraint
 
         var isMaximizedBadgeVisible: Bool {
@@ -719,6 +720,21 @@ final class PaneTree<Leaf: NSView> {
 
         func setLinkPreview(_ url: String?) {
             linkPreview.update(url: url)
+        }
+
+        func installTspOverlay(_ overlay: NSView) {
+            guard tspOverlay !== overlay else { return }
+            tspOverlay?.removeFromSuperview()
+            overlay.translatesAutoresizingMaskIntoConstraints = false
+            let container = viewController.view
+            container.addSubview(overlay, positioned: .above, relativeTo: leaf)
+            NSLayoutConstraint.activate([
+                overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                overlay.topAnchor.constraint(equalTo: container.topAnchor),
+                overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            ])
+            tspOverlay = overlay
         }
 
         init(leaf: Leaf) {
@@ -1260,6 +1276,10 @@ final class PaneTree<Leaf: NSView> {
 
     func searchBar(for leaf: Leaf) -> SearchBarView? {
         leafNode(for: leaf)?.searchBar
+    }
+
+    func installTspOverlay(_ overlay: NSView, for leaf: Leaf) {
+        leafNode(for: leaf)?.installTspOverlay(overlay)
     }
 
     func isSearchVisible(for leaf: Leaf) -> Bool {

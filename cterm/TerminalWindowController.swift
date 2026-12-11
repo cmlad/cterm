@@ -172,6 +172,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
         for surface in initialTab.paneTree.leaves {
             surface.owner = self
+            attachTspOverlay(to: surface, in: initialTab.paneTree)
         }
         installPaneRoot()
         window.delegate = self
@@ -204,6 +205,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         do {
             let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_TAB)
             let tab = TerminalTab(surface: surface)
+            attachTspOverlay(to: surface, in: tab.paneTree)
             tabs.append(tab)
             selectTab(at: tabs.count - 1)
         } catch {
@@ -357,6 +359,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 surface.owner = nil
                 surface.shutdown()
             case .updated:
+                attachTspOverlay(to: surface, in: tab.paneTree)
                 installPaneRoot()
                 tab.focusedSurface = surface
                 tab.autoTitle = surface.displayTitle
@@ -634,6 +637,27 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     func surfaceProgressDidChange(_ surface: GhosttySurfaceView, state: PaneProgressState) {
         guard let tabIdx = tabIndex(containing: surface) else { return }
         tabs[tabIdx].paneTree.setProgress(state, for: surface)
+    }
+
+    private func attachTspOverlay(
+        to surface: GhosttySurfaceView,
+        in paneTree: PaneTree<GhosttySurfaceView>
+    ) {
+        let overlay: TspSurfaceView
+        if let existing = surface.tspOverlayView {
+            overlay = existing
+        } else {
+            overlay = TspSurfaceView(session: surface.tspSession)
+            surface.tspOverlayView = overlay
+        }
+        overlay.onRequestTerminalFirstResponder = { [weak self, weak surface] in
+            guard let self, let surface, self.window?.firstResponder !== surface else { return }
+            self.window?.makeFirstResponder(surface)
+        }
+        overlay.geometryProvider = { [weak surface] in
+            surface?.currentTspGeometry() ?? (80, 8, 16)
+        }
+        paneTree.installTspOverlay(overlay, for: surface)
     }
 
     func surfaceDidPostNotification(_ surface: GhosttySurfaceView, title: String, body: String) {

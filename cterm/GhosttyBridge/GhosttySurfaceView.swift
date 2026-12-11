@@ -72,6 +72,22 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     private var lastPerformKeyEvent: TimeInterval?
     private var searchDebounceWorkItem: DispatchWorkItem?
     let id = UUID()
+    weak var tspOverlayView: TspSurfaceView?
+    private(set) lazy var tspSession: TspSession = {
+        let session = TspSession(replyToHelloOnMainActor: false) { [weak self] data in
+            self?.writePtyRaw(data)
+        }
+        session.onUpdate = { [weak self] in
+            self?.tspOverlayView?.scheduleRender()
+        }
+        session.onTitleChange = { [weak self] tspTitle in
+            guard let self else { return }
+            if let tspTitle, !tspTitle.isEmpty {
+                self.setTerminalTitle(tspTitle)
+            }
+        }
+        return session
+    }()
     var cSurface: ghostty_surface_t? { surface }
     var needsConfirmQuit: Bool { surface.map(ghostty_surface_needs_confirm_quit) ?? false }
     var hasSelection: Bool { surface.map(ghostty_surface_has_selection) ?? false }
@@ -98,9 +114,27 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         config.scale_factor = Double(NSScreen.main?.backingScaleFactor ?? 1)
         config.context = context
 
-        let created = workingDirectory.withCString { pointer in
+        let envPairs: [(String, String)] = [
+            ("TERM_PROGRAM", TspCapabilities.termName),
+            ("TERM_PROGRAM_VERSION", TspCapabilities.termVersion),
+        ]
+        let cKeys = envPairs.map { strdup($0.0) }
+        let cVals = envPairs.map { strdup($0.1) }
+        defer {
+            cKeys.forEach { free($0) }
+            cVals.forEach { free($0) }
+        }
+        var envVars: [ghostty_env_var_s] = zip(cKeys, cVals).map { k, v in
+            ghostty_env_var_s(key: k, value: v)
+        }
+
+        let created: ghostty_surface_t? = workingDirectory.withCString { pointer in
             config.working_directory = pointer
-            return ghostty_surface_new(runtime.cApp, &config)
+            return envVars.withUnsafeMutableBufferPointer { buf in
+                config.env_vars = buf.baseAddress
+                config.env_var_count = buf.count
+                return ghostty_surface_new(runtime.cApp, &config)
+            }
         }
         guard let created else { throw SurfaceError.allocationFailed }
         surface = created
@@ -138,6 +172,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     func shutdown() {
         cancelPendingSearch()
+        tspSession.handleProcessExit()
         cancelPendingClipboardRequest()
         if let eventMonitor {
             NSEvent.removeMonitor(eventMonitor)
@@ -160,6 +195,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     func didRequestClose(processAlive: Bool) {
+        if !processAlive { tspSession.handleProcessExit() }
         owner?.surfaceDidRequestClose(self, processAlive: processAlive)
     }
 
@@ -167,6 +203,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         guard occluded != value else { return }
         occluded = value
         if let surface { ghostty_surface_set_occlusion(surface, !value) }
+        tspSession.setVisible(!value)
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -234,6 +271,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
             UInt32(max(1, backingBounds.width.rounded(.down))),
             UInt32(max(1, backingBounds.height.rounded(.down)))
         )
+        updateTspGeometry()
     }
 
     private func windowDidChangeScreen(_ notification: Notification) {
@@ -386,6 +424,14 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     override func keyDown(with event: NSEvent) {
         guard let surface else {
             interpretKeyEvents([event])
+            return
+        }
+        // TSP §7.1 chat paging: plain PgUp/PgDn scrolls inline `main` locally when dock editor is focused.
+        if tspOverlayView?.isHidden == false,
+           tspSession.shouldInterceptPageKey(),
+           event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty,
+           (event.keyCode == 0x74 || event.keyCode == 0x79) {
+            tspOverlayView?.scrollMainPage(up: event.keyCode == 0x74)
             return
         }
 
@@ -631,6 +677,9 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     func characterIndex(for point: NSPoint) -> Int { 0 }
 
     func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        if let rect = tspOverlayView?.focusedCaretScreenRect() {
+            return rect
+        }
         guard let surface else { return window?.convertToScreen(convert(bounds, to: nil)) ?? bounds }
         var x = 0.0
         var y = 0.0
@@ -690,6 +739,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     private func syncPreedit(clearIfNeeded: Bool = true) {
         guard let surface else { return }
+        tspOverlayView?.preeditText = markedText.length > 0 ? markedText.string : ""
         if markedText.length > 0 {
             let value = markedText.string
             value.withCString { pointer in
@@ -769,6 +819,42 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     func handleProgressReport(_ state: PaneProgressState) {
         owner?.surfaceProgressDidChange(self, state: state)
+    }
+
+    func handleTspApc(_ data: Data) {
+        tspSession.handleApcPayload(data)
+    }
+
+    func handleTspPromptStart() {
+        tspSession.handlePromptStart()
+    }
+
+    func handleTspFullReset() {
+        tspSession.handleFullReset()
+    }
+
+    func handleTspProcessExit() {
+        tspSession.handleProcessExit()
+    }
+
+    func writePtyRaw(_ data: Data) {
+        guard let surface, !data.isEmpty else { return }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return }
+            ghostty_surface_write_pty(surface, base, UInt(data.count))
+        }
+    }
+
+    func currentTspGeometry() -> (cols: Int, cellW: Double, cellH: Double) {
+        let cw = cellSize.width > 0 ? Double(cellSize.width) : 8.0
+        let ch = cellSize.height > 0 ? Double(cellSize.height) : 16.0
+        let cols = max(1, Int((Double(bounds.width) / cw).rounded(.down)))
+        return (cols, cw, ch)
+    }
+
+    private func updateTspGeometry() {
+        let g = currentTspGeometry()
+        tspSession.updateGeometry(cols: g.cols, cellW: g.cellW, cellH: g.cellH)
     }
 
     func pasteText(_ text: String) {
@@ -942,6 +1028,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     func setCellSize(_ value: ghostty_action_cell_size_s) {
         let backing = NSSize(width: Double(value.width), height: Double(value.height))
         cellSize = convertFromBacking(backing)
+        updateTspGeometry()
     }
 
     func setRendererHealthy(_ healthy: Bool) {

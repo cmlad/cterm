@@ -19,6 +19,16 @@ if [[ "$actual_commit" != "$expected_commit" ]]; then
   echo "hint: run 'git -C Vendor/ghostty fetch origin && git -C Vendor/ghostty checkout --detach $expected_commit'" >&2
   exit 1
 fi
+
+tsp_patch="$root/Patches/ghostty-tsp.patch"
+if [[ -f "$tsp_patch" ]]; then
+  if git -C "$ghostty" apply --check "$tsp_patch" 2>/dev/null; then
+    git -C "$ghostty" apply "$tsp_patch"
+  elif ! git -C "$ghostty" apply --reverse --check "$tsp_patch" 2>/dev/null; then
+    echo "error: failed to apply $tsp_patch cleanly to Vendor/ghostty" >&2
+    exit 1
+  fi
+fi
 actual_zig="$(zig version 2>/dev/null || true)"
 if [[ "$actual_zig" != "$expected_zig" ]]; then
   echo "error: Zig version is '$actual_zig'; expected '$expected_zig'" >&2

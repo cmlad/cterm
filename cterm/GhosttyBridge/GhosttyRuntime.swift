@@ -82,6 +82,36 @@ nonisolated private func ghosttyCloseSurfaceCallback(
     GhosttyRuntime.closeSurface(userdata, processAlive: processAlive)
 }
 
+nonisolated private func ghosttyTspSyncCallback(
+    _ userdata: UnsafeMutableRawPointer?,
+    _ ptr: UnsafePointer<CChar>?,
+    _ len: Int,
+    _ cols: UInt16,
+    _ cellW: Double,
+    _ cellH: Double,
+    _ outBuf: UnsafeMutablePointer<CChar>?,
+    _ outCap: Int
+) -> Int {
+    guard let ptr, let outBuf, len > 0, outCap > 0 else { return 0 }
+    let payload = Data(bytes: ptr, count: len)
+    guard let reply = TspCapabilities.synchronousHelloReply(
+        afterTspSemi: payload,
+        cols: Int(cols),
+        cellW: cellW,
+        cellH: cellH,
+        dark: true,
+        hour12: TspCapabilities.systemUses12HourClock()
+    ) else {
+        return 0
+    }
+    guard reply.count <= outCap else { return 0 }
+    reply.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        memcpy(outBuf, base, reply.count)
+    }
+    return reply.count
+}
+
 @MainActor
 final class GhosttyRuntime {
     enum StartupError: LocalizedError {
@@ -250,7 +280,8 @@ final class GhosttyRuntime {
             read_clipboard_cb: ghosttyReadClipboardCallback,
             confirm_read_clipboard_cb: ghosttyConfirmReadClipboardCallback,
             write_clipboard_cb: ghosttyWriteClipboardCallback,
-            close_surface_cb: ghosttyCloseSurfaceCallback
+            close_surface_cb: ghosttyCloseSurfaceCallback,
+            tsp_sync_cb: ghosttyTspSyncCallback
         )
         guard let app = ghostty_app_new(&runtimeConfig, config) else {
             throw StartupError.applicationAllocationFailed
@@ -440,6 +471,29 @@ final class GhosttyRuntime {
             }
             surfaceView.handleProgressReport(state)
             return true
+        case GHOSTTY_ACTION_TSP_APC:
+            guard let surfaceView else { return false }
+            let apc = action.action.tsp_apc
+            let data = (apc.ptr != nil && apc.len > 0)
+                ? Data(bytes: apc.ptr!, count: apc.len)
+                : Data()
+            surfaceView.handleTspApc(data)
+            return true
+        case GHOSTTY_ACTION_TSP_RESET:
+            guard let surfaceView else { return false }
+            switch action.action.tsp_reset {
+            case GHOSTTY_ACTION_TSP_RESET_PROMPT_START:
+                surfaceView.handleTspPromptStart()
+            case GHOSTTY_ACTION_TSP_RESET_FULL_RESET:
+                surfaceView.handleTspFullReset()
+            default:
+                surfaceView.handleTspFullReset()
+            }
+            return true
+        case GHOSTTY_ACTION_SHOW_CHILD_EXITED:
+            guard let surfaceView else { return false }
+            surfaceView.handleTspProcessExit()
+            return false
         default:
             return false
         }
