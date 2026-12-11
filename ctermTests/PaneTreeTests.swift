@@ -315,6 +315,77 @@ final class PaneTreeTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(b.frame.width, PaneTree<NSView>.minPaneThickness - 0.5)
         XCTAssertGreaterThanOrEqual(c.frame.width, PaneTree<NSView>.minPaneThickness - 0.5)
     }
+
+    @MainActor
+    func testSearchBarOverlayFormattingMaximizedOffsetAndCopyPaste() {
+        let left = NSView()
+        let right = NSView()
+        let tree = PaneTree(root: left)
+        _ = tree.split(left, with: right, axis: .sideBySide)
+        let rootView = try! XCTUnwrap(tree.rootViewController?.view)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 400),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = rootView
+        rootView.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        rootView.layoutSubtreeIfNeeded()
+
+        let bar = try! XCTUnwrap(tree.searchBar(for: right))
+        XCTAssertTrue(bar.isHidden)
+        XCTAssertFalse(tree.isSearchVisible(for: right))
+
+        bar.isHidden = false
+        bar.setQuery("needle")
+        XCTAssertTrue(tree.isSearchVisible(for: right))
+        XCTAssertEqual(bar.countText, "")
+        bar.setTotal(14)
+        XCTAssertEqual(bar.countText, "-/14")
+        bar.setSelected(2)
+        XCTAssertEqual(bar.countText, "3/14")
+        bar.setTotal(0)
+        XCTAssertEqual(bar.countText, "0/0")
+        bar.setQuery("")
+        XCTAssertEqual(bar.countText, "")
+
+        rootView.layoutSubtreeIfNeeded()
+        let container = try! XCTUnwrap(right.superview)
+        XCTAssertEqual(container.bounds.maxX - bar.frame.maxX, 8, accuracy: 1)
+
+        tree.setZoomed(right)
+        rootView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(container.bounds.maxX - bar.frame.maxX, 36, accuracy: 1)
+
+        tree.setZoomed(nil)
+        rootView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(container.bounds.maxX - bar.frame.maxX, 8, accuracy: 1)
+
+        // Verify Copy and Paste work directly via the search field's field editor.
+        let savedClipboard = NSPasteboard.general.string(forType: .string)
+        defer {
+            NSPasteboard.general.clearContents()
+            if let savedClipboard {
+                NSPasteboard.general.setString(savedClipboard, forType: .string)
+            }
+        }
+        var observedQuery = ""
+        bar.onQueryChanged = { observedQuery = $0 }
+        bar.setQuery("hello-search")
+        bar.focusField(selectAll: true)
+        XCTAssertTrue(bar.containsFirstResponder(in: window))
+        let editor = try! XCTUnwrap(bar.textField.currentEditor() as? NSTextView)
+        editor.copy(nil)
+        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "hello-search")
+
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("pasted-query", forType: .string)
+        editor.selectAll(nil)
+        editor.paste(nil)
+        XCTAssertEqual(bar.query, "pasted-query")
+        XCTAssertEqual(observedQuery, "pasted-query")
+    }
     @MainActor
     private func drainMainQueue() {
         let queueDrained = XCTestExpectation(description: "main queue drained")

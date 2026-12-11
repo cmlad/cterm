@@ -396,6 +396,26 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         tab.paneTree.equalizeAllPanes()
     }
 
+    @IBAction func findInPane(_ sender: Any?) {
+        guard !tabs.isEmpty, let surface = selectedTab.focusedSurface else { return }
+        surface.beginSearchAction()
+    }
+
+    @IBAction func findNext(_ sender: Any?) {
+        guard !tabs.isEmpty, let surface = selectedTab.focusedSurface else { return }
+        surface.navigateSearchNext()
+    }
+
+    @IBAction func findPrevious(_ sender: Any?) {
+        guard !tabs.isEmpty, let surface = selectedTab.focusedSurface else { return }
+        surface.navigateSearchPrevious()
+    }
+
+    @IBAction func useSelectionForFind(_ sender: Any?) {
+        guard !tabs.isEmpty, let surface = selectedTab.focusedSurface else { return }
+        surface.searchSelectionAction()
+    }
+
     private func restoreZoom() {
         guard !tabs.isEmpty else { return }
         let tab = selectedTab
@@ -543,6 +563,59 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         tabs[tabIdx].paneTree.setLinkPreview(url, for: surface)
     }
 
+    func surfaceDidStartSearch(_ surface: GhosttySurfaceView, needle: String?) {
+        guard let tabIdx = tabIndex(containing: surface),
+              let bar = tabs[tabIdx].paneTree.searchBar(for: surface) else { return }
+        let wasHidden = bar.isHidden
+        bar.onQueryChanged = { [weak surface] query in
+            let findPasteboard = NSPasteboard(name: .find)
+            findPasteboard.clearContents()
+            findPasteboard.setString(query, forType: .string)
+            surface?.scheduleSearch(query)
+        }
+        bar.onNext = { [weak surface] in surface?.navigateSearchNext() }
+        bar.onPrevious = { [weak surface] in surface?.navigateSearchPrevious() }
+        bar.onClose = { [weak surface] in surface?.endSearchAction() }
+
+        if let needle, !needle.isEmpty {
+            bar.setQuery(needle)
+            let findPasteboard = NSPasteboard(name: .find)
+            findPasteboard.clearContents()
+            findPasteboard.setString(needle, forType: .string)
+        } else if wasHidden, bar.query.isEmpty,
+                  let saved = NSPasteboard(name: .find).string(forType: .string),
+                  !saved.isEmpty {
+            bar.setQuery(saved)
+            surface.scheduleSearch(saved)
+        }
+
+        bar.isHidden = false
+        bar.focusField(selectAll: true)
+    }
+
+    func surfaceDidEndSearch(_ surface: GhosttySurfaceView) {
+        guard let tabIdx = tabIndex(containing: surface),
+              let bar = tabs[tabIdx].paneTree.searchBar(for: surface) else { return }
+        let hadFocus = bar.containsFirstResponder(in: window)
+        bar.isHidden = true
+        bar.setTotal(nil)
+        bar.setSelected(nil)
+        if hadFocus, tabIdx == selectedTabIndex {
+            window?.makeFirstResponder(surface)
+        }
+    }
+
+    func surfaceSearchTotalDidChange(_ surface: GhosttySurfaceView, total: Int?) {
+        guard let tabIdx = tabIndex(containing: surface),
+              let bar = tabs[tabIdx].paneTree.searchBar(for: surface) else { return }
+        bar.setTotal(total)
+    }
+
+    func surfaceSearchSelectedDidChange(_ surface: GhosttySurfaceView, selected: Int?) {
+        guard let tabIdx = tabIndex(containing: surface),
+              let bar = tabs[tabIdx].paneTree.searchBar(for: surface) else { return }
+        bar.setSelected(selected)
+    }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         true
     }
@@ -754,6 +827,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             return tab.paneTree.leaves.count > 1 && tab.paneTree.zoomedLeaf == nil
         case #selector(selectPreviousTab(_:)), #selector(selectNextTab(_:)):
             return tabs.count > 1
+        case #selector(findInPane(_:)):
+            return tab.focusedSurface != nil
+        case #selector(findNext(_:)), #selector(findPrevious(_:)):
+            guard let surface = tab.focusedSurface else { return false }
+            return tab.paneTree.isSearchVisible(for: surface)
+        case #selector(useSelectionForFind(_:)):
+            return tab.focusedSurface?.hasSelection ?? false
         default:
             return true
         }

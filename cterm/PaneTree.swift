@@ -141,6 +141,232 @@ private final class LinkPreviewView: NSView {
 }
 
 @MainActor
+final class SearchBarView: NSView, NSTextFieldDelegate {
+    private static let fillColor = NSColor(
+        srgbRed: 0x1e / 255.0,
+        green: 0x1e / 255.0,
+        blue: 0x1e / 255.0,
+        alpha: 0.95
+    ).cgColor
+    private static let borderColor = NSColor(
+        srgbRed: 0x4a / 255.0,
+        green: 0x4a / 255.0,
+        blue: 0x4a / 255.0,
+        alpha: 1.0
+    ).cgColor
+    private static let textColor = NSColor(
+        srgbRed: 0xf0 / 255.0,
+        green: 0xf0 / 255.0,
+        blue: 0xf0 / 255.0,
+        alpha: 1.0
+    )
+    private static let mutedColor = NSColor(
+        srgbRed: 0x99 / 255.0,
+        green: 0x99 / 255.0,
+        blue: 0x99 / 255.0,
+        alpha: 1.0
+    )
+
+    var onQueryChanged: ((String) -> Void)?
+    var onNext: (() -> Void)?
+    var onPrevious: (() -> Void)?
+    var onClose: (() -> Void)?
+
+    let textField: NSTextField
+    private let countLabel: NSTextField
+    private let previousButton: NSButton
+    private let nextButton: NSButton
+    private let closeButton: NSButton
+    private var totalMatches: Int?
+    private var selectedMatch: Int?
+
+    var query: String { textField.stringValue }
+    var countText: String { countLabel.stringValue }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        textField = NSTextField()
+        textField.isEditable = true
+        textField.isSelectable = true
+        textField.isBezeled = false
+        textField.drawsBackground = false
+        textField.focusRingType = .none
+        textField.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        textField.textColor = Self.textColor
+        textField.placeholderString = "Find…"
+        textField.usesSingleLineMode = true
+        textField.lineBreakMode = .byClipping
+        textField.cell?.isScrollable = true
+        textField.cell?.wraps = false
+        textField.translatesAutoresizingMaskIntoConstraints = false
+
+        countLabel = NSTextField(labelWithString: "")
+        countLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        countLabel.textColor = Self.mutedColor
+        countLabel.alignment = .right
+        countLabel.setContentHuggingPriority(.required, for: .horizontal)
+        countLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        countLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        previousButton = Self.makeIconButton(symbol: "chevron.up", fallback: "↑", toolTip: "Previous Match")
+        nextButton = Self.makeIconButton(symbol: "chevron.down", fallback: "↓", toolTip: "Next Match")
+        closeButton = Self.makeIconButton(symbol: "xmark", fallback: "×", toolTip: "Close Search")
+
+        super.init(frame: frameRect)
+        wantsLayer = true
+        textField.delegate = self
+        previousButton.target = self
+        previousButton.action = #selector(previousClicked)
+        nextButton.target = self
+        nextButton.action = #selector(nextClicked)
+        closeButton.target = self
+        closeButton.action = #selector(closeClicked)
+
+        addSubview(textField)
+        addSubview(countLabel)
+        addSubview(previousButton)
+        addSubview(nextButton)
+        addSubview(closeButton)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 28),
+            textField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            textField.centerYAnchor.constraint(equalTo: centerYAnchor),
+            textField.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            textField.widthAnchor.constraint(lessThanOrEqualToConstant: 220),
+            countLabel.leadingAnchor.constraint(equalTo: textField.trailingAnchor, constant: 6),
+            countLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            previousButton.leadingAnchor.constraint(equalTo: countLabel.trailingAnchor, constant: 4),
+            previousButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            previousButton.widthAnchor.constraint(equalToConstant: 18),
+            previousButton.heightAnchor.constraint(equalToConstant: 18),
+            nextButton.leadingAnchor.constraint(equalTo: previousButton.trailingAnchor, constant: 2),
+            nextButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            nextButton.widthAnchor.constraint(equalToConstant: 18),
+            nextButton.heightAnchor.constraint(equalToConstant: 18),
+            closeButton.leadingAnchor.constraint(equalTo: nextButton.trailingAnchor, constant: 2),
+            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 18),
+            closeButton.heightAnchor.constraint(equalToConstant: 18),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    private static func makeIconButton(symbol: String, fallback: String, toolTip: String) -> NSButton {
+        let button = NSButton()
+        button.isBordered = false
+        button.bezelStyle = .inline
+        button.focusRingType = .none
+        button.imagePosition = .imageOnly
+        button.toolTip = toolTip
+        button.contentTintColor = mutedColor
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip) {
+            let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+            button.image = image.withSymbolConfiguration(config) ?? image
+        } else {
+            button.title = fallback
+        }
+        button.translatesAutoresizingMaskIntoConstraints = false
+        return button
+    }
+
+    override func updateLayer() {
+        layer?.backgroundColor = Self.fillColor
+        layer?.borderColor = Self.borderColor
+        layer?.borderWidth = 1
+        layer?.cornerRadius = 6
+        layer?.zPosition = 2
+    }
+
+    func setQuery(_ value: String) {
+        textField.stringValue = value
+        if value.isEmpty {
+            totalMatches = nil
+            selectedMatch = nil
+        }
+        refreshCountLabel()
+    }
+
+    func setTotal(_ total: Int?) {
+        totalMatches = total
+        refreshCountLabel()
+    }
+
+    func setSelected(_ selected: Int?) {
+        selectedMatch = selected
+        refreshCountLabel()
+    }
+
+    func focusField(selectAll: Bool = true) {
+        window?.makeFirstResponder(textField)
+        if selectAll {
+            textField.currentEditor()?.selectAll(nil)
+        }
+    }
+
+    func containsFirstResponder(in window: NSWindow?) -> Bool {
+        guard let responder = window?.firstResponder else { return false }
+        if responder === textField { return true }
+        if let view = responder as? NSView {
+            return view.isDescendant(of: self)
+        }
+        return false
+    }
+
+    static func formatMatchCount(query: String, selected: Int?, total: Int?) -> String {
+        guard !query.isEmpty, let total else { return "" }
+        if total == 0 { return "0/0" }
+        if let selected, selected >= 0 {
+            return "\(selected + 1)/\(total)"
+        }
+        return "-/\(total)"
+    }
+
+    private func refreshCountLabel() {
+        countLabel.stringValue = Self.formatMatchCount(
+            query: textField.stringValue,
+            selected: selectedMatch,
+            total: totalMatches
+        )
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        if textField.stringValue.isEmpty {
+            totalMatches = nil
+            selectedMatch = nil
+            refreshCountLabel()
+        }
+        onQueryChanged?(textField.stringValue)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
+                onPrevious?()
+            } else {
+                onNext?()
+            }
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            onClose?()
+            return true
+        }
+        return false
+    }
+
+    @objc private func previousClicked() { onPrevious?() }
+    @objc private func nextClicked() { onNext?() }
+    @objc private func closeClicked() { onClose?() }
+}
+
+@MainActor
 final class PaneTree<Leaf: NSView> {
     enum Axis {
         case sideBySide
@@ -180,10 +406,15 @@ final class PaneTree<Leaf: NSView> {
         let dimmingView: DimmingView
         private let maximizedBadge: MaximizedBadgeView
         private let linkPreview: LinkPreviewView
+        let searchBar: SearchBarView
+        private let searchBarTrailingConstraint: NSLayoutConstraint
 
         var isMaximizedBadgeVisible: Bool {
             get { !maximizedBadge.isHidden }
-            set { maximizedBadge.isHidden = !newValue }
+            set {
+                maximizedBadge.isHidden = !newValue
+                searchBarTrailingConstraint.constant = newValue ? -36 : -8
+            }
         }
 
         func setLinkPreview(_ url: String?) {
@@ -216,6 +447,16 @@ final class PaneTree<Leaf: NSView> {
             preview.isHidden = true
             container.addSubview(preview)
 
+            let search = SearchBarView()
+            search.translatesAutoresizingMaskIntoConstraints = false
+            search.isHidden = true
+            container.addSubview(search)
+
+            let searchTrailing = search.trailingAnchor.constraint(
+                equalTo: container.trailingAnchor,
+                constant: -8
+            )
+
             NSLayoutConstraint.activate([
                 leaf.leadingAnchor.constraint(equalTo: container.leadingAnchor),
                 leaf.trailingAnchor.constraint(equalTo: container.trailingAnchor),
@@ -232,10 +473,15 @@ final class PaneTree<Leaf: NSView> {
                 preview.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
                 preview.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
                 preview.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -6),
+                searchTrailing,
+                search.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
+                search.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 8),
             ])
             dimmingView = overlay
             maximizedBadge = badge
             linkPreview = preview
+            searchBar = search
+            searchBarTrailingConstraint = searchTrailing
             super.init(viewController: controller)
         }
     }
@@ -677,6 +923,15 @@ final class PaneTree<Leaf: NSView> {
 
     func setLinkPreview(_ url: String?, for leaf: Leaf) {
         leafNode(for: leaf)?.setLinkPreview(url)
+    }
+
+    func searchBar(for leaf: Leaf) -> SearchBarView? {
+        leafNode(for: leaf)?.searchBar
+    }
+
+    func isSearchVisible(for leaf: Leaf) -> Bool {
+        guard let bar = leafNode(for: leaf)?.searchBar else { return false }
+        return !bar.isHidden
     }
 
     private func updateZoomIndicator() {

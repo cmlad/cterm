@@ -25,7 +25,8 @@ A minimal, native macOS terminal emulator built in Swift/AppKit on top of [Ghost
 | `⌘⇧I` | Rename Tab (blank resets to automatic title) |
 | `⌘⇧=` / `⌘⇧-` | Increase / Decrease Font Size |
 | `⌘K` | Clear Terminal |
-| `⌘C` / `⌘V` / `⌘A` | Copy / Paste / Select All |
+| `⌘F` / `⌘G` / `⌘⇧G` / `⌘E` | Find / Next / Previous / Use Selection |
+| `⌘X` / `⌘C` / `⌘V` / `⌘A` | Cut / Copy / Paste / Select All |
 | `⌘⌃F` | Toggle Full Screen |
 | `⇧↩` | Send newline (`\n`) |
 

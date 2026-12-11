@@ -70,10 +70,11 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     private var pressureStage = 0
     private var leadSurrogate: UInt16?
     private var lastPerformKeyEvent: TimeInterval?
+    private var searchDebounceWorkItem: DispatchWorkItem?
 
     var cSurface: ghostty_surface_t? { surface }
     var needsConfirmQuit: Bool { surface.map(ghostty_surface_needs_confirm_quit) ?? false }
-
+    var hasSelection: Bool { surface.map(ghostty_surface_has_selection) ?? false }
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { false }
 
@@ -135,6 +136,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     func shutdown() {
+        cancelPendingSearch()
         cancelPendingClipboardRequest()
         if let eventMonitor {
             NSEvent.removeMonitor(eventMonitor)
@@ -703,6 +705,66 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     @IBAction func increaseFontSize(_ sender: Any?) { performBinding("increase_font_size:1") }
     @IBAction func decreaseFontSize(_ sender: Any?) { performBinding("decrease_font_size:1") }
     @IBAction func clearTerminal(_ sender: Any?) { performBinding("clear_screen") }
+
+    func beginSearchAction() { performBinding("start_search") }
+    func endSearchAction() {
+        cancelPendingSearch()
+        performBinding("end_search")
+    }
+    func searchSelectionAction() { performBinding("search_selection") }
+
+    func scheduleSearch(_ needle: String) {
+        cancelPendingSearch()
+        if needle.isEmpty || needle.count >= 3 {
+            performBinding("search:\(needle)")
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.searchDebounceWorkItem = nil
+            self?.performBinding("search:\(needle)")
+        }
+        searchDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300), execute: work)
+    }
+
+    func navigateSearchNext() {
+        flushPendingSearch()
+        performBinding("navigate_search:next")
+    }
+
+    func navigateSearchPrevious() {
+        flushPendingSearch()
+        performBinding("navigate_search:previous")
+    }
+
+    func handleStartSearch(needle: String?) {
+        owner?.surfaceDidStartSearch(self, needle: needle)
+    }
+
+    func handleEndSearch() {
+        cancelPendingSearch()
+        owner?.surfaceDidEndSearch(self)
+    }
+
+    func handleSearchTotal(_ total: Int?) {
+        owner?.surfaceSearchTotalDidChange(self, total: total)
+    }
+
+    func handleSearchSelected(_ selected: Int?) {
+        owner?.surfaceSearchSelectedDidChange(self, selected: selected)
+    }
+
+    private func flushPendingSearch() {
+        guard let work = searchDebounceWorkItem else { return }
+        searchDebounceWorkItem = nil
+        work.perform()
+        work.cancel()
+    }
+
+    private func cancelPendingSearch() {
+        searchDebounceWorkItem?.cancel()
+        searchDebounceWorkItem = nil
+    }
     private func performBinding(_ action: String) {
         guard let surface else { return }
         action.withCString { pointer in

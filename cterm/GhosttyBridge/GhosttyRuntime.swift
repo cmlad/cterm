@@ -388,6 +388,25 @@ final class GhosttyRuntime {
         case GHOSTTY_ACTION_OPEN_URL:
             guard let surfaceView else { return false }
             return openURL(action.action.open_url, source: surfaceView)
+        case GHOSTTY_ACTION_START_SEARCH:
+            guard let surfaceView else { return false }
+            let needle = action.action.start_search.needle.map { String(cString: $0) }
+            surfaceView.handleStartSearch(needle: needle)
+            return true
+        case GHOSTTY_ACTION_END_SEARCH:
+            guard let surfaceView else { return false }
+            surfaceView.handleEndSearch()
+            return true
+        case GHOSTTY_ACTION_SEARCH_TOTAL:
+            guard let surfaceView else { return false }
+            let raw = action.action.search_total.total
+            surfaceView.handleSearchTotal(raw < 0 ? nil : raw)
+            return true
+        case GHOSTTY_ACTION_SEARCH_SELECTED:
+            guard let surfaceView else { return false }
+            let raw = action.action.search_selected.selected
+            surfaceView.handleSearchSelected(raw < 0 ? nil : raw)
+            return true
         default:
             return false
         }
