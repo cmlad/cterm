@@ -386,6 +386,48 @@ final class PaneTreeTests: XCTestCase {
         XCTAssertEqual(bar.query, "pasted-query")
         XCTAssertEqual(observedQuery, "pasted-query")
     }
+
+    @MainActor
+    func testScrollbarProgressBarAndShellEscape() {
+        XCTAssertEqual(ShellEscape.escape("/Users/test/file.txt"), "/Users/test/file.txt")
+        XCTAssertEqual(ShellEscape.escape("/tmp/my file (1).txt"), "/tmp/my\\ file\\ \\(1\\).txt")
+        XCTAssertEqual(ShellEscape.escape("a'b\"$c"), "a\\'b\\\"\\$c")
+        XCTAssertEqual(ShellEscape.escape(""), "''")
+
+        let nonScrollable = PaneScrollerView.metrics(total: 40, offset: 0, len: 40)
+        XCTAssertFalse(nonScrollable.visible)
+        let top = PaneScrollerView.metrics(total: 200, offset: 0, len: 50)
+        XCTAssertTrue(top.visible)
+        XCTAssertEqual(top.proportion, 0.25, accuracy: 0.001)
+        XCTAssertEqual(top.value, 0.0, accuracy: 0.001)
+        let bottom = PaneScrollerView.metrics(total: 200, offset: 150, len: 50)
+        XCTAssertEqual(bottom.value, 1.0, accuracy: 0.001)
+
+        let leaf = NSView()
+        let tree = PaneTree(root: leaf)
+        let rootView = try! XCTUnwrap(tree.rootViewController?.view)
+        rootView.frame = NSRect(x: 0, y: 0, width: 400, height: 300)
+        rootView.layoutSubtreeIfNeeded()
+
+        let progress = try! XCTUnwrap(tree.progressBar(for: leaf))
+        XCTAssertTrue(progress.isHidden)
+        tree.setProgress(.set(50), for: leaf)
+        rootView.layoutSubtreeIfNeeded()
+        XCTAssertFalse(progress.isHidden)
+        XCTAssertEqual(progress.fillWidth, 200, accuracy: 1)
+        tree.setProgress(.error(nil), for: leaf)
+        XCTAssertEqual(progress.fillWidth, 400, accuracy: 1)
+        tree.setProgress(.hidden, for: leaf)
+        XCTAssertTrue(progress.isHidden)
+
+        let scroller = try! XCTUnwrap(tree.scroller(for: leaf))
+        XCTAssertTrue(scroller.isHidden)
+        scroller.update(total: 200, offset: 75, len: 50)
+        XCTAssertFalse(scroller.isHidden)
+        XCTAssertEqual(scroller.doubleValue, 0.5, accuracy: 0.001)
+        scroller.update(total: 50, offset: 0, len: 50)
+        XCTAssertTrue(scroller.isHidden)
+    }
     @MainActor
     private func drainMainQueue() {
         let queueDrained = XCTestExpectation(description: "main queue drained")

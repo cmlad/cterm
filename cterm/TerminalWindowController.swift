@@ -616,6 +616,54 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
               let bar = tabs[tabIdx].paneTree.searchBar(for: surface) else { return }
         bar.setSelected(selected)
     }
+
+    func surfaceScrollbarDidChange(
+        _ surface: GhosttySurfaceView,
+        total: UInt64,
+        offset: UInt64,
+        len: UInt64
+    ) {
+        guard let tabIdx = tabIndex(containing: surface),
+              let scroller = tabs[tabIdx].paneTree.scroller(for: surface) else { return }
+        scroller.onScrollToRow = { [weak surface] row in
+            surface?.scrollToRow(row)
+        }
+        scroller.update(total: total, offset: offset, len: len)
+    }
+
+    func surfaceProgressDidChange(_ surface: GhosttySurfaceView, state: PaneProgressState) {
+        guard let tabIdx = tabIndex(containing: surface) else { return }
+        tabs[tabIdx].paneTree.setProgress(state, for: surface)
+    }
+
+    func surfaceDidPostNotification(_ surface: GhosttySurfaceView, title: String, body: String) {
+        let effectiveTitle = title.isEmpty ? surface.displayTitle : title
+        appDelegate.postDesktopNotification(title: effectiveTitle, body: body, surfaceID: surface.id)
+    }
+
+    func isActivelyFocused(surfaceID: UUID) -> Bool {
+        guard let window, window.isKeyWindow, !tabs.isEmpty else { return false }
+        return selectedTab.focusedSurface?.id == surfaceID
+    }
+
+    func focusSurface(id: UUID) -> Bool {
+        for (index, tab) in tabs.enumerated() {
+            if let surface = tab.paneTree.leaves.first(where: { $0.id == id }) {
+                if selectedTabIndex != index {
+                    selectTab(at: index)
+                }
+                if let zoomed = tab.paneTree.zoomedLeaf, zoomed !== surface {
+                    restoreZoom()
+                }
+                tab.focusedSurface = surface
+                window?.makeKeyAndOrderFront(nil)
+                window?.makeFirstResponder(surface)
+                surfaceDidFocus(surface)
+                return true
+            }
+        }
+        return false
+    }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         true
     }

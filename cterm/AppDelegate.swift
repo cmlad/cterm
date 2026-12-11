@@ -1,12 +1,13 @@
 import AppKit
 import GhosttyKit
+@preconcurrency import UserNotifications
 
 @main
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, UNUserNotificationCenterDelegate {
     private var runtime: GhosttyRuntime?
     private var windowControllers: [ObjectIdentifier: TerminalWindowController] = [:]
-
+    private var notificationAuthorized = false
     static func main() {
         let application = NSApplication.shared
         let delegate = AppDelegate()
@@ -23,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        configureNotifications()
         do {
             let runtime = try GhosttyRuntime()
             self.runtime = runtime
@@ -183,6 +185,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return NSApp.mainWindow?.windowController as? TerminalWindowController
     }
 
+
+    private var canUseUserNotifications: Bool {
+        Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app"
+    }
+
+    private func configureNotifications() {
+        guard canUseUserNotifications else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        Task { @MainActor [weak self] in
+            let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
+            self?.notificationAuthorized = granted
+        }
+    }
+
+    func postDesktopNotification(title: String, body: String, surfaceID: UUID) {
+        guard canUseUserNotifications else { return }
+        if NSApp.isActive, isSurfaceActivelyFocused(id: surfaceID) { return }
+        let idString = surfaceID.uuidString
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let center = UNUserNotificationCenter.current()
+            if !self.notificationAuthorized {
+                let granted = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+                self.notificationAuthorized = granted
+                guard granted else { return }
+            }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            content.userInfo = ["surfaceID": idString]
+            let request = UNNotificationRequest(
+                identifier: UUID().uuidString,
+                content: content,
+                trigger: nil
+            )
+            try? await center.add(request)
+        }
+    }
+
+    private func isSurfaceActivelyFocused(id: UUID) -> Bool {
+        windowControllers.values.contains { $0.isActivelyFocused(surfaceID: id) }
+    }
+
+    private func focusSurface(id: UUID) {
+        for controller in windowControllers.values {
+            if controller.focusSurface(id: id) {
+                NSApp.activate(ignoringOtherApps: true)
+                return
+            }
+        }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        let idString = notification.request.content.userInfo["surfaceID"] as? String
+        let isFocused = await MainActor.run {
+            guard let idString, let uuid = UUID(uuidString: idString) else { return false }
+            return self.isSurfaceActivelyFocused(id: uuid)
+        }
+        return isFocused ? [] : [.banner, .sound]
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let idString = response.notification.request.content.userInfo["surfaceID"] as? String
+        await MainActor.run {
+            guard let idString, let uuid = UUID(uuidString: idString) else { return }
+            self.focusSurface(id: uuid)
+        }
+    }
     private func createTerminalWindow(context: ghostty_surface_context_e) {
         guard let runtime else { return }
         do {

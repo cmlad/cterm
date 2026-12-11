@@ -71,7 +71,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     private var leadSurrogate: UInt16?
     private var lastPerformKeyEvent: TimeInterval?
     private var searchDebounceWorkItem: DispatchWorkItem?
-
+    let id = UUID()
     var cSurface: ghostty_surface_t? { surface }
     var needsConfirmQuit: Bool { surface.map(ghostty_surface_needs_confirm_quit) ?? false }
     var hasSelection: Bool { surface.map(ghostty_surface_has_selection) ?? false }
@@ -123,6 +123,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
             let transferred = CBridgeTransfer(value: notification)
             MainActor.assumeIsolated { self?.windowDidChangeScreen(transferred.value) }
         }
+        registerForDraggedTypes([.fileURL, .string])
         updateTrackingAreas()
         updateGeometry()
     }
@@ -752,6 +753,55 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     func handleSearchSelected(_ selected: Int?) {
         owner?.surfaceSearchSelectedDidChange(self, selected: selected)
+    }
+
+    func scrollToRow(_ row: UInt64) {
+        performBinding("scroll_to_row:\(row)")
+    }
+
+    func handleScrollbar(total: UInt64, offset: UInt64, len: UInt64) {
+        owner?.surfaceScrollbarDidChange(self, total: total, offset: offset, len: len)
+    }
+
+    func handleDesktopNotification(title: String, body: String) {
+        owner?.surfaceDidPostNotification(self, title: title, body: body)
+    }
+
+    func handleProgressReport(_ state: PaneProgressState) {
+        owner?.surfaceProgressDidChange(self, state: state)
+    }
+
+    func pasteText(_ text: String) {
+        guard let surface, !text.isEmpty else { return }
+        text.withCString { pointer in
+            ghostty_surface_paste_text(surface, pointer, UInt(text.lengthOfBytes(using: .utf8)))
+        }
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard let types = sender.draggingPasteboard.types else { return [] }
+        if types.contains(.fileURL) || types.contains(.string) {
+            return .copy
+        }
+        return []
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        let pb = sender.draggingPasteboard
+        let parts: [String] = (pb.pasteboardItems ?? []).compactMap { item in
+            if let plist = item.propertyList(forType: .fileURL),
+               let url = NSURL(pasteboardPropertyList: plist, ofType: .fileURL) as URL?,
+               url.isFileURL {
+                return ShellEscape.escape(url.path)
+            }
+            return item.string(forType: .string)
+        }
+        guard !parts.isEmpty else { return false }
+        let joined = parts.joined(separator: " ")
+        DispatchQueue.main.async { [weak self] in
+            self?.pasteText(joined)
+        }
+        return true
     }
 
     private func flushPendingSearch() {

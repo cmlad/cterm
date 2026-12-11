@@ -366,6 +366,304 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
     @objc private func closeClicked() { onClose?() }
 }
 
+enum ShellEscape {
+    private static let unsafeCharacters = CharacterSet(
+        charactersIn: " \t\n\r'\"\\$`()[]{}*?;&|<>!#~"
+    )
+
+    static func escape(_ path: String) -> String {
+        if path.isEmpty { return "''" }
+        var out = ""
+        out.reserveCapacity(path.count + 8)
+        for scalar in path.unicodeScalars {
+            if unsafeCharacters.contains(scalar) {
+                out.append("\\")
+            }
+            out.unicodeScalars.append(scalar)
+        }
+        return out
+    }
+}
+
+enum PaneProgressState: Equatable {
+    case hidden
+    case set(Int)
+    case error(Int?)
+    case pause(Int?)
+    case indeterminate
+}
+
+@MainActor
+final class ProgressBarView: NSView {
+    private static let activeColor = NSColor(
+        srgbRed: 0x57 / 255.0,
+        green: 0x83 / 255.0,
+        blue: 0xdd / 255.0,
+        alpha: 1.0
+    ).cgColor
+    private static let errorColor = NSColor(
+        srgbRed: 0xff / 255.0,
+        green: 0x45 / 255.0,
+        blue: 0x3a / 255.0,
+        alpha: 1.0
+    ).cgColor
+    private static let pauseColor = NSColor(
+        srgbRed: 0xff / 255.0,
+        green: 0xd6 / 255.0,
+        blue: 0x0a / 255.0,
+        alpha: 1.0
+    ).cgColor
+
+    private let barLayer = CALayer()
+    private(set) var state: PaneProgressState = .hidden
+
+    var fillWidth: CGFloat { barLayer.frame.width }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.zPosition = 2
+        layer?.masksToBounds = true
+        layer?.addSublayer(barLayer)
+        isHidden = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func update(state: PaneProgressState) {
+        self.state = state
+        isHidden = state == .hidden
+        applyBarLayout()
+    }
+
+    override func layout() {
+        super.layout()
+        applyBarLayout()
+    }
+
+    private func applyBarLayout() {
+        layer?.zPosition = 2
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        barLayer.removeAnimation(forKey: "indeterminate")
+        let width = bounds.width
+        let height = bounds.height
+
+        switch state {
+        case .hidden:
+            barLayer.frame = .zero
+        case .set(let pct):
+            let fraction = CGFloat(max(0, min(100, pct))) / 100.0
+            barLayer.backgroundColor = Self.activeColor
+            barLayer.frame = CGRect(x: 0, y: 0, width: width * fraction, height: height)
+        case .error(let pct):
+            let fraction = pct.map { CGFloat(max(0, min(100, $0))) / 100.0 } ?? 1.0
+            barLayer.backgroundColor = Self.errorColor
+            barLayer.frame = CGRect(x: 0, y: 0, width: width * fraction, height: height)
+        case .pause(let pct):
+            let fraction = pct.map { CGFloat(max(0, min(100, $0))) / 100.0 } ?? 1.0
+            barLayer.backgroundColor = Self.pauseColor
+            barLayer.frame = CGRect(x: 0, y: 0, width: width * fraction, height: height)
+        case .indeterminate:
+            let segmentWidth = max(32, width * 0.28)
+            barLayer.backgroundColor = Self.activeColor
+            barLayer.frame = CGRect(x: -segmentWidth, y: 0, width: segmentWidth, height: height)
+            if width > 0 {
+                let anim = CABasicAnimation(keyPath: "position.x")
+                anim.fromValue = -segmentWidth / 2
+                anim.toValue = width + segmentWidth / 2
+                anim.duration = 1.2
+                anim.repeatCount = .infinity
+                barLayer.add(anim, forKey: "indeterminate")
+            }
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+final class PaneScrollerView: NSScroller {
+    var onScrollToRow: ((UInt64) -> Void)?
+
+    private var totalRows: UInt64 = 0
+    private var visibleRows: UInt64 = 0
+    private var offsetRow: UInt64 = 0
+    private var lastSentRow: UInt64?
+    private var isDraggingKnob = false
+    private var isHovering = false
+    private var hideWorkItem: DispatchWorkItem?
+    private var hoverTrackingArea: NSTrackingArea?
+
+    var isScrollable: Bool { totalRows > visibleRows }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        scrollerStyle = .overlay
+        controlSize = .regular
+        isEnabled = true
+        wantsLayer = true
+        layer?.zPosition = 2
+        alphaValue = 0
+        isHidden = true
+        setContentHuggingPriority(.defaultLow, for: .vertical)
+        setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        target = self
+        action = #selector(scrollerMoved)
+    }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(
+            width: NSScroller.scrollerWidth(for: .regular, scrollerStyle: .overlay),
+            height: NSView.noIntrinsicMetric
+        )
+    }
+
+    static func metrics(
+        total: UInt64,
+        offset: UInt64,
+        len: UInt64
+    ) -> (visible: Bool, proportion: CGFloat, value: Double) {
+        guard total > len, len > 0 else { return (false, 1.0, 1.0) }
+        let maxOffset = total - len
+        let proportion = max(0.05, min(1.0, CGFloat(len) / CGFloat(total)))
+        let value = min(1.0, max(0.0, Double(offset) / Double(maxOffset)))
+        return (true, proportion, value)
+    }
+
+    func update(total: UInt64, offset: UInt64, len: UInt64) {
+        let m = Self.metrics(total: total, offset: offset, len: len)
+        guard m.visible else {
+            hideWorkItem?.cancel()
+            hideWorkItem = nil
+            totalRows = total
+            visibleRows = len
+            offsetRow = offset
+            lastSentRow = nil
+            alphaValue = 0
+            isHidden = true
+            return
+        }
+
+        let offsetChanged = offset != offsetRow
+        let sizeChanged = total != totalRows || len != visibleRows
+        totalRows = total
+        visibleRows = len
+        offsetRow = offset
+        if !isDraggingKnob {
+            knobProportion = m.proportion
+            doubleValue = m.value
+            lastSentRow = nil
+        }
+        isHidden = false
+        if offsetChanged || (sizeChanged && alphaValue > 0) || isHovering || isDraggingKnob {
+            revealTemporarily()
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovering = true
+        if isScrollable {
+            hideWorkItem?.cancel()
+            hideWorkItem = nil
+            animator().alphaValue = 1
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovering = false
+        scheduleHide()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isScrollable else { return }
+        isDraggingKnob = true
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+        alphaValue = 1
+        super.mouseDown(with: event)
+        isDraggingKnob = false
+        lastSentRow = nil
+        scheduleHide()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, isScrollable else { return nil }
+        return super.hitTest(point)
+    }
+
+    private func revealTemporarily() {
+        layer?.zPosition = 2
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+        alphaValue = 1
+        scheduleHide()
+    }
+
+    private func scheduleHide() {
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+        guard !isHovering, !isDraggingKnob else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isHovering, !self.isDraggingKnob else { return }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.2
+                self.animator().alphaValue = 0
+            }
+        }
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    @objc private func scrollerMoved() {
+        guard isScrollable else { return }
+        let maxOffset = totalRows - visibleRows
+        let targetRow: UInt64
+        switch hitPart {
+        case .knob, .knobSlot:
+            targetRow = UInt64(round(min(1.0, max(0.0, doubleValue)) * Double(maxOffset)))
+        case .decrementPage:
+            targetRow = offsetRow > visibleRows ? offsetRow - visibleRows : 0
+        case .incrementPage:
+            targetRow = min(maxOffset, offsetRow + visibleRows)
+        case .decrementLine:
+            targetRow = offsetRow > 0 ? offsetRow - 1 : 0
+        case .incrementLine:
+            targetRow = min(maxOffset, offsetRow + 1)
+        default:
+            return
+        }
+        if targetRow != lastSentRow {
+            lastSentRow = targetRow
+            onScrollToRow?(targetRow)
+        }
+    }
+}
+
 @MainActor
 final class PaneTree<Leaf: NSView> {
     enum Axis {
@@ -407,6 +705,8 @@ final class PaneTree<Leaf: NSView> {
         private let maximizedBadge: MaximizedBadgeView
         private let linkPreview: LinkPreviewView
         let searchBar: SearchBarView
+        let progressBar: ProgressBarView
+        let scroller: PaneScrollerView
         private let searchBarTrailingConstraint: NSLayoutConstraint
 
         var isMaximizedBadgeVisible: Bool {
@@ -437,6 +737,17 @@ final class PaneTree<Leaf: NSView> {
             overlay.isHidden = true
             container.addSubview(overlay)
 
+            let progress = ProgressBarView()
+            progress.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(progress)
+
+            let scrollerWidth = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .overlay)
+            let scrollerView = PaneScrollerView(
+                frame: NSRect(x: 0, y: 0, width: scrollerWidth, height: 100)
+            )
+            scrollerView.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(scrollerView)
+
             let badge = MaximizedBadgeView()
             badge.translatesAutoresizingMaskIntoConstraints = false
             badge.isHidden = true
@@ -466,6 +777,14 @@ final class PaneTree<Leaf: NSView> {
                 overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
                 overlay.topAnchor.constraint(equalTo: container.topAnchor),
                 overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+                progress.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                progress.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                progress.topAnchor.constraint(equalTo: container.topAnchor),
+                progress.heightAnchor.constraint(equalToConstant: 2),
+                scrollerView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                scrollerView.topAnchor.constraint(equalTo: container.topAnchor),
+                scrollerView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+                scrollerView.widthAnchor.constraint(equalToConstant: scrollerWidth),
                 badge.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
                 badge.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
                 badge.widthAnchor.constraint(equalToConstant: 22),
@@ -481,6 +800,8 @@ final class PaneTree<Leaf: NSView> {
             maximizedBadge = badge
             linkPreview = preview
             searchBar = search
+            progressBar = progress
+            scroller = scrollerView
             searchBarTrailingConstraint = searchTrailing
             super.init(viewController: controller)
         }
@@ -923,6 +1244,18 @@ final class PaneTree<Leaf: NSView> {
 
     func setLinkPreview(_ url: String?, for leaf: Leaf) {
         leafNode(for: leaf)?.setLinkPreview(url)
+    }
+
+    func setProgress(_ state: PaneProgressState, for leaf: Leaf) {
+        leafNode(for: leaf)?.progressBar.update(state: state)
+    }
+
+    func progressBar(for leaf: Leaf) -> ProgressBarView? {
+        leafNode(for: leaf)?.progressBar
+    }
+
+    func scroller(for leaf: Leaf) -> PaneScrollerView? {
+        leafNode(for: leaf)?.scroller
     }
 
     func searchBar(for leaf: Leaf) -> SearchBarView? {

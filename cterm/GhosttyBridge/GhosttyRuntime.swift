@@ -407,6 +407,39 @@ final class GhosttyRuntime {
             let raw = action.action.search_selected.selected
             surfaceView.handleSearchSelected(raw < 0 ? nil : raw)
             return true
+        case GHOSTTY_ACTION_SCROLLBAR:
+            guard let surfaceView else { return false }
+            let sb = action.action.scrollbar
+            surfaceView.handleScrollbar(total: sb.total, offset: sb.offset, len: sb.len)
+            return true
+        case GHOSTTY_ACTION_DESKTOP_NOTIFICATION:
+            guard let surfaceView else { return false }
+            let notif = action.action.desktop_notification
+            let title = notif.title.map { String(cString: $0) } ?? ""
+            let body = notif.body.map { String(cString: $0) } ?? ""
+            surfaceView.handleDesktopNotification(title: title, body: body)
+            return true
+        case GHOSTTY_ACTION_PROGRESS_REPORT:
+            guard let surfaceView else { return false }
+            let report = action.action.progress_report
+            let pct: Int? = report.progress >= 0 ? Int(report.progress) : nil
+            let state: PaneProgressState
+            switch report.state {
+            case GHOSTTY_PROGRESS_STATE_REMOVE:
+                state = .hidden
+            case GHOSTTY_PROGRESS_STATE_SET:
+                state = .set(pct ?? 0)
+            case GHOSTTY_PROGRESS_STATE_ERROR:
+                state = .error(pct)
+            case GHOSTTY_PROGRESS_STATE_PAUSE:
+                state = .pause(pct)
+            case GHOSTTY_PROGRESS_STATE_INDETERMINATE:
+                state = .indeterminate
+            default:
+                state = .hidden
+            }
+            surfaceView.handleProgressReport(state)
+            return true
         default:
             return false
         }
