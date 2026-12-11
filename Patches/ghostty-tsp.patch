@@ -1,0 +1,557 @@
+diff --git a/include/ghostty.h b/include/ghostty.h
+index 9a12b9cad..d952daa5c 100644
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -944,6 +944,18 @@ typedef struct {
+   uint64_t len;
+ } ghostty_action_scrollbar_s;
+ 
++// apprt.action.TspApc.C
++typedef struct {
++  const char* ptr;
++  size_t len;
++} ghostty_action_tsp_apc_s;
++
++// apprt.action.TspReset
++typedef enum {
++  GHOSTTY_ACTION_TSP_RESET_PROMPT_START,
++  GHOSTTY_ACTION_TSP_RESET_FULL_RESET,
++} ghostty_action_tsp_reset_e;
++
+ // apprt.Action.Key
+ typedef enum {
+   GHOSTTY_ACTION_QUIT,
+@@ -1016,6 +1028,8 @@ typedef enum {
+   GHOSTTY_ACTION_COPY_TITLE_TO_CLIPBOARD,
+   GHOSTTY_ACTION_MOVE_TAB_TO_NEW_WINDOW,
+   GHOSTTY_ACTION_RESIZE_WINDOW,
++  GHOSTTY_ACTION_TSP_APC,
++  GHOSTTY_ACTION_TSP_RESET,
+ } ghostty_action_tag_e;
+ 
+ typedef union {
+@@ -1060,6 +1074,8 @@ typedef union {
+   ghostty_action_search_selected_s search_selected;
+   ghostty_action_readonly_e readonly;
+   ghostty_action_open_config_e open_config;
++  ghostty_action_tsp_apc_s tsp_apc;
++  ghostty_action_tsp_reset_e tsp_reset;
+ } ghostty_action_u;
+ 
+ typedef struct {
+@@ -1089,6 +1105,14 @@ typedef void (*ghostty_runtime_close_surface_cb)(void*, bool);
+ typedef bool (*ghostty_runtime_action_cb)(ghostty_app_t,
+                                           ghostty_target_s,
+                                           ghostty_action_s);
++typedef size_t (*ghostty_runtime_tsp_sync_cb)(void*,
++                                              const char*,
++                                              size_t,
++                                              uint16_t,
++                                              double,
++                                              double,
++                                              char*,
++                                              size_t);
+ 
+ typedef struct {
+   void* userdata;
+@@ -1099,6 +1123,7 @@ typedef struct {
+   ghostty_runtime_confirm_read_clipboard_cb confirm_read_clipboard_cb;
+   ghostty_runtime_write_clipboard_cb write_clipboard_cb;
+   ghostty_runtime_close_surface_cb close_surface_cb;
++  ghostty_runtime_tsp_sync_cb tsp_sync_cb;
+ } ghostty_runtime_config_s;
+ 
+ // apprt.ipc.Target.Key
+@@ -1202,6 +1227,7 @@ GHOSTTY_API bool ghostty_surface_key_is_binding(ghostty_surface_t,
+                                                    ghostty_input_key_s,
+                                                    ghostty_binding_flags_e*);
+ GHOSTTY_API void ghostty_surface_text(ghostty_surface_t, const char*, uintptr_t);
++GHOSTTY_API void ghostty_surface_write_pty(ghostty_surface_t, const char*, uintptr_t);
+ GHOSTTY_API void ghostty_surface_paste_text(ghostty_surface_t, const char*, uintptr_t);
+ GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char*, uintptr_t);
+ GHOSTTY_API bool ghostty_surface_mouse_captured(ghostty_surface_t);
+diff --git a/src/Surface.zig b/src/Surface.zig
+index 369bb2399..4777cccaa 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -1237,6 +1237,22 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
+                 .{ .selected = v },
+             );
+         },
++        .tsp_apc => |w| {
++            defer w.deinit();
++            _ = try self.rt_app.performAction(
++                .{ .surface = self },
++                .tsp_apc,
++                .{ .data = w.slice() },
++            );
++        },
++
++        .tsp_reset => |kind| {
++            _ = try self.rt_app.performAction(
++                .{ .surface = self },
++                .tsp_reset,
++                kind,
++            );
++        },
+     }
+ }
+ 
+@@ -3431,6 +3447,17 @@ pub fn textCallback(self: *Surface, text: []const u8) !void {
+     try self.completeClipboardPaste(text, true);
+ }
+ 
++/// Write raw bytes directly to the PTY without bracketed-paste wrapping or
++/// newline translation. Used for in-band protocol replies/events (e.g. TSP).
++pub fn writePtyRaw(self: *Surface, data: []const u8) !void {
++    if (data.len == 0) return;
++    const copy = try self.alloc.dupe(u8, data);
++    self.queueIo(.{ .write_alloc = .{
++        .alloc = self.alloc,
++        .data = copy,
++    } }, .unlocked);
++}
++
+ /// Callback for when the surface is fully visible or not, regardless
+ /// of focus state. This is used to pause rendering when the surface
+ /// is not visible, and also re-render when it becomes visible again.
+diff --git a/src/apprt/action.zig b/src/apprt/action.zig
+index 708898e76..dd484e40b 100644
+--- a/src/apprt/action.zig
++++ b/src/apprt/action.zig
+@@ -363,6 +363,11 @@ pub const Action = union(Key) {
+     /// and apprts may ignore it, for example if the surface is in a
+     /// split or the window is fullscreen.
+     resize_window: ResizeWindow,
++    /// Incoming Tern Surface Protocol APC payload (bytes after `tsp;`).
++    tsp_apc: TspApc,
++
++    /// TSP lifecycle reset (OSC 133;A prompt return or RIS full reset).
++    tsp_reset: TspReset,
+ 
+     /// Sync with: ghostty_action_tag_e
+     pub const Key = enum(c_int) {
+@@ -436,6 +441,8 @@ pub const Action = union(Key) {
+         copy_title_to_clipboard,
+         move_tab_to_new_window,
+         resize_window,
++        tsp_apc,
++        tsp_reset,
+ 
+         test "ghostty.h Action.Key" {
+             try lib.checkGhosttyHEnum(Key, "GHOSTTY_ACTION_");
+@@ -1083,6 +1090,30 @@ pub const OpenConfig = enum(c_int) {
+         try lib.checkGhosttyHEnum(OpenConfig, "GHOSTTY_ACTION_OPEN_CONFIG_");
+     }
+ };
++pub const TspApc = struct {
++    data: []const u8,
++
++    pub const C = extern struct {
++        ptr: [*]const u8,
++        len: usize,
++    };
++
++    pub fn cval(self: TspApc) C {
++        return .{
++            .ptr = self.data.ptr,
++            .len = self.data.len,
++        };
++    }
++};
++
++pub const TspReset = enum(c_int) {
++    prompt_start,
++    full_reset,
++
++    test "ghostty.h TspReset" {
++        try lib.checkGhosttyHEnum(TspReset, "GHOSTTY_ACTION_TSP_RESET_");
++    }
++};
+ 
+ test {
+     _ = compat_testing.refAllDeclsRecursive(@This());
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index 697f0a786..8d1fa6412 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -97,6 +97,19 @@ pub const App = struct {
+ 
+         /// Close the current surface given by this function.
+         close_surface: ?*const fn (SurfaceUD, bool) callconv(.c) void = null,
++        /// Optional synchronous IO-thread callback for TSP APC payloads.
++        /// Returning a positive byte count enqueues that reply directly to the
++        /// PTY before subsequent VT sequences (such as DA1) in the same read.
++        tsp_sync_cb: ?*const fn (
++            SurfaceUD,
++            [*]const u8,
++            usize,
++            u16,
++            f64,
++            f64,
++            [*]u8,
++            usize,
++        ) callconv(.c) usize = null,
+     };
+ 
+     /// This is the key event sent for ghostty_surface_key and
+@@ -2115,6 +2128,17 @@ pub const CAPI = struct {
+         surface.textCallback(ptr[0..len]);
+     }
+ 
++    /// Write raw bytes directly to the surface PTY (bypassing paste wrapping).
++    export fn ghostty_surface_write_pty(
++        surface: *Surface,
++        ptr: [*]const u8,
++        len: usize,
++    ) void {
++        surface.core_surface.writePtyRaw(ptr[0..len]) catch |err| {
++            log.warn("error writing raw pty bytes err={}", .{err});
++        };
++    }
++
+     /// Paste text into the terminal as if it came from the clipboard.
+     /// Unlike ghostty_surface_text, this applies paste protection, so
+     /// unsafe text (e.g. containing newlines) requests confirmation via
+diff --git a/src/apprt/surface.zig b/src/apprt/surface.zig
+index 3b1a04d8a..dd47f8e38 100644
+--- a/src/apprt/surface.zig
++++ b/src/apprt/surface.zig
+@@ -159,6 +159,11 @@ pub const Message = union(enum) {
+ 
+     /// Renderer pushed a new frame, redraw this surface.
+     redraw,
++    /// Incoming Tern Surface Protocol APC payload (everything after `tsp;`).
++    tsp_apc: WriteReq,
++
++    /// Lifecycle reset relevant to TSP surfaces (OSC 133;A or RIS).
++    tsp_reset: apprt.action.TspReset,
+ 
+     pub const ReportTitleStyle = enum {
+         csi_21_t,
+diff --git a/src/terminal/apc.zig b/src/terminal/apc.zig
+index 17a8e0fc4..c471a3058 100644
+--- a/src/terminal/apc.zig
++++ b/src/terminal/apc.zig
+@@ -24,6 +24,7 @@ pub const Handler = struct {
+     max_bytes: std.EnumMap(Protocol, usize) = .initFullWith(.{
+         .kitty = Protocol.defaultMaxBytes(.kitty),
+         .glyph = Protocol.defaultMaxBytes(.glyph),
++        .tsp = Protocol.defaultMaxBytes(.tsp),
+     }),
+ 
+     /// Protocols recognized by this APC handler. When a protocol is absent,
+@@ -95,6 +96,14 @@ pub const Handler = struct {
+                         } else {
+                             self.state = .ignore;
+                         }
++                    } else if (std.mem.eql(u8, str, tsp_identifier)) {
++                        if (self.enabled.contains(.tsp)) {
++                            const limit = (self.max_bytes.get(.tsp) orelse
++                                Protocol.defaultMaxBytes(.tsp)) -| (tsp_identifier.len + 1);
++                            self.state = .{ .tsp = .init(alloc, limit) };
++                        } else {
++                            self.state = .ignore;
++                        }
+                     } else {
+                         self.beginUnknown(alloc, str, &.{byte});
+                     }
+@@ -116,10 +125,14 @@ pub const Handler = struct {
+ 
+                 // Once the buffered input is no longer a prefix of a known
+                 // protocol, it is an unsupported identifier.
+-                if (self.unknown_max_bytes > 0 and
+-                    byte != glyph.identifier[expected_idx])
+-                {
+-                    self.beginUnknown(alloc, id.buf[0..id.len], &.{});
++                if (self.unknown_max_bytes > 0) {
++                    const matches_glyph = expected_idx < glyph.identifier.len and
++                        byte == glyph.identifier[expected_idx];
++                    const matches_tsp = expected_idx < tsp_identifier.len and
++                        byte == tsp_identifier[expected_idx];
++                    if (!matches_glyph and !matches_tsp) {
++                        self.beginUnknown(alloc, id.buf[0..id.len], &.{});
++                    }
+                 }
+             },
+ 
+@@ -138,6 +151,10 @@ pub const Handler = struct {
+                     self.state = .ignore;
+                 };
+             } else unreachable,
++            .tsp => |*p| p.append(&.{byte}) catch {
++                p.deinit();
++                self.state = .ignore;
++            },
+         }
+     }
+ 
+@@ -205,6 +222,13 @@ pub const Handler = struct {
+                     };
+                     return;
+                 } else unreachable,
++                .tsp => |*p| {
++                    p.append(rem) catch {
++                        p.deinit();
++                        self.state = .ignore;
++                    };
++                    return;
++                },
+             }
+         }
+     }
+@@ -244,6 +268,7 @@ pub const Handler = struct {
+ 
+                 break :glyph_cmd .{ .glyph = command };
+             },
++            .tsp => |*p| .{ .tsp = p.toOwned() },
+         };
+     }
+ };
+@@ -281,6 +306,8 @@ pub const State = union(enum) {
+         glyph.CommandParser
+     else
+         void,
++    /// Tern Surface Protocol (TSP)
++    tsp: TspBuilder,
+ 
+     /// An unsupported APC retained for the optional unknown callback.
+     /// Keep this after recognized protocol states so their tag values and
+@@ -299,6 +326,7 @@ pub const State = union(enum) {
+                 v.deinit()
+             else
+                 unreachable,
++            .tsp => |*v| v.deinit(),
+         }
+     }
+ };
+@@ -391,11 +419,55 @@ pub const Unknown = struct {
+         self.* = undefined;
+     }
+ };
++pub const tsp_identifier = "tsp";
++
++const TspBuilder = struct {
++    data: std.ArrayList(u8) = .empty,
++    alloc: Allocator,
++    max_bytes: usize,
++
++    fn init(alloc: Allocator, max_bytes: usize) TspBuilder {
++        return .{
++            .alloc = alloc,
++            .max_bytes = max_bytes,
++        };
++    }
++
++    fn deinit(self: *TspBuilder) void {
++        self.data.deinit(self.alloc);
++        self.data = .empty;
++    }
++
++    fn append(self: *TspBuilder, bytes: []const u8) error{ Overflow, OutOfMemory }!void {
++        if (bytes.len == 0) return;
++        if (bytes.len > self.max_bytes -| self.data.items.len) return error.Overflow;
++        try self.data.appendSlice(self.alloc, bytes);
++    }
++
++    fn toOwned(self: *TspBuilder) Tsp {
++        const data = self.data.toOwnedSlice(self.alloc) catch {
++            self.data.deinit(self.alloc);
++            self.data = .empty;
++            return .{ .data = &.{} };
++        };
++        return .{ .data = data };
++    }
++};
++
++pub const Tsp = struct {
++    data: []u8,
++
++    pub fn deinit(self: *Tsp, alloc: Allocator) void {
++        if (self.data.len > 0) alloc.free(self.data);
++        self.* = undefined;
++    }
++};
+ 
+ /// Possible APC command types.
+ pub const Protocol = enum {
+     kitty,
+     glyph,
++    tsp,
+ 
+     /// Returns the default maximum bytes for the given protocol.
+     pub fn defaultMaxBytes(self: Protocol) usize {
+@@ -407,6 +479,8 @@ pub const Protocol = enum {
+             // are small, but base64 encoding inflates them. 1 MiB is
+             // generous for any single simple-glyph record.
+             .glyph => 1 * 1024 * 1024,
++            // TSP single-APC hard limit (262,144 bytes after ESC _).
++            .tsp => 262_144,
+         };
+     }
+ 
+@@ -434,6 +508,7 @@ pub const Command = union(enum) {
+     else
+         void,
+ 
++    tsp: Tsp,
+     unknown: Unknown,
+ 
+     pub fn deinit(self: *Command, alloc: Allocator) void {
+@@ -448,6 +523,7 @@ pub const Command = union(enum) {
+             else
+                 unreachable,
+ 
++            .tsp => |*v| v.deinit(alloc),
+             .unknown => |*v| v.deinit(alloc),
+         }
+     }
+diff --git a/src/terminal/parse_table.zig b/src/terminal/parse_table.zig
+index 98fda9f3a..0e602a14d 100644
+--- a/src/terminal/parse_table.zig
++++ b/src/terminal/parse_table.zig
+@@ -117,6 +117,11 @@ fn genTable() Table {
+         range(&result, 0, 0x17, source, source, .apc_put);
+         range(&result, 0x1C, 0x1F, source, source, .apc_put);
+         range(&result, 0x20, 0x7F, source, source, .apc_put);
++        // Accept BEL (0x07) defensively as an APC terminator (matching Kitty/Tern).
++        single(&result, 0x07, source, .ground, .none);
++        // High bytes are UTF-8 payload data, overriding "anywhere" C1 transitions
++        // (including 0x9C) just like dcs_passthrough and osc_string.
++        range(&result, 0x80, 0xFF, source, source, .apc_put);
+     }
+ 
+     // escape
+diff --git a/src/terminal/stream.zig b/src/terminal/stream.zig
+index 250685b8a..36b710092 100644
+--- a/src/terminal/stream.zig
++++ b/src/terminal/stream.zig
+@@ -1007,7 +1007,7 @@ pub fn Stream(comptime H: type) type {
+                                 offset += 1;
+                                 continue;
+                             },
+-                            0x9C => {
++                            std.ascii.control_code.bel => {
+                                 self.parser.state = .ground;
+                                 self.handler.vt(.apc_end, .{ .terminated = true });
+                                 if (comptime until) {
+@@ -1208,19 +1208,19 @@ pub fn Stream(comptime H: type) type {
+                 const ByteVector = @Vector(vector_len, u8);
+                 while (end + vector_len <= input.len) {
+                     const bytes: ByteVector = input[end..][0..vector_len].*;
+-                    const invalid = (bytes == @as(ByteVector, @splat(0x18))) |
++                    const invalid = (bytes == @as(ByteVector, @splat(0x07))) |
++                        (bytes == @as(ByteVector, @splat(0x18))) |
+                         (bytes == @as(ByteVector, @splat(0x1A))) |
+-                        (bytes == @as(ByteVector, @splat(0x1B))) |
+-                        (bytes >= @as(ByteVector, @splat(0x80)));
++                        (bytes == @as(ByteVector, @splat(0x1B)));
+                     if (@reduce(.Or, invalid)) break;
+                     end += vector_len;
+                 }
+             }
+             while (end < input.len) {
+                 switch (input[end]) {
+-                    // Not apc_put bytes: CAN/SUB/ESC and most C1 exit
+-                    // or abort the state; 0xA0-0xFF are ignored by it.
+-                    0x18, 0x1A, 0x1B, 0x80...0xFF => break,
++                    // Not apc_put bytes: BEL/CAN/SUB/ESC exit or abort the state.
++                    // High bytes (0x80..0xFF) are raw UTF-8 payload data.
++                    0x07, 0x18, 0x1A, 0x1B => break,
+                     // Everything else is an apc_put byte.
+                     else => end += 1,
+                 }
+@@ -1491,7 +1491,7 @@ pub fn Stream(comptime H: type) type {
+                     .apc_start => self.handler.vt(.apc_start, {}),
+                     .apc_put => |code| self.handler.vt(.apc_put, code),
+                     .apc_end => self.handler.vt(.apc_end, .{
+-                        .terminated = c == std.ascii.control_code.esc or c == 0x9C,
++                        .terminated = c == std.ascii.control_code.esc or c == std.ascii.control_code.bel,
+                     }),
+                 }
+             }
+diff --git a/src/terminal/stream_terminal.zig b/src/terminal/stream_terminal.zig
+index aa61fb9eb..28cdc4b48 100644
+--- a/src/terminal/stream_terminal.zig
++++ b/src/terminal/stream_terminal.zig
+@@ -2330,6 +2330,7 @@ pub const Handler = struct {
+                     self.writePty(final[0 .. final.len - 1 :0]);
+                 }
+             },
++            .tsp => {},
+         }
+     }
+ };
+diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
+index 0f1ee50f7..c9cc7b49f 100644
+--- a/src/termio/stream_handler.zig
++++ b/src/termio/stream_handler.zig
+@@ -541,6 +541,47 @@ pub const StreamHandler = struct {
+                     self.messageWriter(try termio.Message.writeReq(self.alloc, final));
+                 }
+             },
++            .tsp => |*tsp_cmd| {
++                // Synchronous reply path for TSP queries (e.g. `q;hello`) so the
++                // reply is enqueued to termio_mailbox strictly before any trailing
++                // DA1 (`ESC [ c`) in the same read buffer.
++                if (comptime build_config.app_runtime == .none) {
++                    const core_surface = self.surface_mailbox.surface;
++                    if (core_surface.rt_app.opts.tsp_sync_cb) |cb| {
++                        const grid = self.size.grid();
++                        const scale = core_surface.rt_surface.content_scale;
++                        const sx: f64 = if (scale.x > 0) @floatCast(scale.x) else 1.0;
++                        const sy: f64 = if (scale.y > 0) @floatCast(scale.y) else 1.0;
++                        const cell_w: f64 = @as(f64, @floatFromInt(self.size.cell.width)) / sx;
++                        const cell_h: f64 = @as(f64, @floatFromInt(self.size.cell.height)) / sy;
++                        var reply_buf: [8192]u8 = undefined;
++                        const reply_len = cb(
++                            core_surface.rt_surface.userdata,
++                            tsp_cmd.data.ptr,
++                            tsp_cmd.data.len,
++                            grid.columns,
++                            cell_w,
++                            cell_h,
++                            &reply_buf,
++                            reply_buf.len,
++                        );
++                        if (reply_len > 0 and reply_len <= reply_buf.len) {
++                            self.messageWriter(try termio.Message.writeReq(self.alloc, reply_buf[0..reply_len]));
++                        }
++                    }
++                }
++
++                const data = tsp_cmd.data;
++                tsp_cmd.data = &.{};
++                if (data.len > 0) {
++                    self.surfaceMessageWriter(.{ .tsp_apc = .{ .alloc = .{
++                        .alloc = self.alloc,
++                        .data = data,
++                    } } });
++                } else {
++                    self.surfaceMessageWriter(.{ .tsp_apc = .{ .stable = "" } });
++                }
++            },
+         }
+     }
+ 
+@@ -942,6 +983,7 @@ pub const StreamHandler = struct {
+ 
+         // Clear the progress bar
+         self.progressReport(.{ .state = .remove });
++        self.surfaceMessageWriter(.{ .tsp_reset = .full_reset });
+     }
+ 
+     /// Record a Kitty clipboard protocol session grant so future
+@@ -1499,8 +1541,11 @@ pub const StreamHandler = struct {
+             .fresh_line,
+             .fresh_line_new_prompt,
+             .new_command,
+-            .prompt_start,
+             => {},
++
++            .prompt_start => {
++                self.surfaceMessageWriter(.{ .tsp_reset = .prompt_start });
++            },
+         }
+ 
+         // We do this last so failures are still processed correctly
