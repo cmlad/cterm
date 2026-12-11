@@ -28,6 +28,19 @@ final class TabBarView: NSView {
         let title: String
         let isSelected: Bool
         let isMaximized: Bool
+        let attention: AgentAttentionState?
+
+        init(
+            title: String,
+            isSelected: Bool,
+            isMaximized: Bool,
+            attention: AgentAttentionState? = nil
+        ) {
+            self.title = title
+            self.isSelected = isSelected
+            self.isMaximized = isMaximized
+            self.attention = attention
+        }
     }
 
     var onSelectTab: ((Int) -> Void)?
@@ -91,7 +104,8 @@ final class TabBarView: NSView {
             itemViews[index].configure(
                 title: item.title,
                 isSelected: item.isSelected,
-                isMaximized: item.isMaximized
+                isMaximized: item.isMaximized,
+                attention: item.attention
             )
         }
 
@@ -112,6 +126,11 @@ final class TabBarView: NSView {
         let width = max(1, currentTabWidth)
         let raw = Int(round(localX / width))
         return max(0, min(items.count, raw))
+    }
+
+    func containsTab(atWindowPoint point: NSPoint) -> Bool {
+        let local = convert(point, from: nil)
+        return itemViews.contains { $0.frame.contains(local) }
     }
 
     func setDropIndicator(at index: Int?) {
@@ -303,15 +322,26 @@ private final class TabItemView: NSView {
     var onMouseDown: ((NSEvent) -> Void)?
     var onClose: (() -> Void)?
 
+    private static let waitingDotColor = NSColor(srgbRed: 0xe5 / 255.0, green: 0xa9 / 255.0, blue: 0x3c / 255.0, alpha: 1.0).cgColor
+    private static let failedDotColor = NSColor(srgbRed: 0xe0 / 255.0, green: 0x5a / 255.0, blue: 0x5a / 255.0, alpha: 1.0).cgColor
+    private static let finishedDotColor = NSColor(srgbRed: 0x4e / 255.0, green: 0xcb / 255.0, blue: 0x71 / 255.0, alpha: 1.0).cgColor
+
+    private let attentionDot: NSView
     private let titleField: NSTextField
     private let maximizeIndicator: NonInteractiveImageView
     private let closeButton: NSButton
     private let rightSeparator: NSView
+    private var titleLeadingConstraint: NSLayoutConstraint!
     private var titleToCloseConstraint: NSLayoutConstraint!
     private var titleToMaximizeConstraint: NSLayoutConstraint!
     override var mouseDownCanMoveWindow: Bool { false }
 
     override init(frame frameRect: NSRect) {
+        attentionDot = NSView()
+        attentionDot.wantsLayer = true
+        attentionDot.layer?.cornerRadius = 3
+        attentionDot.isHidden = true
+        attentionDot.translatesAutoresizingMaskIntoConstraints = false
         titleField = NSTextField(labelWithString: "")
         titleField.lineBreakMode = .byTruncatingTail
         titleField.maximumNumberOfLines = 1
@@ -349,11 +379,13 @@ private final class TabItemView: NSView {
         wantsLayer = true
         closeButton.target = self
         closeButton.action = #selector(closeClicked)
+        addSubview(attentionDot)
         addSubview(titleField)
         addSubview(maximizeIndicator)
         addSubview(closeButton)
         addSubview(rightSeparator)
 
+        titleLeadingConstraint = titleField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10)
         titleToCloseConstraint = titleField.trailingAnchor.constraint(
             equalTo: closeButton.leadingAnchor,
             constant: -4
@@ -364,7 +396,11 @@ private final class TabItemView: NSView {
         )
 
         NSLayoutConstraint.activate([
-            titleField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            attentionDot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            attentionDot.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 1),
+            attentionDot.widthAnchor.constraint(equalToConstant: 6),
+            attentionDot.heightAnchor.constraint(equalToConstant: 6),
+            titleLeadingConstraint,
             titleToCloseConstraint,
             titleField.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 1),
             maximizeIndicator.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -2),
@@ -387,7 +423,12 @@ private final class TabItemView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    func configure(title: String, isSelected: Bool, isMaximized: Bool) {
+    func configure(
+        title: String,
+        isSelected: Bool,
+        isMaximized: Bool,
+        attention: AgentAttentionState?
+    ) {
         titleField.stringValue = title
         titleField.font = NSFont.systemFont(ofSize: 12, weight: isSelected ? .medium : .regular)
         titleField.textColor = isSelected ? Self.activeTextColor : Self.inactiveTextColor
@@ -398,6 +439,24 @@ private final class TabItemView: NSView {
         titleToMaximizeConstraint.isActive = isMaximized
         closeButton.contentTintColor = iconTint
         layer?.backgroundColor = isSelected ? Self.activeBackground : Self.inactiveBackground
+
+        switch attention {
+        case .waiting:
+            attentionDot.layer?.backgroundColor = Self.waitingDotColor
+            attentionDot.isHidden = false
+            titleLeadingConstraint.constant = 20
+        case .failed:
+            attentionDot.layer?.backgroundColor = Self.failedDotColor
+            attentionDot.isHidden = false
+            titleLeadingConstraint.constant = 20
+        case .finished:
+            attentionDot.layer?.backgroundColor = Self.finishedDotColor
+            attentionDot.isHidden = false
+            titleLeadingConstraint.constant = 20
+        case .working, .idle, nil:
+            attentionDot.isHidden = true
+            titleLeadingConstraint.constant = 10
+        }
     }
 
     @objc private func closeClicked() {

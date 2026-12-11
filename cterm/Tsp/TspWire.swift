@@ -1,7 +1,7 @@
 import Foundation
 
 /// Sendable JSON value tree used across TSP wire parsing, document storage, and event encoding.
-nonisolated enum TspValue: Equatable, Sendable {
+nonisolated enum TspValue: Equatable, Hashable, Sendable {
     case null
     case bool(Bool)
     case number(Double)
@@ -119,7 +119,7 @@ nonisolated enum TspValue: Equatable, Sendable {
     }
 
     func toJSONData() throws -> Data {
-        try JSONSerialization.data(withJSONObject: toFoundation(), options: [])
+        try JSONSerialization.data(withJSONObject: toFoundation(), options: [.withoutEscapingSlashes])
     }
 }
 /// Parsed single TSP APC message (everything after `ESC _ tsp;` and before ST).

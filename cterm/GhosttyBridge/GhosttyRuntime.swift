@@ -490,6 +490,14 @@ final class GhosttyRuntime {
                 surfaceView.handleTspFullReset()
             }
             return true
+        case GHOSTTY_ACTION_PROGRAM_STATUS:
+            guard let surfaceView else { return false }
+            let ps = action.action.program_status
+            let data = (ps.ptr != nil && ps.len > 0)
+                ? Data(bytes: ps.ptr!, count: ps.len)
+                : Data()
+            surfaceView.handleProgramStatus(data)
+            return true
         case GHOSTTY_ACTION_SHOW_CHILD_EXITED:
             guard let surfaceView else { return false }
             surfaceView.handleTspProcessExit()

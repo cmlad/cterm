@@ -703,6 +703,7 @@ final class PaneTree<Leaf: NSView> {
         let leaf: Leaf
         let dimmingView: DimmingView
         private let maximizedBadge: MaximizedBadgeView
+        private let attentionDot: NSView
         private let linkPreview: LinkPreviewView
         let searchBar: SearchBarView
         let progressBar: ProgressBarView
@@ -720,6 +721,22 @@ final class PaneTree<Leaf: NSView> {
 
         func setLinkPreview(_ url: String?) {
             linkPreview.update(url: url)
+        }
+
+        func setAttention(_ state: AgentAttentionState?) {
+            switch state {
+            case .waiting:
+                attentionDot.layer?.backgroundColor = NSColor(srgbRed: 0xe5 / 255.0, green: 0xa9 / 255.0, blue: 0x3c / 255.0, alpha: 1.0).cgColor
+                attentionDot.isHidden = false
+            case .failed:
+                attentionDot.layer?.backgroundColor = NSColor(srgbRed: 0xe0 / 255.0, green: 0x5a / 255.0, blue: 0x5a / 255.0, alpha: 1.0).cgColor
+                attentionDot.isHidden = false
+            case .finished:
+                attentionDot.layer?.backgroundColor = NSColor(srgbRed: 0x4e / 255.0, green: 0xcb / 255.0, blue: 0x71 / 255.0, alpha: 1.0).cgColor
+                attentionDot.isHidden = false
+            case .working, .idle, nil:
+                attentionDot.isHidden = true
+            }
         }
 
         func installTspOverlay(_ overlay: NSView) {
@@ -768,6 +785,12 @@ final class PaneTree<Leaf: NSView> {
             badge.translatesAutoresizingMaskIntoConstraints = false
             badge.isHidden = true
             container.addSubview(badge)
+            let paneDot = NSView()
+            paneDot.translatesAutoresizingMaskIntoConstraints = false
+            paneDot.wantsLayer = true
+            paneDot.layer?.cornerRadius = 3.5
+            paneDot.isHidden = true
+            container.addSubview(paneDot)
 
             let preview = LinkPreviewView()
             preview.translatesAutoresizingMaskIntoConstraints = false
@@ -805,6 +828,10 @@ final class PaneTree<Leaf: NSView> {
                 badge.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
                 badge.widthAnchor.constraint(equalToConstant: 22),
                 badge.heightAnchor.constraint(equalToConstant: 22),
+                paneDot.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+                paneDot.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
+                paneDot.widthAnchor.constraint(equalToConstant: 7),
+                paneDot.heightAnchor.constraint(equalToConstant: 7),
                 preview.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
                 preview.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
                 preview.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -6),
@@ -814,6 +841,7 @@ final class PaneTree<Leaf: NSView> {
             ])
             dimmingView = overlay
             maximizedBadge = badge
+            attentionDot = paneDot
             linkPreview = preview
             searchBar = search
             progressBar = progress
@@ -1264,6 +1292,10 @@ final class PaneTree<Leaf: NSView> {
 
     func setProgress(_ state: PaneProgressState, for leaf: Leaf) {
         leafNode(for: leaf)?.progressBar.update(state: state)
+    }
+
+    func setAttention(_ state: AgentAttentionState?, for leaf: Leaf) {
+        leafNode(for: leaf)?.setAttention(state)
     }
 
     func progressBar(for leaf: Leaf) -> ProgressBarView? {

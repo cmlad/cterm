@@ -39,6 +39,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        keyTerminalWindowController?.handleApplicationDidBecomeActive()
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard runtime?.needsConfirmQuit == true else { return .terminateNow }
 
@@ -46,9 +50,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         alert.alertStyle = .warning
         alert.messageText = "Quit cterm?"
         alert.informativeText = "All terminal processes will be terminated."
-        alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Quit")
-        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -92,7 +96,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
+    @IBAction func jumpToNextAlert(_ sender: Any?) {
+        var best: (controller: TerminalWindowController, surface: GhosttySurfaceView, urgency: Int)?
+        for controller in windowControllers.values {
+            guard let candidate = controller.highestUrgencyUnreadSurface() else { continue }
+            if best == nil || candidate.urgency > best!.urgency {
+                best = (controller, candidate.surface, candidate.urgency)
+            }
+        }
+        guard let best else { return }
+        if best.controller.focusSurface(id: best.surface.id) {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(jumpToNextAlert(_:)) {
+            return windowControllers.values.contains { $0.highestUrgencyUnreadSurface() != nil }
+        }
         guard menuItem.action == #selector(closePaneOrWindow(_:)) else { return true }
         if let controller = NSApp.keyWindow?.windowController as? TerminalWindowController {
             menuItem.title = "Close Pane"
@@ -109,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             activeDropTarget = nil
         }
         windowControllers.removeValue(forKey: ObjectIdentifier(controller))
+        updateDockBadge()
     }
 
     func updateTabDrag(from source: TerminalWindowController, screenPoint: NSPoint) {
@@ -204,6 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard canUseUserNotifications else { return }
         if NSApp.isActive, isSurfaceActivelyFocused(id: surfaceID) { return }
         let idString = surfaceID.uuidString
+        let requestId = Self.notificationIdentifier(for: surfaceID)
         Task { @MainActor [weak self] in
             guard let self else { return }
             let center = UNUserNotificationCenter.current()
@@ -218,12 +241,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             content.sound = .default
             content.userInfo = ["surfaceID": idString]
             let request = UNNotificationRequest(
-                identifier: UUID().uuidString,
+                identifier: requestId,
                 content: content,
                 trigger: nil
             )
             try? await center.add(request)
         }
+    }
+
+    func withdrawNotification(surfaceID: UUID) {
+        guard canUseUserNotifications else { return }
+        let requestId = Self.notificationIdentifier(for: surfaceID)
+        let center = UNUserNotificationCenter.current()
+        center.removeDeliveredNotifications(withIdentifiers: [requestId])
+        center.removePendingNotificationRequests(withIdentifiers: [requestId])
+    }
+
+    func updateDockBadge() {
+        var totalWaiting = 0
+        var totalOther = 0
+        for controller in windowControllers.values {
+            let counts = controller.unreadAttentionCounts()
+            totalWaiting += counts.waiting
+            totalOther += counts.other
+        }
+        if totalWaiting > 0 {
+            NSApp.dockTile.badgeLabel = "\(totalWaiting)"
+        } else if totalOther > 0 {
+            NSApp.dockTile.badgeLabel = "•"
+        } else {
+            NSApp.dockTile.badgeLabel = nil
+        }
+    }
+
+    private static func notificationIdentifier(for surfaceID: UUID) -> String {
+        "pane:\(surfaceID.uuidString)"
     }
 
     private func isSurfaceActivelyFocused(id: UUID) -> Bool {
@@ -318,11 +370,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         mainMenu.addItem(editItem)
         let editMenu = NSMenu(title: "Edit")
         editItem.submenu = editMenu
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "Copy", action: #selector(GhosttySurfaceView.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "Paste", action: #selector(GhosttySurfaceView.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(GhosttySurfaceView.selectAll(_:)), keyEquivalent: "a")
-        editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Find…", action: #selector(TerminalWindowController.findInPane(_:)), keyEquivalent: "f")
         editMenu.addItem(withTitle: "Find Next", action: #selector(TerminalWindowController.findNext(_:)), keyEquivalent: "g")
         let findPrevious = editMenu.addItem(withTitle: "Find Previous", action: #selector(TerminalWindowController.findPrevious(_:)), keyEquivalent: "g")
@@ -373,6 +426,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         next.keyEquivalentModifierMask = [.command, .shift]
         let renameTab = windowMenu.addItem(withTitle: "Rename Tab…", action: #selector(TerminalWindowController.renameTab(_:)), keyEquivalent: "i")
         renameTab.keyEquivalentModifierMask = [.command, .shift]
+        let nextAlert = windowMenu.addItem(withTitle: "Jump to Next Alert", action: #selector(jumpToNextAlert(_:)), keyEquivalent: "u")
+        nextAlert.target = self
+        nextAlert.keyEquivalentModifierMask = [.command, .shift]
         windowMenu.addItem(.separator())
         windowMenu.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
     }

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Capabilities advertised in TSP `hello` replies (§3.2–§3.3).
@@ -29,6 +30,7 @@ nonisolated enum TspCapabilities {
     static let supportedKindsSet: Set<String> = Set(supportedKinds)
 
     static let supportedFeatures: [String] = [
+        "blobs",
         "dock",
         "settle",
         "scroll",
@@ -175,11 +177,25 @@ final class TspSession {
 
     /// Local view-only fold overrides keyed by sibling `key` or node `id` (§7.3).
     private(set) var localFoldOverrides: [String: Bool] = [:]
-
+    private(set) var localFoldVersion: UInt64 = 0
+    /// Monotonic counter incremented whenever a binary blob (`b` verb) is stored (§6.2).
+    private(set) var blobVersion: UInt64 = 0
+    private struct StoredBlob {
+        let data: Data
+        let mime: String
+        var seq: UInt64
+    }
+    private static let maxSingleBlobBytes = 16 * 1024 * 1024
+    private static let maxTotalBlobBytes = 256 * 1024 * 1024
+    private var blobs: [String: StoredBlob] = [:]
+    private var totalBlobBytes: Int = 0
+    private var blobSeq: UInt64 = 0
     /// Called whenever surface presence, visibility, title, or document content changes.
     var onUpdate: (() -> Void)?
     /// Called when a listening surface sets an initial title (or clears on teardown).
     var onTitleChange: ((String?) -> Void)?
+    /// Called when the user interacts with a TSP surface (edit, action, select, activate, undo).
+    var onUserInteraction: (() -> Void)?
 
     init(
         replyToHelloOnMainActor: Bool = false,
@@ -266,10 +282,38 @@ final class TspSession {
         inlineSurface = nil
         programState = .none
         localFoldOverrides.removeAll()
+        blobs.removeAll()
+        totalBlobBytes = 0
+        blobVersion &+= 1
         if hadSurface {
             onTitleChange?(nil)
             onUpdate?()
         }
+    }
+
+    /// Look up a content-addressed binary blob by 64-char SHA-256 hex ID (memory first, then `$TERN_BLOB_DIR`).
+    func blobData(for id: String) -> Data? {
+        let normalized = id.lowercased()
+        if var hit = blobs[normalized] {
+            blobSeq &+= 1
+            hit.seq = blobSeq
+            blobs[normalized] = hit
+            return hit.data
+        }
+        guard normalized.count == 64,
+              normalized.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }),
+              let dir = ProcessInfo.processInfo.environment["TERN_BLOB_DIR"],
+              !dir.isEmpty else {
+            return nil
+        }
+        let path = (dir as NSString).appendingPathComponent(normalized)
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              data.count <= Self.maxSingleBlobBytes,
+              Self.sha256Hex(data) == normalized else {
+            return nil
+        }
+        storeBlob(id: normalized, data: data, mime: "application/octet-stream")
+        return data
     }
 
     // MARK: - Geometry, Visibility, Theme & Frame Ack
@@ -346,6 +390,38 @@ final class TspSession {
 
     // MARK: - Chat Paging (§7.1)
 
+    var supportsNativeEdit: Bool {
+        if case let .live(_, _, features) = programState {
+            return features.contains("edit")
+        }
+        return false
+    }
+
+    var supportsNativeUndo: Bool {
+        if case let .live(_, _, features) = programState {
+            return features.contains("undo")
+        }
+        return false
+    }
+
+    var hasCaretAnchoredOverlay: Bool {
+        guard let layer = activeSurface?.document.layerNode else { return false }
+        for childId in layer.children {
+            guard let child = activeSurface?.document.node(childId), !child.isHidden else { continue }
+            if child.props["anchor"]?["caret"] != nil { return true }
+        }
+        return false
+    }
+
+    var hasModalLayerOverlay: Bool {
+        guard let layer = activeSurface?.document.layerNode else { return false }
+        for childId in layer.children {
+            guard let child = activeSurface?.document.node(childId), !child.isHidden else { continue }
+            if child.props["anchor"]?["caret"] == nil { return true }
+        }
+        return false
+    }
+
     func shouldInterceptPageKey() -> Bool {
         guard let surface = activeSurface,
               surface.mode == .inline,
@@ -373,8 +449,8 @@ final class TspSession {
         let storageKey = key ?? nodeId
         let nextCollapsed = !currentlyCollapsed
         localFoldOverrides[storageKey] = nextCollapsed
+        localFoldVersion &+= 1
         onUpdate?()
-
         guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
         var fields: [String: TspValue] = [
             "id": .string(nodeId),
@@ -399,6 +475,7 @@ final class TspSession {
 
     func sendSelect(surfaceId: String, nodeId: String, item: TspValue) {
         guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        onUserInteraction?()
         emitEvent(sf: surfaceId, ev: "select", fields: [
             "id": .string(nodeId),
             "item": item,
@@ -407,6 +484,7 @@ final class TspSession {
 
     func sendActivate(surfaceId: String, nodeId: String, item: TspValue) {
         guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        onUserInteraction?()
         emitEvent(sf: surfaceId, ev: "activate", fields: [
             "id": .string(nodeId),
             "item": item,
@@ -421,6 +499,7 @@ final class TspSession {
         mods: [String] = []
     ) {
         guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        onUserInteraction?()
         let act: String
         let val: String?
         if let eq = rawAction.firstIndex(of: "=") {
@@ -440,6 +519,33 @@ final class TspSession {
         emitEvent(sf: surfaceId, ev: "action", fields: fields)
     }
 
+    func sendEdit(
+        surfaceId: String,
+        nodeId: String,
+        from: Int,
+        to: Int,
+        text: String,
+        cursor: Int,
+        len: Int
+    ) {
+        guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        onUserInteraction?()
+        emitEvent(sf: surfaceId, ev: "edit", fields: [
+            "id": .string(nodeId),
+            "from": .number(Double(from)),
+            "to": .number(Double(to)),
+            "text": .string(text),
+            "cursor": .number(Double(cursor)),
+            "len": .number(Double(len)),
+        ])
+    }
+
+    func sendUndo(surfaceId: String, nodeId: String) {
+        guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        onUserInteraction?()
+        emitEvent(sf: surfaceId, ev: "undo", fields: ["id": .string(nodeId)])
+    }
+
     // MARK: - Private Message Dispatch
 
     private func dispatchMessage(_ msg: TspMessage) {
@@ -452,8 +558,10 @@ final class TspSession {
             handleFrame(msg.body)
         case "x":
             handleClose(msg.body)
-        case "t", "s", "b":
-            // `t` is obsolete legacy theme verb (ignore per §2.3); `s`/`b` not advertised yet.
+        case "b":
+            handleBlob(msg)
+        case "t", "s":
+            // `t` is obsolete legacy theme verb (ignore per §2.3); `s` not advertised yet.
             return
         default:
             // Unknown verbs must be ignored silently (§2.3).
@@ -493,7 +601,58 @@ final class TspSession {
                     writePty(encoded)
                 }
             }
+        } else if q == "blobs" {
+            let ids = parsed["ids"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            var have: [TspValue] = []
+            have.reserveCapacity(ids.count)
+            for id in ids {
+                if blobData(for: id) != nil {
+                    have.append(.string(id))
+                }
+            }
+            if canSendDirectReply,
+               let encoded = TspWire.encode(verb: "r", payload: [
+                   "r": .string("blobs"),
+                   "have": .array(have),
+               ]) {
+                writePty(encoded)
+            }
         }
+    }
+
+    private func handleBlob(_ msg: TspMessage) {
+        guard let decoded = Data(base64Encoded: msg.body, options: [.ignoreUnknownCharacters]) else {
+            emitError(sf: nil, seq: nil, op: nil, msg: "malformed b body: invalid base64")
+            return
+        }
+        guard decoded.count <= Self.maxSingleBlobBytes else {
+            emitError(sf: nil, seq: nil, op: nil, msg: "blob exceeds 16 MiB cap")
+            return
+        }
+        let id = Self.sha256Hex(decoded)
+        let mime = msg.param("mime") ?? "application/octet-stream"
+        storeBlob(id: id, data: decoded, mime: mime)
+        onUpdate?()
+    }
+
+    private func storeBlob(id: String, data: Data, mime: String) {
+        blobSeq &+= 1
+        if let existing = blobs[id] {
+            totalBlobBytes -= existing.data.count
+        }
+        blobs[id] = StoredBlob(data: data, mime: mime, seq: blobSeq)
+        totalBlobBytes += data.count
+        while totalBlobBytes > Self.maxTotalBlobBytes, blobs.count > 1 {
+            guard let victim = blobs.min(by: { $0.value.seq < $1.value.seq })?.key,
+                  let removed = blobs.removeValue(forKey: victim) else { break }
+            totalBlobBytes -= removed.data.count
+        }
+        blobVersion &+= 1
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     private func handleOpen(_ body: Data) {

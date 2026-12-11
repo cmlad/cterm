@@ -22,19 +22,36 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     var displayTitle: String {
         let trimmed = terminalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let suffix = trimmed.isEmpty
-            ? Self.formatDirectory(
-                workingDirectory,
-                home: FileManager.default.homeDirectoryForCurrentUser.path
-            )
-            : trimmed
-        guard !executableName.isEmpty else { return suffix }
-        if suffix == executableName
-            || suffix.hasPrefix(executableName + " ")
-            || suffix.hasPrefix(executableName + ":") {
-            return suffix
+        let dir = Self.formatDirectory(
+            workingDirectory,
+            home: FileManager.default.homeDirectoryForCurrentUser.path
+        )
+        if !trimmed.isEmpty, trimmed != dir, trimmed != workingDirectory {
+            return trimmed
         }
-        return "\(executableName) \(suffix)"
+        guard !executableName.isEmpty else { return dir }
+        return "\(executableName) \(dir)"
+    }
+
+    var formattedWorkingDirectory: String {
+        Self.formatDirectory(
+            workingDirectory,
+            home: FileManager.default.homeDirectoryForCurrentUser.path
+        )
+    }
+
+    /// Session name derived from OSC 0/2 terminal title when distinct from generic `omp`/shell names.
+    var tspSessionName: String {
+        var raw = terminalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["π ", "omp - ", "omp: ", "omp · ", "omp — "] {
+            if raw.hasPrefix(prefix) {
+                raw = String(raw.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if raw.isEmpty || raw == "omp" || raw == executableName || raw == formattedWorkingDirectory {
+            return ""
+        }
+        return raw
     }
 
     private static func defaultShellName() -> String {
@@ -72,6 +89,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     private var lastPerformKeyEvent: TimeInterval?
     private var searchDebounceWorkItem: DispatchWorkItem?
     let id = UUID()
+    let attentionTracker = AgentAttentionTracker()
     weak var tspOverlayView: TspSurfaceView?
     private(set) lazy var tspSession: TspSession = {
         let session = TspSession(replyToHelloOnMainActor: false) { [weak self] data in
@@ -85,6 +103,10 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
             if let tspTitle, !tspTitle.isEmpty {
                 self.setTerminalTitle(tspTitle)
             }
+        }
+        session.onUserInteraction = { [weak self] in
+            guard let self else { return }
+            self.owner?.surfaceDidReceiveUserInput(self)
         }
         return session
     }()
@@ -212,6 +234,9 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
             suppressNextLeftMouseUp = false
             applyFocus(true)
             owner?.surfaceDidFocus(self)
+            if tspOverlayView?.focusNativeEditorIfEligible() == true {
+                return accepted
+            }
         }
         return accepted
     }
@@ -226,7 +251,16 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     func synchronizeWindowFocus(_ windowIsKey: Bool) {
-        applyFocus(windowIsKey && window?.firstResponder === self)
+        let isFocusedHere = window?.firstResponder === self
+            || (tspOverlayView?.containsFirstResponder(in: window) == true)
+        applyFocus(windowIsKey && isFocusedHere)
+    }
+
+    func markFocusedForTspEditor() {
+        if window?.isKeyWindow == true {
+            applyFocus(true)
+            owner?.surfaceDidFocus(self)
+        }
     }
 
     private func applyFocus(_ value: Bool) {
@@ -435,6 +469,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
             return
         }
 
+        owner?.surfaceDidReceiveUserInput(self)
         let translatedGhostty = ghostty_surface_key_translation_mods(
             surface,
             GhosttyInput.ghosttyModifiers(event.modifierFlags)
@@ -821,20 +856,27 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         owner?.surfaceProgressDidChange(self, state: state)
     }
 
+    func handleProgramStatus(_ data: Data) {
+        owner?.surfaceDidUpdateProgramStatus(self, data: data)
+    }
+
     func handleTspApc(_ data: Data) {
         tspSession.handleApcPayload(data)
     }
 
     func handleTspPromptStart() {
         tspSession.handlePromptStart()
+        owner?.surfacePromptDidStart(self)
     }
 
     func handleTspFullReset() {
         tspSession.handleFullReset()
+        owner?.surfaceDidFullReset(self)
     }
 
     func handleTspProcessExit() {
         tspSession.handleProcessExit()
+        owner?.surfaceProcessDidExit(self)
     }
 
     func writePtyRaw(_ data: Data) {
@@ -859,6 +901,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     func pasteText(_ text: String) {
         guard let surface, !text.isEmpty else { return }
+        owner?.surfaceDidReceiveUserInput(self)
         text.withCString { pointer in
             ghostty_surface_paste_text(surface, pointer, UInt(text.lengthOfBytes(using: .utf8)))
         }
@@ -931,12 +974,14 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
             titleOwnerPid = rawPid > 0 ? (pid_t(exactly: rawPid) ?? 0) : 0
         }
         owner?.surfaceTitleDidChange(self)
+        tspOverlayView?.invalidateDockForChromeUpdate()
     }
 
     func setWorkingDirectory(_ value: String) {
         guard !value.isEmpty, value != workingDirectory else { return }
         workingDirectory = value
         owner?.surfaceTitleDidChange(self)
+        tspOverlayView?.invalidateDockForChromeUpdate()
     }
 
     @discardableResult

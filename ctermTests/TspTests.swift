@@ -217,4 +217,640 @@ final class TspTests: XCTestCase {
             XCTAssertTrue(sentErrors.isEmpty, "Unexpected TSP errors replaying \(path): \(sentErrors)")
         }
     }
+
+    @MainActor
+    func testProportionalNonBoldAndCopyOnSelect() throws {
+        _ = NSApplication.shared
+        let session = TspSession(replyToHelloOnMainActor: false) { _ in }
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        session.handleApcPayload(Data(##"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","m","main",null,{"id":"m","k":"md","p":{"text":"# Heading\n\nSome **strong** copyable text"}}]]}"##.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        view.renderNow()
+
+        func findSelectableLabels(in root: NSView) -> [TspSelectableLabel] {
+            var out: [TspSelectableLabel] = []
+            if let lbl = root as? TspSelectableLabel, lbl.isSelectable { out.append(lbl) }
+            for sub in root.subviews { out.append(contentsOf: findSelectableLabels(in: sub)) }
+            return out
+        }
+
+        let labels = findSelectableLabels(in: view)
+        let mdLabel = try XCTUnwrap(labels.first { $0.stringValue.contains("copyable text") })
+
+        // Verify Markdown headings are bold while body text stays non-bold, all proportional.
+        let attr = mdLabel.attributedStringValue
+        let fullText = attr.string as NSString
+        let headingRange = fullText.range(of: "Heading")
+        let bodyRange = fullText.range(of: "copyable text")
+        let headingFont = try XCTUnwrap(attr.attribute(.font, at: headingRange.location, effectiveRange: nil) as? NSFont)
+        let bodyFont = try XCTUnwrap(attr.attribute(.font, at: bodyRange.location, effectiveRange: nil) as? NSFont)
+        XCTAssertTrue(headingFont.fontDescriptor.symbolicTraits.contains(.bold), "Expected bold heading font: \(headingFont)")
+        XCTAssertFalse(bodyFont.fontDescriptor.symbolicTraits.contains(.bold), "Unexpected bold body font: \(bodyFont)")
+        XCTAssertFalse(headingFont.isFixedPitch)
+        XCTAssertFalse(bodyFont.isFixedPitch)
+        // Verify copy-on-select writes selection to general pasteboard.
+        let pb = NSPasteboard.general
+        let prev = pb.string(forType: .string)
+        defer {
+            pb.clearContents()
+            if let prev { pb.setString(prev, forType: .string) }
+        }
+        pb.clearContents()
+
+        let editor = NSTextView()
+        editor.string = mdLabel.stringValue
+        editor.delegate = mdLabel
+        let range = (mdLabel.stringValue as NSString).range(of: "copyable text")
+        editor.setSelectedRange(range)
+        view.handleFieldEditorSelectionChanged(editor)
+        XCTAssertEqual(pb.string(forType: .string), "copyable text")
+    }
+
+    @MainActor
+    func testTspOverlayDoesNotBlockSplitOrEqualizeAndNativeEditEmitsProtocolEvent() throws {
+        _ = NSApplication.shared
+        var events: [String] = []
+        let session = TspSession(replyToHelloOnMainActor: false) { data in
+            events.append(String(decoding: data, as: UTF8.self))
+        }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"Fix split","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[{"id":"ctx","k":"meter","p":{"role":"omp.composer.context","label":"12%","total":"1M","value":0.12}},{"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[{"id":"input","k":"editor","p":{"text":"hello world","cursor":11}}]},{"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[{"id":"m","k":"row","p":{"role":"omp.composer.model"},"c":[{"id":"mn","k":"text","p":{"text":"Gemini 4 Neon"}}]},{"id":"ef","k":"row","p":{"role":"omp.composer.effort"},"c":[{"id":"et","k":"text","p":{"text":"high"}}]},{"id":"ex","k":"status","p":{"role":"omp.composer.extras","grow":1}},{"id":"us","k":"text","p":{"role":"omp.composer.usage","text":"$0.24"}},{"id":"sn","k":"kbd","p":{"role":"omp.composer.send","keys":["enter"]}}]}]}],["focus","input"]]}"#.utf8))
+
+        let overlay = TspSurfaceView(session: session)
+        overlay.workingDirectoryProvider = { "~/src/cterm" }
+        overlay.sessionNameProvider = { "Fix split" }
+        overlay.renderNow()
+
+        // Verify PaneTree splits & equalizes cleanly with live TspSurfaceView installed.
+        let left = NSView()
+        let right = NSView()
+        let tree = PaneTree(root: left)
+        tree.installTspOverlay(overlay, for: left)
+        _ = tree.split(left, with: right, axis: .sideBySide)
+        let rootView = try XCTUnwrap(tree.rootViewController?.view)
+        rootView.frame = NSRect(x: 0, y: 0, width: 601, height: 500)
+        rootView.layoutSubtreeIfNeeded()
+        tree.equalizeAllPanes()
+        rootView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(left.frame.width, 300, accuracy: 2)
+        XCTAssertEqual(right.frame.width, 300, accuracy: 2)
+
+        // Verify native NSTextView editor emits TSP `edit` on Cmd+Backspace style deletion.
+        func findEditor(_ v: NSView) -> TspEditorTextView? {
+            if let tv = v as? TspEditorTextView { return tv }
+            for sub in v.subviews { if let f = findEditor(sub) { return f } }
+            return nil
+        }
+        let editor = try XCTUnwrap(findEditor(overlay))
+        XCTAssertEqual(editor.string, "hello world")
+        events.removeAll()
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 0, length: 11), replacementString: ""))
+        XCTAssertTrue(events.contains { $0.contains(#""ev":"edit""#) && $0.contains(#""from":0"#) && $0.contains(#""to":11"#) && $0.contains(#""len":11"#) })
+    }
+
+    @MainActor
+    func testFocusLifecycleOnStartupRebuildAndExitAndFullScreenPickerStartsAtTop() throws {
+        _ = NSApplication.shared
+        let session = TspSession(replyToHelloOnMainActor: false) { _ in }
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
+        let fakeTerminal = NSView(frame: host.bounds)
+        let overlay = TspSurfaceView(session: session)
+        overlay.frame = host.bounds
+        host.addSubview(fakeTerminal)
+        host.addSubview(overlay)
+        window.contentView = host
+
+        var terminalFocusCount = 0
+        overlay.isActivePaneProvider = { true }
+        overlay.onRequestTerminalFirstResponder = {
+            terminalFocusCount += 1
+            window.makeFirstResponder(fakeTerminal)
+        }
+        window.makeFirstResponder(fakeTerminal)
+
+        // 1. Startup inline omp: frame 1 focuses native editor, frame 2 dock rebuild keeps focus on native editor.
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","input","dock",null,{"id":"input","k":"editor","p":{"text":"","cursor":0}}],["focus","input"]]}"#.utf8))
+        overlay.renderNow()
+        XCTAssertTrue(window.firstResponder is TspEditorTextView, "Native editor must be focused on startup")
+
+        // Frame 2 triggers rebuildDock — focus must NOT drop to NSWindow.
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["set","input",{"maxLines":18}]]}"#.utf8))
+        overlay.renderNow()
+        XCTAssertTrue(window.firstResponder is TspEditorTextView, "Dock rebuild must preserve native editor focus")
+
+        // 2. Opening full-screen picker (`omp -r`, mode: "screen") returns focus to terminal and starts at top (y=0).
+        session.handleApcPayload(Data(#"o;{"id":"s:2","mode":"screen","title":"omp","role":"omp.session"}"#.utf8))
+        var itemsJson: [String] = []
+        for i in 0..<40 {
+            itemsJson.append(#"{"id":"sess-\#(i)","label":"Session \#(i)","detail":"Preview detail \#(i)"}"#)
+        }
+        let pickerFrame = #"f;{"sf":"s:2","s":1,"ops":[["add","main","s:2",null,{"id":"main","k":"col"}],["add","dock","s:2",null,{"id":"dock","k":"col"}],["add","layer","s:2",null,{"id":"layer","k":"col"}],["add","0","main",null,{"id":"0","k":"picker","p":{"title":"Resume session","size":"screen","items":[\#(itemsJson.joined(separator: ","))],"selected":"sess-0"}}]]}"#
+        session.handleApcPayload(Data(pickerFrame.utf8))
+        overlay.renderNow()
+        XCTAssertFalse(window.firstResponder is TspEditorTextView, "Screen picker must hand focus to terminal PTY")
+        XCTAssertGreaterThan(terminalFocusCount, 0)
+
+        // Verify outer main scroll view stayed at top (y=0) and virtualized picker fills full vertical height (not capped at ~52%).
+        func findFirstScroll(_ v: NSView) -> NSScrollView? {
+            if let s = v as? NSScrollView { return s }
+            for sub in v.subviews { if let f = findFirstScroll(sub) { return f } }
+            return nil
+        }
+        func findPicker(_ v: NSView) -> TspPickerView? {
+            if let p = v as? TspPickerView { return p }
+            for sub in v.subviews { if let f = findPicker(sub) { return f } }
+            return nil
+        }
+        let mainScroll = try XCTUnwrap(findFirstScroll(overlay))
+        XCTAssertEqual(mainScroll.contentView.bounds.origin.y, 0, accuracy: 0.5)
+        let pickerView = try XCTUnwrap(findPicker(overlay), "Expected virtualized TspPickerView")
+        XCTAssertEqual(pickerView.frame.height, 600, accuracy: 2.0, "Full-screen picker must fill 100% of vertical pane height")
+
+        // Verify 300-session picker reuses the exact same TspPickerView in-place across selection updates with O(1) speed.
+        var manyItems: [String] = []
+        for i in 0..<300 {
+            manyItems.append(#"{"id":"s-\#(i)","label":"Session \#(i)","facts":{"when":"2m","size":"1.2MB","model":"gemini-4-neon"}}"#)
+        }
+        let bigFrame = #"f;{"sf":"s:2","s":2,"ops":[["set","0",{"items":[\#(manyItems.joined(separator: ","))],"total":300,"noun":"sessions","selected":"s-0"}]]}"#
+        session.handleApcPayload(Data(bigFrame.utf8))
+        overlay.renderNow()
+        XCTAssertTrue(findPicker(overlay) === pickerView, "Picker view must be reused in-place without teardown")
+        XCTAssertEqual(pickerView.entries.count, 300, "Virtualized picker must expose all 300 sessions without truncation")
+        XCTAssertEqual(pickerView.tableView.numberOfRows, 300)
+        XCTAssertEqual(pickerView.frame.height, 600, accuracy: 2.0)
+
+        // 30 consecutive arrow-down selection updates must reuse the picker in-place cleanly.
+        for i in 1...30 {
+            session.handleApcPayload(Data(#"f;{"sf":"s:2","s":\#(2 + i),"ops":[["set","0",{"selected":"s-\#(i)"}]]}"#.utf8))
+            overlay.renderNow()
+        }
+        XCTAssertTrue(findPicker(overlay) === pickerView)
+        XCTAssertEqual(pickerView.frame.height, 600, accuracy: 2.0)
+
+        // 3. Closing both surfaces restores focus to terminal view.
+        terminalFocusCount = 0
+        session.handleApcPayload(Data(#"x;{"id":"s:2","keep":false}"#.utf8))
+        overlay.renderNow()
+        XCTAssertTrue(window.firstResponder is TspEditorTextView, "Returning to inline surface restores editor focus")
+
+        session.handleApcPayload(Data(#"x;{"id":"s:1","keep":false}"#.utf8))
+        overlay.renderNow()
+        XCTAssertTrue(overlay.isHidden)
+        XCTAssertGreaterThan(terminalFocusCount, 0, "Exiting TSP must restore terminal first responder")
+    }
+
+    @MainActor
+    func testEditorAnchoredLineAndDocumentSelectionReversesBackToCursor() throws {
+        _ = NSApplication.shared
+        let tv = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 80))
+        tv.string = "hello world"
+
+        // From end (11): select-to-start -> 0..11, then select-to-end -> collapses back to 11..11.
+        tv.setSelectedRange(NSRange(location: 11, length: 0))
+        tv.moveToBeginningOfLineAndModifySelection(nil)
+        XCTAssertEqual(tv.selectedRange(), NSRange(location: 0, length: 11))
+        tv.moveToEndOfLineAndModifySelection(nil)
+        XCTAssertEqual(tv.selectedRange(), NSRange(location: 11, length: 0))
+
+        // From start (0): select-to-end -> 0..11, then select-to-start -> collapses back to 0..0.
+        tv.setSelectedRange(NSRange(location: 0, length: 0))
+        tv.moveToEndOfDocumentAndModifySelection(nil)
+        XCTAssertEqual(tv.selectedRange(), NSRange(location: 0, length: 11))
+        tv.moveToBeginningOfDocumentAndModifySelection(nil)
+        XCTAssertEqual(tv.selectedRange(), NSRange(location: 0, length: 0))
+
+        // From middle (6): select-to-start -> 0..6, then select-to-end -> pivots around anchor to 6..11.
+        tv.setSelectedRange(NSRange(location: 6, length: 0))
+        tv.moveToBeginningOfLineAndModifySelection(nil)
+        XCTAssertEqual(tv.selectedRange(), NSRange(location: 0, length: 6))
+        tv.moveToEndOfLineAndModifySelection(nil)
+        XCTAssertEqual(tv.selectedRange(), NSRange(location: 6, length: 5))
+    }
+
+    @MainActor
+    func testMarkdownListsAndNativeTablesAndSmoothDuration() throws {
+        _ = NSApplication.shared
+        let session = TspSession(replyToHelloOnMainActor: false) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let md = "Intro:\n\n- Bullet A\n  - Nested B\n\n1. First\n2. Second\n\n| Name | Value |\n| :--- | ---: |\n| alpha | 42 |\n| beta | 99 |"
+        let payload = TspValue.object([
+            "sf": .string("s:1"),
+            "s": .number(1),
+            "ops": .array([
+                .array([.string("add"), .string("main"), .string("s:1"), .null, .object(["id": .string("main"), "k": .string("col")])]),
+                .array([.string("add"), .string("dock"), .string("s:1"), .null, .object(["id": .string("dock"), "k": .string("col")])]),
+                .array([.string("add"), .string("m1"), .string("main"), .null, .object(["id": .string("m1"), "k": .string("md"), "p": .object(["text": .string(md)])])]),
+            ]),
+        ])
+        let json = try String(decoding: payload.toJSONData(), as: UTF8.self)
+        session.handleApcPayload(Data("f;\(json)".utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        view.renderNow()
+
+        func findTable(_ v: NSView) -> TspTableContainerView? {
+            if let t = v as? TspTableContainerView { return t }
+            for sub in v.subviews { if let f = findTable(sub) { return f } }
+            return nil
+        }
+        let table = try XCTUnwrap(findTable(view), "Markdown pipe table must render as TspTableContainerView")
+        XCTAssertEqual(table.rowCount, 3)
+        XCTAssertEqual(table.columnCount, 2)
+        XCTAssertEqual(
+            table.tableMarkdown,
+            "| Name | Value |\n| --- | ---: |\n| alpha | 42 |\n| beta | 99 |"
+        )
+        let menu = table.makeCopyTableMenu()
+        XCTAssertEqual(menu.items.first?.title, "Copy table")
+
+        // Headings (including `**...**` bold wrappers) and table headers must parse inline `code` backticks.
+        let mdHeading = TspTextFormatter.attributedString(forMarkdown: "## Update `TspSurfaceView` and **`PaneTree`**", sans: true)
+        XCTAssertFalse(mdHeading.string.contains("`"), "Markdown headings must strip backticks and format inline code")
+        XCTAssertTrue(mdHeading.string.contains("TspSurfaceView"))
+        XCTAssertTrue(mdHeading.string.contains("PaneTree"))
+        let paneRange = (mdHeading.string as NSString).range(of: "PaneTree")
+        XCTAssertNotEqual(paneRange.location, NSNotFound)
+        XCTAssertNotNil(mdHeading.attribute(.backgroundColor, at: paneRange.location, effectiveRange: nil), "Inline code inside bold heading must get code pill background")
+        let tblHeader = TspTextFormatter.inlineMarkdown("Column `foo_bar`", sans: true, size: 12.5, weight: .semibold, color: .white)
+        XCTAssertFalse(tblHeader.string.contains("`"), "Table headers must format inline code backticks")
+        let colRange = (tblHeader.string as NSString).range(of: "foo_bar")
+        XCTAssertNotEqual(colRange.location, NSNotFound)
+        XCTAssertNotNil(tblHeader.attribute(.backgroundColor, at: colRange.location, effectiveRange: nil), "Table header inline code must get code pill background")
+    }
+
+    @MainActor
+    func testModelClickHitTestEmitsStatusModelAndBlurKeepsNativeEditorStable() throws {
+        _ = NSApplication.shared
+        var emitted: [String] = []
+        let session = TspSession(replyToHelloOnMainActor: false) { data in
+            emitted.append(String(decoding: data, as: UTF8.self))
+        }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col"}],
+          ["add","layer","s:1",null,{"id":"layer","k":"col"}],
+          ["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"Hello world","cursor":11,"placeholder":"Ask"}}],
+          ["add","bar","dock",null,{"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+            {"id":"bar/model","k":"row","p":{"role":"omp.composer.model","title":"Switch model","actions":{"click":"status.model"}},"c":[
+              {"id":"bar/model/name","k":"text","p":{"spans":[{"t":"Gemini 4 Neon"}]}}
+            ]}
+          ]}],
+          ["focus","ed"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        view.renderNow()
+
+        func findEditor(_ v: NSView) -> TspEditorTextView? {
+            if let e = v as? TspEditorTextView { return e }
+            for sub in v.subviews { if let f = findEditor(sub) { return f } }
+            return nil
+        }
+        func findModelLabel(_ v: NSView) -> TspSelectableLabel? {
+            if let l = v as? TspSelectableLabel, l.stringValue == "Gemini 4 Neon" { return l }
+            for sub in v.subviews { if let f = findModelLabel(sub) { return f } }
+            return nil
+        }
+
+        // 1. Non-selectable model label must pass hitTest through to its interactive box parent.
+        let modelLabel = try XCTUnwrap(findModelLabel(view))
+        XCTAssertNil(modelLabel.hitTest(NSPoint(x: 4, y: 4)))
+        let interactiveParent = try XCTUnwrap(modelLabel.superview)
+        let hit = view.hitTest(view.convert(NSPoint(x: interactiveParent.bounds.midX, y: interactiveParent.bounds.midY), from: interactiveParent))
+        XCTAssertTrue(hit === interactiveParent)
+        emitted.removeAll()
+        let click = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ))
+        interactiveParent.mouseDown(with: click)
+        XCTAssertTrue(emitted.contains { $0.contains(#""act":"status.model""#) && $0.contains(#""id":"bar/model""#) }, "Expected status.model action event, got: \(emitted)")
+
+        // 2. Blurring editor (focus -> null) keeps nativeEditorBox mounted with identical 78pt height (no fallback swap/jump).
+        let editorBefore = try XCTUnwrap(findEditor(view))
+        let boxBefore = try XCTUnwrap(editorBefore.enclosingScrollView?.superview)
+        let heightBefore = boxBefore.frame.height
+        XCTAssertEqual(heightBefore, 78, accuracy: 0.5)
+
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["focus",null]]}"#.utf8))
+        view.renderNow()
+
+        let editorAfter = try XCTUnwrap(findEditor(view))
+        let boxAfter = try XCTUnwrap(editorAfter.enclosingScrollView?.superview)
+        XCTAssertTrue(editorAfter === editorBefore, "Dock editor should keep nativeEditorView mounted on blur")
+        XCTAssertEqual(boxAfter.frame.height, heightBefore, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testComposerFooterStacksTitleOnNarrowWidthAndExposesTooltips() throws {
+        _ = NSApplication.shared
+        let session = TspSession(replyToHelloOnMainActor: false) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col"}],
+          ["add","layer","s:1",null,{"id":"layer","k":"col"}],
+          ["add","bar","dock",null,{"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+            {"id":"bar/model","k":"row","p":{"role":"omp.composer.model"},"c":[
+              {"id":"bar/model/name","k":"text","p":{"spans":[{"t":"Gemini 4 Neon"}]}}
+            ]},
+            {"id":"bar/extras","k":"status","p":{"role":"omp.composer.extras"},"c":[
+              {"id":"bar/extras/git","k":"seg","p":{"icon":"branch","spans":[{"t":"feature/very-long-branch-name"}]}}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.workingDirectoryProvider = { "~/src/very/deep/nested/project/directory" }
+        view.sessionNameProvider = { "A very long session title that would crowd the footer" }
+        view.frame = NSRect(x: 0, y: 0, width: 480, height: 400)
+        view.renderNow()
+
+        func findLabel(_ text: String, in root: NSView) -> TspSelectableLabel? {
+            if let l = root as? TspSelectableLabel, l.stringValue == text { return l }
+            for sub in root.subviews { if let f = findLabel(text, in: sub) { return f } }
+            return nil
+        }
+
+        let titleLbl = try XCTUnwrap(findLabel("A very long session title that would crowd the footer", in: view))
+        let dirLbl = try XCTUnwrap(findLabel("~/src/very/deep/nested/project/directory", in: view))
+        let branchLbl = try XCTUnwrap(findLabel("feature/very-long-branch-name", in: view))
+
+        // On narrow windows (< 700pt), session title sits on its own row above dir/branch.
+        let titleRect = view.convert(titleLbl.bounds, from: titleLbl)
+        let dirRect = view.convert(dirLbl.bounds, from: dirLbl)
+        // `TspSurfaceView` uses standard non-flipped AppKit coordinates (larger Y = visually higher).
+        XCTAssertGreaterThan(titleRect.minY, dirRect.maxY - 1, "Expected session title above dir row on narrow window")
+
+        // Ellipsis truncation + full-value tooltips on title, dir, and branch.
+        XCTAssertEqual(titleLbl.toolTip, "A very long session title that would crowd the footer")
+        XCTAssertEqual(dirLbl.toolTip, "~/src/very/deep/nested/project/directory (click to copy)")
+        XCTAssertEqual(branchLbl.toolTip, "feature/very-long-branch-name (click to copy)")
+        XCTAssertEqual(dirLbl.lineBreakMode, .byTruncatingMiddle)
+        XCTAssertEqual(branchLbl.lineBreakMode, .byTruncatingTail)
+
+        // On wide windows (>= 700pt), session title moves back inline on the same row as dir.
+        view.frame = NSRect(x: 0, y: 0, width: 960, height: 400)
+        view.layoutSubtreeIfNeeded()
+        view.renderNow()
+        let titleWide = try XCTUnwrap(findLabel("A very long session title that would crowd the footer", in: view))
+        let dirWide = try XCTUnwrap(findLabel("~/src/very/deep/nested/project/directory", in: view))
+        let titleWideRect = view.convert(titleWide.bounds, from: titleWide)
+        let dirWideRect = view.convert(dirWide.bounds, from: dirWide)
+        XCTAssertEqual(titleWideRect.midY, dirWideRect.midY, accuracy: 4, "Expected session title inline with dir on wide window")
+    }
+
+    @MainActor
+    func testInlineSvgRenderingHorizontalRuleAndIntrawordUnderscore() throws {
+        _ = NSApplication.shared
+        let svg = #"""
+        <svg xmlns="http://www.w3.org/2000/svg" width="720" height="164" viewBox="0 0 720 164">
+          <line x1="221.2" y1="0" x2="221.2" y2="120" stroke="var(--border)" stroke-width="1"/>
+          <rect x="221.2" y="6" width="317.4" height="18" rx="3" fill="var(--c1)"/>
+          <text x="12" y="19.6" fill="var(--fg)">job_utilization_10m.sql</text>
+        </svg>
+        """#
+        let md = "Audited `margin_transparency` and every margin_transparency_reprice incremental.\n\n---\n\n```svg\n\(svg)\n```"
+        let blocks = TspTextFormatter.parseMarkdownBlocks(md)
+        XCTAssertEqual(blocks.count, 3)
+        if case .rule = blocks[1] {} else { XCTFail("Expected .rule block for ---, got \(blocks)") }
+
+        // Intraword underscores must not italicize `margin_transparency_reprice`.
+        let proseAttr = TspTextFormatter.attributedString(forMarkdown: "every margin_transparency_reprice incremental", sans: true)
+        XCTAssertEqual(proseAttr.string, "every margin_transparency_reprice incremental")
+
+        let session = TspSession(replyToHelloOnMainActor: false) { _ in }
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        let payload = TspValue.object([
+            "sf": .string("s:1"),
+            "s": .number(1),
+            "ops": .array([
+                .array([.string("add"), .string("main"), .string("s:1"), .null, .object(["id": .string("main"), "k": .string("col")])]),
+                .array([.string("add"), .string("sp1"), .string("main"), .null, .object(["id": .string("sp1"), "k": .string("spacer"), "p": .object(["size": .string("lg")])])]),
+                .array([.string("add"), .string("m1"), .string("main"), .null, .object(["id": .string("m1"), "k": .string("md"), "p": .object(["text": .string(md)])])]),
+            ]),
+        ])
+        let json = try String(decoding: payload.toJSONData(), as: UTF8.self)
+        session.handleApcPayload(Data("f;\(json)".utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        view.renderNow()
+
+        func findSvg(_ v: NSView) -> TspSvgContainerView? {
+            if let s = v as? TspSvgContainerView { return s }
+            for sub in v.subviews { if let f = findSvg(sub) { return f } }
+            return nil
+        }
+        let svgView = try XCTUnwrap(findSvg(view), "```svg block must render natively as TspSvgContainerView")
+        XCTAssertEqual(svgView.intrinsicSvgSize.width, 720, accuracy: 0.5)
+        XCTAssertEqual(svgView.intrinsicSvgSize.height, 164, accuracy: 0.5)
+        XCTAssertEqual(svgView.makeCopySvgMenu().items.first?.title, "Copy SVG")
+    }
+
+    @MainActor
+    func testBlobUploadQueryComposerChipAndInlinePromptImage() throws {
+        _ = NSApplication.shared
+        var replies: [String] = []
+        let session = TspSession(replyToHelloOnMainActor: false) { data in
+            replies.append(String(decoding: data, as: UTF8.self))
+        }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+
+        // Replay real omp-composer-attachments.jsonl fixture (contains verb `b` PNG blob, `omp.composer.chip`, and `omp.user.images`).
+        let fixturePath = "/Users/chris/src/tern/crates/tern/goldens/fixtures/omp-composer-attachments.jsonl"
+        let fixture = try String(contentsOfFile: fixturePath, encoding: .utf8)
+        let blobId = "340eed7b8c53cdee8d582a887fab10a8eacbf1f27f892e1392451df99ffd1c65"
+        for line in fixture.split(separator: "\n") {
+            guard let raw = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+                  (obj["dir"] as? String) == "out",
+                  let verb = obj["verb"] as? String else { continue }
+            if verb == "b", let b64 = obj["body"] as? String {
+                session.handleApcPayload(Data("b;mime=image/png;\(b64)".utf8))
+            } else if let bodyObj = obj["body"],
+                      let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj) {
+                let bodyStr = String(decoding: bodyData, as: UTF8.self)
+                session.handleApcPayload(Data("\(verb);\(bodyStr)".utf8))
+            }
+        }
+
+        XCTAssertNotNil(session.blobData(for: blobId), "Blob must be stored and indexed by SHA-256")
+
+        // Verify `q;blobs` presence query replies with `have`.
+        replies.removeAll()
+        session.handleApcPayload(Data(#"q;{"q":"blobs","ids":["\#(blobId)","0000000000000000000000000000000000000000000000000000000000000000"]}"#.utf8))
+        XCTAssertTrue(
+            replies.contains { $0.contains(#""r":"blobs""#) && $0.contains(blobId) && !$0.contains("0000000000000000") },
+            "Expected blobs query reply with only present hash, got: \(replies)"
+        )
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        view.renderNow()
+
+        func findImageViews(_ root: NSView) -> [NSImageView] {
+            var out: [NSImageView] = []
+            if let iv = root as? NSImageView, iv.image?.isValid == true { out.append(iv) }
+            for sub in root.subviews { out.append(contentsOf: findImageViews(sub)) }
+            return out
+        }
+        func findLabels(_ root: NSView) -> [TspSelectableLabel] {
+            var out: [TspSelectableLabel] = []
+            if let l = root as? TspSelectableLabel { out.append(l) }
+            for sub in root.subviews { out.append(contentsOf: findLabels(sub)) }
+            return out
+        }
+
+        // Both the prompt inline image and the composer chip thumbnail must render as real NSImageViews.
+        let images = findImageViews(view)
+        XCTAssertGreaterThanOrEqual(images.count, 2, "Expected both prompt inline image and composer chip thumbnail")
+
+        // Neither prompt nor composer chip should contain raw Nerd Font tofu `\u{F03E}`.
+        let labels = findLabels(view)
+        XCTAssertFalse(labels.contains { $0.stringValue.contains("\u{F03E}") }, "Expected PUA image glyph replaced with SF Symbol attachment")
+        // Composer chip should show dimensions `400x119` and NOT duplicate `#1` twice.
+        XCTAssertTrue(labels.contains { $0.stringValue == "400x119" })
+        // Chip `#1` header must NOT have an underline, and chip container must keep fixed compact width (140pt).
+        if let chipHeader = labels.first(where: { $0.stringValue.contains("#1") && $0.attributedStringValue.length > 0 }) {
+            let hasUnderline = chipHeader.attributedStringValue.attribute(.underlineStyle, at: chipHeader.attributedStringValue.length - 1, effectiveRange: nil) != nil
+            XCTAssertFalse(hasUnderline, "Composer chip `#1` label must not be underlined")
+        }
+        view.layoutSubtreeIfNeeded()
+        if let dimsLbl = labels.first(where: { $0.stringValue == "400x119" }),
+           let chipCard = dimsLbl.superview?.superview?.superview {
+            XCTAssertEqual(chipCard.bounds.width, 140, accuracy: 1.0, "Composer image chip must have fixed compact width")
+        } else {
+            XCTFail("Expected composer chip card around 400x119 label")
+        }
+        // Native editor must mask `\u{F03E}` tofu glyph with `.clear` and tint `#1` with accent color via temporary attributes.
+        func findEditor(_ root: NSView) -> TspEditorTextView? {
+            if let ed = root as? TspEditorTextView { return ed }
+            for sub in root.subviews { if let found = findEditor(sub) { return found } }
+            return nil
+        }
+        if let editor = findEditor(view), let lm = editor.layoutManager {
+            let glyphColor = lm.temporaryAttribute(.foregroundColor, atCharacterIndex: 0, effectiveRange: nil) as? NSColor
+            XCTAssertEqual(glyphColor, NSColor.clear, "Editor must hide raw PUA image glyph so SF Symbol draws cleanly in place")
+            let hashColor = lm.temporaryAttribute(.foregroundColor, atCharacterIndex: 2, effectiveRange: nil) as? NSColor
+            XCTAssertNotNil(hashColor)
+            XCTAssertNotEqual(hashColor, NSColor.clear)
+        }
+    }
+
+    @MainActor
+    func testTspOverlayDoesNotResizeSplitPane() throws {
+        _ = NSApplication.shared
+        final class DummyLeaf: NSView {}
+
+        let first = DummyLeaf()
+        let second = DummyLeaf()
+        let tree = PaneTree<DummyLeaf>(root: first)
+        _ = tree.split(first, with: second, axis: .sideBySide)
+
+        // Wide 2400pt window so each 50/50 split pane is 1200pt (> contentMaxWidth = 1000pt),
+        // catching any constraint that would shrink panes down to 1000pt or lock NSSplitView dividers.
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 2400, height: 800),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentViewController = tree.rootViewController
+        window.setContentSize(NSSize(width: 2400, height: 800))
+        window.layoutIfNeeded()
+        tree.equalizeAllPanes()
+        window.layoutIfNeeded()
+
+        let widthBeforeFirst = first.bounds.width
+        let widthBeforeSecond = second.bounds.width
+        XCTAssertGreaterThan(widthBeforeFirst, 1100)
+        XCTAssertEqual(widthBeforeFirst, widthBeforeSecond, accuracy: 2.0)
+
+        // Install hidden TSP overlays on BOTH panes (just like live terminal panes) and verify
+        // divider dragging works freely across the full width before and after omp starts.
+        let session = TspSession(writePty: { _ in })
+        let siblingSession = TspSession(writePty: { _ in })
+        let overlay = TspSurfaceView(session: session)
+        let siblingOverlay = TspSurfaceView(session: siblingSession)
+        tree.installTspOverlay(overlay, for: first)
+        tree.installTspOverlay(siblingOverlay, for: second)
+        window.layoutIfNeeded()
+
+        let splitVC = try XCTUnwrap(tree.rootViewController as? NSSplitViewController)
+        // 1. Two regular terminal panes (hidden overlays): divider must drag freely.
+        splitVC.splitView.setPosition(1600, ofDividerAt: 0)
+        window.layoutIfNeeded()
+        XCTAssertEqual(first.bounds.width, 1600, accuracy: 2.0, "Divider between regular panes must move freely")
+        tree.equalizeAllPanes()
+        window.layoutIfNeeded()
+        let equalWidthFirst = first.bounds.width
+        let equalWidthSecond = second.bounds.width
+
+        // 2. Start omp in the 1200pt left pane: pane width must NOT shrink to 1000pt.
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        session.handleApcPayload(Data(#"f;{"s":"s:1","root":"n:1","ops":[{"op":"add","node":{"id":"n:1","k":"col","ch":["n:d"]}},{"op":"add","node":{"id":"n:d","k":"dock","ch":["n:bar"]}},{"op":"add","node":{"id":"n:bar","k":"row","role":"omp.composer.bar","ch":["n:m","n:e","n:s","n:x","n:c","n:u"]}},{"op":"add","node":{"id":"n:m","k":"text","role":"omp.composer.model","text":"google-vertex/gemini-4-neon-super-long-model-name"}},{"op":"add","node":{"id":"n:e","k":"text","role":"omp.composer.effort","text":"high"}},{"op":"add","node":{"id":"n:s","k":"text","role":"omp.composer.session","text":"A very long session title that would try to push the split pane wider"}},{"op":"add","node":{"id":"n:x","k":"row","role":"omp.composer.extras","ch":["n:cwd","n:br"]}},{"op":"add","node":{"id":"n:cwd","k":"text","text":"~/src/very/deep/nested/project/directory/name"}},{"op":"add","node":{"id":"n:br","k":"text","text":"feature/very-long-git-branch-name-that-exceeds-400pt"}},{"op":"add","node":{"id":"n:c","k":"meter","role":"omp.composer.context","val":42,"max":100,"label":"42% / 200k"}},{"op":"add","node":{"id":"n:u","k":"text","role":"omp.composer.usage","text":"$1.23"}}]}"#.utf8))
+        overlay.renderNow()
+        window.layoutIfNeeded()
+
+        XCTAssertEqual(first.bounds.width, equalWidthFirst, accuracy: 0.5, "Starting TSP in a >1000pt split pane must not shrink it")
+        XCTAssertEqual(second.bounds.width, equalWidthSecond, accuracy: 0.5, "Starting TSP must not resize sibling panes")
+        XCTAssertEqual(overlay.bounds.width, first.bounds.width, accuracy: 0.5)
+
+        // 3. Divider between omp UI pane and terminal pane must drag freely both <1000pt and >1000pt.
+        splitVC.splitView.setPosition(600, ofDividerAt: 0)
+        window.layoutIfNeeded()
+        XCTAssertEqual(first.bounds.width, 600, accuracy: 2.0, "Divider must shrink omp pane below 1000pt")
+        splitVC.splitView.setPosition(1500, ofDividerAt: 0)
+        window.layoutIfNeeded()
+        XCTAssertEqual(first.bounds.width, 1500, accuracy: 2.0, "Divider must widen omp pane past 1000pt")
+
+        // Inactive dimming must composite above the TSP overlay so the omp UI dims like regular panes.
+        tree.updateDimming(activeLeaf: second, enabled: true)
+        XCTAssertTrue(tree.isDimmed(first))
+        if let container = overlay.superview,
+           let dimView = container.subviews.first(where: { $0 is PaneTree<DummyLeaf>.DimmingView }) {
+            dimView.displayIfNeeded()
+            let tspIdx = container.subviews.firstIndex(of: overlay) ?? Int.max
+            let dimIdx = container.subviews.firstIndex(of: dimView) ?? -1
+            XCTAssertLessThan(tspIdx, dimIdx, "TSP overlay must be below DimmingView in subview order")
+            XCTAssertLessThan(
+                overlay.layer?.zPosition ?? 0,
+                dimView.layer?.zPosition ?? 0,
+                "TSP overlay zPosition must be below DimmingView zPosition"
+            )
+        } else {
+            XCTFail("Expected DimmingView sibling of TSP overlay")
+        }
+    }
 }

@@ -2,6 +2,36 @@ import AppKit
 import GhosttyKit
 
 @MainActor
+final class TerminalWindow: NSWindow {
+    var onHeaderDoubleClick: (() -> Void)?
+    var shouldIgnoreHeaderDoubleClick: ((NSPoint) -> Bool)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown,
+           event.clickCount == 2,
+           event.locationInWindow.y >= contentLayoutRect.maxY,
+           !isTrafficLightPoint(event.locationInWindow),
+           shouldIgnoreHeaderDoubleClick?(event.locationInWindow) != true {
+            onHeaderDoubleClick?()
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    private func isTrafficLightPoint(_ windowPoint: NSPoint) -> Bool {
+        for type: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            if let btn = standardWindowButton(type) {
+                let rectInWindow = btn.convert(btn.bounds, to: nil)
+                if rectInWindow.contains(windowPoint) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
+@MainActor
 final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
     @MainActor
     final class TerminalTab {
@@ -29,9 +59,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     private let tabBarAccessory: TabBarAccessoryViewController
 
     private var titleRefreshTimer: Timer?
+    private var focusDwellTimer: Timer?
+    private var focusDwellSurfaceID: UUID?
+    private static let focusDwellSeconds: TimeInterval = 1.0
     private var baseTrafficLightOrigin: [NSWindow.ButtonType: NSPoint] = [:]
     private var trafficLightObservers: [NSObjectProtocol] = []
     private var adjustingTrafficLights = false
+    private var preMaximizeWindowFrame: NSRect?
 
     var selectedTab: TerminalTab { tabs[selectedTabIndex] }
 
@@ -78,7 +112,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         self.tabBarView = tabBarView
         self.tabBarAccessory = TabBarAccessoryViewController(tabBarView: tabBarView)
 
-        let window = NSWindow(
+        let window = TerminalWindow(
             contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -153,6 +187,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
 
         super.init(window: window)
+        window.shouldIgnoreHeaderDoubleClick = { [weak tabBarView] point in
+            tabBarView?.containsTab(atWindowPoint: point) == true
+        }
+        window.onHeaderDoubleClick = { [weak self] in
+            self?.toggleMaximizeWindowToVisibleFrame()
+        }
         tabBarView.onSelectTab = { [weak self] index in
             self?.selectTab(at: index)
         }
@@ -223,6 +263,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         guard tabs.indices.contains(index) else { return }
         let tab = tabs[index]
         for surface in tab.paneTree.leaves {
+            appDelegate.withdrawNotification(surfaceID: surface.id)
             surface.cancelPendingClipboardRequest()
             surface.owner = nil
             surface.shutdown()
@@ -242,6 +283,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 selectedTabIndex -= 1
             }
             refreshTabBar()
+            appDelegate.updateDockBadge()
         }
     }
 
@@ -466,12 +508,14 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     func shutdown() {
         titleRefreshTimer?.invalidate()
         titleRefreshTimer = nil
+        cancelFocusDwell()
         for observer in trafficLightObservers {
             NotificationCenter.default.removeObserver(observer)
         }
         trafficLightObservers.removeAll()
         for tab in tabs {
             for surface in tab.paneTree.leaves {
+                appDelegate.withdrawNotification(surfaceID: surface.id)
                 surface.owner = nil
                 surface.shutdown()
             }
@@ -486,6 +530,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     private func removeSurface(_ surface: GhosttySurfaceView) {
         guard let tabIdx = tabIndex(containing: surface) else { return }
         surface.cancelPendingClipboardRequest()
+        appDelegate.withdrawNotification(surfaceID: surface.id)
         let tab = tabs[tabIdx]
         let wasSelectedTab = tabIdx == selectedTabIndex
         let previouslyFocused = tab.focusedSurface
@@ -512,6 +557,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                     selectedTabIndex -= 1
                 }
                 refreshTabBar()
+                appDelegate.updateDockBadge()
             }
         case .surviving(let survivor):
             surface.owner = nil
@@ -535,6 +581,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 window?.title = tab.title
             }
             refreshTabBar()
+            appDelegate.updateDockBadge()
         }
     }
 
@@ -548,6 +595,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             window?.title = tab.title
         }
         refreshTabBar()
+        scheduleFocusDwellIfNeeded(for: surface)
+        refreshPaneAttentionDots()
     }
 
     func surfaceTitleDidChange(_ surface: GhosttySurfaceView) {
@@ -637,6 +686,177 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     func surfaceProgressDidChange(_ surface: GhosttySurfaceView, state: PaneProgressState) {
         guard let tabIdx = tabIndex(containing: surface) else { return }
         tabs[tabIdx].paneTree.setProgress(state, for: surface)
+        if let transition = surface.attentionTracker.handleProgressReport(state, fallbackTitle: surface.displayTitle) {
+            handleAttentionTransition(transition, for: surface)
+        }
+    }
+
+    func surfaceDidUpdateProgramStatus(_ surface: GhosttySurfaceView, data: Data) {
+        let hint = AgentAttentionTracker.extractTspPromptHint(from: surface.tspSession.activeSurface?.document)
+        if let transition = surface.attentionTracker.handleOsc7501(
+            data,
+            tspPromptHint: hint,
+            fallbackTitle: surface.displayTitle
+        ) {
+            handleAttentionTransition(transition, for: surface)
+        }
+    }
+
+    func surfaceDidReceiveUserInput(_ surface: GhosttySurfaceView) {
+        if surface.attentionTracker.handleUserInput() {
+            appDelegate.withdrawNotification(surfaceID: surface.id)
+            refreshTabBar()
+            refreshPaneAttentionDots()
+            appDelegate.updateDockBadge()
+        }
+    }
+
+    func surfacePromptDidStart(_ surface: GhosttySurfaceView) {
+        if surface.attentionTracker.handlePromptStartOrProcessExit(resetOsc7501Flag: true) {
+            if surface.attentionTracker.unreadAlert == nil {
+                appDelegate.withdrawNotification(surfaceID: surface.id)
+            }
+            refreshTabBar()
+            refreshPaneAttentionDots()
+            appDelegate.updateDockBadge()
+        }
+    }
+
+    func surfaceProcessDidExit(_ surface: GhosttySurfaceView) {
+        if surface.attentionTracker.handlePromptStartOrProcessExit(resetOsc7501Flag: false) {
+            if surface.attentionTracker.unreadAlert == nil {
+                appDelegate.withdrawNotification(surfaceID: surface.id)
+            }
+            refreshTabBar()
+            refreshPaneAttentionDots()
+            appDelegate.updateDockBadge()
+        }
+    }
+
+    func surfaceDidFullReset(_ surface: GhosttySurfaceView) {
+        if surface.attentionTracker.handleFullReset() {
+            appDelegate.withdrawNotification(surfaceID: surface.id)
+            refreshTabBar()
+            refreshPaneAttentionDots()
+            appDelegate.updateDockBadge()
+        }
+    }
+
+    private func handleAttentionTransition(_ transition: AgentTransition, for surface: GhosttySurfaceView) {
+        if transition.alertCleared {
+            appDelegate.withdrawNotification(surfaceID: surface.id)
+            refreshTabBar()
+            refreshPaneAttentionDots()
+            appDelegate.updateDockBadge()
+            return
+        }
+        guard let alert = transition.alert else {
+            refreshTabBar()
+            refreshPaneAttentionDots()
+            return
+        }
+        let seenNow = NSApp.isActive && isActivelyFocused(surfaceID: surface.id)
+        if seenNow {
+            return
+        }
+        surface.attentionTracker.recordUnreadAlert(alert)
+        refreshTabBar()
+        refreshPaneAttentionDots()
+        appDelegate.updateDockBadge()
+        appDelegate.postDesktopNotification(title: alert.title, body: alert.body, surfaceID: surface.id)
+    }
+
+    func handleApplicationDidBecomeActive() {
+        guard !tabs.isEmpty, let focused = selectedTab.focusedSurface else { return }
+        scheduleFocusDwellIfNeeded(for: focused)
+    }
+
+    func unreadAttentionCounts() -> (waiting: Int, other: Int) {
+        var waiting = 0
+        var other = 0
+        for tab in tabs {
+            for surface in tab.paneTree.leaves {
+                guard let alert = surface.attentionTracker.unreadAlert else { continue }
+                if alert.state == .waiting {
+                    waiting += 1
+                } else {
+                    other += 1
+                }
+            }
+        }
+        return (waiting, other)
+    }
+
+    func highestUrgencyUnreadSurface() -> (surface: GhosttySurfaceView, urgency: Int)? {
+        var best: (surface: GhosttySurfaceView, urgency: Int)?
+        for tab in tabs {
+            for surface in tab.paneTree.leaves {
+                guard let alert = surface.attentionTracker.unreadAlert else { continue }
+                let u = alert.state.alertUrgency
+                if best == nil || u > best!.urgency {
+                    best = (surface, u)
+                }
+            }
+        }
+        return best
+    }
+
+    private func highestUnreadAttention(in tab: TerminalTab) -> AgentAttentionState? {
+        var best: AgentAttentionState?
+        for surface in tab.paneTree.leaves {
+            guard let alert = surface.attentionTracker.unreadAlert else { continue }
+            if best == nil || alert.state.alertUrgency > best!.alertUrgency {
+                best = alert.state
+            }
+        }
+        return best
+    }
+
+    private func refreshPaneAttentionDots() {
+        for tab in tabs {
+            let multiPane = tab.paneTree.leaves.count > 1 && tab.paneTree.zoomedLeaf == nil
+            for surface in tab.paneTree.leaves {
+                let showDot = multiPane && tab.focusedSurface !== surface
+                let state = showDot ? surface.attentionTracker.unreadAlert?.state : nil
+                tab.paneTree.setAttention(state, for: surface)
+            }
+        }
+    }
+
+    private func cancelFocusDwell() {
+        focusDwellTimer?.invalidate()
+        focusDwellTimer = nil
+        focusDwellSurfaceID = nil
+    }
+
+    private func scheduleFocusDwellIfNeeded(for surface: GhosttySurfaceView) {
+        guard NSApp.isActive, isActivelyFocused(surfaceID: surface.id) else {
+            cancelFocusDwell()
+            return
+        }
+        guard surface.attentionTracker.unreadAlert != nil else {
+            cancelFocusDwell()
+            return
+        }
+        if focusDwellSurfaceID == surface.id, focusDwellTimer?.isValid == true {
+            return
+        }
+        cancelFocusDwell()
+        let targetID = surface.id
+        focusDwellSurfaceID = targetID
+        focusDwellTimer = Timer.scheduledTimer(withTimeInterval: Self.focusDwellSeconds, repeats: false) { [weak self, weak surface] _ in
+            MainActor.assumeIsolated {
+                guard let self, let surface, self.focusDwellSurfaceID == targetID else { return }
+                self.cancelFocusDwell()
+                guard NSApp.isActive, self.isActivelyFocused(surfaceID: targetID) else { return }
+                if surface.attentionTracker.markRead() {
+                    self.appDelegate.withdrawNotification(surfaceID: targetID)
+                    self.refreshTabBar()
+                    self.refreshPaneAttentionDots()
+                    self.appDelegate.updateDockBadge()
+                }
+            }
+        }
     }
 
     private func attachTspOverlay(
@@ -650,9 +870,33 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             overlay = TspSurfaceView(session: surface.tspSession)
             surface.tspOverlayView = overlay
         }
+        overlay.isActivePaneProvider = { [weak self, weak surface] in
+            guard let self, let surface, !self.tabs.isEmpty else { return false }
+            return self.selectedTab.focusedSurface === surface
+        }
         overlay.onRequestTerminalFirstResponder = { [weak self, weak surface] in
             guard let self, let surface, self.window?.firstResponder !== surface else { return }
             self.window?.makeFirstResponder(surface)
+        }
+        overlay.onEditorDidFocus = { [weak surface] in
+            surface?.markFocusedForTspEditor()
+        }
+        overlay.onForwardKeyToTerminal = { [weak surface] event in
+            surface?.keyDown(with: event)
+        }
+        overlay.onForwardTerminalAction = { [weak surface] action in
+            guard let surface else { return }
+            switch action {
+            case .clearTerminal: surface.clearTerminal(nil)
+            case .increaseFontSize: surface.increaseFontSize(nil)
+            case .decreaseFontSize: surface.decreaseFontSize(nil)
+            }
+        }
+        overlay.workingDirectoryProvider = { [weak surface] in
+            surface?.formattedWorkingDirectory ?? ""
+        }
+        overlay.sessionNameProvider = { [weak surface] in
+            surface?.tspSessionName ?? ""
         }
         overlay.geometryProvider = { [weak surface] in
             surface?.currentTspGeometry() ?? (80, 8, 16)
@@ -661,8 +905,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func surfaceDidPostNotification(_ surface: GhosttySurfaceView, title: String, body: String) {
-        let effectiveTitle = title.isEmpty ? surface.displayTitle : title
-        appDelegate.postDesktopNotification(title: effectiveTitle, body: body, surfaceID: surface.id)
+        if let transition = surface.attentionTracker.handleDesktopNotification(
+            title: title,
+            body: body,
+            fallbackTitle: surface.displayTitle
+        ) {
+            handleAttentionTransition(transition, for: surface)
+        }
     }
 
     func isActivelyFocused(surfaceID: UUID) -> Bool {
@@ -697,11 +946,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         synchronizeSurfaceState()
         if !tabs.isEmpty, let focused = selectedTab.focusedSurface {
             selectedTab.paneTree.updateDimming(activeLeaf: focused, enabled: true)
+            scheduleFocusDwellIfNeeded(for: focused)
         }
     }
 
     func windowDidResignKey(_ notification: Notification) {
         synchronizeSurfaceState()
+        cancelFocusDwell()
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -711,6 +962,27 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     func windowDidResize(_ notification: Notification) {
         adjustTrafficLights()
         refreshTabBar()
+    }
+
+    func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame newFrame: NSRect) -> NSRect {
+        (window.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? newFrame
+    }
+
+    private func toggleMaximizeWindowToVisibleFrame() {
+        guard let window, !window.styleMask.contains(.fullScreen) else { return }
+        guard let visibleFrame = (window.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
+        let current = window.frame
+        let isAlreadyMaximized = abs(current.origin.x - visibleFrame.origin.x) <= 2
+            && abs(current.origin.y - visibleFrame.origin.y) <= 2
+            && abs(current.width - visibleFrame.width) <= 2
+            && abs(current.height - visibleFrame.height) <= 2
+        if isAlreadyMaximized, let restored = preMaximizeWindowFrame {
+            preMaximizeWindowFrame = nil
+            window.setFrame(restored, display: true, animate: true)
+        } else {
+            preMaximizeWindowFrame = current
+            window.setFrame(visibleFrame, display: true, animate: true)
+        }
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -747,6 +1019,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         window?.title = tab.title
         synchronizeSurfaceState()
         refreshTabBar()
+        refreshPaneAttentionDots()
+        if !tabs.isEmpty, let focused = selectedTab.focusedSurface {
+            scheduleFocusDwellIfNeeded(for: focused)
+        }
     }
 
     private func refreshTabTitlesFromForegroundProcesses() {
@@ -847,7 +1123,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             TabBarView.Item(
                 title: tab.title,
                 isSelected: index == selectedTabIndex,
-                isMaximized: tab.paneTree.zoomedLeaf != nil
+                isMaximized: tab.paneTree.zoomedLeaf != nil,
+                attention: highestUnreadAttention(in: tab)
             )
         }
         tabBarView.update(items: items, availableWidth: availableTabBarWidth())
