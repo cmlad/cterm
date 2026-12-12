@@ -72,9 +72,12 @@ final class MuxClient {
         connectOnQueue(path: path)
     }
 
-    func reloadAuthoritativeWorkspace() {
+    func retryConnect() {
         guard state != .displaced else { return }
         disconnectTransport()
+        didStartDefault = false
+        startupAttemptsRemaining = 0
+        reconnectDelayMilliseconds = 100
         state = .disconnected
         connect()
     }
@@ -442,23 +445,74 @@ final class MuxClient {
         let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/cterm-mux").path
         let plist = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents/com.cmlad.cterm.mux.plist").path
         if FileManager.default.isExecutableFile(atPath: helper), FileManager.default.fileExists(atPath: plist) {
-            let service = SMAppService.agent(plistName: "com.cmlad.cterm.mux.plist")
-            if service.status != .enabled { try service.register() }
             do {
-                try await runLaunchctl(["kickstart", "gui/\(getuid())/com.cmlad.cterm.mux"])
+                try await startViaLaunchAgent(
+                    plistName: "com.cmlad.cterm.mux.plist",
+                    label: "com.cmlad.cterm.mux"
+                )
+                return
             } catch {
-                guard service.status == .enabled else { throw error }
-                try await service.unregister()
-                try service.register()
-                try await runLaunchctl(["kickstart", "gui/\(getuid())/com.cmlad.cterm.mux"])
+                // Fall back to a detached responsibility-disclaimed daemon when launchd
+                // cannot spawn the agent (e.g. stale BTM bundle path, launchd throttle,
+                // or disabled Background Items), matching Tern's launch policy.
+                try spawnDetachedDaemon(helper: helper)
+                return
             }
-        } else {
-            var child: pid_t = 0
-            let result = helper.withCString { executable in
-                cterm_spawn_detached_mux(executable, &child)
+        }
+        try spawnDetachedDaemon(helper: helper)
+    }
+
+    private func spawnDetachedDaemon(helper: String) throws {
+        var child: pid_t = 0
+        let result = helper.withCString { executable in
+            cterm_spawn_detached_mux(executable, &child)
+        }
+        guard result == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(result)) }
+        reapDetachedChild(child)
+    }
+
+    private func startViaLaunchAgent(plistName: String, label: String) async throws {
+        let service = SMAppService.agent(plistName: plistName)
+        if service.status == .notRegistered || service.status == .notFound {
+            try service.register()
+        }
+        guard service.status == .enabled else {
+            throw NSError(
+                domain: "cterm.launchctl",
+                code: Int(EACCES),
+                userInfo: [NSLocalizedDescriptionKey: "LaunchAgent \(label) is not enabled (status \(service.status.rawValue))."]
+            )
+        }
+        do {
+            try await kickstartAndVerify(label: label)
+        } catch {
+            guard service.status == .enabled else { throw error }
+            try? await service.unregister()
+            try service.register()
+            guard service.status == .enabled else { throw error }
+            try await kickstartAndVerify(label: label)
+        }
+    }
+
+    private func kickstartAndVerify(label: String) async throws {
+        let target = "gui/\(getuid())/\(label)"
+        _ = try await runLaunchctl(["kickstart", target], timeoutSeconds: 1.0)
+        let deadline = ContinuousClock.now + .seconds(1)
+        while true {
+            let output = try await runLaunchctl(["print", target], timeoutSeconds: 1.0)
+            switch MuxLaunchdSpawnState.parse(output) {
+            case .pending:
+                if ContinuousClock.now >= deadline { return }
+                try await Task.sleep(for: .milliseconds(20))
+            case .ran:
+                return
+            case .failed(let reason):
+                throw NSError(
+                    domain: "cterm.launchctl",
+                    code: 78,
+                    userInfo: [NSLocalizedDescriptionKey: "launchd failed to start \(label): \(reason)"]
+                )
             }
-            guard result == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(result)) }
-            reapDetachedChild(child)
         }
     }
     
@@ -475,20 +529,47 @@ final class MuxClient {
         source.resume()
     }
 
-    private func runLaunchctl(_ arguments: [String]) async throws {
+    private func runLaunchctl(_ arguments: [String], timeoutSeconds: Double) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let process = Process()
+                let stdout = Pipe()
                 process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
                 process.arguments = arguments
                 process.standardInput = FileHandle.nullDevice
-                process.standardOutput = FileHandle.nullDevice
+                process.standardOutput = stdout
                 process.standardError = FileHandle.nullDevice
                 do {
-                    try process.run(); process.waitUntilExit()
-                    if process.terminationStatus == 0 { continuation.resume() }
-                    else { continuation.resume(throwing: NSError(domain: "cterm.launchctl", code: Int(process.terminationStatus))) }
-                } catch { continuation.resume(throwing: error) }
+                    try process.run()
+                } catch {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                let deadline = Date().addingTimeInterval(timeoutSeconds)
+                while process.isRunning, Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                if process.isRunning {
+                    process.terminate()
+                    process.waitUntilExit()
+                    continuation.resume(throwing: NSError(
+                        domain: "cterm.launchctl",
+                        code: Int(ETIMEDOUT),
+                        userInfo: [NSLocalizedDescriptionKey: "launchctl \(arguments.first ?? "") timed out"]
+                    ))
+                    return
+                }
+                let data = stdout.fileHandleForReading.readDataToEndOfFile()
+                let text = String(decoding: data, as: UTF8.self)
+                if process.terminationStatus == 0 {
+                    continuation.resume(returning: text)
+                } else {
+                    continuation.resume(throwing: NSError(
+                        domain: "cterm.launchctl",
+                        code: Int(process.terminationStatus),
+                        userInfo: [NSLocalizedDescriptionKey: "launchctl exited with status \(process.terminationStatus)"]
+                    ))
+                }
             }
         }
     }

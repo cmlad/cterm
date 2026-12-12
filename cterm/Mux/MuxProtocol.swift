@@ -636,3 +636,37 @@ nonisolated struct MuxFrameDecoder: Sendable {
     }
 }
 
+nonisolated enum MuxLaunchdSpawnState: Equatable, Sendable {
+    case pending
+    case ran
+    case failed(String)
+
+    static func field(_ key: String, in description: String) -> String? {
+        let prefix = "\t\(key) = "
+        for line in description.split(separator: "\n", omittingEmptySubsequences: false) {
+            guard line.hasPrefix(prefix) else { continue }
+            return line.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+        }
+        return nil
+    }
+
+    static func parse(_ description: String) -> MuxLaunchdSpawnState {
+        let state = field("state", in: description)
+        if state == "xpcproxy" || state == "spawn scheduled" {
+            return .pending
+        }
+        if field("job state", in: description) == "spawn failed" {
+            let reason = field("last exit reason", in: description)
+                ?? field("last exit code", in: description)
+                ?? "spawn failed"
+            return .failed(reason)
+        }
+        if state == "not running", field("pid", in: description) == nil,
+           let exitCode = field("last exit code", in: description),
+           !exitCode.isEmpty, exitCode != "0" {
+            return .failed(exitCode)
+        }
+        return .ran
+    }
+}
+

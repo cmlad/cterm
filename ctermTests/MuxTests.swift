@@ -748,4 +748,47 @@ final class MuxTests: XCTestCase {
             tabs: [tab], selectedTabID: tab.id
         )])
     }
+
+    func testLaunchdSpawnStateParsing() {
+        let running = """
+        gui/501/com.cmlad.cterm.mux = {
+        \tactive count = 1
+        \tstate = running
+        \tpid = 4242
+        \tresource coalition = {
+        \t\tstate = active
+        \t}
+        }
+        """
+        XCTAssertEqual(MuxLaunchdSpawnState.parse(running), .ran)
+
+        let pending = """
+        gui/501/com.cmlad.cterm.mux = {
+        \tstate = xpcproxy
+        \tlast exit code = 78: EX_CONFIG
+        }
+        """
+        XCTAssertEqual(MuxLaunchdSpawnState.parse(pending), .pending)
+
+        let exConfig = """
+        gui/501/com.cmlad.cterm.mux = {
+        \tactive count = 0
+        \tstate = not running
+        \tlast exit code = 78: EX_CONFIG
+        \tresource coalition = {
+        \t\tstate = active
+        \t}
+        }
+        """
+        XCTAssertEqual(MuxLaunchdSpawnState.parse(exConfig), .failed("78: EX_CONFIG"))
+
+        let spawnFailed = """
+        gui/501/com.cmlad.cterm.mux = {
+        \tstate = not running
+        \tjob state = spawn failed
+        \tlast exit reason = OS_REASON_CODESIGNING
+        }
+        """
+        XCTAssertEqual(MuxLaunchdSpawnState.parse(spawnFailed), .failed("OS_REASON_CODESIGNING"))
+    }
 }

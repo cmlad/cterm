@@ -885,9 +885,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         muxAttachReady = false
         invalidateMuxClipboardRequests()
         let alert = NSAlert(error: error)
+        alert.alertStyle = .warning
         alert.messageText = "Multiplexer Connection Failed"
-        if let window = NSApp.keyWindow { alert.beginSheetModal(for: window) }
-        else { alert.runModal() }
+        alert.addButton(withTitle: "Retry")
+        alert.addButton(withTitle: "Quit")
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            client.retryConnect()
+        } else {
+            NSApp.terminate(nil)
+        }
     }
 
     func muxClientTransportClosed(_ client: MuxClient) {
