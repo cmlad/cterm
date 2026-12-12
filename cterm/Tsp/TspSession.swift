@@ -422,6 +422,50 @@ final class TspSession {
         return false
     }
 
+    /// If a caret-anchored `omp.autocomplete` dropdown currently highlights a concrete skill item
+    /// (e.g. `skill:feature`, not the `skill:` prefix stub), activates it via `ev:activate` so `omp`
+    /// inserts the skill token inline with its lightbulb icon instead of submitting immediately.
+    @discardableResult
+    func activateSelectedSkillAutocomplete() -> Bool {
+        guard let surface = activeSurface else { return false }
+        let doc = surface.document
+        guard let layer = doc.layerNode else { return false }
+
+        func findList(under node: TspNode) -> TspNode? {
+            if node.kind == "list" { return node }
+            for cid in node.children {
+                guard let child = doc.node(cid), !child.isHidden else { continue }
+                if let found = findList(under: child) { return found }
+            }
+            return nil
+        }
+
+        for childId in layer.children {
+            guard let overlay = doc.node(childId),
+                  !overlay.isHidden,
+                  overlay.kind == "overlay",
+                  overlay.props["anchor"]?["caret"] != nil,
+                  let listNode = findList(under: overlay),
+                  let selectedId = listNode.props["selected"]?.stringValue,
+                  let selectedItem = doc.node(selectedId),
+                  selectedItem.props["icon"]?.stringValue == "skill" else {
+                continue
+            }
+            let labelPlain: String = {
+                if let spans = selectedItem.props["label"]?.arrayValue {
+                    return spans.compactMap { $0["t"]?.stringValue }.joined()
+                }
+                return selectedItem.props["label"]?.stringValue ?? ""
+            }()
+            if selectedId.hasSuffix("/skill:") || labelPlain == "skill:" {
+                return false
+            }
+            sendActivate(surfaceId: surface.id, nodeId: listNode.id, item: .string(selectedId))
+            return true
+        }
+        return false
+    }
+
     func shouldInterceptPageKey() -> Bool {
         guard let surface = activeSurface,
               surface.mode == .inline,

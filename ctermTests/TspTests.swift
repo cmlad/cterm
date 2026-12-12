@@ -1024,4 +1024,327 @@ final class TspTests: XCTestCase {
             XCTFail("Expected DimmingView sibling of TSP overlay")
         }
     }
+
+    // MARK: - @ / @~ Mention Picker, / Skills Autocomplete & Skill Token Rendering
+
+    @MainActor
+    func testSkillDecorStylingAndLightbulbReplacementInEditorAndFormatter() throws {
+        // 1. Parse exact skill decor emitted by omp on Enter (`do \u{F0EB} feature for Xid`).
+        let decorVal = try TspValue.parseJSON(Data(#"[{"from":3,"to":12,"s":"customMessageLabel strong","atom":true,"richAtom":{"type":"skill","name":"feature","path":"/tmp/SKILL.md"},"plain":"/skill:feature"}]"#.utf8))
+        let parsed = TspEditorDecor.parse(decorVal)
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed[0].from, 3)
+        XCTAssertEqual(parsed[0].to, 12)
+        XCTAssertTrue(parsed[0].isAtom)
+        XCTAssertTrue(parsed[0].isStrong)
+        XCTAssertEqual(parsed[0].richAtomType, "skill")
+        XCTAssertNotNil(parsed[0].resolvedForegroundColor)
+
+        // Local edits before the range shift it; edits after preserve it; overlapping edits drop it.
+        let shifted = TspEditorDecor.adjusted(parsed, replacingFrom: 0, to: 0, insertedLen: 2)
+        XCTAssertEqual(shifted.first?.from, 5)
+        XCTAssertEqual(shifted.first?.to, 14)
+        let after = TspEditorDecor.adjusted(parsed, replacingFrom: 13, to: 13, insertedLen: 4)
+        XCTAssertEqual(after.first?.from, 3)
+        XCTAssertEqual(after.first?.to, 12)
+        let overlap = TspEditorDecor.adjusted(parsed, replacingFrom: 11, to: 12, insertedLen: 0)
+        XCTAssertTrue(overlap.isEmpty)
+
+        // 2. Native editor applies distinct color & semibold font to the skill range and hides \u{F0EB} for SF Symbol drawing.
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+        let text = "do \u{F0EB} feature for Xid"
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: text, cursorUtf16: 19, decor: parsed, ghost: "s")
+        XCTAssertEqual(editor.string, text)
+        XCTAssertEqual(editor.ghostText, "s")
+
+        let storage = try XCTUnwrap(editor.textStorage)
+        let plainColor = storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        let skillColor = storage.attribute(.foregroundColor, at: 5, effectiveRange: nil) as? NSColor
+        let trailingColor = storage.attribute(.foregroundColor, at: 15, effectiveRange: nil) as? NSColor
+        XCTAssertNotNil(plainColor)
+        XCTAssertNotNil(skillColor)
+        XCTAssertNotEqual(plainColor, skillColor, "Skill token must render in a distinct color from normal editor text")
+        XCTAssertEqual(plainColor, trailingColor, "Text after skill token must return to normal editor color")
+
+        let plainFont = try XCTUnwrap(storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        let skillFont = try XCTUnwrap(storage.attribute(.font, at: 5, effectiveRange: nil) as? NSFont)
+        XCTAssertNotEqual(plainFont.fontName, skillFont.fontName, "Skill token must use strong/semibold font weight")
+
+        let glyphTempColor = editor.layoutManager?.temporaryAttribute(.foregroundColor, atCharacterIndex: 3, effectiveRange: nil) as? NSColor
+        XCTAssertEqual(glyphTempColor, NSColor.clear, "Nerd Font lightbulb PUA codepoint must be hidden for crisp SF Symbol drawing")
+        XCTAssertEqual(TspTextFormatter.inlineSymbolName(forUtf16: 0xF0EB), "lightbulb")
+
+        // Decor-only update (same text & cursor) must still restyle immediately.
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: text, cursorUtf16: 19, decor: [], ghost: "")
+        let clearedColor = storage.attribute(.foregroundColor, at: 5, effectiveRange: nil) as? NSColor
+        XCTAssertEqual(clearedColor, plainColor)
+
+        // 3. TspTextFormatter replaces \u{F0EB} with an NSTextAttachment lightbulb and colors skill text.
+        let formatted = TspTextFormatter.attributedStringReplacingAttachmentGlyphs(
+            "do \u{F0EB} feature for Xid",
+            attributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.white],
+            font: NSFont.systemFont(ofSize: 14)
+        )
+        var foundAttachment = false
+        formatted.enumerateAttribute(.attachment, in: NSRange(location: 0, length: formatted.length)) { val, _, _ in
+            if val is NSTextAttachment { foundAttachment = true }
+        }
+        XCTAssertTrue(foundAttachment, "Lightbulb glyph must become an inline SF Symbol NSTextAttachment")
+        XCTAssertFalse(formatted.string.contains("\u{F0EB}"))
+    }
+
+    @MainActor
+    func testAtAndAtTildeMentionPickerRendersWithConcreteWidthAndHomeDirItems() throws {
+        let session = TspSession(replyToHelloOnMainActor: true, writePty: { _ in })
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"],"ver":"19.5.1"}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","layer","s:1",null,{"id":"layer","k":"col"}],["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"@","cursor":1}}],["focus","ed"],["add","complete","layer",null,{"id":"complete","k":"picker","p":{"role":"omp.mention-picker","modal":false,"size":"md","density":"snug","layout":"rows","search":"bar","flow":"up","query":"","scopes":[{"id":"files","label":"Files","icon":"file","count":2},{"id":"models","label":"Models","icon":"cpu"}],"preview":"none","anchor":{"caret":"ed"},"columns":[{"id":"right","format":"text"}],"items":[{"id":"file:cterm/","label":"cterm/","icon":"folder","mono":true,"facts":{"right":"dir"}},{"id":"file:README.md","label":"README.md","icon":"file","mono":true}],"order":["file:cterm/","file:README.md"],"selected":"file:cterm/"}}]]}"#.utf8))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let surfaceView = TspSurfaceView(session: session)
+        surfaceView.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        window.contentView = surfaceView
+        surfaceView.renderNow()
+        window.layoutIfNeeded()
+
+        XCTAssertTrue(session.hasCaretAnchoredOverlay)
+        XCTAssertFalse(session.hasModalLayerOverlay)
+
+        func findPicker(in view: NSView) -> TspPickerView? {
+            if let p = view as? TspPickerView { return p }
+            for sub in view.subviews {
+                if let p = findPicker(in: sub) { return p }
+            }
+            return nil
+        }
+
+        let picker = try XCTUnwrap(findPicker(in: surfaceView))
+        XCTAssertGreaterThanOrEqual(picker.bounds.width, 280, "Caret-anchored @ mention picker must not collapse horizontally")
+        XCTAssertGreaterThan(picker.bounds.height, 40)
+        XCTAssertEqual(picker.entries.count, 2)
+
+        // Typing `~` (`@~`) updates items in-place to home directory entries without tearing down picker.
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["text","ed","append","~"],["set","ed",{"cursor":2}],["set","complete",{"query":"~","items":[{"id":"file:~/.config/","label":".config/","detail":"~","icon":"folder","mono":true,"facts":{"right":"dir"}},{"id":"file:~/src/","label":"src/","detail":"~","icon":"folder","mono":true,"facts":{"right":"dir"}},{"id":"file:~/.zshrc","label":".zshrc","detail":"~","icon":"file","mono":true}],"order":["file:~/.config/","file:~/src/","file:~/.zshrc"],"selected":"file:~/.config/"}]]}"#.utf8))
+        surfaceView.renderNow()
+        window.layoutIfNeeded()
+
+        let updatedPicker = try XCTUnwrap(findPicker(in: surfaceView))
+        XCTAssertTrue(picker === updatedPicker, "Mention picker must update in-place across @ -> @~")
+        XCTAssertEqual(updatedPicker.entries.count, 3)
+        XCTAssertGreaterThanOrEqual(updatedPicker.bounds.width, 280)
+    }
+
+    @MainActor
+    func testSlashSkillsAutocompleteDropdownUsesScrollableTspListViewWithSelection() throws {
+        let session = TspSession(replyToHelloOnMainActor: true, writePty: { _ in })
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"],"ver":"19.5.1"}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+
+        // Build 15 skill items with max.lines = 10 to verify scrolling & capped height.
+        let itemsJson = (0..<15).map { idx -> String in
+            let name = idx == 0 ? "feature" : "skill-\(idx)"
+            return #"{"id":"list/skill:\#(name)","k":"item","p":{"icon":"skill","label":[{"t":"skill:\#(name)"}],"detail":[{"s":"muted","t":"Skill description \#(idx)"}]}}"#
+        }.joined(separator: ",")
+        let frameJson = #"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","layer","s:1",null,{"id":"layer","k":"col"}],["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"do /","cursor":4}}],["focus","ed"],["add","complete","layer",null,{"id":"complete","k":"overlay","p":{"role":"omp.autocomplete","anchor":{"caret":"ed"}},"c":[{"id":"sel","k":"col","p":{"role":"omp.select"},"c":[{"id":"list","k":"list","p":{"empty":"No items","max":{"lines":10},"selected":"list/skill:feature"},"c":[\#(itemsJson)]}]}]}]]}"#
+        session.handleApcPayload(Data(frameJson.utf8))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let surfaceView = TspSurfaceView(session: session)
+        surfaceView.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        window.contentView = surfaceView
+        surfaceView.renderNow()
+        window.layoutIfNeeded()
+
+        func findList(in view: NSView) -> TspListView? {
+            if let l = view as? TspListView { return l }
+            for sub in view.subviews {
+                if let l = findList(in: sub) { return l }
+            }
+            return nil
+        }
+
+        let listView = try XCTUnwrap(findList(in: surfaceView))
+        XCTAssertEqual(listView.rows.count, 15)
+        XCTAssertEqual(listView.rows[0].icon, "skill")
+        XCTAssertGreaterThanOrEqual(listView.bounds.width, 260, "Slash skills dropdown must have concrete width")
+        XCTAssertGreaterThanOrEqual(listView.bounds.height, 260, "Slash skills dropdown must size cleanly to visible rows without vertical clipping")
+        XCTAssertLessThanOrEqual(listView.bounds.height, 320, "Slash skills dropdown must cap height to max.lines")
+
+        let overlayCard = try XCTUnwrap(listView.superview?.superview?.superview)
+        let initialMinX = overlayCard.frame.minX
+
+        // Typing another character rebuilds the dock AND updates the list in-place —
+        // the popup must stay anchored at the exact same x-coordinate (never jump to the right).
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["text","ed","append","f"],["set","ed",{"cursor":5}],["set","list",{"selected":"list/skill:skill-12"}]]}"#.utf8))
+        surfaceView.renderNow()
+        window.layoutIfNeeded()
+        let updatedList = try XCTUnwrap(findList(in: surfaceView))
+        XCTAssertTrue(listView === updatedList, "Arrow navigation / typing in / skills overlay must reuse TspListView in-place")
+        let updatedCard = try XCTUnwrap(updatedList.superview?.superview?.superview)
+        XCTAssertEqual(updatedCard.frame.minX, initialMinX, accuracy: 1.0, "Skills popup must stay left-aligned across dock rebuilds")
+    }
+
+    @MainActor
+    func testEnterOnSelectedSkillActivatesInlineInsteadOfSubmittingAndChunkedFramePreservesEquals() throws {
+        // 1. Continuation chunk whose body begins with `k=v;` must not have JSON body stripped.
+        let chunk2 = TspWire.split(Data(#"f;c=0;sort=desc;rest":"ok"}"#.utf8))
+        XCTAssertEqual(chunk2?.param("c"), "0")
+        XCTAssertEqual(String(data: chunk2?.body ?? Data(), encoding: .utf8), #"sort=desc;rest":"ok"}"#)
+
+        // 2. Enter on a concrete skill item emits ev:activate (inserts inline with lightbulb);
+        //    Enter on the `skill:` prefix stub or a non-skill command returns false so Enter forwards normally.
+        var sentPayloads: [String] = []
+        let session = TspSession(replyToHelloOnMainActor: true, writePty: { data in
+            sentPayloads.append(String(decoding: data, as: UTF8.self))
+        })
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"],"ver":"19.5.1"}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","layer","s:1",null,{"id":"layer","k":"col"}],["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"/feat","cursor":5}}],["focus","ed"],["add","complete","layer",null,{"id":"complete","k":"overlay","p":{"role":"omp.autocomplete","anchor":{"caret":"ed"}},"c":[{"id":"sel","k":"col","p":{"role":"omp.select"},"c":[{"id":"list","k":"list","p":{"selected":"list/skill:feature"},"c":[{"id":"list/skill:","k":"item","p":{"icon":"skill","label":[{"t":"skill:"}]}},{"id":"list/skill:feature","k":"item","p":{"icon":"skill","label":[{"t":"skill:feature"}]}},{"id":"list/model","k":"item","p":{"icon":"model","label":[{"t":"model"}]}}]}]}]}]]}"#.utf8))
+
+        sentPayloads.removeAll()
+        XCTAssertTrue(session.activateSelectedSkillAutocomplete(), "Concrete skill selection must activate inline on Enter")
+        XCTAssertTrue(sentPayloads.contains { $0.contains(#""ev":"activate""#) && $0.contains(#"list/skill:feature"#) })
+
+        // `skill:` stub must NOT intercept Enter (Enter expands /skill:).
+        sentPayloads.removeAll()
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["set","list",{"selected":"list/skill:"}]]}"#.utf8))
+        XCTAssertFalse(session.activateSelectedSkillAutocomplete())
+        XCTAssertTrue(sentPayloads.isEmpty)
+
+        // Regular slash command (`model`) must NOT intercept Enter.
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":3,"ops":[["set","list",{"selected":"list/model"}]]}"#.utf8))
+        XCTAssertFalse(session.activateSelectedSkillAutocomplete())
+        XCTAssertTrue(sentPayloads.isEmpty)
+    }
+
+    @MainActor
+    func testContextSummaryIsNonClickableAndDoesNotEmitStatusContext() throws {
+        var sentPayloads: [String] = []
+        let session = TspSession(replyToHelloOnMainActor: true, writePty: { data in
+            sentPayloads.append(String(decoding: data, as: UTF8.self))
+        })
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"],"ver":"19.5.1"}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[{"id":"ctx","k":"meter","p":{"role":"omp.composer.context","label":"12%","total":"1M","value":0.12,"title":"Context 12% used","actions":{"click":"status.context"}}},{"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[{"id":"input","k":"editor","p":{"text":"","cursor":0}}]},{"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[{"id":"mod","k":"row","p":{"role":"omp.composer.model"},"c":[{"id":"mn","k":"text","p":{"text":"Gemini"}}]}]}]}],["focus","input"]]}"#.utf8))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let surfaceView = TspSurfaceView(session: session)
+        surfaceView.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        window.contentView = surfaceView
+        surfaceView.renderNow()
+        window.layoutIfNeeded()
+
+        func findLabel(in view: NSView, matching text: String) -> TspSelectableLabel? {
+            if let lbl = view as? TspSelectableLabel, lbl.stringValue == text { return lbl }
+            for sub in view.subviews {
+                if let found = findLabel(in: sub, matching: text) { return found }
+            }
+            return nil
+        }
+
+        let ctxLabel = try XCTUnwrap(findLabel(in: surfaceView, matching: "12% / 1M"))
+        XCTAssertTrue(ctxLabel.superview is NSStackView, "Context summary must sit directly in the footer stack, not wrapped in a clickable box")
+        let clickPt = ctxLabel.convert(NSPoint(x: ctxLabel.bounds.midX, y: ctxLabel.bounds.midY), to: nil)
+        let mouseUp = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: clickPt, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        ctxLabel.mouseUp(with: mouseUp)
+        XCTAssertFalse(sentPayloads.contains { $0.contains("status.context") })
+    }
+
+    @MainActor
+    func testPredictiveGhostTextPrefixStrippingAndRightArrowCtrlFAcceptance() throws {
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+        var forwardedKeyCodes: [UInt16] = []
+        editor.onForwardKey = { event in forwardedKeyCodes.append(event.keyCode) }
+        editor.onEdit = { _, _, _, _, _, _, _ in }
+
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "do", cursorUtf16: 2, decor: [], ghost: "n't")
+        XCTAssertEqual(editor.ghostText, "n't")
+        XCTAssertTrue(editor.isCaretAtEndOfLine)
+
+        // Pressing Right Arrow (0x7C) with active ghost at end of line forwards to PTY to accept prediction.
+        let rightEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "\u{F703}", charactersIgnoringModifiers: "\u{F703}",
+            isARepeat: false, keyCode: 0x7C
+        ))
+        editor.keyDown(with: rightEvent)
+        XCTAssertEqual(forwardedKeyCodes, [0x7C])
+
+        // Pressing Ctrl+F with active ghost at end of line also forwards to PTY to accept prediction.
+        let ctrlFEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.control], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "\u{06}", charactersIgnoringModifiers: "f",
+            isARepeat: false, keyCode: 0x03
+        ))
+        editor.keyDown(with: ctrlFEvent)
+        XCTAssertEqual(forwardedKeyCodes, [0x7C, 0x03])
+
+        // Typing matching prefix 'n' strips prefix from ghostText without blanking the remainder.
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 2, length: 0), replacementString: "n"))
+        XCTAssertEqual(editor.ghostText, "'t")
+
+        // Moving caret mid-line disables Right Arrow ghost forwarding.
+        editor.setSelectedRange(NSRange(location: 1, length: 0))
+        XCTAssertFalse(editor.isCaretAtEndOfLine)
+        editor.keyDown(with: rightEvent)
+        XCTAssertEqual(forwardedKeyCodes, [0x7C, 0x03], "Right Arrow mid-line must move caret locally, not forward ghost accept")
+    }
+
+    @MainActor
+    func testBareExitCommandRewritesToSlashExitOnEnter() throws {
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+        editor.allowBareExitCommand = true
+        var overlayOpen = false
+        editor.hasCaretAnchoredOverlay = { overlayOpen }
+
+        var events: [String] = []
+        editor.onEdit = { _, _, from, to, text, cursor, len in
+            events.append("edit:\(from)-\(to):\(text):c\(cursor):l\(len)")
+        }
+        editor.onForwardKey = { event in
+            events.append("key:\(event.keyCode)")
+        }
+
+        let returnEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+            isARepeat: false, keyCode: 0x24
+        ))
+
+        // 1. Bare "exit" + Return rewrites to "/exit" then forwards Return.
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "exit", cursorUtf16: 4, decor: [], ghost: "")
+        editor.keyDown(with: returnEvent)
+        XCTAssertEqual(events, ["edit:0-4:/exit:c5:l4", "key:36"])
+
+        // 2. Normal prompt containing "exit" does NOT rewrite.
+        events.removeAll()
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "exit 0", cursorUtf16: 6, decor: [], ghost: "")
+        editor.keyDown(with: returnEvent)
+        XCTAssertEqual(events, ["key:36"])
+
+        // 3. Bare "exit" while autocomplete overlay is open does NOT rewrite.
+        events.removeAll()
+        overlayOpen = true
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "exit", cursorUtf16: 4, decor: [], ghost: "")
+        editor.keyDown(with: returnEvent)
+        XCTAssertEqual(events, ["key:36"])
+    }
 }

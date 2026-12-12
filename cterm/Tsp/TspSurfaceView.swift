@@ -31,6 +31,8 @@ private enum TspPalette {
     static let pending = NSColor(srgbRed: 0.78, green: 0.64, blue: 0.34, alpha: 1)
     static let path = NSColor(srgbRed: 0.68, green: 0.74, blue: 0.80, alpha: 1)
     static let number = NSColor(srgbRed: 0.74, green: 0.68, blue: 0.84, alpha: 1)
+    /// Distinct vibrant lavender-violet for skill tokens (`customMessageLabel`) and lightbulb icons.
+    static let skill = NSColor(srgbRed: 0.80, green: 0.56, blue: 0.96, alpha: 1)
 
     static func color(forTone tone: String?) -> NSColor {
         switch tone {
@@ -66,8 +68,10 @@ private enum TspPalette {
     /// Map semantic & `omp` theme tokens (§8.3) to foreground color + font traits.
     static func tokenColor(_ token: String) -> NSColor? {
         switch token {
+        case "customMessageLabel":
+            return skill
         case "accent", "statusLineModel", "mdListBullet", "syntaxFunction",
-             "customMessageLabel", "thinkingMedium", "btwMode", "borderAccent":
+             "thinkingMedium", "btwMode", "borderAccent":
             return accent
         case "success", "ins", "statusLineGitClean", "statusLineStaged",
              "statusLineCost", "mdCode", "syntaxString", "toolDiffAdded":
@@ -101,12 +105,105 @@ private enum TspPalette {
     }
 
     /// Proportional UI font matching Tern's sans stack (`Geist-Light` / SF Pro `.light`),
-    /// bumped +1pt with airy light weight so dark-mode text never looks heavy or bold.
+    /// bumped +1pt with airy light weight by default while honoring explicit medium/semibold/bold weights.
     static func bodyFont(sans: Bool = true, size: CGFloat = 14, weight: NSFont.Weight = .light) -> NSFont {
-        if let geist = NSFont(name: "Geist-Light", size: size) ?? NSFont(name: "Geist-Regular", size: size) {
-            return geist
+        let preferredNames: [String]
+        if weight >= .bold {
+            preferredNames = ["Geist-Bold", "Geist-SemiBold"]
+        } else if weight >= .semibold {
+            preferredNames = ["Geist-SemiBold", "Geist-Bold"]
+        } else if weight >= .medium {
+            preferredNames = ["Geist-Medium", "Geist-SemiBold", "Geist-Regular"]
+        } else if weight >= .regular {
+            preferredNames = ["Geist-Regular", "Geist-Light"]
+        } else {
+            preferredNames = ["Geist-Light", "Geist-Regular"]
         }
-        return NSFont.systemFont(ofSize: size, weight: .light)
+        for name in preferredNames {
+            if let font = NSFont(name: name, size: size) {
+                return font
+            }
+        }
+        return NSFont.systemFont(ofSize: size, weight: weight)
+    }
+
+    /// Maps TSP / `omp` semantic icon names to native macOS SF Symbols.
+    static func symbolName(forIcon name: String) -> String? {
+        switch name {
+        case "chev", "chevron-down": return "chevron.down"
+        case "chev-up", "chevron-up": return "chevron.up"
+        case "chevron-right": return "chevron.right"
+        case "back": return "chevron.left"
+        case "branch", "git", "git-branch": return "arrow.triangle.branch"
+        case "pr": return "arrow.triangle.pull"
+        case "copy", "clipboard": return "doc.on.doc"
+        case "edit", "pencil": return "pencil"
+        case "refresh", "loop", "restart": return "arrow.clockwise"
+        case "rewind", "history": return "clock.arrow.circlepath"
+        case "check": return "checkmark"
+        case "x", "close": return "xmark"
+        case "search": return "magnifyingglass"
+        case "terminal": return "terminal"
+        case "file": return "doc"
+        case "folder", "files", "folderMove", "folder-go", "folderPlus", "folderMinus": return "folder"
+        case "download": return "arrow.down.circle"
+        case "lightbulb", "skill": return "lightbulb"
+        case "warning": return "exclamationmark.triangle"
+        case "info": return "info.circle"
+        case "gear", "settings": return "gearshape"
+        case "time", "clock": return "clock"
+        case "model", "cpu": return "cpu"
+        case "star", "sparkle": return "sparkle"
+        case "bolt", "fast": return "bolt"
+        case "lock", "secrets": return "lock"
+        case "eye": return "eye"
+        case "trash": return "trash"
+        case "plus": return "plus"
+        case "minus": return "minus"
+        case "shield": return "shield"
+        case "plan", "todo", "checklist": return "checklist"
+        case "prompt": return "text.quote"
+        case "globe", "web": return "globe"
+        case "agents": return "person.2"
+        case "message", "chat": return "bubble.left"
+        case "mcp", "extension": return "puzzlepiece.extension"
+        case "host", "server": return "server.rack"
+        case "compass": return "safari"
+        case "inbox": return "tray"
+        case "swap": return "arrow.left.arrow.right"
+        case "gauge": return "gauge.with.dots.needle.33percent"
+        case "stats": return "chart.bar"
+        case "share", "export": return "square.and.arrow.up"
+        case "pin": return "pin"
+        case "question": return "questionmark.circle"
+        case "rocket": return "paperplane"
+        case "bug": return "ant"
+        case "power": return "power"
+        case "keyboard": return "keyboard"
+        case "tools", "hammer": return "wrench.and.screwdriver"
+        case "package", "cart": return "shippingbox"
+        case "voice": return "waveform"
+        case "pause": return "pause"
+        case "play": return "play"
+        case "signIn", "signOut": return "rectangle.portrait.and.arrow.right"
+        case "brain", "memory": return "brain"
+        case "wave", "goal", "advisor", "prewalk", "context", "session", "jobs",
+             "news", "tree", "eraser", "compress", "vibrate", "handoff", "rule",
+             "stethoscope", "redo", "expand", "computer", "broadcast", "action":
+            return "command"
+        default: return nil
+        }
+    }
+
+    static func iconTint(forIcon name: String, tone: String? = nil, isSelected: Bool = false) -> NSColor {
+        if let tone, !tone.isEmpty {
+            return color(forTone: tone)
+        }
+        switch name {
+        case "skill", "lightbulb": return skill
+        case "folder", "files", "folderMove", "folder-go", "folderPlus", "folderMinus": return link
+        default: return isSelected ? fg : muted
+        }
     }
 
     static func headingFont(sans: Bool = true, size: CGFloat = 15) -> NSFont {
@@ -146,6 +243,8 @@ enum TspTextFormatter {
 
             var fg = baseColor
             var isItalic = false
+            var isStrong = false
+            var isSkillLabel = false
             var isMono = false
             var isCode = false
             var isIcon = false
@@ -155,7 +254,9 @@ enum TspTextFormatter {
                 if tok.hasSuffix("Bg") { continue } // fill tokens are background hints (§8.3)
                 if let c = TspPalette.tokenColor(tok) { fg = c }
                 switch tok {
-                case "strong", "title", "mdHeading", "toolTitle": break
+                case "customMessageLabel": isSkillLabel = true
+                case "strong": isStrong = true
+                case "title", "mdHeading", "toolTitle": break
                 case "em": isItalic = true
                 case "code": isCode = true; isMono = true
                 case "mono", "key", "path": isMono = true
@@ -167,9 +268,10 @@ enum TspTextFormatter {
                 }
             }
 
+            let weight: NSFont.Weight = (isStrong && isSkillLabel) ? .semibold : .light
             var font = isMono
                 ? TspPalette.monoFont(size: max(11, baseSize - 0.5))
-                : TspPalette.bodyFont(sans: sans, size: baseSize)
+                : TspPalette.bodyFont(sans: sans, size: baseSize, weight: weight)
             if isItalic {
                 font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
             }
@@ -190,30 +292,50 @@ enum TspTextFormatter {
                 attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
             }
             let rendered = isIcon ? "\(text) " : text
-            out.append(Self.attributedStringReplacingAttachmentGlyphs(rendered, attributes: attrs, font: font))
+            let explicitIconColor: NSColor? = (fg != baseColor) ? fg : nil
+            out.append(Self.attributedStringReplacingAttachmentGlyphs(
+                rendered,
+                attributes: attrs,
+                font: font,
+                iconColor: explicitIconColor
+            ))
         }
         return out
     }
 
-    /// Replaces Nerd Font PUA attachment icons (`\u{F03E}` image, `\u{F15C}` file/paste) with native SF Symbol
-    /// inline attachments tinted accent-blue so pasted attachments never render as `[?]` tofu boxes.
+    /// Maps Nerd Font PUA codepoints emitted by `omp` in composer/transcript text to SF Symbols.
+    static func inlineSymbolName(forUtf16 codeUnit: unichar) -> String? {
+        switch codeUnit {
+        case 0xF0EB: return "lightbulb"
+        case 0xF03E: return "photo"
+        case 0xF15C: return "doc.text"
+        case 0xF008: return "film"
+        case 0xF023: return "lock"
+        default: return nil
+        }
+    }
+
+    /// Replaces Nerd Font PUA attachment & skill icons (`\u{F0EB}` skill lightbulb, `\u{F03E}` image,
+    /// `\u{F15C}` file/paste, `\u{F008}` video, `\u{F023}` secret) with native SF Symbol inline attachments
+    /// so composer tokens and transcript pills never render as `[?]` tofu boxes.
     static func attributedStringReplacingAttachmentGlyphs(
         _ text: String,
         attributes: [NSAttributedString.Key: Any],
         font: NSFont,
         iconColor: NSColor? = nil
     ) -> NSAttributedString {
+        let skillGlyph: Character = "\u{F0EB}"
         let imageGlyph: Character = "\u{F03E}"
         let fileGlyph: Character = "\u{F15C}"
         let videoGlyph: Character = "\u{F008}"
         let secretGlyph: Character = "\u{F023}"
-        guard text.contains(imageGlyph)
+        guard text.contains(skillGlyph)
+            || text.contains(imageGlyph)
             || text.contains(fileGlyph)
             || text.contains(videoGlyph)
             || text.contains(secretGlyph) else {
             return NSAttributedString(string: text, attributes: attributes)
         }
-        let tint = iconColor ?? TspPalette.accent
         let out = NSMutableAttributedString()
         var i = text.startIndex
         var plainStart = i
@@ -221,20 +343,23 @@ enum TspTextFormatter {
         while i < end {
             let ch = text[i]
             let symName: String?
+            let isSkill: Bool
             switch ch {
-            case imageGlyph: symName = "photo"
-            case fileGlyph: symName = "doc.text"
-            case videoGlyph: symName = "film"
-            case secretGlyph: symName = "lock"
-            default: symName = nil
+            case skillGlyph: symName = "lightbulb"; isSkill = true
+            case imageGlyph: symName = "photo"; isSkill = false
+            case fileGlyph: symName = "doc.text"; isSkill = false
+            case videoGlyph: symName = "film"; isSkill = false
+            case secretGlyph: symName = "lock"; isSkill = false
+            default: symName = nil; isSkill = false
             }
             if let symName {
+                let tint = iconColor ?? (isSkill ? TspPalette.skill : TspPalette.accent)
                 if plainStart < i {
                     out.append(NSAttributedString(string: String(text[plainStart..<i]), attributes: attributes))
                 }
                 if let rawSym = NSImage(systemSymbolName: symName, accessibilityDescription: nil) {
-                    let pt = max(11, font.pointSize - 1)
-                    let cfg = NSImage.SymbolConfiguration(pointSize: pt, weight: .regular)
+                    let pt = max(11, font.pointSize - 0.5)
+                    let cfg = NSImage.SymbolConfiguration(pointSize: pt, weight: isSkill ? .medium : .regular)
                         .applying(.init(paletteColors: [tint]))
                     let img = rawSym.withSymbolConfiguration(cfg) ?? rawSym
                     let att = NSTextAttachment()
@@ -249,8 +374,29 @@ enum TspTextFormatter {
                     out.append(attStr)
                 }
                 var next = text.index(after: i)
-                // Also tint an immediately following ` #12` attachment reference token.
-                if next < end {
+                if isSkill && iconColor == nil {
+                    // In plain markdown user prompts (`do \u{F0EB} feature for Xid`), tint & bold the skill token.
+                    if next < end, text[next] == " " {
+                        let nameStart = text.index(after: next)
+                        var nameEnd = nameStart
+                        while nameEnd < end {
+                            let c = text[nameEnd]
+                            if c.isLetter || c.isNumber || c == "-" || c == "_" || c == ":" || c == "." {
+                                nameEnd = text.index(after: nameEnd)
+                            } else {
+                                break
+                            }
+                        }
+                        if nameEnd > nameStart {
+                            var skillAttrs = attributes
+                            skillAttrs[.foregroundColor] = tint
+                            skillAttrs[.font] = TspPalette.bodyFont(size: font.pointSize, weight: .semibold)
+                            out.append(NSAttributedString(string: String(text[next..<nameEnd]), attributes: skillAttrs))
+                            next = nameEnd
+                        }
+                    }
+                } else if !isSkill, next < end {
+                    // Also tint an immediately following ` #12` attachment reference token.
                     var scan = next
                     while scan < end && text[scan] == " " { scan = text.index(after: scan) }
                     if scan < end, text[scan] == "#" {
@@ -1041,17 +1187,22 @@ private final class TspInteractiveBox: NSView {
 
 private final class TspLayerHostView: NSView {
     var hasInteractiveLayerContent = false
+    var isModal = false
     var onOutsideClick: (() -> Void)?
 
     override var isFlipped: Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard hasInteractiveLayerContent else { return nil }
-        return super.hitTest(point)
+        let hit = super.hitTest(point)
+        if !isModal && hit === self {
+            return nil
+        }
+        return hit
     }
 
     override func mouseDown(with event: NSEvent) {
-        if hasInteractiveLayerContent {
+        if hasInteractiveLayerContent && isModal {
             onOutsideClick?()
         }
     }
@@ -1334,12 +1485,96 @@ enum TspTerminalMenuAction {
     case decreaseFontSize
 }
 
+/// Parsed `decor` range on a TSP `editor`/`input` node (UTF-16 offsets).
+struct TspEditorDecor: Equatable {
+    var from: Int
+    var to: Int
+    var styleTokens: [String]
+    var isAtom: Bool
+    var richAtomType: String?
+
+    static func parse(_ value: TspValue?) -> [TspEditorDecor] {
+        guard let arr = value?.arrayValue, !arr.isEmpty else { return [] }
+        var out: [TspEditorDecor] = []
+        out.reserveCapacity(arr.count)
+        for item in arr {
+            guard let from = item["from"]?.intValue,
+                  let to = item["to"]?.intValue,
+                  from >= 0, to > from else { continue }
+            let rawStyle = item["s"]?.stringValue ?? ""
+            let tokens = rawStyle.split(separator: " ").map(String.init)
+            let isAtom = item["atom"]?.boolValue == true
+            let richType = item["richAtom"]?["type"]?.stringValue
+            out.append(TspEditorDecor(
+                from: from,
+                to: to,
+                styleTokens: tokens,
+                isAtom: isAtom,
+                richAtomType: richType
+            ))
+        }
+        return out
+    }
+
+    /// Shifts/prunes decorations optimistically across a local UTF-16 edit so styled tokens
+    /// (e.g. skill chips) never flicker while waiting for `omp`'s echoed frame.
+    static func adjusted(_ decors: [TspEditorDecor], replacingFrom from: Int, to: Int, insertedLen: Int) -> [TspEditorDecor] {
+        guard !decors.isEmpty else { return [] }
+        let delta = insertedLen - (to - from)
+        var out: [TspEditorDecor] = []
+        out.reserveCapacity(decors.count)
+        for d in decors {
+            if d.to <= from {
+                out.append(d)
+            } else if d.from >= to {
+                out.append(TspEditorDecor(
+                    from: d.from + delta,
+                    to: d.to + delta,
+                    styleTokens: d.styleTokens,
+                    isAtom: d.isAtom,
+                    richAtomType: d.richAtomType
+                ))
+            }
+            // Overlapping ranges are dropped locally until the program sends authoritative decor.
+        }
+        return out
+    }
+
+    var resolvedForegroundColor: NSColor? {
+        if richAtomType == "skill" || styleTokens.contains("customMessageLabel") {
+            return TspPalette.skill
+        }
+        if styleTokens.contains("hide") {
+            return NSColor.clear
+        }
+        for tok in styleTokens {
+            if tok == "accent" { return TspPalette.link }
+            if let c = TspPalette.tokenColor(tok) { return c }
+        }
+        return nil
+    }
+
+    var isStrong: Bool {
+        styleTokens.contains("strong") || richAtomType == "skill"
+    }
+
+    var isItalic: Bool {
+        styleTokens.contains("em")
+    }
+
+    var isTypo: Bool {
+        styleTokens.contains("typo")
+    }
+}
+
 /// Native AppKit `NSTextView` backing the TSP composer editor when `omp` advertises `"edit"` (§7.2).
 final class TspEditorTextView: NSTextView {
     var activeSurfaceId: String?
     var activeNodeId: String?
     var canNativeUndo: Bool = false
+    var allowBareExitCommand: Bool = false
     var hasCaretAnchoredOverlay: (() -> Bool)?
+    var onAcceptSelectedSkill: (() -> Bool)?
     var onEdit: ((_ sf: String, _ id: String, _ from: Int, _ to: Int, _ text: String, _ cursor: Int, _ len: Int) -> Void)?
     var onUndo: ((_ sf: String, _ id: String) -> Void)?
     var onForwardKey: ((NSEvent) -> Void)?
@@ -1352,10 +1587,15 @@ final class TspEditorTextView: NSTextView {
     private var isApplyingLocalEdit = false
     private var lastSyncedProgramText: String = ""
     private var lastSyncedProgramCursor: Int = 0
+    private var lastSyncedProgramDecor: [TspEditorDecor] = []
+    private var lastSyncedProgramGhost: String = ""
     private var lastSyncedNodeId: String?
     private var lastEmittedCursor: Int = 0
     private var pendingLocalExpectedTexts: [String] = []
     private var selectionAnchor: Int?
+    private(set) var activeDecor: [TspEditorDecor] = []
+    private(set) var ghostText: String = ""
+
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         if accepted {
@@ -1364,7 +1604,36 @@ final class TspEditorTextView: NSTextView {
         return accepted
     }
 
-    func syncFromProgram(surfaceId: String, nodeId: String, text: String, cursorUtf16: Int) {
+    func resetForNewSurface() {
+        isSyncingFromProgram = true
+        defer { isSyncingFromProgram = false }
+        activeSurfaceId = nil
+        activeNodeId = nil
+        lastSyncedNodeId = nil
+        lastSyncedProgramText = ""
+        lastSyncedProgramCursor = 0
+        lastSyncedProgramDecor = []
+        lastSyncedProgramGhost = ""
+        pendingLocalExpectedTexts.removeAll()
+        activeDecor = []
+        ghostText = ""
+        lastEmittedCursor = 0
+        selectionAnchor = nil
+        if !string.isEmpty {
+            string = ""
+        }
+        applyDefaultTypingAttributes()
+        setSelectedRange(NSRange(location: 0, length: 0))
+    }
+
+    func syncFromProgram(
+        surfaceId: String,
+        nodeId: String,
+        text: String,
+        cursorUtf16: Int,
+        decor: [TspEditorDecor] = [],
+        ghost: String = ""
+    ) {
         activeSurfaceId = surfaceId
         activeNodeId = nodeId
         let clampedCursor = max(0, min((text as NSString).length, cursorUtf16))
@@ -1373,12 +1642,18 @@ final class TspEditorTextView: NSTextView {
         if nodeChanged {
             pendingLocalExpectedTexts.removeAll()
         }
+        let decorChanged = (decor != lastSyncedProgramDecor)
+        let ghostChanged = (ghost != lastSyncedProgramGhost)
         let programChanged = nodeChanged
             || (text != lastSyncedProgramText)
             || (clampedCursor != lastSyncedProgramCursor)
+            || decorChanged
+            || ghostChanged
         lastSyncedNodeId = nodeId
         lastSyncedProgramText = text
         lastSyncedProgramCursor = clampedCursor
+        lastSyncedProgramDecor = decor
+        lastSyncedProgramGhost = ghost
         guard programChanged else { return }
         guard !hasMarkedText() else { return }
 
@@ -1392,62 +1667,121 @@ final class TspEditorTextView: NSTextView {
 
         let currentText = string
         let currentSel = selectedRange()
-        if currentText == text && currentSel.length == 0 && currentSel.location == clampedCursor {
+        let textChanged = (currentText != text)
+        let cursorChanged = !(currentSel.length == 0 && currentSel.location == clampedCursor)
+        let localDecorChanged = (activeDecor != decor)
+        let localGhostChanged = (ghostText != ghost)
+
+        if !textChanged && !cursorChanged && !localDecorChanged && !localGhostChanged {
             return
         }
 
         isSyncingFromProgram = true
         defer { isSyncingFromProgram = false }
-        if currentText != text {
+        activeDecor = decor
+        ghostText = ghost
+        if textChanged {
             pendingLocalExpectedTexts.removeAll()
             string = text
             applyDefaultTypingAttributes()
             onContentHeightChanged?()
+        } else if localDecorChanged {
+            applyDefaultTypingAttributes()
+        } else if localGhostChanged {
+            needsDisplay = true
+            onContentHeightChanged?()
         }
-        setSelectedRange(NSRange(location: clampedCursor, length: 0))
-        lastEmittedCursor = clampedCursor
+        if textChanged || cursorChanged {
+            setSelectedRange(NSRange(location: clampedCursor, length: 0))
+            lastEmittedCursor = clampedCursor
+        }
     }
 
     func applyDefaultTypingAttributes() {
+        let baseFont = TspPalette.bodyFont(size: 14)
+        let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: TspPalette.bodyFont(size: 14),
+            .font: baseFont,
             .foregroundColor: TspPalette.fg,
-            .paragraphStyle: TspPalette.bodyParagraphStyle(lineSpacing: 4),
+            .paragraphStyle: para,
         ]
         typingAttributes = attrs
         if let storage = textStorage, storage.length > 0 {
-            storage.addAttributes(attrs, range: NSRange(location: 0, length: storage.length))
+            let fullRange = NSRange(location: 0, length: storage.length)
+            storage.beginEditing()
+            storage.removeAttribute(.underlineStyle, range: fullRange)
+            storage.removeAttribute(.underlineColor, range: fullRange)
+            storage.addAttributes(attrs, range: fullRange)
+            for d in activeDecor {
+                let start = max(0, min(storage.length, d.from))
+                let end = max(start, min(storage.length, d.to))
+                guard end > start else { continue }
+                let range = NSRange(location: start, length: end - start)
+                var dAttrs: [NSAttributedString.Key: Any] = [:]
+                if let fg = d.resolvedForegroundColor {
+                    dAttrs[.foregroundColor] = fg
+                }
+                if d.isStrong || d.isItalic {
+                    var font = TspPalette.bodyFont(size: 14, weight: d.isStrong ? .semibold : .light)
+                    if d.isItalic {
+                        font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+                    }
+                    dAttrs[.font] = font
+                }
+                if d.isTypo {
+                    dAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue
+                    dAttrs[.underlineColor] = TspPalette.error
+                }
+                if !dAttrs.isEmpty {
+                    storage.addAttributes(dAttrs, range: range)
+                }
+            }
+            storage.endEditing()
         }
         refreshAttachmentGlyphStyling()
     }
 
-    /// Hides Nerd Font PUA attachment glyphs (`\u{F03E}`, `\u{F15C}`, `\u{F008}`, `\u{F023}`) via
-    /// `NSLayoutManager` temporary attributes (which work cleanly even when `isRichText = false`),
-    /// tints `#N` references in accent blue, and lets `draw(_:)` paint crisp SF Symbols in place.
+    private func decorColor(at utf16Index: Int) -> NSColor? {
+        for d in activeDecor where utf16Index >= d.from && utf16Index < d.to {
+            if let c = d.resolvedForegroundColor {
+                return c
+            }
+        }
+        return nil
+    }
+
+    /// Hides Nerd Font PUA icons (`\u{F0EB}` skill lightbulb, `\u{F03E}`, `\u{F15C}`, `\u{F008}`, `\u{F023}`)
+    /// via `NSLayoutManager` temporary attributes and lets `draw(_:)` paint crisp SF Symbols in place.
     func refreshAttachmentGlyphStyling() {
         guard let lm = layoutManager else { return }
         let ns = string as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
-        guard fullRange.length > 0 else { return }
+        guard fullRange.length > 0 else {
+            needsDisplay = true
+            return
+        }
         lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
         for idx in 0..<ns.length {
             let u = ns.character(at: idx)
-            guard u == 0xF03E || u == 0xF15C || u == 0xF008 || u == 0xF023 else { continue }
+            guard TspTextFormatter.inlineSymbolName(forUtf16: u) != nil else { continue }
             lm.addTemporaryAttributes([.foregroundColor: NSColor.clear], forCharacterRange: NSRange(location: idx, length: 1))
-            // Tint immediately following ` #12` attachment token in accent blue.
-            var scan = idx + 1
-            while scan < ns.length && ns.character(at: scan) == 0x20 { scan += 1 }
-            if scan < ns.length && ns.character(at: scan) == 0x23 /* '#' */ {
-                var numEnd = scan + 1
-                while numEnd < ns.length {
-                    let d = ns.character(at: numEnd)
-                    if d >= 0x30 && d <= 0x39 { numEnd += 1 } else { break }
-                }
-                if numEnd > scan + 1 {
-                    lm.addTemporaryAttributes(
-                        [.foregroundColor: TspPalette.accent],
-                        forCharacterRange: NSRange(location: scan, length: numEnd - scan)
-                    )
+            if u != 0xF0EB {
+                // Tint immediately following ` #12` attachment token when not already styled by decor.
+                var scan = idx + 1
+                while scan < ns.length && ns.character(at: scan) == 0x20 { scan += 1 }
+                if scan < ns.length && ns.character(at: scan) == 0x23 /* '#' */ {
+                    var numEnd = scan + 1
+                    while numEnd < ns.length {
+                        let d = ns.character(at: numEnd)
+                        if d >= 0x30 && d <= 0x39 { numEnd += 1 } else { break }
+                    }
+                    if numEnd > scan + 1 {
+                        let refTint = decorColor(at: scan) ?? TspPalette.accent
+                        lm.addTemporaryAttributes(
+                            [.foregroundColor: refTint],
+                            forCharacterRange: NSRange(location: scan, length: numEnd - scan)
+                        )
+                    }
                 }
             }
         }
@@ -1458,38 +1792,92 @@ final class TspEditorTextView: NSTextView {
         super.draw(dirtyRect)
         guard let lm = layoutManager, let tc = textContainer else { return }
         let ns = string as NSString
-        guard ns.length > 0 else { return }
         let origin = textContainerOrigin
-        for idx in 0..<ns.length {
-            let symName: String
-            switch ns.character(at: idx) {
-            case 0xF03E: symName = "photo"
-            case 0xF15C: symName = "doc.text"
-            case 0xF008: symName = "film"
-            case 0xF023: symName = "lock"
-            default: continue
+
+        if ns.length > 0 {
+            for idx in 0..<ns.length {
+                let u = ns.character(at: idx)
+                guard let symName = TspTextFormatter.inlineSymbolName(forUtf16: u) else { continue }
+                let glyphRange = lm.glyphRange(forCharacterRange: NSRange(location: idx, length: 1), actualCharacterRange: nil)
+                guard glyphRange.length > 0 else { continue }
+                var rect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
+                rect.origin.x += origin.x
+                rect.origin.y += origin.y
+                guard rect.intersects(dirtyRect) else { continue }
+                guard let rawSym = NSImage(systemSymbolName: symName, accessibilityDescription: nil) else { continue }
+                let isSkill = (u == 0xF0EB)
+                let tint = decorColor(at: idx) ?? (isSkill ? TspPalette.skill : TspPalette.accent)
+                let pt: CGFloat = isSkill ? 14 : 13
+                let cfg = NSImage.SymbolConfiguration(pointSize: pt, weight: isSkill ? .medium : .regular)
+                    .applying(.init(paletteColors: [tint]))
+                let img = rawSym.withSymbolConfiguration(cfg) ?? rawSym
+                let h: CGFloat = isSkill ? 14 : 13
+                let w = img.size.height > 0 ? (img.size.width / img.size.height) * h : h
+                let drawRect = NSRect(
+                    x: rect.midX - w / 2,
+                    y: rect.midY - h / 2,
+                    width: w,
+                    height: h
+                )
+                img.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
             }
-            let glyphRange = lm.glyphRange(forCharacterRange: NSRange(location: idx, length: 1), actualCharacterRange: nil)
-            guard glyphRange.length > 0 else { continue }
-            var rect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
-            rect.origin.x += origin.x
-            rect.origin.y += origin.y
-            guard rect.intersects(dirtyRect) else { continue }
-            guard let rawSym = NSImage(systemSymbolName: symName, accessibilityDescription: nil) else { continue }
-            let pt: CGFloat = 13
-            let cfg = NSImage.SymbolConfiguration(pointSize: pt, weight: .regular)
-                .applying(.init(paletteColors: [TspPalette.accent]))
-            let img = rawSym.withSymbolConfiguration(cfg) ?? rawSym
-            let h: CGFloat = 13
-            let w = img.size.height > 0 ? (img.size.width / img.size.height) * h : h
-            let drawRect = NSRect(
-                x: rect.midX - w / 2,
-                y: rect.midY - h / 2,
-                width: w,
-                height: h
-            )
-            img.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
         }
+
+        // Draw inline ghost predictive text at the caret when at end of line/buffer.
+        if !ghostText.isEmpty, !hasMarkedText(), isCaretAtEndOfLine {
+            let caret = selectedRange().location
+            let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
+            let ghostAttrs: [NSAttributedString.Key: Any] = [
+                .font: TspPalette.bodyFont(size: 14),
+                .foregroundColor: TspPalette.dim,
+                .paragraphStyle: para,
+            ]
+            var drawX = origin.x
+            var drawY = origin.y
+            var lineH: CGFloat = 22
+            if ns.length > 0 && caret > 0 {
+                if ns.character(at: caret - 1) == 0x0A {
+                    let extra = lm.extraLineFragmentRect
+                    if extra.height > 0 {
+                        drawX = origin.x + extra.minX
+                        drawY = origin.y + extra.minY
+                        lineH = extra.height
+                    } else {
+                        let prevGlyph = lm.glyphIndexForCharacter(at: caret - 1)
+                        let lineRect = lm.lineFragmentRect(forGlyphAt: prevGlyph, effectiveRange: nil)
+                        drawX = origin.x + lineRect.minX
+                        drawY = origin.y + lineRect.maxY
+                        lineH = max(20, lineRect.height)
+                    }
+                } else {
+                    let prevGlyph = lm.glyphIndexForCharacter(at: caret - 1)
+                    let lineRect = lm.lineFragmentRect(forGlyphAt: prevGlyph, effectiveRange: nil)
+                    let usedRect = lm.lineFragmentUsedRect(forGlyphAt: prevGlyph, effectiveRange: nil)
+                    let prevRect = lm.boundingRect(forGlyphRange: NSRange(location: prevGlyph, length: 1), in: tc)
+                    drawX = origin.x + max(usedRect.maxX, prevRect.maxX)
+                    drawY = origin.y + lineRect.minY
+                    lineH = max(20, lineRect.height)
+                }
+            }
+            let maxRight = origin.x + max(0, tc.containerSize.width - 2)
+            let availW = max(0, maxRight - drawX)
+            if availW > 4 {
+                let singleLineGhost = ghostText.replacingOccurrences(of: "\n", with: " ↵ ")
+                let drawRect = NSRect(x: drawX, y: drawY, width: availW, height: lineH)
+                (singleLineGhost as NSString).draw(
+                    with: drawRect,
+                    options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                    attributes: ghostAttrs
+                )
+            }
+        }
+    }
+
+    var isCaretAtEndOfLine: Bool {
+        let sel = selectedRange()
+        guard sel.length == 0 else { return false }
+        let ns = string as NSString
+        return sel.location >= ns.length || ns.character(at: sel.location) == 0x0A
     }
 
     override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
@@ -1505,8 +1893,15 @@ final class TspEditorTextView: NSTextView {
         let beforeLen = (string as NSString).length
         let from = affectedCharRange.location
         let to = affectedCharRange.location + affectedCharRange.length
-        let newCursor = from + (replacement as NSString).length
+        let insertedLen = (replacement as NSString).length
+        let newCursor = from + insertedLen
         let updatedText = (string as NSString).replacingCharacters(in: affectedCharRange, with: replacement)
+        activeDecor = TspEditorDecor.adjusted(activeDecor, replacingFrom: from, to: to, insertedLen: insertedLen)
+        if from == beforeLen && to == beforeLen && !replacement.isEmpty && ghostText.hasPrefix(replacement) {
+            ghostText.removeFirst(replacement.count)
+        } else {
+            ghostText = ""
+        }
         pendingLocalExpectedTexts.append(updatedText)
         if pendingLocalExpectedTexts.count > 32 {
             pendingLocalExpectedTexts.removeFirst(pendingLocalExpectedTexts.count - 32)
@@ -1536,6 +1931,9 @@ final class TspEditorTextView: NSTextView {
             selectionAnchor = nil
         }
         super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelectingFlag)
+        if !ghostText.isEmpty {
+            needsDisplay = true
+        }
         guard !isSyncingFromProgram,
               !isApplyingLocalEdit,
               !stillSelectingFlag,
@@ -1728,6 +2126,17 @@ final class TspEditorTextView: NSTextView {
             return
         }
         if mods.isEmpty && (event.keyCode == 0x24 || event.keyCode == 0x4C) {
+            if onAcceptSelectedSkill?() == true {
+                return
+            }
+            if allowBareExitCommand,
+               hasCaretAnchoredOverlay?() != true,
+               string.trimmingCharacters(in: .whitespacesAndNewlines) == "exit",
+               let sf = activeSurfaceId,
+               let id = activeNodeId {
+                let beforeLen = (string as NSString).length
+                onEdit?(sf, id, 0, beforeLen, "/exit", 5, beforeLen)
+            }
             onForwardKey?(event)
             return
         }
@@ -1739,12 +2148,20 @@ final class TspEditorTextView: NSTextView {
             onForwardKey?(event)
             return
         }
+        if mods.isEmpty && event.keyCode == 0x7C && !ghostText.isEmpty && isCaretAtEndOfLine {
+            onForwardKey?(event)
+            return
+        }
         if mods == .option, event.charactersIgnoringModifiers?.lowercased() == "p" {
             onForwardKey?(event)
             return
         }
         if mods == .control, let ch = event.charactersIgnoringModifiers?.lowercased() {
-            if ch == "c" || ch == "o" || ch == "l" || ch == "r" || (ch == "d" && string.isEmpty) {
+            let overlayOpen = hasCaretAnchoredOverlay?() == true
+            if ch == "c" || ch == "o" || ch == "l" || ch == "r"
+                || (ch == "d" && string.isEmpty)
+                || (ch == "f" && !ghostText.isEmpty && isCaretAtEndOfLine)
+                || (overlayOpen && (ch == "n" || ch == "p")) {
                 onForwardKey?(event)
                 return
             }
@@ -1991,6 +2408,7 @@ final class TspSurfaceView: NSView {
     private var mainIsFullScreenPicker = false
     private var mainStackWidthConstraint: NSLayoutConstraint?
     private var dockStackWidthConstraint: NSLayoutConstraint?
+    private var caretOverlayLeadingConstraint: NSLayoutConstraint?
     private let session: TspSession
     private let mainScrollView = NSScrollView()
     private let mainContentView = FlippedView()
@@ -2026,6 +2444,7 @@ final class TspSurfaceView: NSView {
     private var dockEmptyHeightConstraint: NSLayoutConstraint?
     private var pickerViewCache: [String: TspPickerView] = [:]
     private var cachedGitRemoteByCwd: [String: String] = [:]
+    private var listViewCache: [String: TspListView] = [:]
     private let nativeEditorBox = FlippedView()
     private let nativeEditorScroll = NSScrollView()
     private let nativeEditorView = TspEditorTextView()
@@ -2254,6 +2673,9 @@ final class TspSurfaceView: NSView {
         nativeEditorView.hasCaretAnchoredOverlay = { [weak self] in
             self?.session.hasCaretAnchoredOverlay ?? false
         }
+        nativeEditorView.onAcceptSelectedSkill = { [weak self] in
+            self?.session.activateSelectedSkillAutocomplete() ?? false
+        }
         nativeEditorView.onEdit = { [weak self] sf, id, from, to, text, cursor, len in
             self?.session.sendEdit(surfaceId: sf, nodeId: id, from: from, to: to, text: text, cursor: cursor, len: len)
         }
@@ -2315,7 +2737,7 @@ final class TspSurfaceView: NSView {
 
     private func updateNativeEditorHeightAndPlaceholder() {
         let isEmpty = nativeEditorView.string.isEmpty
-        nativeEditorPlaceholder.isHidden = !isEmpty || nativeEditorView.hasMarkedText()
+        nativeEditorPlaceholder.isHidden = !isEmpty || nativeEditorView.hasMarkedText() || !nativeEditorView.ghostText.isEmpty
         if isEmpty {
             if nativeEditorHeightConstraint?.constant != 78 {
                 nativeEditorHeightConstraint?.constant = 78
@@ -2441,6 +2863,12 @@ final class TspSurfaceView: NSView {
         updateContentWidths(forWidth: newSize.width)
     }
 
+    private func composerContentLeadingInset(forWidth width: CGFloat? = nil) -> CGFloat {
+        let available = max(0, width ?? bounds.width)
+        let dockTarget = min(available, Self.contentMaxWidth)
+        return max(0, floor((available - dockTarget) / 2)) + 12
+    }
+
     private func updateContentWidths(forWidth width: CGFloat? = nil) {
         let available = max(0, width ?? bounds.width)
         let mainTarget = mainIsFullScreenPicker ? available : min(available, Self.contentMaxWidth)
@@ -2450,6 +2878,10 @@ final class TspSurfaceView: NSView {
         }
         if let c = dockStackWidthConstraint, abs(c.constant - dockTarget) > 0.5 {
             c.constant = dockTarget
+        }
+        let caretLead = composerContentLeadingInset(forWidth: available)
+        if let c = caretOverlayLeadingConstraint, abs(c.constant - caretLead) > 0.5 {
+            c.constant = caretLead
         }
     }
 
@@ -2529,6 +2961,9 @@ final class TspSurfaceView: NSView {
             isUsingNativeEditor = false
             lastRenderedSurfaceId = nil
             pickerViewCache.removeAll()
+            listViewCache.removeAll()
+            caretOverlayLeadingConstraint = nil
+            nativeEditorView.resetForNewSurface()
             stopClockTimer()
             focusedEditorView = nil
             if shouldRestoreTerminal {
@@ -2546,6 +2981,9 @@ final class TspSurfaceView: NSView {
             lastRenderedSurfaceId = surface.id
             mainItemCache.removeAll()
             pickerViewCache.removeAll()
+            listViewCache.removeAll()
+            caretOverlayLeadingConstraint = nil
+            nativeEditorView.resetForNewSurface()
             mainStack.arrangedSubviews.forEach {
                 mainStack.removeArrangedSubview($0)
                 $0.removeFromSuperview()
@@ -2884,20 +3322,24 @@ final class TspSurfaceView: NSView {
         guard let layer = doc.layerNode else {
             layerHost.subviews.forEach { $0.removeFromSuperview() }
             layerHost.hasInteractiveLayerContent = false
+            layerHost.isModal = false
             layerHost.layer?.backgroundColor = NSColor.clear.cgColor
             layerHost.onOutsideClick = nil
+            caretOverlayLeadingConstraint = nil
             return
         }
         let visibleChildren = layer.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
         if visibleChildren.isEmpty {
             layerHost.subviews.forEach { $0.removeFromSuperview() }
             layerHost.hasInteractiveLayerContent = false
+            layerHost.isModal = false
             layerHost.layer?.backgroundColor = NSColor.clear.cgColor
             layerHost.onOutsideClick = nil
+            caretOverlayLeadingConstraint = nil
             return
         }
 
-        // Fast path: single picker overlay already mounted — update in-place without tearing down layerHost.
+        // Fast path 1: single picker overlay already mounted — update in-place without tearing down layerHost.
         if visibleChildren.count == 1,
            visibleChildren[0].kind == "picker",
            let existingPicker = pickerViewCache[visibleChildren[0].id],
@@ -2908,10 +3350,24 @@ final class TspSurfaceView: NSView {
             return
         }
 
+        // Fast path 2: single caret-anchored autocomplete overlay with a mounted `TspListView` —
+        // update the list in-place so arrow navigation and typing never reset scroll position.
+        if visibleChildren.count == 1,
+           visibleChildren[0].kind == "overlay",
+           visibleChildren[0].props["anchor"]?["caret"] != nil,
+           let listNode = findDescendant(in: doc, root: visibleChildren[0], matching: { $0.kind == "list" }),
+           let existingList = listViewCache[listNode.id],
+           layerHost.subviews.count == 1,
+           existingList.isDescendant(of: layerHost.subviews[0]) {
+            existingList.update(node: listNode, doc: doc, sans: sans)
+            return
+        }
+
         layerHost.subviews.forEach { $0.removeFromSuperview() }
         layerHost.hasInteractiveLayerContent = true
         layerHost.layer?.backgroundColor = NSColor.clear.cgColor
         layerHost.onOutsideClick = nil
+        caretOverlayLeadingConstraint = nil
 
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000
         let hasModal = visibleChildren.contains {
@@ -2919,6 +3375,7 @@ final class TspSurfaceView: NSView {
                 || ($0.kind == "picker" && $0.props["anchor"]?["caret"] == nil && $0.props["modal"]?.boolValue != false)
                 || ($0.role?.hasPrefix("omp.overlay.") ?? false)
         }
+        layerHost.isModal = hasModal
         if hasModal {
             layerHost.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.52).cgColor
         }
@@ -2943,16 +3400,25 @@ final class TspSurfaceView: NSView {
             layerHost.addSubview(v)
 
             if child.props["anchor"]?["caret"] != nil {
-                // Anchor autocomplete / caret popups cleanly just above dock.
-                let leadAnchor = (nativeEditorBox.window === window && nativeEditorBox.superview != nil)
-                    ? v.leadingAnchor.constraint(equalTo: nativeEditorBox.leadingAnchor)
-                    : v.leadingAnchor.constraint(equalTo: layerHost.leadingAnchor, constant: 14)
+                // Anchor autocomplete / mention-picker popups to `layerHost` (never to `nativeEditorBox`,
+                // which is re-parented on dock rebuilds and would deactivate the leading constraint).
+                let leadAnchor = v.leadingAnchor.constraint(
+                    equalTo: layerHost.leadingAnchor,
+                    constant: composerContentLeadingInset()
+                )
+                caretOverlayLeadingConstraint = leadAnchor
+                let prefWidth = v.widthAnchor.constraint(equalToConstant: 560)
+                prefWidth.priority = .defaultHigh
+                let minWidth = v.widthAnchor.constraint(greaterThanOrEqualToConstant: 280)
+                minWidth.priority = .defaultLow
                 NSLayoutConstraint.activate([
                     leadAnchor,
+                    prefWidth,
+                    minWidth,
                     v.trailingAnchor.constraint(lessThanOrEqualTo: layerHost.trailingAnchor, constant: -14),
-                    v.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
+                    v.widthAnchor.constraint(lessThanOrEqualToConstant: 620),
                     v.bottomAnchor.constraint(equalTo: dockSeparator.topAnchor, constant: -6),
-                    v.heightAnchor.constraint(lessThanOrEqualTo: layerHost.heightAnchor, multiplier: 0.45),
+                    v.heightAnchor.constraint(lessThanOrEqualTo: layerHost.heightAnchor, multiplier: 0.48),
                 ])
             } else if child.kind == "picker" {
                 if child.props["size"]?.stringValue == "screen" {
@@ -3162,6 +3628,9 @@ final class TspSurfaceView: NSView {
             content.toolTip = tooltip
         }
 
+        if node.role == "omp.composer.context" {
+            return content
+        }
         return attachActionsIfNeeded(content, node: node, surface: surface)
     }
 
@@ -3672,8 +4141,8 @@ final class TspSurfaceView: NSView {
         row.addArrangedSubview(flexSpacer)
         row.flexSpacer = flexSpacer
 
-        // 5. Context (% / total) — hidden completely when horizontal space is tight
-        if let ctx = contextNode, let ctxView = buildContextSummary(ctx, surface: surface, sans: sans) {
+        // 5. Context (% / total) — display-only (non-clickable), hidden completely when horizontal space is tight
+        if let ctx = contextNode, let ctxView = buildContextSummary(ctx, sans: sans) {
             addFixed(ctxView)
             row.contextView = ctxView
         }
@@ -3814,7 +4283,7 @@ final class TspSurfaceView: NSView {
         return box
     }
 
-    private func buildContextSummary(_ node: TspNode, surface: TspSurface, sans: Bool) -> NSView? {
+    private func buildContextSummary(_ node: TspNode, sans: Bool) -> NSView? {
         let label = node.props["label"]?.stringValue ?? ""
         let total = node.props["total"]?.stringValue
         guard !label.isEmpty else { return nil }
@@ -3828,7 +4297,7 @@ final class TspSurfaceView: NSView {
         if let tooltip = node.props["title"]?.stringValue, !tooltip.isEmpty {
             lbl.toolTip = tooltip
         }
-        return attachActionsIfNeeded(lbl, node: node, surface: surface)
+        return lbl
     }
 
     /// Model selector chip: model name first, inline effort after (clicking effort opens dropdown; no stray chevron).
@@ -3899,7 +4368,7 @@ final class TspSurfaceView: NSView {
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 6
-        let metaColor = TspPalette.footerFg
+        let metaColor = TspPalette.dim
 
         for cid in node.children {
             guard let child = doc.node(cid), !child.isHidden else { continue }
@@ -3954,11 +4423,15 @@ final class TspSurfaceView: NSView {
         let lastBodyIsText = lastBodyKind == "md" || lastBodyKind == "text"
         let hasInlineImage = bodyChildren.contains { $0.role == "omp.user.images" || $0.kind == "image" }
 
-        let hPad: CGFloat = isUserPrompt ? 10 : 11
-        let topPad: CGFloat = isUserPrompt ? 9 : 8
+        let isAutocompleteOverlay = isOverlay && (node.role == "omp.autocomplete" || node.props["anchor"]?["caret"] != nil)
+        if isAutocompleteOverlay {
+            container.layer?.masksToBounds = true
+        }
+        let hPad: CGFloat = isAutocompleteOverlay ? 6 : (isUserPrompt ? 10 : 11)
+        let topPad: CGFloat = isAutocompleteOverlay ? 6 : (isUserPrompt ? 9 : 8)
         // Text labels include bottom glyph/line-spacing buffer (and attachment height when paired with an image);
         // non-text tails (e.g. reaction chips) keep full 10pt.
-        let bottomPad: CGFloat = isUserPrompt ? (lastBodyIsText ? (hasInlineImage ? 5 : 7) : 10) : 8
+        let bottomPad: CGFloat = isAutocompleteOverlay ? 6 : (isUserPrompt ? (lastBodyIsText ? (hasInlineImage ? 5 : 7) : 10) : 8)
         let stack = NSStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
@@ -4654,41 +5127,8 @@ final class TspSurfaceView: NSView {
         let name = node.props["name"]?.stringValue ?? ""
         let color = isFlashedCopy
             ? TspPalette.success
-            : (overrideColor ?? TspPalette.color(forTone: node.props["tone"]?.stringValue ?? "muted"))
-        let symbolName: String?
-        switch name {
-        case "chev", "chevron-down": symbolName = "chevron.down"
-        case "chev-up", "chevron-up": symbolName = "chevron.up"
-        case "chevron-right": symbolName = "chevron.right"
-        case "back": symbolName = "chevron.left"
-        case "branch", "git": symbolName = "arrow.triangle.branch"
-        case "pr": symbolName = "arrow.triangle.pull"
-        case "copy": symbolName = "doc.on.doc"
-        case "edit": symbolName = "pencil"
-        case "refresh": symbolName = "arrow.clockwise"
-        case "rewind": symbolName = "backward"
-        case "check": symbolName = "checkmark"
-        case "x", "close": symbolName = "xmark"
-        case "search": symbolName = "magnifyingglass"
-        case "terminal": symbolName = "terminal"
-        case "file": symbolName = "doc"
-        case "folder": symbolName = "folder"
-        case "download": symbolName = "arrow.down.circle"
-        case "lightbulb": symbolName = "lightbulb"
-        case "warning": symbolName = "exclamationmark.triangle"
-        case "info": symbolName = "info.circle"
-        case "gear": symbolName = "gearshape"
-        case "time", "clock": symbolName = "clock"
-        case "model": symbolName = "cpu"
-        case "star", "sparkle": symbolName = "sparkle"
-        case "bolt": symbolName = "bolt"
-        case "lock": symbolName = "lock"
-        case "eye": symbolName = "eye"
-        case "trash": symbolName = "trash"
-        case "plus": symbolName = "plus"
-        case "minus": symbolName = "minus"
-        default: symbolName = nil
-        }
+            : (overrideColor ?? TspPalette.iconTint(forIcon: name, tone: node.props["tone"]?.stringValue))
+        let symbolName = TspPalette.symbolName(forIcon: name)
         if let symbolName, let baseImg = NSImage(systemSymbolName: symbolName, accessibilityDescription: name) {
             let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)
             let img = baseImg.withSymbolConfiguration(cfg) ?? baseImg
@@ -4919,6 +5359,44 @@ final class TspSurfaceView: NSView {
         sans: Bool,
         nowMs: Double
     ) -> NSView {
+        let isInCaretOverlay: Bool = {
+            var cur = node.parentId.flatMap { doc.node($0) }
+            while let p = cur {
+                if p.role == "omp.autocomplete" || p.props["anchor"]?["caret"] != nil { return true }
+                cur = p.parentId.flatMap { doc.node($0) }
+            }
+            return false
+        }()
+        let allChildrenAreItems = node.children.allSatisfy { doc.node($0)?.kind == "item" }
+        let useVirtualizedList = isInCaretOverlay
+            || node.props["max"]?["lines"]?.intValue != nil
+            || (allChildrenAreItems && (node.children.count > 8 || (node.props["items"]?.arrayValue?.count ?? 0) > 8))
+
+        if useVirtualizedList && (allChildrenAreItems || node.children.isEmpty) {
+            let listView: TspListView
+            if let cached = listViewCache[node.id] {
+                listView = cached
+            } else {
+                listView = TspListView()
+                listViewCache[node.id] = listView
+            }
+            listView.onFocusAfterClick = { [weak self] in
+                if isInCaretOverlay {
+                    self?.restoreAppropriateFirstResponder()
+                } else {
+                    self?.onRequestTerminalFirstResponder?()
+                }
+            }
+            listView.onSelect = { [weak self] itemVal in
+                self?.session.sendSelect(surfaceId: surface.id, nodeId: node.id, item: itemVal)
+            }
+            listView.onActivate = { [weak self] itemVal in
+                self?.session.sendActivate(surfaceId: surface.id, nodeId: node.id, item: itemVal)
+            }
+            listView.update(node: node, doc: doc, sans: sans)
+            return listView
+        }
+
         let stack = NSStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
@@ -4932,7 +5410,6 @@ final class TspSurfaceView: NSView {
             ]), selectable: false))
         }
 
-        // Render child nodes if present, otherwise render inline `items` array.
         if !node.children.isEmpty {
             for cid in node.children {
                 guard let child = doc.node(cid), !child.isHidden else { continue }
@@ -4940,7 +5417,7 @@ final class TspSurfaceView: NSView {
                 stack.addArrangedSubview(v)
                 v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
-        } else if let items = node.props["items"]?.arrayValue {
+        } else if let items = node.props["items"]?.arrayValue, !items.isEmpty {
             let selectedVal = node.props["selected"]
             for (idx, item) in items.enumerated() {
                 let itemId = item["id"] ?? item["value"] ?? .number(Double(idx))
@@ -4988,6 +5465,11 @@ final class TspSurfaceView: NSView {
                 stack.addArrangedSubview(box)
                 box.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
+        } else if let empty = node.props["empty"]?.stringValue, !empty.isEmpty {
+            stack.addArrangedSubview(makeLabel(NSAttributedString(string: empty, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 12.5),
+                .foregroundColor: TspPalette.dim,
+            ]), selectable: false))
         }
         return stack
     }
@@ -5017,8 +5499,13 @@ final class TspSurfaceView: NSView {
             pickerView = TspPickerView()
             pickerViewCache[node.id] = pickerView
         }
+        let isCaretAnchored = node.props["anchor"]?["caret"] != nil
         pickerView.onFocusTerminal = { [weak self] in
-            self?.onRequestTerminalFirstResponder?()
+            if isCaretAnchored {
+                self?.restoreAppropriateFirstResponder()
+            } else {
+                self?.onRequestTerminalFirstResponder?()
+            }
         }
         pickerView.onAction = { [weak self] rawAction in
             self?.session.sendAction(surfaceId: surface.id, nodeId: node.id, rawAction: rawAction)
@@ -5049,7 +5536,13 @@ final class TspSurfaceView: NSView {
         sans: Bool,
         nowMs: Double
     ) -> NSView {
-        let selected = node.props["selected"]?.boolValue == true || node.props["active"]?.boolValue == true
+        let parentNode = node.parentId.flatMap { doc.node($0) }
+        let parentSelected = parentNode?.props["selected"]
+        let itemVal = node.props["value"] ?? .string(node.id)
+        let selected = node.props["selected"]?.boolValue == true
+            || node.props["active"]?.boolValue == true
+            || parentSelected == .string(node.id)
+            || parentSelected == itemVal
         let box = TspInteractiveBox()
         box.translatesAutoresizingMaskIntoConstraints = false
         box.wantsLayer = true
@@ -5058,7 +5551,6 @@ final class TspSurfaceView: NSView {
         box.onFocusTerminal = { [weak self] in self?.onRequestTerminalFirstResponder?() }
 
         let parentId = node.parentId ?? node.id
-        let itemVal = node.props["value"] ?? .string(node.id)
         box.onClick = { [weak self] _ in
             self?.session.sendSelect(surfaceId: surface.id, nodeId: parentId, item: itemVal)
         }
@@ -5069,14 +5561,56 @@ final class TspSurfaceView: NSView {
         let content: NSView
         if !node.children.isEmpty {
             content = buildStack(node, orientation: .horizontal, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
-        } else if let spans = node.props["label"]?.arrayValue {
-            content = makeLabel(TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: 12.5), selectable: false)
         } else {
-            let label = node.props["label"]?.stringValue ?? node.props["text"]?.stringValue ?? ""
-            content = makeLabel(NSAttributedString(string: label, attributes: [
-                .font: TspPalette.bodyFont(sans: sans, size: 12.5, weight: selected ? .semibold : .regular),
-                .foregroundColor: TspPalette.fg,
-            ]), selectable: false)
+            let row = NSStackView()
+            row.translatesAutoresizingMaskIntoConstraints = false
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 8
+
+            if let iconName = node.props["icon"]?.stringValue,
+               let sym = TspPalette.symbolName(forIcon: iconName),
+               let baseImg = NSImage(systemSymbolName: sym, accessibilityDescription: iconName) {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .regular)
+                let iv = NSImageView(image: baseImg.withSymbolConfiguration(cfg) ?? baseImg)
+                iv.translatesAutoresizingMaskIntoConstraints = false
+                iv.contentTintColor = TspPalette.iconTint(forIcon: iconName, tone: node.props["tone"]?.stringValue, isSelected: selected)
+                iv.setContentHuggingPriority(.required, for: .horizontal)
+                NSLayoutConstraint.activate([
+                    iv.widthAnchor.constraint(equalToConstant: 15),
+                    iv.heightAnchor.constraint(equalToConstant: 15),
+                ])
+                row.addArrangedSubview(iv)
+            }
+
+            let labelAttr: NSAttributedString
+            if let spans = node.props["label"]?.arrayValue {
+                labelAttr = TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: 13)
+            } else {
+                let label = node.props["label"]?.stringValue ?? node.props["text"]?.stringValue ?? ""
+                labelAttr = NSAttributedString(string: label, attributes: [
+                    .font: TspPalette.bodyFont(sans: sans, size: 13, weight: selected ? .medium : .regular),
+                    .foregroundColor: TspPalette.fg,
+                ])
+            }
+            let lbl = makeLabel(labelAttr, selectable: false, wraps: false)
+            lbl.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+            row.addArrangedSubview(lbl)
+
+            if let detailSpans = node.props["detail"]?.arrayValue, !detailSpans.isEmpty {
+                let detailLbl = makeLabel(TspTextFormatter.attributedString(forSpans: detailSpans, sans: sans, baseSize: 12, baseColor: TspPalette.muted), selectable: false, wraps: false)
+                detailLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                row.addArrangedSubview(detailLbl)
+            } else if let detailStr = node.props["detail"]?.stringValue, !detailStr.isEmpty {
+                let detailLbl = makeLabel(NSAttributedString(string: detailStr, attributes: [
+                    .font: TspPalette.bodyFont(sans: sans, size: 12),
+                    .foregroundColor: TspPalette.muted,
+                ]), selectable: false, wraps: false)
+                detailLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                row.addArrangedSubview(detailLbl)
+            }
+
+            content = row
         }
         box.addSubview(content)
         NSLayoutConstraint.activate([
@@ -5216,6 +5750,8 @@ final class TspSurfaceView: NSView {
         let cursorUtf16 = max(0, min(text.utf16.count, node.props["cursor"]?.intValue ?? text.utf16.count))
         let isReadonly = node.props["readonly"]?.boolValue == true
         let hasVimMode = node.props["mode"]?.stringValue != nil
+        let decor = TspEditorDecor.parse(node.props["decor"])
+        let ghost = node.props["ghost"]?.stringValue ?? ""
 
         let isDockComposer = doc.isDescendant(node.id, of: "dock")
         let keepNativeWhileModal = session.hasModalLayerOverlay && nativeEditorView.activeNodeId == node.id
@@ -5224,11 +5760,14 @@ final class TspSurfaceView: NSView {
             nativeEditorBox.removeFromSuperview()
             nativeEditorPlaceholder.stringValue = placeholder
             nativeEditorView.canNativeUndo = session.supportsNativeUndo
+            nativeEditorView.allowBareExitCommand = isDockComposer && (surface.role == "omp.session")
             nativeEditorView.syncFromProgram(
                 surfaceId: surface.id,
                 nodeId: node.id,
                 text: text,
-                cursorUtf16: cursorUtf16
+                cursorUtf16: cursorUtf16,
+                decor: decor,
+                ghost: ghost
             )
             updateNativeEditorHeightAndPlaceholder()
             if isFocused {
@@ -5259,16 +5798,25 @@ final class TspSurfaceView: NSView {
         let isEmpty = text.isEmpty && currentPreedit.isEmpty
 
         func makeNonEmptyEditorAttr(showCaret: Bool) -> NSAttributedString {
-            let attr = NSMutableAttributedString()
             let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
-            let utf16 = text.utf16
-            let splitUtf16Idx = utf16.index(utf16.startIndex, offsetBy: cursorUtf16)
-            let splitIdx = String.Index(splitUtf16Idx, within: text) ?? text.endIndex
-            let before = String(text[..<splitIdx])
-            let after = String(text[splitIdx...])
-            attr.append(NSAttributedString(string: before, attributes: [
+            let baseAttrs: [NSAttributedString.Key: Any] = [
                 .font: font, .foregroundColor: TspPalette.fg, .paragraphStyle: para,
-            ]))
+            ]
+            let full = NSMutableAttributedString(string: text, attributes: baseAttrs)
+            for d in decor {
+                let s = max(0, min(full.length, d.from))
+                let e = max(s, min(full.length, d.to))
+                guard e > s else { continue }
+                var dAttrs: [NSAttributedString.Key: Any] = [:]
+                if let fg = d.resolvedForegroundColor { dAttrs[.foregroundColor] = fg }
+                if d.isStrong { dAttrs[.font] = TspPalette.bodyFont(sans: sans, size: 14, weight: .semibold) }
+                if !dAttrs.isEmpty { full.addAttributes(dAttrs, range: NSRange(location: s, length: e - s)) }
+            }
+            let splitLoc = max(0, min(full.length, cursorUtf16))
+            let attr = NSMutableAttributedString()
+            if splitLoc > 0 {
+                attr.append(full.attributedSubstring(from: NSRange(location: 0, length: splitLoc)))
+            }
             if isFocused && !currentPreedit.isEmpty {
                 attr.append(NSAttributedString(string: currentPreedit, attributes: [
                     .font: font,
@@ -5285,9 +5833,14 @@ final class TspSurfaceView: NSView {
                     .paragraphStyle: para,
                 ]))
             }
-            attr.append(NSAttributedString(string: after, attributes: [
-                .font: font, .foregroundColor: TspPalette.fg, .paragraphStyle: para,
-            ]))
+            if !ghost.isEmpty && splitLoc >= full.length {
+                attr.append(NSAttributedString(string: ghost, attributes: [
+                    .font: font, .foregroundColor: TspPalette.dim, .paragraphStyle: para,
+                ]))
+            }
+            if splitLoc < full.length {
+                attr.append(full.attributedSubstring(from: NSRange(location: splitLoc, length: full.length - splitLoc)))
+            }
             return attr
         }
 
@@ -5299,7 +5852,8 @@ final class TspSurfaceView: NSView {
             caretBar.isHidden = !(isFocused && caretVisible)
             box.addSubview(caretBar)
 
-            let placeholderAttr = NSAttributedString(string: placeholder, attributes: [
+            let hintText = ghost.isEmpty ? placeholder : ghost
+            let placeholderAttr = NSAttributedString(string: hintText, attributes: [
                 .font: font,
                 .foregroundColor: TspPalette.dim,
             ])
@@ -5644,7 +6198,8 @@ final class TspSurfaceView: NSView {
         guard let actions = node.props["actions"]?.objectValue, !actions.isEmpty else {
             return view
         }
-        let clickAct = actions["click"]?.stringValue
+        let rawClickAct = actions["click"]?.stringValue
+        let clickAct = (rawClickAct == "status.context") ? nil : rawClickAct
         let dblClickAct = actions["dblclick"]?.stringValue
         let menuRaw = actions["menu"]?.arrayValue ?? actions["hold"]?.arrayValue ?? []
 
@@ -5853,6 +6408,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private var sans: Bool = true
     private var isScreen: Bool = false
     private var isCaretAnchored: Bool = false
+    private var isSnug: Bool = false
     private var closeAction: String = "close"
 
     // Diff signatures so arrow-key navigation skips all view/table rebuilds (O(1) per keystroke).
@@ -5874,6 +6430,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let closeBtn = TspInteractiveBox()
     private let searchBox = FlippedView()
     private let searchLabel = NSTextField(labelWithString: "")
+    private let chipsScroll = NSScrollView()
     private let chipsRow = NSStackView()
     private let confirmBox = FlippedView()
     private let confirmLabel = NSTextField(labelWithString: "")
@@ -5908,8 +6465,11 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             return NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
         }
         if isCaretAnchored {
-            let listH = min(260, max(36, totalRowsHeight() + 12))
-            return NSSize(width: NSView.noIntrinsicMetric, height: min(340, listH + 76))
+            let listH = entries.isEmpty ? 42 : min(280, max(38, totalRowsHeight() + 10))
+            let headerVisible = !titleRow.isHidden || !searchBox.isHidden || !chipsScroll.isHidden || !confirmBox.isHidden
+            let headerH: CGFloat = headerVisible ? max(36, headerStack.fittingSize.height) : 0
+            let footerH: CGFloat = showingFooter ? 36 : 0
+            return NSSize(width: NSView.noIntrinsicMetric, height: min(380, listH + headerH + footerH + (headerVisible ? 2 : 0)))
         }
         return NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
     }
@@ -6014,14 +6574,23 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         headerStack.addArrangedSubview(searchBox)
         searchBox.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -32).isActive = true
 
-        // Tabs / scopes row (hidden when empty)
+        // Tabs / scopes row wrapped in a borderless horizontal scroller so narrow popups never overflow.
         chipsRow.translatesAutoresizingMaskIntoConstraints = false
         chipsRow.orientation = .horizontal
         chipsRow.alignment = .centerY
         chipsRow.spacing = 6
-        chipsRow.setClippingResistancePriority(.init(1), for: .horizontal)
-        chipsRow.isHidden = true
-        headerStack.addArrangedSubview(chipsRow)
+        chipsRow.setContentHuggingPriority(.required, for: .vertical)
+
+        chipsScroll.translatesAutoresizingMaskIntoConstraints = false
+        chipsScroll.drawsBackground = false
+        chipsScroll.borderType = .noBorder
+        chipsScroll.hasHorizontalScroller = false
+        chipsScroll.hasVerticalScroller = false
+        chipsScroll.documentView = chipsRow
+        chipsScroll.isHidden = true
+        chipsScroll.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        headerStack.addArrangedSubview(chipsScroll)
+        chipsScroll.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -32).isActive = true
 
         // Inline delete / destructive confirm bar (hidden unless `confirm` prop set)
         confirmBox.translatesAutoresizingMaskIntoConstraints = false
@@ -6263,8 +6832,11 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         self.closeAction = closeAction
         let newIsScreen = surface.mode == .screen || node.props["size"]?.stringValue == "screen"
         let newIsCaret = node.props["anchor"]?["caret"] != nil
+        let newIsSnug = newIsCaret || (node.props["density"]?.stringValue == "snug")
+        let snugChanged = (newIsSnug != isSnug)
         isScreen = newIsScreen
         isCaretAnchored = newIsCaret
+        isSnug = newIsSnug
         layer?.backgroundColor = (newIsScreen ? TspPalette.canvasBg : TspPalette.overlayBg).cgColor
         if newIsScreen {
             layer?.cornerRadius = 0
@@ -6275,7 +6847,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             layer?.borderColor = TspPalette.borderAccent.cgColor
         }
 
-        // 1. Header text (in-place updates, zero allocations if unchanged)
+        // 1. Header text (compact for caret-anchored popups like `@` mention picker)
         let title = node.props["title"]?.stringValue ?? ""
         titleLabel.isHidden = title.isEmpty
         if !title.isEmpty && titleLabel.stringValue != title {
@@ -6290,6 +6862,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             subtitleLabel.textColor = TspPalette.dim
             subtitleLabel.stringValue = subtitle
         }
+        titleRow.isHidden = newIsCaret && title.isEmpty && subtitle.isEmpty
 
         let itemsProp = node.props["items"]
         let itemsArray = itemsProp?.arrayValue ?? []
@@ -6302,14 +6875,19 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             countLabel.stringValue = countText
         }
 
-        let query = node.props["query"]?.stringValue ?? ""
-        let placeholder = node.props["placeholder"]?.stringValue ?? "Search…"
-        let searchText = query.isEmpty ? placeholder : query
-        let searchColor = query.isEmpty ? TspPalette.dim : TspPalette.fg
-        if searchLabel.stringValue != searchText || searchLabel.textColor != searchColor || lastSans != sans {
-            searchLabel.font = TspPalette.bodyFont(sans: sans, size: 13.5)
-            searchLabel.textColor = searchColor
-            searchLabel.stringValue = searchText
+        let searchMode = node.props["search"]?.stringValue
+        let hideSearchBox = (searchMode == "none") || (newIsCaret && searchMode == "bar")
+        searchBox.isHidden = hideSearchBox
+        if !hideSearchBox {
+            let query = node.props["query"]?.stringValue ?? ""
+            let placeholder = node.props["placeholder"]?.stringValue ?? "Search…"
+            let searchText = query.isEmpty ? placeholder : query
+            let searchColor = query.isEmpty ? TspPalette.dim : TspPalette.fg
+            if searchLabel.stringValue != searchText || searchLabel.textColor != searchColor || lastSans != sans {
+                searchLabel.font = TspPalette.bodyFont(sans: sans, size: 13.5)
+                searchLabel.textColor = searchColor
+                searchLabel.stringValue = searchText
+            }
         }
 
         // 2. Tabs / scopes chips (rebuild only when changed)
@@ -6323,9 +6901,9 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 $0.removeFromSuperview()
             }
             if tabItems.isEmpty && scopeItems.isEmpty {
-                chipsRow.isHidden = true
+                chipsScroll.isHidden = true
             } else {
-                chipsRow.isHidden = false
+                chipsScroll.isHidden = false
                 let isTabs = !tabItems.isEmpty
                 let source = isTabs ? tabItems : Array(scopeItems.prefix(12))
                 let activeVal = isTabs ? node.props["tab"] : node.props["scope"]
@@ -6334,7 +6912,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                     guard let idStr = item["id"]?.stringValue else { continue }
                     let label = item["label"]?.stringValue ?? idStr
                     let count = item["count"]?.intValue
-                    let titleText = count.map { "\(label) (\($0))" } ?? label
+                    let titleText = count.map { "\(label) \($0)" } ?? label
                     let isActive = (activeVal?.stringValue == idStr)
                     let chip = TspInteractiveBox()
                     chip.translatesAutoresizingMaskIntoConstraints = false
@@ -6349,20 +6927,22 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                     }
                     let chipLbl = NSTextField(labelWithString: titleText)
                     configureLabel(chipLbl)
-                    chipLbl.font = TspPalette.bodyFont(sans: sans, size: 12.5)
+                    chipLbl.font = TspPalette.bodyFont(sans: sans, size: 11.5, weight: isActive ? .medium : .regular)
                     chipLbl.textColor = isActive ? TspPalette.fg : TspPalette.muted
                     chip.addSubview(chipLbl)
                     NSLayoutConstraint.activate([
-                        chipLbl.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 8),
-                        chipLbl.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -8),
+                        chipLbl.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 7),
+                        chipLbl.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -7),
                         chipLbl.topAnchor.constraint(equalTo: chip.topAnchor, constant: 3),
                         chipLbl.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -3),
                     ])
                     chipsRow.addArrangedSubview(chip)
                 }
+                chipsRow.layoutSubtreeIfNeeded()
+                let fit = chipsRow.fittingSize
+                chipsRow.frame = NSRect(x: 0, y: 0, width: max(1, fit.width), height: 26)
             }
         }
-
         // 3. Inline confirm banner (e.g. Delete session confirmation in `omp -r`)
         let confirmObj = node.props["confirm"]?.objectValue
         let confirmSig = "\(String(describing: confirmObj))|\(sans)"
@@ -6381,6 +6961,12 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 confirmBox.isHidden = true
             }
         }
+
+        let anyHeaderVisible = !titleRow.isHidden || !searchBox.isHidden || !chipsScroll.isHidden || !confirmBox.isHidden
+        topDivider.isHidden = !anyHeaderVisible
+        headerStack.edgeInsets = !anyHeaderVisible
+            ? NSEdgeInsets()
+            : (newIsCaret ? NSEdgeInsets(top: 8, left: 10, bottom: 7, right: 10) : NSEdgeInsets(top: 12, left: 16, bottom: 10, right: 16))
 
         // 4. Footer actions (rebuild only when changed)
         let actionDefs = node.props["actions"]?.arrayValue ?? []
@@ -6470,23 +7056,30 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         let orderProp = node.props["order"]
         let newColumns = (node.props["columns"]?.arrayValue ?? []).compactMap { $0["id"]?.stringValue }
         let newSelected = node.props["selected"]
+        let stateStr = node.props["state"]?.stringValue
         let dataChanged = (itemsProp != lastItemsProp)
             || (orderProp != lastOrderProp)
             || (newColumns != lastColumnsProp)
             || (lastSans != sans)
+            || snugChanged
 
         lastSans = sans
         let oldSelected = selectedVal
         selectedVal = newSelected
 
-        if dataChanged {
+        if dataChanged || (entries.isEmpty && stateStr == "loading") {
             lastItemsProp = itemsProp
             lastOrderProp = orderProp
             lastColumnsProp = newColumns
             columns = newColumns
             rebuildEntries(itemsArray: itemsArray, orderArr: orderProp?.arrayValue)
 
-            let emptyText = node.props["message"]?.stringValue ?? node.props["empty"]?.stringValue ?? "No matching items"
+            let emptyText: String
+            if stateStr == "loading" {
+                emptyText = "Loading…"
+            } else {
+                emptyText = node.props["message"]?.stringValue ?? node.props["empty"]?.stringValue ?? "No matching items"
+            }
             emptyLabel.isHidden = !entries.isEmpty
             tableScroll.isHidden = entries.isEmpty
             if entries.isEmpty {
@@ -6551,6 +7144,15 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 newEntries.append(.item(id: idVal, item: item, hasDetail: !detail.isEmpty))
             }
         }
+        // Guard against a stale `order` array whose IDs don't match newly updated `items`.
+        if newEntries.isEmpty && !itemsArray.isEmpty {
+            for (idx, item) in itemsArray.enumerated() {
+                let idVal = item["id"] ?? item["value"] ?? .number(Double(idx))
+                let detail = item["detail"]?.stringValue ?? item["desc"]?.stringValue ?? ""
+                newMap[idVal] = newEntries.count
+                newEntries.append(.item(id: idVal, item: item, hasDetail: !detail.isEmpty))
+            }
+        }
         entries = newEntries
         rowByItemId = newMap
     }
@@ -6559,8 +7161,9 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         var total: CGFloat = 0
         for entry in entries {
             switch entry {
-            case .group: total += 26
-            case let .item(_, _, hasDetail): total += hasDetail ? 48 : 32
+            case .group: total += isSnug ? 22 : 26
+            case let .item(_, _, hasDetail):
+                total += isSnug ? 30 : (hasDetail ? 48 : 32)
             }
         }
         return total
@@ -6573,10 +7176,11 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        guard entries.indices.contains(row) else { return 32 }
+        guard entries.indices.contains(row) else { return isSnug ? 30 : 32 }
         switch entries[row] {
-        case .group: return 26
-        case let .item(_, _, hasDetail): return hasDetail ? 48 : 32
+        case .group: return isSnug ? 22 : 26
+        case let .item(_, _, hasDetail):
+            return isSnug ? 30 : (hasDetail ? 48 : 32)
         }
     }
 
@@ -6593,7 +7197,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             let cell = (tableView.makeView(withIdentifier: Self.rowCellId, owner: self) as? TspPickerRowCell)
                 ?? TspPickerRowCell(identifier: Self.rowCellId)
             let isSelected = (selectedVal == itemId) || (item["selected"]?.boolValue == true)
-            cell.configure(item: item, columns: columns, sans: sans, isSelected: isSelected)
+            cell.configure(item: item, columns: columns, sans: sans, isSelected: isSelected, snug: isSnug)
             return cell
         }
     }
@@ -6662,13 +7266,17 @@ private final class TspPickerGroupCell: NSView {
 @MainActor
 private final class TspPickerRowCell: NSView {
     private let highlightBox = NSView()
+    private let iconView = NSImageView()
     private let dotView = NSView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let factsLabel = NSTextField(labelWithString: "")
     private let detailLabel = NSTextField(labelWithString: "")
+    private var hasIcon = false
     private var hasDot = false
     private var hasFacts = false
     private var hasDetail = false
+    private var isSnug = false
+    private var currentIconName: String?
 
     override var isFlipped: Bool { true }
 
@@ -6679,6 +7287,11 @@ private final class TspPickerRowCell: NSView {
         highlightBox.wantsLayer = true
         highlightBox.layer?.cornerRadius = 6
         addSubview(highlightBox)
+
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.imageAlignment = .alignCenter
+        iconView.isHidden = true
+        addSubview(iconView)
 
         dotView.wantsLayer = true
         dotView.layer?.cornerRadius = 3
@@ -6704,10 +7317,28 @@ private final class TspPickerRowCell: NSView {
 
     func setSelected(_ selected: Bool) {
         highlightBox.layer?.backgroundColor = (selected ? TspPalette.selectedBg : .clear).cgColor
+        if let iconName = currentIconName {
+            iconView.contentTintColor = TspPalette.iconTint(forIcon: iconName, isSelected: selected)
+        }
     }
 
-    func configure(item: TspValue, columns: [String], sans: Bool, isSelected: Bool) {
+    func configure(item: TspValue, columns: [String], sans: Bool, isSelected: Bool, snug: Bool = false) {
+        isSnug = snug
+        currentIconName = item["icon"]?.stringValue
         setSelected(isSelected)
+
+        if let iconName = currentIconName,
+           let sym = TspPalette.symbolName(forIcon: iconName),
+           let baseImg = NSImage(systemSymbolName: sym, accessibilityDescription: iconName) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: snug ? 12.5 : 13, weight: .regular)
+            iconView.image = baseImg.withSymbolConfiguration(cfg) ?? baseImg
+            iconView.contentTintColor = TspPalette.iconTint(forIcon: iconName, isSelected: isSelected)
+            iconView.isHidden = false
+            hasIcon = true
+        } else {
+            iconView.isHidden = true
+            hasIcon = false
+        }
 
         if let dotTone = item["dot"]?.stringValue, !dotTone.isEmpty {
             hasDot = true
@@ -6718,18 +7349,24 @@ private final class TspPickerRowCell: NSView {
             dotView.isHidden = true
         }
 
+        let isMono = item["mono"]?.boolValue == true
+        let baseFontSize: CGFloat = snug ? 13 : 13.5
+        let baseFont = isMono
+            ? TspPalette.monoFont(size: snug ? 12.5 : 13)
+            : TspPalette.bodyFont(sans: sans, size: baseFontSize)
+
         let titleAttr: NSMutableAttributedString
         if let spans = item["label"]?.arrayValue {
-            titleAttr = NSMutableAttributedString(attributedString: TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: 13.5))
+            titleAttr = NSMutableAttributedString(attributedString: TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: baseFontSize))
         } else {
             let text = item["label"]?.stringValue ?? item.stringValue ?? ""
             titleAttr = NSMutableAttributedString(attributedString: TspTextFormatter.attributedStringReplacingAttachmentGlyphs(
                 text,
                 attributes: [
-                    .font: TspPalette.bodyFont(sans: sans, size: 13.5),
+                    .font: baseFont,
                     .foregroundColor: TspPalette.fg,
                 ],
-                font: TspPalette.bodyFont(sans: sans, size: 13.5)
+                font: baseFont
             ))
         }
         for badge in item["badges"]?.arrayValue ?? [] {
@@ -6740,6 +7377,24 @@ private final class TspPickerRowCell: NSView {
                 ]))
             }
         }
+        let detailText = item["detail"]?.stringValue ?? item["desc"]?.stringValue ?? ""
+        if snug && !detailText.isEmpty {
+            titleAttr.append(NSAttributedString(string: "  \(detailText)", attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 12),
+                .foregroundColor: TspPalette.dim,
+            ]))
+            hasDetail = false
+            detailLabel.isHidden = true
+        } else if !detailText.isEmpty {
+            hasDetail = true
+            detailLabel.isHidden = false
+            detailLabel.font = TspPalette.bodyFont(sans: sans, size: 12)
+            detailLabel.textColor = TspPalette.muted
+            detailLabel.stringValue = detailText
+        } else {
+            hasDetail = false
+            detailLabel.isHidden = true
+        }
         titleLabel.attributedStringValue = titleAttr
 
         if let factsObj = item["facts"]?.objectValue {
@@ -6748,7 +7403,7 @@ private final class TspPickerRowCell: NSView {
             if !pieces.isEmpty {
                 hasFacts = true
                 factsLabel.isHidden = false
-                factsLabel.font = TspPalette.bodyFont(sans: sans, size: 12)
+                factsLabel.font = TspPalette.bodyFont(sans: sans, size: 11.5)
                 factsLabel.textColor = TspPalette.dim
                 factsLabel.stringValue = pieces.joined(separator: "  ·  ")
             } else {
@@ -6759,16 +7414,417 @@ private final class TspPickerRowCell: NSView {
             hasFacts = false
             factsLabel.isHidden = true
         }
+        needsLayout = true
+    }
 
-        if let detail = item["detail"]?.stringValue ?? item["desc"]?.stringValue, !detail.isEmpty {
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = bounds.height
+        let insetX: CGFloat = isSnug ? 6 : 10
+        highlightBox.frame = NSRect(x: insetX, y: 1, width: max(0, w - insetX * 2), height: max(0, h - 2))
+
+        var leftX: CGFloat = insetX + 10
+        let rightLimit: CGFloat = max(leftX, w - insetX - 10)
+        let topY: CGFloat = hasDetail ? 6 : floor((h - 18) / 2)
+
+        if hasIcon {
+            iconView.frame = NSRect(x: leftX, y: topY + 1, width: 15, height: 15)
+            leftX += 21
+        }
+        if hasDot {
+            dotView.frame = NSRect(x: leftX, y: topY + 6, width: 6, height: 6)
+            leftX += 11
+        }
+
+        var factsWidth: CGFloat = 0
+        if hasFacts {
+            let needed = ceil(factsLabel.attributedStringValue.size().width) + 4
+            factsWidth = min(needed, max(0, (rightLimit - leftX) * 0.45))
+            factsLabel.frame = NSRect(x: rightLimit - factsWidth, y: topY + 1, width: factsWidth, height: 17)
+        }
+
+        let titleRight = hasFacts ? max(leftX, rightLimit - factsWidth - 10) : rightLimit
+        titleLabel.frame = NSRect(x: leftX, y: topY, width: max(0, titleRight - leftX), height: 19)
+
+        if hasDetail {
+            detailLabel.frame = NSRect(x: insetX + 10, y: 26, width: max(0, rightLimit - (insetX + 10)), height: 16)
+        }
+    }
+}
+
+// MARK: - Virtualized Scrollable List (`/` skills & slash-command `omp.autocomplete` dropdown)
+
+@MainActor
+final class TspListView: NSView, NSTableViewDataSource, NSTableViewDelegate {
+    struct RowEntry: Equatable {
+        var itemId: TspValue
+        var nodeId: String?
+        var icon: String?
+        var tone: String?
+        var label: TspValue?
+        var detail: TspValue?
+        var value: TspValue?
+        var itemSelected: Bool
+    }
+
+    var onFocusAfterClick: (() -> Void)?
+    var onSelect: ((TspValue) -> Void)?
+    var onActivate: ((TspValue) -> Void)?
+
+    private(set) var rows: [RowEntry] = []
+    private var rowByKey: [TspValue: Int] = [:]
+    private var selectedVal: TspValue?
+    private var maxLines: Int = 10
+    private var sans: Bool = true
+    private var lastRowsSignature: [RowEntry] = []
+    private var lastSans: Bool?
+
+    let tableScroll = NSScrollView()
+    let tableView = NSTableView()
+    private let emptyLabel = NSTextField(labelWithString: "")
+    private var preferredHeightConstraint: NSLayoutConstraint?
+
+    private static let rowCellId = NSUserInterfaceItemIdentifier("TspListRowCell")
+    private static let rowHeight: CGFloat = 30
+
+    override var isFlipped: Bool { true }
+
+    override var intrinsicContentSize: NSSize {
+        let h: CGFloat
+        if rows.isEmpty {
+            h = 36
+        } else {
+            h = CGFloat(min(rows.count, maxLines)) * Self.rowHeight + 4
+        }
+        return NSSize(width: NSView.noIntrinsicMetric, height: h)
+    }
+
+    init() {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setupViews()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    private func setupViews() {
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
+        col.resizingMask = .autoresizingMask
+        tableView.addTableColumn(col)
+        tableView.headerView = nil
+        tableView.backgroundColor = .clear
+        tableView.selectionHighlightStyle = .none
+        tableView.intercellSpacing = .zero
+        tableView.usesAutomaticRowHeights = false
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.focusRingType = .none
+        tableView.allowsEmptySelection = true
+        tableView.allowsMultipleSelection = false
+        tableView.refusesFirstResponder = true
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.target = self
+        tableView.action = #selector(handleSingleClick)
+        tableView.doubleAction = #selector(handleDoubleClick)
+
+        tableScroll.translatesAutoresizingMaskIntoConstraints = false
+        tableScroll.drawsBackground = false
+        tableScroll.hasVerticalScroller = true
+        tableScroll.hasHorizontalScroller = false
+        tableScroll.autohidesScrollers = true
+        tableScroll.scrollerStyle = .overlay
+        tableScroll.borderType = .noBorder
+        tableScroll.contentInsets = NSEdgeInsets(top: 2, left: 0, bottom: 2, right: 0)
+        tableScroll.automaticallyAdjustsContentInsets = false
+        tableScroll.documentView = tableView
+
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        emptyLabel.isEditable = false
+        emptyLabel.isSelectable = false
+        emptyLabel.drawsBackground = false
+        emptyLabel.isBordered = false
+        emptyLabel.isHidden = true
+
+        addSubview(tableScroll)
+        addSubview(emptyLabel)
+        let prefH = heightAnchor.constraint(equalToConstant: 36)
+        prefH.priority = .defaultHigh
+        preferredHeightConstraint = prefH
+        NSLayoutConstraint.activate([
+            prefH,
+            tableScroll.leadingAnchor.constraint(equalTo: leadingAnchor),
+            tableScroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            tableScroll.topAnchor.constraint(equalTo: topAnchor),
+            tableScroll.bottomAnchor.constraint(equalTo: bottomAnchor),
+            emptyLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
+            emptyLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    override func layout() {
+        super.layout()
+        let targetColW = max(1, tableScroll.contentView.bounds.width)
+        if let col = tableView.tableColumns.first, abs(col.width - targetColW) > 0.5 {
+            col.width = targetColW
+        }
+    }
+
+    func update(node: TspNode, doc: TspDocument, sans: Bool) {
+        self.sans = sans
+        let newMaxLines = max(1, min(16, node.props["max"]?["lines"]?.intValue ?? 10))
+        let maxChanged = (newMaxLines != maxLines)
+        maxLines = newMaxLines
+
+        var newRows: [RowEntry] = []
+        var newMap: [TspValue: Int] = [:]
+        if !node.children.isEmpty {
+            newRows.reserveCapacity(node.children.count)
+            for cid in node.children {
+                guard let child = doc.node(cid), !child.isHidden else { continue }
+                let itemVal = child.props["value"] ?? .string(child.id)
+                let idx = newRows.count
+                newMap[.string(child.id)] = idx
+                newMap[itemVal] = idx
+                newRows.append(RowEntry(
+                    itemId: itemVal,
+                    nodeId: child.id,
+                    icon: child.props["icon"]?.stringValue,
+                    tone: child.props["tone"]?.stringValue,
+                    label: child.props["label"] ?? child.props["text"],
+                    detail: child.props["detail"] ?? child.props["desc"],
+                    value: child.props["value"]?.arrayValue != nil ? child.props["value"] : nil,
+                    itemSelected: child.props["selected"]?.boolValue == true || child.props["active"]?.boolValue == true
+                ))
+            }
+        } else if let items = node.props["items"]?.arrayValue {
+            newRows.reserveCapacity(items.count)
+            for (i, item) in items.enumerated() {
+                let itemVal = item["id"] ?? item["value"] ?? .number(Double(i))
+                newMap[itemVal] = newRows.count
+                newRows.append(RowEntry(
+                    itemId: itemVal,
+                    nodeId: item["id"]?.stringValue,
+                    icon: item["icon"]?.stringValue,
+                    tone: item["tone"]?.stringValue,
+                    label: item["label"] ?? item,
+                    detail: item["detail"] ?? item["desc"],
+                    value: item["value"]?.arrayValue != nil ? item["value"] : nil,
+                    itemSelected: item["selected"]?.boolValue == true
+                ))
+            }
+        }
+
+        let newSelected = node.props["selected"]
+        let oldSelected = selectedVal
+        let dataChanged = (newRows != lastRowsSignature) || (lastSans != sans) || maxChanged
+        lastSans = sans
+        selectedVal = newSelected
+
+        if dataChanged {
+            lastRowsSignature = newRows
+            rows = newRows
+            rowByKey = newMap
+            let emptyText = node.props["empty"]?.stringValue ?? "No items"
+            emptyLabel.isHidden = !rows.isEmpty
+            tableScroll.isHidden = rows.isEmpty
+            if rows.isEmpty {
+                emptyLabel.font = TspPalette.bodyFont(sans: sans, size: 12.5)
+                emptyLabel.textColor = TspPalette.dim
+                emptyLabel.stringValue = emptyText
+            }
+            tableView.reloadData()
+            if let newSelected, let selRow = rowByKey[newSelected] {
+                tableView.scrollRowToVisible(selRow)
+            } else if !rows.isEmpty {
+                tableView.scrollRowToVisible(0)
+            }
+            let targetH: CGFloat = rows.isEmpty ? 36 : (CGFloat(min(rows.count, maxLines)) * Self.rowHeight + 4)
+            preferredHeightConstraint?.constant = targetH
+            invalidateIntrinsicContentSize()
+        } else if oldSelected != newSelected {
+            if let oldSelected, let oldRow = rowByKey[oldSelected],
+               let oldCell = tableView.view(atColumn: 0, row: oldRow, makeIfNecessary: false) as? TspListRowCell {
+                oldCell.setSelected(false)
+            }
+            if let newSelected, let newRow = rowByKey[newSelected] {
+                if let newCell = tableView.view(atColumn: 0, row: newRow, makeIfNecessary: false) as? TspListRowCell {
+                    newCell.setSelected(true)
+                }
+                tableView.scrollRowToVisible(newRow)
+            }
+        }
+    }
+
+    private func isRowSelected(_ entry: RowEntry) -> Bool {
+        if entry.itemSelected { return true }
+        guard let selectedVal else { return false }
+        if let nid = entry.nodeId, selectedVal == .string(nid) { return true }
+        return selectedVal == entry.itemId
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        rows.count
+    }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        Self.rowHeight
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard rows.indices.contains(row) else { return nil }
+        let cell = (tableView.makeView(withIdentifier: Self.rowCellId, owner: self) as? TspListRowCell)
+            ?? TspListRowCell(identifier: Self.rowCellId)
+        let entry = rows[row]
+        cell.configure(entry: entry, sans: sans, isSelected: isRowSelected(entry))
+        return cell
+    }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        false
+    }
+
+    @objc private func handleSingleClick() {
+        onFocusAfterClick?()
+        let row = tableView.clickedRow
+        guard rows.indices.contains(row) else { return }
+        let entry = rows[row]
+        let payload = entry.nodeId.map(TspValue.string) ?? entry.itemId
+        if isRowSelected(entry) {
+            onActivate?(payload)
+        } else {
+            onSelect?(payload)
+        }
+    }
+
+    @objc private func handleDoubleClick() {
+        onFocusAfterClick?()
+        let row = tableView.clickedRow
+        guard rows.indices.contains(row) else { return }
+        let entry = rows[row]
+        let payload = entry.nodeId.map(TspValue.string) ?? entry.itemId
+        onActivate?(payload)
+    }
+}
+
+@MainActor
+private final class TspListRowCell: NSView {
+    private let highlightBox = NSView()
+    private let selectionBar = NSView()
+    private let iconView = NSImageView()
+    private let labelField = NSTextField(labelWithString: "")
+    private let detailField = NSTextField(labelWithString: "")
+    private let valueField = NSTextField(labelWithString: "")
+    private var hasIcon = false
+    private var hasDetail = false
+    private var hasValue = false
+    private var currentIconName: String?
+    private var currentTone: String?
+
+    override var isFlipped: Bool { true }
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        highlightBox.wantsLayer = true
+        highlightBox.layer?.cornerRadius = 6
+        addSubview(highlightBox)
+
+        selectionBar.wantsLayer = true
+        selectionBar.layer?.cornerRadius = 1
+        selectionBar.layer?.backgroundColor = TspPalette.skill.cgColor
+        selectionBar.isHidden = true
+        addSubview(selectionBar)
+
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.imageAlignment = .alignCenter
+        iconView.isHidden = true
+        addSubview(iconView)
+
+        for lbl in [labelField, detailField, valueField] {
+            lbl.isEditable = false
+            lbl.isSelectable = false
+            lbl.drawsBackground = false
+            lbl.isBordered = false
+            lbl.lineBreakMode = .byTruncatingTail
+            lbl.maximumNumberOfLines = 1
+            addSubview(lbl)
+        }
+        valueField.alignment = .right
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func setSelected(_ selected: Bool) {
+        highlightBox.layer?.backgroundColor = (selected ? TspPalette.selectedBg : .clear).cgColor
+        selectionBar.isHidden = !selected
+        if let iconName = currentIconName {
+            iconView.contentTintColor = TspPalette.iconTint(forIcon: iconName, tone: currentTone, isSelected: selected)
+            selectionBar.layer?.backgroundColor = (iconName == "skill" ? TspPalette.skill : TspPalette.accent).cgColor
+        } else {
+            selectionBar.layer?.backgroundColor = TspPalette.accent.cgColor
+        }
+    }
+
+    func configure(entry: TspListView.RowEntry, sans: Bool, isSelected: Bool) {
+        currentIconName = entry.icon
+        currentTone = entry.tone
+        setSelected(isSelected)
+
+        if let iconName = entry.icon,
+           let sym = TspPalette.symbolName(forIcon: iconName),
+           let baseImg = NSImage(systemSymbolName: sym, accessibilityDescription: iconName) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: iconName == "skill" ? .medium : .regular)
+            iconView.image = baseImg.withSymbolConfiguration(cfg) ?? baseImg
+            iconView.contentTintColor = TspPalette.iconTint(forIcon: iconName, tone: entry.tone, isSelected: isSelected)
+            iconView.isHidden = false
+            hasIcon = true
+        } else {
+            iconView.isHidden = true
+            hasIcon = false
+        }
+
+        if let spans = entry.label?.arrayValue {
+            labelField.attributedStringValue = TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: 13)
+        } else {
+            let text = entry.label?.stringValue ?? ""
+            labelField.attributedStringValue = NSAttributedString(string: text, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 13, weight: isSelected ? .medium : .regular),
+                .foregroundColor: TspPalette.fg,
+            ])
+        }
+
+        if let detailSpans = entry.detail?.arrayValue, !detailSpans.isEmpty {
             hasDetail = true
-            detailLabel.isHidden = false
-            detailLabel.font = TspPalette.bodyFont(sans: sans, size: 12)
-            detailLabel.textColor = TspPalette.muted
-            detailLabel.stringValue = detail
+            detailField.isHidden = false
+            detailField.attributedStringValue = TspTextFormatter.attributedString(forSpans: detailSpans, sans: sans, baseSize: 12, baseColor: TspPalette.muted)
+        } else if let detailStr = entry.detail?.stringValue, !detailStr.isEmpty {
+            hasDetail = true
+            detailField.isHidden = false
+            detailField.attributedStringValue = NSAttributedString(string: detailStr, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 12),
+                .foregroundColor: TspPalette.muted,
+            ])
         } else {
             hasDetail = false
-            detailLabel.isHidden = true
+            detailField.isHidden = true
+        }
+
+        if let valSpans = entry.value?.arrayValue, !valSpans.isEmpty {
+            hasValue = true
+            valueField.isHidden = false
+            valueField.attributedStringValue = TspTextFormatter.attributedString(forSpans: valSpans, sans: sans, baseSize: 11.5, baseColor: TspPalette.dim)
+        } else {
+            hasValue = false
+            valueField.isHidden = true
         }
         needsLayout = true
     }
@@ -6777,29 +7833,35 @@ private final class TspPickerRowCell: NSView {
         super.layout()
         let w = bounds.width
         let h = bounds.height
-        highlightBox.frame = NSRect(x: 10, y: 1, width: max(0, w - 20), height: max(0, h - 2))
+        highlightBox.frame = NSRect(x: 2, y: 1, width: max(0, w - 4), height: max(0, h - 2))
+        selectionBar.frame = NSRect(x: 2, y: 6, width: 2, height: max(0, h - 12))
 
-        var leftX: CGFloat = 20
-        let rightLimit: CGFloat = max(leftX, w - 20)
-        let topY: CGFloat = hasDetail ? 6 : floor((h - 18) / 2)
+        var leftX: CGFloat = 10
+        let rightLimit: CGFloat = max(leftX, w - 10)
+        let textY: CGFloat = floor((h - 18) / 2)
 
-        if hasDot {
-            dotView.frame = NSRect(x: leftX, y: topY + 6, width: 6, height: 6)
-            leftX += 12
+        if hasIcon {
+            iconView.frame = NSRect(x: leftX, y: floor((h - 15) / 2), width: 15, height: 15)
+            leftX += 22
         }
 
-        var factsWidth: CGFloat = 0
-        if hasFacts {
-            let needed = ceil(factsLabel.attributedStringValue.size().width) + 4
-            factsWidth = min(needed, max(0, (rightLimit - leftX) * 0.55))
-            factsLabel.frame = NSRect(x: rightLimit - factsWidth, y: topY + 1, width: factsWidth, height: 17)
+        var valueWidth: CGFloat = 0
+        if hasValue {
+            let needed = ceil(valueField.attributedStringValue.size().width) + 4
+            valueWidth = min(needed, max(0, (rightLimit - leftX) * 0.30))
+            valueField.frame = NSRect(x: rightLimit - valueWidth, y: textY + 1, width: valueWidth, height: 17)
         }
 
-        let titleRight = hasFacts ? max(leftX, rightLimit - factsWidth - 10) : rightLimit
-        titleLabel.frame = NSRect(x: leftX, y: topY, width: max(0, titleRight - leftX), height: 19)
-
+        let contentRight = hasValue ? max(leftX, rightLimit - valueWidth - 10) : rightLimit
         if hasDetail {
-            detailLabel.frame = NSRect(x: 20, y: 26, width: max(0, rightLimit - 20), height: 16)
+            let labelNeeded = ceil(labelField.attributedStringValue.size().width) + 4
+            let maxLabelW = max(80, (contentRight - leftX) * 0.55)
+            let labelW = min(labelNeeded, maxLabelW)
+            labelField.frame = NSRect(x: leftX, y: textY, width: labelW, height: 19)
+            let detailX = leftX + labelW + 8
+            detailField.frame = NSRect(x: detailX, y: textY + 1, width: max(0, contentRight - detailX), height: 17)
+        } else {
+            labelField.frame = NSRect(x: leftX, y: textY, width: max(0, contentRight - leftX), height: 19)
         }
     }
 }

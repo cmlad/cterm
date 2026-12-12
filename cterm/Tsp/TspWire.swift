@@ -192,9 +192,13 @@ nonisolated enum TspWire {
         let verb = String(decoding: bytes[bytes.startIndex..<semi], as: UTF8.self)
         var params: [(String, String)] = []
         var pos = bytes.index(after: semi)
+        let isFrameVerb = (verb == "f")
         while pos < bytes.endIndex, let nextSemi = bytes[pos...].firstIndex(of: 0x3B) {
             let seg = bytes[pos..<nextSemi]
             guard let pair = parseParam(seg) else { break }
+            // Frame verbs (`f`) only define chunking params `c` and `m` (§2.4);
+            // stopping on unknown keys prevents a mid-string chunk boundary like `k=v;` from being eaten.
+            if isFrameVerb && pair.0 != "c" && pair.0 != "m" { break }
             params.append(pair)
             pos = bytes.index(after: nextSemi)
         }
