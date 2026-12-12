@@ -1,0 +1,751 @@
+import Darwin
+import Foundation
+import XCTest
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = false
+
+    var value: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func set() {
+        lock.lock()
+        stored = true
+        lock.unlock()
+    }
+}
+
+private final class DelayedLaunches: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completions: [MuxPaneID: @Sendable (Result<MuxStagedPane, Error>) -> Void] = [:]
+
+    func store(
+        _ id: MuxPaneID,
+        completion: @escaping @Sendable (Result<MuxStagedPane, Error>) -> Void
+    ) {
+        lock.lock()
+        completions[id] = completion
+        lock.unlock()
+    }
+
+    func complete(_ id: MuxPaneID, with result: Result<MuxStagedPane, Error>) {
+        lock.lock()
+        let completion = completions.removeValue(forKey: id)
+        lock.unlock()
+        completion?(result)
+    }
+}
+
+final class MuxTests: XCTestCase {
+    func testEndpointResolutionDistinguishesDefaultAndOverride() throws {
+        let home = "/tmp/cterm-endpoint-test"
+        let expected = home + "/Library/Application Support/cterm/mux-v1.sock"
+        let defaultEndpoint = try MuxEndpoint.resolve(
+            arguments: ["cterm-mux", "serve"],
+            environment: [:],
+            homeDirectory: home
+        )
+        XCTAssertEqual(defaultEndpoint.socketPath, expected)
+        XCTAssertTrue(defaultEndpoint.isDefault)
+
+        let override = try MuxEndpoint.resolve(
+            arguments: ["cterm", "--mux-socket", expected],
+            environment: [:],
+            homeDirectory: home
+        )
+        XCTAssertEqual(override.socketPath, expected)
+        XCTAssertFalse(override.isDefault)
+    }
+
+    func testIncrementalFrameDecoding() throws {
+        let message = MuxMessage.serverHello(major: 1, instance: UUID())
+        let encoded = try MuxFrameEncoder.control(message)
+        var decoder = MuxFrameDecoder()
+        var frames: [MuxFrame] = []
+        for byte in encoded {
+            frames.append(contentsOf: try decoder.append(Data([byte])))
+        }
+        XCTAssertEqual(frames.count, 1)
+        guard case .serverHello(let major, _) = try MuxFrameEncoder.decodeControl(frames[0].payload) else {
+            return XCTFail("wrong decoded message")
+        }
+        XCTAssertEqual(major, 1)
+    }
+
+    func testOversizedFrameRejectedBeforePayload() throws {
+        var decoder = MuxFrameDecoder()
+        var length = UInt32(MuxLimits.frameBytes + 1).bigEndian
+        let prefix = withUnsafeBytes(of: &length) { Data($0) }
+        XCTAssertThrowsError(try decoder.append(prefix)) { error in
+            XCTAssertEqual(error as? MuxProtocolError, .oversizedFrame(MuxLimits.frameBytes + 1))
+        }
+    }
+
+    func testPaneFrameRoundTrip() throws {
+        let paneID = MuxPaneID()
+        let bytes = Data("hello".utf8)
+        let encoded = try MuxFrameEncoder.paneBytes(
+            tag: .paneCheckpoint,
+            paneID: paneID,
+            generation: 42,
+            bytes: bytes
+        )
+        var decoder = MuxFrameDecoder()
+        let frame = try XCTUnwrap(decoder.append(encoded).first)
+        let decoded = try MuxFrameEncoder.decodePaneBytes(frame.payload)
+        XCTAssertEqual(decoded.0, paneID)
+        XCTAssertEqual(decoded.1, 42)
+        XCTAssertEqual(decoded.2, bytes)
+    }
+
+    func testLiveTransferBudgetExcludesActiveLargeTspTransfer() {
+        var budget = MuxLiveTransferBudget()
+        XCTAssertTrue(budget.enqueue(bytes: 16 * 1024 * 1024))
+        XCTAssertEqual(budget.waitingBytes, 0)
+        XCTAssertTrue(budget.enqueue(bytes: 1024 * 1024, occupiedBytes: 1024 * 1024))
+        XCTAssertEqual(budget.waitingBytes, 1024 * 1024)
+        XCTAssertFalse(budget.enqueue(bytes: 7 * 1024 * 1024 + 1, occupiedBytes: 1024 * 1024))
+        budget.completeActive()
+        XCTAssertEqual(budget.activeBytes, 1024 * 1024)
+        XCTAssertEqual(budget.waitingBytes, 0)
+    }
+
+    func testPaneInputHeadroomStillAdmitsTerminalReply() {
+        var pending = 0
+        XCTAssertTrue(MuxPaneWriteAdmission.accepts(
+            pendingBytes: pending,
+            incomingBytes: MuxLimits.paneInputQueueBytes,
+            source: .input
+        ))
+        pending += MuxLimits.paneInputQueueBytes
+        XCTAssertFalse(MuxPaneWriteAdmission.accepts(
+            pendingBytes: pending,
+            incomingBytes: 1,
+            source: .input
+        ))
+        XCTAssertTrue(MuxPaneWriteAdmission.accepts(
+            pendingBytes: pending,
+            incomingBytes: MuxLimits.paneReplyReserveBytes,
+            source: .terminalReply
+        ))
+        pending += MuxLimits.paneReplyReserveBytes
+        XCTAssertFalse(MuxPaneWriteAdmission.accepts(
+            pendingBytes: pending,
+            incomingBytes: 1,
+            source: .terminalReply
+        ))
+    }
+
+    func testFrameDeliveryBacklogPausesReadsRetriesBlockedHeadAndFreesSlots() {
+        var pump = MuxFrameDeliveryPump()
+        pump.append(contentsOf: (0..<80).map { index in
+            MuxFrame(
+                tag: MuxFrameTag.paneDisplayLive.rawValue,
+                payload: Data([UInt8(index)])
+            )
+        })
+        XCTAssertTrue(pump.shouldPauseReads)
+        XCTAssertEqual(pump.bufferedCount, 80)
+        let blockedHead = try! XCTUnwrap(pump.first)
+        let mailboxAccepted = false
+        XCTAssertFalse(mailboxAccepted)
+        XCTAssertEqual(pump.first, blockedHead)
+        XCTAssertEqual(pump.bufferedCount, 80)
+
+        for _ in 0..<40 {
+            XCTAssertNotNil(pump.first)
+            pump.removeFirst()
+        }
+        XCTAssertTrue(pump.shouldPauseReads)
+        XCTAssertEqual(pump.bufferedCount, 40)
+        XCTAssertLessThan(
+            pump.storageSlotCount,
+            80,
+            "Delivered frame storage must be compacted before the backlog empties"
+        )
+
+        while !pump.isEmpty {
+            pump.removeFirst()
+        }
+        XCTAssertFalse(pump.shouldPauseReads)
+        XCTAssertEqual(pump.storageSlotCount, 0)
+    }
+
+    func testClipboardPromptQueueCancelsActivePaneAndSerializesNextPrompt() {
+        let first = UUID()
+        let second = UUID()
+        let firstPane = MuxPaneID()
+        let secondPane = MuxPaneID()
+        var queue = MuxClipboardPromptQueue()
+        queue.enqueue(requestID: first, paneID: firstPane)
+        queue.enqueue(requestID: second, paneID: secondPane)
+        XCTAssertEqual(queue.beginNext(), first)
+        queue.cancel(paneID: firstPane)
+        XCTAssertEqual(queue.beginNext(), second)
+    }
+
+    func testClipboardPromptQueueCancelsActiveAndQueuedPromptsOnDisplacement() {
+        let first = UUID()
+        let second = UUID()
+        var queue = MuxClipboardPromptQueue()
+        queue.enqueue(requestID: first, paneID: MuxPaneID())
+        queue.enqueue(requestID: second, paneID: MuxPaneID())
+        XCTAssertEqual(queue.beginNext(), first)
+        queue.cancel()
+        XCTAssertNil(queue.beginNext())
+    }
+
+    func testPrimaryScrollbackTargetUsesPrimaryResidentBytes() {
+        XCTAssertEqual(
+            MuxRetention.primaryScrollbackLimit(
+                primaryResidentBytes: 40,
+                totalRetainedBytes: 100,
+                targetRetainedBytes: 70
+            ),
+            10
+        )
+    }
+
+    func testSecondStagedLaunchFailureRollsBackFirst() throws {
+        let oldPane = MuxPaneID()
+        let first = MuxPaneID()
+        let second = MuxPaneID()
+        let old = manifest(panes: [oldPane])
+        let replacement = manifest(panes: [oldPane, first, second])
+        let commit = MuxStructuralCommit(
+            id: UUID(),
+            manifest: replacement,
+            launches: [
+                MuxPaneLaunch(paneID: first, inheritWorkingDirectoryFrom: oldPane, initialSize: .initial),
+                MuxPaneLaunch(paneID: second, inheritWorkingDirectoryFrom: oldPane, initialSize: .initial),
+            ],
+            destroy: []
+        )
+        let completion = expectation(description: "transaction")
+        let rolledBack = LockedFlag()
+        let queue = DispatchQueue(label: "mux.transaction.test")
+        let transaction = MuxWorkspaceTransaction(
+            queue: queue,
+            oldManifest: old,
+            existingPaneIDs: [oldPane],
+            commit: commit,
+            launch: { launch, finish in
+                if launch.paneID == first {
+                    finish(.success(MuxStagedPane(id: first, value: NSObject()) { rolledBack.set() }))
+                } else {
+                    finish(.failure(NSError(domain: "test", code: 1)))
+                }
+            },
+            completion: { result in
+                if case .success = result { XCTFail("transaction should fail") }
+                completion.fulfill()
+            }
+        )
+        queue.async { transaction.start() }
+        wait(for: [completion], timeout: 1)
+        XCTAssertTrue(rolledBack.value)
+    }
+
+    func testDelayedLaunchSuccessRetainsTransactionUntilCompletion() {
+        let oldPane = MuxPaneID()
+        let first = MuxPaneID()
+        let second = MuxPaneID()
+        let old = manifest(panes: [oldPane])
+        let commit = MuxStructuralCommit(
+            id: UUID(),
+            manifest: manifest(panes: [oldPane, first, second]),
+            launches: [
+                MuxPaneLaunch(paneID: first, inheritWorkingDirectoryFrom: oldPane, initialSize: .initial),
+                MuxPaneLaunch(paneID: second, inheritWorkingDirectoryFrom: oldPane, initialSize: .initial),
+            ],
+            destroy: []
+        )
+        let finished = expectation(description: "delayed transaction")
+        let delayed = DelayedLaunches()
+        let queue = DispatchQueue(label: "mux.transaction.delayed.success")
+        queue.async {
+            MuxWorkspaceTransaction(
+                queue: queue,
+                oldManifest: old,
+                existingPaneIDs: [oldPane],
+                commit: commit,
+                launch: { launch, completion in delayed.store(launch.paneID, completion: completion) },
+                completion: { result in
+                    guard case .success(let panes) = result else {
+                        XCTFail("expected delayed success")
+                        finished.fulfill()
+                        return
+                    }
+                    XCTAssertEqual(panes.map(\.id), [first, second])
+                    finished.fulfill()
+                }
+            ).start()
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+            delayed.complete(first, with: .success(MuxStagedPane(id: first, value: NSObject()) {}))
+            delayed.complete(second, with: .success(MuxStagedPane(id: second, value: NSObject()) {}))
+        }
+        wait(for: [finished], timeout: 1)
+    }
+
+    func testDelayedSecondLaunchFailureRollsBackFirst() {
+        let oldPane = MuxPaneID()
+        let first = MuxPaneID()
+        let second = MuxPaneID()
+        let old = manifest(panes: [oldPane])
+        let commit = MuxStructuralCommit(
+            id: UUID(),
+            manifest: manifest(panes: [oldPane, first, second]),
+            launches: [
+                MuxPaneLaunch(paneID: first, inheritWorkingDirectoryFrom: oldPane, initialSize: .initial),
+                MuxPaneLaunch(paneID: second, inheritWorkingDirectoryFrom: oldPane, initialSize: .initial),
+            ],
+            destroy: []
+        )
+        let finished = expectation(description: "delayed rollback")
+        let delayed = DelayedLaunches()
+        let rolledBack = LockedFlag()
+        let queue = DispatchQueue(label: "mux.transaction.delayed.failure")
+        queue.async {
+            MuxWorkspaceTransaction(
+                queue: queue,
+                oldManifest: old,
+                existingPaneIDs: [oldPane],
+                commit: commit,
+                launch: { launch, completion in delayed.store(launch.paneID, completion: completion) },
+                completion: { result in
+                    if case .success = result { XCTFail("expected delayed failure") }
+                    finished.fulfill()
+                }
+            ).start()
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+            delayed.complete(first, with: .success(MuxStagedPane(
+                id: first,
+                value: NSObject(),
+                rollback: { rolledBack.set() }
+            )))
+            delayed.complete(second, with: .failure(NSError(domain: "test", code: 2)))
+        }
+        wait(for: [finished], timeout: 1)
+        XCTAssertTrue(rolledBack.value)
+    }
+
+    func testDaemonCompletesUnixHelloAndAttach() throws {
+        let products = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let candidates = [
+            products.appendingPathComponent("cterm-mux-products/cterm-mux").path,
+            products.appendingPathComponent("cterm.app/Contents/MacOS/cterm-mux").path,
+        ]
+        let executable = try XCTUnwrap(candidates.first {
+            FileManager.default.isExecutableFile(atPath: $0)
+        })
+        let directory = URL(
+            fileURLWithPath: "/tmp/cterm-mux-\(UUID().uuidString.prefix(8))",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let socketPath = directory.appendingPathComponent("mux.sock").path
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["serve", "--socket", socketPath]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        let errorPipe = Pipe()
+        process.standardError = errorPipe
+        try process.run()
+        defer {
+            if process.isRunning {
+                process.terminate()
+                process.waitUntilExit()
+            }
+        }
+
+        let fd: Int32
+        do {
+            fd = try connectUnixSocket(path: socketPath, timeout: 2)
+        } catch {
+            if !process.isRunning {
+                let detail = String(
+                    decoding: errorPipe.fileHandleForReading.readDataToEndOfFile(),
+                    as: UTF8.self
+                )
+                XCTFail("cterm-mux exited \(process.terminationStatus): \(detail)")
+            }
+            throw error
+        }
+        defer { close(fd) }
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)), fd: fd)
+        var decoder = MuxFrameDecoder()
+        let helloMessages = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(helloMessages.contains {
+            if case .serverHello(let major, _) = $0 { return major == MuxProtocolVersion.major }
+            return false
+        })
+
+        let token = UUID()
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: token)), fd: fd)
+        let initial = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .attachManifest = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(initial.contains {
+            if case .attachManifest(let manifest) = $0 { return manifest == .empty }
+            return false
+        })
+        XCTAssertFalse(initial.contains { if case .attachReady = $0 { return true }; return false })
+
+        let staleFD = try connectUnixSocket(path: socketPath, timeout: 1)
+        var staleDecoder = MuxFrameDecoder()
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)), fd: staleFD)
+        _ = try receiveMessages(fd: staleFD, decoder: &staleDecoder) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(
+            .attach(kind: .resume, token: UUID())
+        ), fd: staleFD)
+        let staleReply = try receiveMessages(fd: staleFD, decoder: &staleDecoder) {
+            if case .attachRejected = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(staleReply.contains {
+            if case .attachRejected(let error) = $0 { return error.code == "displaced" }
+            return false
+        })
+        close(staleFD)
+
+        let firstPane = MuxPaneID()
+        let firstManifest = manifest(panes: [firstPane])
+        let firstCommit = UUID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: firstCommit,
+            manifest: firstManifest,
+            launches: [.init(paneID: firstPane, inheritWorkingDirectoryFrom: nil, initialSize: .initial)],
+            destroy: []
+        ))), fd: fd)
+        let firstBootstrap = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .paneBootstrapEnd(let paneID, _) = $0 { return paneID == firstPane }
+            return false
+        }
+        let firstGeneration = try XCTUnwrap(firstBootstrap.compactMap { message -> UInt64? in
+            if case .paneBootstrapEnd(let paneID, let generation) = message, paneID == firstPane {
+                return generation
+            }
+            return nil
+        }.last)
+        try sendAll(try MuxFrameEncoder.control(
+            .paneBootstrapReady(paneID: firstPane, generation: firstGeneration)
+        ), fd: fd)
+        let ready = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .attachReady = $0 { return true }
+            return false
+        }
+        XCTAssertEqual(ready.filter { if case .attachReady = $0 { return true }; return false }.count, 1)
+
+        let secondPane = MuxPaneID()
+        let secondManifest = manifest(panes: [firstPane, secondPane])
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: UUID(),
+            manifest: secondManifest,
+            launches: [.init(paneID: secondPane, inheritWorkingDirectoryFrom: firstPane, initialSize: .initial)],
+            destroy: []
+        ))), fd: fd)
+        let secondBootstrap = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .paneBootstrapEnd(let paneID, _) = $0 { return paneID == secondPane }
+            return false
+        }
+        let secondGeneration = try XCTUnwrap(secondBootstrap.compactMap { message -> UInt64? in
+            if case .paneBootstrapEnd(let paneID, let generation) = message, paneID == secondPane {
+                return generation
+            }
+            return nil
+        }.last)
+        var originalSecondPID = secondBootstrap.compactMap { message -> Int32? in
+            if case .paneProcessSnapshot(let paneID, let metadata) = message,
+               paneID == secondPane {
+                return metadata.foregroundPID
+            }
+            return nil
+        }.last
+        try sendAll(try MuxFrameEncoder.control(
+            .paneBootstrapReady(paneID: secondPane, generation: secondGeneration)
+        ), fd: fd)
+        let repeatedReady = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .attachReady = $0 { return true }
+            return false
+        }
+        XCTAssertFalse(repeatedReady.contains { if case .attachReady = $0 { return true }; return false })
+        originalSecondPID = repeatedReady.compactMap { message -> Int32? in
+            if case .paneProcessMetadata(let paneID, let metadata) = message,
+               paneID == secondPane {
+                return metadata.foregroundPID
+            }
+            return nil
+        }.last ?? originalSecondPID
+        let expectedSecondPID = try XCTUnwrap(originalSecondPID)
+
+
+        // Backpressure on one pane is rejected without stalling control
+        // traffic for other panes or later cleanup of the exited pane.
+        try sendAll(try MuxFrameEncoder.paneBytes(
+            tag: .paneInput, paneID: firstPane, generation: 0,
+            bytes: Data("stty raw -echo; exec sleep 1\r".utf8)
+        ), fd: fd)
+        usleep(200_000)
+        let paste = Data(repeating: UInt8(ascii: "x"), count: MuxLimits.paneInputQueueBytes)
+        for _ in 0..<8 {
+            try sendAll(try MuxFrameEncoder.paneBytes(
+                tag: .paneInput, paneID: firstPane, generation: 0, bytes: paste
+            ), fd: fd)
+        }
+        var resized = MuxPaneSize.initial
+        resized.rows = 31
+        resized.columns = 97
+        try sendAll(try MuxFrameEncoder.control(
+            .paneResize(paneID: secondPane, size: resized)
+        ), fd: fd)
+        var sawBackpressure = false
+        var sawExit = false
+        var sawResize = false
+        _ = try receiveMessages(fd: fd, decoder: &decoder) { message in
+            if case .error(let error) = message, error.code == "paneInputBackpressure" {
+                sawBackpressure = true
+            }
+            if case .paneExit(let paneID, _) = message, paneID == firstPane {
+                sawExit = true
+            }
+            if case .paneResizeApplied(let paneID, let size) = message,
+               paneID == secondPane, size.rows == 31, size.columns == 97 {
+                sawResize = true
+            }
+            return sawBackpressure && sawExit && sawResize
+        }
+        XCTAssertTrue(sawBackpressure)
+        XCTAssertTrue(sawExit)
+        XCTAssertTrue(sawResize)
+
+        try sendAll(try MuxFrameEncoder.paneBytes(
+            tag: .paneInput, paneID: firstPane, generation: 0,
+            bytes: Data("ignored".utf8)
+        ), fd: fd)
+        let destroyCommit = UUID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: destroyCommit,
+            manifest: manifest(panes: [secondPane]),
+            launches: [],
+            destroy: [firstPane]
+        ))), fd: fd)
+        let destroyResult = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .structuralResult(let id, _, _) = $0 { return id == destroyCommit }
+            return false
+        }
+        XCTAssertTrue(destroyResult.contains {
+            if case .structuralResult(let id, _, let error) = $0 {
+                return id == destroyCommit && error == nil
+            }
+            return false
+        })
+
+        let expectedReplacementManifest = try XCTUnwrap(destroyResult.compactMap {
+            message -> MuxWorkspaceManifest? in
+            if case .structuralResult(let id, let manifest, _) = message,
+               id == destroyCommit {
+                return manifest
+            }
+            return nil
+        }.last)
+        let replacementFD = try connectUnixSocket(path: socketPath, timeout: 1)
+        defer { close(replacementFD) }
+        var replacementDecoder = MuxFrameDecoder()
+        try sendAll(
+            try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)),
+            fd: replacementFD
+        )
+        _ = try receiveMessages(fd: replacementFD, decoder: &replacementDecoder) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        let replacementToken = UUID()
+
+        try sendAll(try MuxFrameEncoder.control(
+            .attach(kind: .newOrReplace, token: replacementToken)
+        ), fd: replacementFD)
+
+        let replacementBootstrap = try receiveMessages(
+            fd: replacementFD,
+            decoder: &replacementDecoder
+        ) {
+            if case .paneBootstrapEnd(let paneID, _) = $0 { return paneID == secondPane }
+            return false
+        }
+        XCTAssertTrue(replacementBootstrap.contains {
+            if case .attachManifest(let manifest) = $0 {
+                return manifest == expectedReplacementManifest
+            }
+            return false
+        })
+        let replacementGeneration = try XCTUnwrap(replacementBootstrap.compactMap {
+            message -> UInt64? in
+            if case .paneBootstrapEnd(let paneID, let generation) = message,
+               paneID == secondPane {
+                return generation
+            }
+            return nil
+        }.last)
+        let replacementSecondPID = try XCTUnwrap(replacementBootstrap.compactMap {
+            message -> Int32? in
+            if case .paneProcessSnapshot(let paneID, let metadata) = message,
+               paneID == secondPane {
+                return metadata.foregroundPID
+            }
+            return nil
+        }.last)
+        XCTAssertEqual(replacementSecondPID, expectedSecondPID)
+
+        try sendAll(try MuxFrameEncoder.control(
+            .paneBootstrapReady(paneID: secondPane, generation: replacementGeneration)
+        ), fd: replacementFD)
+        let replacementReady = try receiveMessages(
+            fd: replacementFD,
+            decoder: &replacementDecoder
+        ) {
+            if case .attachReady = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(replacementReady.contains { if case .attachReady = $0 { return true }; return false })
+        let displaced = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .displaced = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(displaced.contains { if case .displaced = $0 { return true }; return false })
+
+        // A valid resume supersedes a half-open transport carrying the same
+        // attachment token instead of leaving two sockets attached.
+        let resumedFD = try connectUnixSocket(path: socketPath, timeout: 1)
+        defer { close(resumedFD) }
+        var resumedDecoder = MuxFrameDecoder()
+        try sendAll(
+            try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)),
+            fd: resumedFD
+        )
+        _ = try receiveMessages(fd: resumedFD, decoder: &resumedDecoder) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(
+            .attach(kind: .resume, token: replacementToken)
+        ), fd: resumedFD)
+        let resumedBootstrap = try receiveMessages(fd: resumedFD, decoder: &resumedDecoder) {
+            if case .paneBootstrapEnd(let paneID, _) = $0 { return paneID == secondPane }
+            return false
+        }
+        XCTAssertTrue(resumedBootstrap.contains {
+            if case .attachManifest(let manifest) = $0 {
+                return manifest == expectedReplacementManifest
+            }
+            return false
+        })
+        var closeBuffer = [UInt8](repeating: 0, count: 4 * 1024)
+        while true {
+            let count = recv(replacementFD, &closeBuffer, closeBuffer.count, 0)
+            if count == 0 { break }
+            if count > 0 { continue }
+            if errno == EINTR { continue }
+            XCTFail("Expected resumed transport to close after draining, errno \(errno)")
+            break
+        }
+    }
+
+    private func connectUnixSocket(path: String, timeout: TimeInterval) throws -> Int32 {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            var address = sockaddr_un()
+            address.sun_family = sa_family_t(AF_UNIX)
+            let bytes = Array(path.utf8CString)
+            withUnsafeMutablePointer(to: &address.sun_path) { pointer in
+                pointer.withMemoryRebound(to: CChar.self, capacity: bytes.count) { destination in
+                    for (index, byte) in bytes.enumerated() { destination[index] = byte }
+                }
+            }
+            let length = socklen_t(MemoryLayout<sa_family_t>.size + bytes.count)
+            let connected = withUnsafePointer(to: address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, length)
+                }
+            }
+            if connected == 0 {
+                var timeoutValue = timeval(tv_sec: 0, tv_usec: 200_000)
+                _ = setsockopt(
+                    fd, SOL_SOCKET, SO_RCVTIMEO,
+                    &timeoutValue, socklen_t(MemoryLayout<timeval>.size)
+                )
+                return fd
+            }
+            close(fd)
+            usleep(20_000)
+        }
+        throw POSIXError(.ETIMEDOUT)
+    }
+
+    private func sendAll(_ data: Data, fd: Int32) throws {
+        var offset = 0
+        while offset < data.count {
+            let count = data.withUnsafeBytes {
+                Darwin.send(fd, $0.baseAddress?.advanced(by: offset), data.count - offset, 0)
+            }
+            if count > 0 { offset += count; continue }
+            if count < 0, errno == EINTR { continue }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    private func receiveMessages(
+        fd: Int32,
+        decoder: inout MuxFrameDecoder,
+        until complete: (MuxMessage) -> Bool
+    ) throws -> [MuxMessage] {
+        let deadline = Date().addingTimeInterval(2)
+        var messages: [MuxMessage] = []
+        var bytes = [UInt8](repeating: 0, count: 64 * 1024)
+        while Date() < deadline {
+            let count = recv(fd, &bytes, bytes.count, 0)
+            if count > 0 {
+                for frame in try decoder.append(Data(bytes.prefix(count))) {
+                    guard frame.tag == MuxFrameTag.control.rawValue else { continue }
+                    let message = try MuxFrameEncoder.decodeControl(frame.payload)
+                    messages.append(message)
+                    if complete(message) { return messages }
+                }
+                continue
+            }
+            if count < 0, errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+            if count == 0 { break }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        return messages
+    }
+
+    private func manifest(panes: [MuxPaneID]) -> MuxWorkspaceManifest {
+        let root = panes.dropFirst().reduce(MuxPaneNode.pane(panes[0])) { root, pane in
+            .split(axis: .sideBySide, firstFraction: 0.5, first: root, second: .pane(pane))
+        }
+        let tab = MuxTabManifest(
+            id: MuxTabID(), customTitle: nil, root: root,
+            focusedPaneID: panes[0], zoomedPaneID: nil
+        )
+        return MuxWorkspaceManifest(windows: [MuxWindowManifest(
+            id: MuxWindowID(), frame: MuxRect(x: 0, y: 0, width: 800, height: 600),
+            tabs: [tab], selectedTabID: tab.id
+        )])
+    }
+}

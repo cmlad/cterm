@@ -10,6 +10,16 @@ private final class TerminalSplitView: NSSplitView {
     )
 
     override var dividerColor: NSColor { Self.lineColor }
+
+    var onDividerTrackingEnded: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        let before = arrangedSubviews.map(\.frame)
+        super.mouseDown(with: event)
+        if before != arrangedSubviews.map(\.frame) {
+            onDividerTrackingEnded?()
+        }
+    }
 }
 
 @MainActor
@@ -864,6 +874,7 @@ final class PaneTree<Leaf: NSView> {
         var second: Node
         let splitController: NSSplitViewController
         private var dividerWriteGeneration: UInt = 0
+        private var lastValidFirstFraction = 0.5
 
         init(axis: Axis, first: Node, second: Node) {
             self.axis = axis
@@ -926,6 +937,27 @@ final class PaneTree<Leaf: NSView> {
             let splitView = splitController.splitView
             guard let firstView = splitView.arrangedSubviews.first else { return 0 }
             return splitView.isVertical ? firstView.frame.maxX : firstView.frame.maxY
+        }
+
+        var firstFraction: Double {
+            let splitView = splitController.splitView
+            let total = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
+            guard total > 0 else { return lastValidFirstFraction }
+            let measured = Double(dividerPosition / total)
+            // Zoom temporarily collapses split items to 0/1. Preserve the
+            // last actual divider ratio so serialized manifests stay valid.
+            guard measured > 0, measured < 1 else { return lastValidFirstFraction }
+            lastValidFirstFraction = measured
+            return measured
+        }
+
+        func setFirstFraction(_ fraction: Double) {
+            let normalized = max(0.001, min(0.999, fraction))
+            lastValidFirstFraction = normalized
+            let splitView = splitController.splitView
+            let total = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
+            guard total > 0 else { return }
+            setDividerPosition(CGFloat(normalized) * total)
         }
 
         func invalidateDividerWrites() {
@@ -1020,9 +1052,67 @@ final class PaneTree<Leaf: NSView> {
     var rootViewController: NSViewController? { root?.viewController }
     private(set) var zoomedLeaf: Leaf?
     private var zoomCollapses: [ZoomCollapse] = []
+    var onDividerTrackingEnded: (() -> Void)? {
+        didSet { installDividerCallbacks(in: root) }
+    }
 
     init(root leaf: Leaf) {
         root = LeafNode(leaf: leaf)
+    }
+
+    convenience init(muxNode: MuxPaneNode, leaf: (MuxPaneID) -> Leaf) {
+        self.init(rootNode: Self.makeNode(muxNode, leaf: leaf))
+        restoreFractions(muxNode, node: root)
+    }
+
+    private init(rootNode: Node) {
+        root = rootNode
+        rootNode.parent = nil
+    }
+
+    private static func makeNode(_ node: MuxPaneNode, leaf: (MuxPaneID) -> Leaf) -> Node {
+        switch node {
+        case .pane(let id):
+            return LeafNode(leaf: leaf(id))
+        case .split(let axis, _, let first, let second):
+            return BranchNode(
+                axis: axis == MuxSplitAxis.sideBySide ? Axis.sideBySide : Axis.stacked,
+                first: makeNode(first, leaf: leaf),
+                second: makeNode(second, leaf: leaf)
+            )
+        }
+    }
+
+    func muxNode(paneID: (Leaf) -> MuxPaneID) -> MuxPaneNode? {
+        root.map { muxNode($0, paneID: paneID) }
+    }
+
+    private func muxNode(_ node: Node, paneID: (Leaf) -> MuxPaneID) -> MuxPaneNode {
+        if let leaf = node as? LeafNode { return .pane(paneID(leaf.leaf)) }
+        let branch = node as! BranchNode
+        return .split(
+            axis: branch.axis == Axis.sideBySide ? MuxSplitAxis.sideBySide : MuxSplitAxis.stacked,
+            firstFraction: branch.firstFraction,
+            first: muxNode(branch.first, paneID: paneID),
+            second: muxNode(branch.second, paneID: paneID)
+        )
+    }
+
+    private func restoreFractions(_ manifest: MuxPaneNode, node: Node?) {
+        guard let node, case .split(_, let fraction, let first, let second) = manifest,
+              let branch = node as? BranchNode else { return }
+        branch.setFirstFraction(fraction)
+        restoreFractions(first, node: branch.first)
+        restoreFractions(second, node: branch.second)
+    }
+
+    private func installDividerCallbacks(in node: Node?) {
+        guard let branch = node as? BranchNode else { return }
+        (branch.splitController.splitView as? TerminalSplitView)?.onDividerTrackingEnded = { [weak self] in
+            self?.onDividerTrackingEnded?()
+        }
+        installDividerCallbacks(in: branch.first)
+        installDividerCallbacks(in: branch.second)
     }
 
     var leaves: [Leaf] {
@@ -1045,6 +1135,7 @@ final class PaneTree<Leaf: NSView> {
             first: existing,
             second: LeafNode(leaf: newLeaf)
         )
+        installDividerCallbacks(in: replacement)
 
         if let oldParent {
             oldParent.replace(existing, with: replacement)

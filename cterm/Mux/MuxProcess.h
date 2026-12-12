@@ -1,0 +1,44 @@
+#ifndef CTERM_MUX_PROCESS_H
+#define CTERM_MUX_PROCESS_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    int32_t stage;
+    int32_t error;
+} cterm_spawn_error;
+
+int cterm_pty_spawn(
+    uint16_t rows,
+    uint16_t columns,
+    uint16_t pixel_width,
+    uint16_t pixel_height,
+    const char *inherited_working_directory,
+    const char *program_version,
+    const char *fork_socket_path,
+    uint32_t pane_number,
+    int *out_master_fd,
+    pid_t *out_pid,
+    int *out_status_fd);
+int cterm_pty_resize(int master_fd, uint16_t rows, uint16_t columns,
+                     uint16_t pixel_width, uint16_t pixel_height);
+pid_t cterm_pty_foreground_pid(int master_fd);
+int cterm_pty_echo_enabled(int master_fd, bool *out_enabled);
+int cterm_pty_wait(pid_t pid, int32_t *out_status, bool *out_exited);
+int cterm_pty_terminate(pid_t pid);
+int cterm_spawn_detached_mux(
+    const char *executable_path,
+    pid_t *out_pid
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -38,9 +38,30 @@
 		A0000000000000000000011E /* AgentAttentionTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000219 /* AgentAttentionTracker.swift */; };
 		A0000000000000000000011F /* AgentAttentionTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000219 /* AgentAttentionTracker.swift */; };
 		A00000000000000000000120 /* AgentAttentionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021A /* AgentAttentionTests.swift */; };
-		A00000000000000000000121 /* OmpForkServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021B /* OmpForkServer.swift */; };
-		A00000000000000000000122 /* OmpForkServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021B /* OmpForkServer.swift */; };
-		A00000000000000000000123 /* OmpForkServerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021C /* OmpForkServerTests.swift */; };
+		A00000000000000000000121 /* MuxProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021B /* MuxProtocol.swift */; };
+		A00000000000000000000122 /* MuxTerminalProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021C /* MuxTerminalProfile.swift */; };
+		A00000000000000000000123 /* MuxClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021D /* MuxClient.swift */; };
+		A00000000000000000000124 /* MuxProcess.c in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021F /* MuxProcess.c */; };
+		A00000000000000000000125 /* ServiceManagement.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A0000000000000000000022A /* ServiceManagement.framework */; };
+		A00000000000000000000126 /* GhosttyVt.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A00000000000000000000226 /* GhosttyVt.xcframework */; };
+		A00000000000000000000127 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000221 /* main.swift */; };
+		A00000000000000000000128 /* MuxServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000222 /* MuxServer.swift */; };
+		A00000000000000000000129 /* MuxPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000223 /* MuxPane.swift */; };
+		A0000000000000000000012A /* MuxWorkspaceTransaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000224 /* MuxWorkspaceTransaction.swift */; };
+		A0000000000000000000012B /* MuxProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021B /* MuxProtocol.swift */; };
+		A0000000000000000000012C /* MuxTerminalProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021C /* MuxTerminalProfile.swift */; };
+		A0000000000000000000012D /* MuxProcess.c in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021F /* MuxProcess.c */; };
+		A0000000000000000000012E /* TspWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000214 /* TspWire.swift */; };
+		A0000000000000000000012F /* TspDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000215 /* TspDocument.swift */; };
+		A00000000000000000000130 /* TspSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000216 /* TspSession.swift */; };
+		A00000000000000000000131 /* MuxProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021B /* MuxProtocol.swift */; };
+		A00000000000000000000132 /* MuxWorkspaceTransaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000224 /* MuxWorkspaceTransaction.swift */; };
+		A00000000000000000000133 /* MuxTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000229 /* MuxTests.swift */; };
+		A00000000000000000000134 /* cterm-mux in Embed Executables */ = {isa = PBXBuildFile; fileRef = A00000000000000000000228 /* cterm-mux */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		A00000000000000000000135 /* com.cmlad.cterm.mux.plist in Copy LaunchAgents */ = {isa = PBXBuildFile; fileRef = A00000000000000000000227 /* com.cmlad.cterm.mux.plist */; };
+		B00000000000000000000101 /* OmpForkServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000201 /* OmpForkServer.swift */; };
+		B00000000000000000000102 /* OmpForkServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000201 /* OmpForkServer.swift */; };
+		B00000000000000000000103 /* OmpForkServerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000202 /* OmpForkServerTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -70,8 +91,24 @@
 		A00000000000000000000218 /* TspTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspTests.swift; sourceTree = "<group>"; };
 		A00000000000000000000219 /* AgentAttentionTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentAttentionTracker.swift; sourceTree = "<group>"; };
 		A0000000000000000000021A /* AgentAttentionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentAttentionTests.swift; sourceTree = "<group>"; };
-		A0000000000000000000021B /* OmpForkServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmpForkServer.swift; sourceTree = "<group>"; };
-		A0000000000000000000021C /* OmpForkServerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmpForkServerTests.swift; sourceTree = "<group>"; };
+		A0000000000000000000021B /* MuxProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MuxProtocol.swift; sourceTree = "<group>"; };
+		A0000000000000000000021C /* MuxTerminalProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MuxTerminalProfile.swift; sourceTree = "<group>"; };
+		A0000000000000000000021D /* MuxClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MuxClient.swift; sourceTree = "<group>"; };
+		A0000000000000000000021E /* MuxProcess.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MuxProcess.h; sourceTree = "<group>"; };
+		A0000000000000000000021F /* MuxProcess.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = MuxProcess.c; sourceTree = "<group>"; };
+		A00000000000000000000220 /* cterm-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "cterm-Bridging-Header.h"; sourceTree = "<group>"; };
+		A00000000000000000000221 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		A00000000000000000000222 /* MuxServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MuxServer.swift; sourceTree = "<group>"; };
+		A00000000000000000000223 /* MuxPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MuxPane.swift; sourceTree = "<group>"; };
+		A00000000000000000000224 /* MuxWorkspaceTransaction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MuxWorkspaceTransaction.swift; sourceTree = "<group>"; };
+		A00000000000000000000225 /* ctermMux-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "ctermMux-Bridging-Header.h"; sourceTree = "<group>"; };
+		A00000000000000000000226 /* GhosttyVt.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Vendor/ghostty/macos/GhosttyVt.xcframework; sourceTree = SOURCE_ROOT; };
+		A00000000000000000000227 /* com.cmlad.cterm.mux.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = com.cmlad.cterm.mux.plist; sourceTree = "<group>"; };
+		A00000000000000000000228 /* cterm-mux */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "cterm-mux"; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000229 /* MuxTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MuxTests.swift; sourceTree = "<group>"; };
+		A0000000000000000000022A /* ServiceManagement.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ServiceManagement.framework; path = System/Library/Frameworks/ServiceManagement.framework; sourceTree = SDKROOT; };
+		B00000000000000000000201 /* OmpForkServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmpForkServer.swift; sourceTree = "<group>"; };
+		B00000000000000000000202 /* OmpForkServerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmpForkServerTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -83,10 +120,12 @@
 				A0000000000000000000010B /* AppKit.framework in Frameworks */,
 				A0000000000000000000010C /* UniformTypeIdentifiers.framework in Frameworks */,
 				A0000000000000000000010D /* Carbon.framework in Frameworks */,
+				A00000000000000000000125 /* ServiceManagement.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		A00000000000000000000302 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000303 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000126 /* GhosttyVt.xcframework in Frameworks */,); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -95,6 +134,7 @@
 			children = (
 				A00000000000000000000402 /* cterm */,
 				A00000000000000000000405 /* ctermTests */,
+				A00000000000000000000409 /* ctermMux */,
 				A00000000000000000000406 /* Frameworks */,
 				A00000000000000000000407 /* Products */,
 			);
@@ -108,7 +148,9 @@
 				A00000000000000000000203 /* TerminalWindowController.swift */,
 				A00000000000000000000212 /* TabBarView.swift */,
 				A00000000000000000000219 /* AgentAttentionTracker.swift */,
-				A0000000000000000000021B /* OmpForkServer.swift */,
+				B00000000000000000000201 /* OmpForkServer.swift */,
+				A0000000000000000000040A /* Mux */,
+				A00000000000000000000220 /* cterm-Bridging-Header.h */,
 				A00000000000000000000403 /* GhosttyBridge */,
 				A00000000000000000000408 /* Tsp */,
 				A00000000000000000000404 /* Resources */,
@@ -140,19 +182,21 @@
 			path = Tsp;
 			sourceTree = "<group>";
 		};
-		A00000000000000000000404 /* Resources */ = {isa = PBXGroup; children = (A00000000000000000000209 /* Ghostty-LICENSE.txt */, A00000000000000000000213 /* AppIcon.icns */,); path = Resources; sourceTree = "<group>"; };
-		A00000000000000000000405 /* ctermTests */ = {isa = PBXGroup; children = (A0000000000000000000020E /* PaneTreeTests.swift */, A00000000000000000000218 /* TspTests.swift */, A0000000000000000000021A /* AgentAttentionTests.swift */, A0000000000000000000021C /* OmpForkServerTests.swift */,); path = ctermTests; sourceTree = "<group>"; };
-		A00000000000000000000406 /* Frameworks */ = {isa = PBXGroup; children = (A0000000000000000000020A /* GhosttyKit.xcframework */, A0000000000000000000020B /* AppKit.framework */, A0000000000000000000020C /* UniformTypeIdentifiers.framework */, A0000000000000000000020D /* Carbon.framework */,); name = Frameworks; sourceTree = "<group>"; };
-		A00000000000000000000407 /* Products */ = {isa = PBXGroup; children = (A0000000000000000000020F /* cterm.app */, A00000000000000000000210 /* ctermTests.xctest */,); name = Products; sourceTree = "<group>"; };
+		A00000000000000000000404 /* Resources */ = {isa = PBXGroup; children = (A00000000000000000000209 /* Ghostty-LICENSE.txt */, A00000000000000000000213 /* AppIcon.icns */, A00000000000000000000227 /* com.cmlad.cterm.mux.plist */,); path = Resources; sourceTree = "<group>"; };
+		A00000000000000000000405 /* ctermTests */ = {isa = PBXGroup; children = (A0000000000000000000020E /* PaneTreeTests.swift */, A00000000000000000000218 /* TspTests.swift */, A0000000000000000000021A /* AgentAttentionTests.swift */, A00000000000000000000229 /* MuxTests.swift */, B00000000000000000000202 /* OmpForkServerTests.swift */,); path = ctermTests; sourceTree = "<group>"; };
+		A00000000000000000000406 /* Frameworks */ = {isa = PBXGroup; children = (A0000000000000000000020A /* GhosttyKit.xcframework */, A00000000000000000000226 /* GhosttyVt.xcframework */, A0000000000000000000020B /* AppKit.framework */, A0000000000000000000020C /* UniformTypeIdentifiers.framework */, A0000000000000000000020D /* Carbon.framework */, A0000000000000000000022A /* ServiceManagement.framework */,); name = Frameworks; sourceTree = "<group>"; };
+		A00000000000000000000407 /* Products */ = {isa = PBXGroup; children = (A0000000000000000000020F /* cterm.app */, A00000000000000000000210 /* ctermTests.xctest */, A00000000000000000000228 /* cterm-mux */,); name = Products; sourceTree = "<group>"; };
+		A00000000000000000000409 /* ctermMux */ = {isa = PBXGroup; children = (A00000000000000000000221 /* main.swift */, A00000000000000000000222 /* MuxServer.swift */, A00000000000000000000223 /* MuxPane.swift */, A00000000000000000000224 /* MuxWorkspaceTransaction.swift */, A00000000000000000000225 /* ctermMux-Bridging-Header.h */,); path = ctermMux; sourceTree = "<group>"; };
+		A0000000000000000000040A /* Mux */ = {isa = PBXGroup; children = (A0000000000000000000021B /* MuxProtocol.swift */, A0000000000000000000021C /* MuxTerminalProfile.swift */, A0000000000000000000021D /* MuxClient.swift */, A0000000000000000000021E /* MuxProcess.h */, A0000000000000000000021F /* MuxProcess.c */,); path = Mux; sourceTree = "<group>"; };
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
 		A00000000000000000000501 /* cterm */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = A00000000000000000000802 /* Build configuration list for PBXNativeTarget "cterm" */;
-			buildPhases = (A00000000000000000000601 /* Sources */, A00000000000000000000301 /* Frameworks */, A00000000000000000000603 /* Resources */,);
+			buildPhases = (A00000000000000000000601 /* Sources */, A00000000000000000000301 /* Frameworks */, A00000000000000000000603 /* Resources */, A00000000000000000000606 /* Embed Executables */, A00000000000000000000607 /* Copy LaunchAgents */,);
 			buildRules = ();
-			dependencies = ();
+			dependencies = (A00000000000000000000B01 /* PBXTargetDependency */,);
 			name = cterm;
 			productName = cterm;
 			productReference = A0000000000000000000020F /* cterm.app */;
@@ -169,12 +213,23 @@
 			productReference = A00000000000000000000210 /* ctermTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		A00000000000000000000503 /* cterm-mux */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A00000000000000000000804 /* Build configuration list for PBXNativeTarget "cterm-mux" */;
+			buildPhases = (A00000000000000000000605 /* Sources */, A00000000000000000000303 /* Frameworks */,);
+			buildRules = ();
+			dependencies = ();
+			name = "cterm-mux";
+			productName = "cterm-mux";
+			productReference = A00000000000000000000228 /* cterm-mux */;
+			productType = "com.apple.product-type.tool";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
 		A00000000000000000000701 /* Project object */ = {
 			isa = PBXProject;
-			attributes = {BuildIndependentTargetsInParallel = 1; LastSwiftUpdateCheck = 2720; LastUpgradeCheck = 2720; TargetAttributes = {A00000000000000000000501 = {CreatedOnToolsVersion = 27.2;}; A00000000000000000000502 = {CreatedOnToolsVersion = 27.2;};};};
+			attributes = {BuildIndependentTargetsInParallel = 1; LastSwiftUpdateCheck = 2720; LastUpgradeCheck = 2720; TargetAttributes = {A00000000000000000000501 = {CreatedOnToolsVersion = 27.2;}; A00000000000000000000502 = {CreatedOnToolsVersion = 27.2;}; A00000000000000000000503 = {CreatedOnToolsVersion = 27.2;};};};
 			buildConfigurationList = A00000000000000000000801 /* Build configuration list for PBXProject "cterm" */;
 			compatibilityVersion = "Xcode 16.0";
 			developmentRegion = en;
@@ -185,34 +240,47 @@
 			productRefGroup = A00000000000000000000407 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
-			targets = (A00000000000000000000501 /* cterm */, A00000000000000000000502 /* ctermTests */,);
+			targets = (A00000000000000000000501 /* cterm */, A00000000000000000000502 /* ctermTests */, A00000000000000000000503 /* cterm-mux */,);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
 		A00000000000000000000603 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000109 /* Ghostty-LICENSE.txt in Resources */, A00000000000000000000114 /* AppIcon.icns in Resources */,); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000604 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000606 /* Embed Executables */ = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 6; files = (A00000000000000000000134 /* cterm-mux in Embed Executables */,); name = "Embed Executables"; runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000607 /* Copy LaunchAgents */ = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = "Contents/Library/LaunchAgents"; dstSubfolderSpec = 1; files = (A00000000000000000000135 /* com.cmlad.cterm.mux.plist in Copy LaunchAgents */,); name = "Copy LaunchAgents"; runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		A00000000000000000000601 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000101, A00000000000000000000102, A00000000000000000000103, A00000000000000000000112 /* TabBarView.swift in Sources */, A0000000000000000000011E /* AgentAttentionTracker.swift in Sources */, A00000000000000000000121 /* OmpForkServer.swift in Sources */, A00000000000000000000104, A00000000000000000000105, A00000000000000000000106, A00000000000000000000107, A00000000000000000000108, A00000000000000000000110 /* ModifierKeyState.swift in Sources */, A00000000000000000000115 /* TspWire.swift in Sources */, A00000000000000000000116 /* TspDocument.swift in Sources */, A00000000000000000000117 /* TspSession.swift in Sources */, A00000000000000000000118 /* TspSurfaceView.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
-		A00000000000000000000602 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000010E /* PaneTree.swift in Sources */, A0000000000000000000010F /* PaneTreeTests.swift in Sources */, A00000000000000000000111 /* ModifierKeyState.swift in Sources */, A00000000000000000000113 /* TabBarView.swift in Sources */, A0000000000000000000011F /* AgentAttentionTracker.swift in Sources */, A00000000000000000000122 /* OmpForkServer.swift in Sources */, A00000000000000000000119 /* TspWire.swift in Sources */, A0000000000000000000011A /* TspDocument.swift in Sources */, A0000000000000000000011B /* TspSession.swift in Sources */, A0000000000000000000011C /* TspSurfaceView.swift in Sources */, A0000000000000000000011D /* TspTests.swift in Sources */, A00000000000000000000120 /* AgentAttentionTests.swift in Sources */, A00000000000000000000123 /* OmpForkServerTests.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000601 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000101, A00000000000000000000102, A00000000000000000000103, A00000000000000000000112 /* TabBarView.swift in Sources */, A0000000000000000000011E /* AgentAttentionTracker.swift in Sources */, B00000000000000000000101 /* OmpForkServer.swift in Sources */, A00000000000000000000104, A00000000000000000000105, A00000000000000000000106, A00000000000000000000107, A00000000000000000000108, A00000000000000000000110 /* ModifierKeyState.swift in Sources */, A00000000000000000000115 /* TspWire.swift in Sources */, A00000000000000000000116 /* TspDocument.swift in Sources */, A00000000000000000000117 /* TspSession.swift in Sources */, A00000000000000000000118 /* TspSurfaceView.swift in Sources */, A00000000000000000000121 /* MuxProtocol.swift in Sources */, A00000000000000000000122 /* MuxTerminalProfile.swift in Sources */, A00000000000000000000123 /* MuxClient.swift in Sources */, A00000000000000000000124 /* MuxProcess.c in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000602 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000010E /* PaneTree.swift in Sources */, A0000000000000000000010F /* PaneTreeTests.swift in Sources */, A00000000000000000000111 /* ModifierKeyState.swift in Sources */, A00000000000000000000113 /* TabBarView.swift in Sources */, A0000000000000000000011F /* AgentAttentionTracker.swift in Sources */, B00000000000000000000102 /* OmpForkServer.swift in Sources */, A00000000000000000000119 /* TspWire.swift in Sources */, A0000000000000000000011A /* TspDocument.swift in Sources */, A0000000000000000000011B /* TspSession.swift in Sources */, A0000000000000000000011C /* TspSurfaceView.swift in Sources */, A0000000000000000000011D /* TspTests.swift in Sources */, A00000000000000000000120 /* AgentAttentionTests.swift in Sources */, A00000000000000000000131 /* MuxProtocol.swift in Sources */, A00000000000000000000132 /* MuxWorkspaceTransaction.swift in Sources */, A00000000000000000000133 /* MuxTests.swift in Sources */, B00000000000000000000103 /* OmpForkServerTests.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000605 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000127 /* main.swift in Sources */, A00000000000000000000128 /* MuxServer.swift in Sources */, A00000000000000000000129 /* MuxPane.swift in Sources */, A0000000000000000000012A /* MuxWorkspaceTransaction.swift in Sources */, A0000000000000000000012B /* MuxProtocol.swift in Sources */, A0000000000000000000012C /* MuxTerminalProfile.swift in Sources */, A0000000000000000000012D /* MuxProcess.c in Sources */, A0000000000000000000012E /* TspWire.swift in Sources */, A0000000000000000000012F /* TspDocument.swift in Sources */, A00000000000000000000130 /* TspSession.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
 		A00000000000000000000901 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {CLANG_ENABLE_MODULES = YES; MACOSX_DEPLOYMENT_TARGET = 13.0; SDKROOT = macosx;}; name = Debug; };
 		A00000000000000000000902 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {CLANG_ENABLE_MODULES = YES; MACOSX_DEPLOYMENT_TARGET = 13.0; SDKROOT = macosx;}; name = Release; };
-		A00000000000000000000903 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; COMBINE_HIDPI_IMAGES = YES; CURRENT_PROJECT_VERSION = 1; ENABLE_APP_SANDBOX = NO; ENABLE_HARDENED_RUNTIME = NO; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = cterm/Info.plist; INFOPLIST_KEY_CFBundleDisplayName = cterm; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools"; INFOPLIST_KEY_NSHighResolutionCapable = YES; INFOPLIST_KEY_NSPrincipalClass = NSApplication; MARKETING_VERSION = 1.0; OTHER_LDFLAGS = "-lc++"; PRODUCT_BUNDLE_IDENTIFIER = com.cmlad.cterm; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor; SWIFT_STRICT_CONCURRENCY = complete; SWIFT_VERSION = 6.0;}; name = Debug; };
-		A00000000000000000000904 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; COMBINE_HIDPI_IMAGES = YES; CURRENT_PROJECT_VERSION = 1; ENABLE_APP_SANDBOX = NO; ENABLE_HARDENED_RUNTIME = NO; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = cterm/Info.plist; INFOPLIST_KEY_CFBundleDisplayName = cterm; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools"; INFOPLIST_KEY_NSHighResolutionCapable = YES; INFOPLIST_KEY_NSPrincipalClass = NSApplication; MARKETING_VERSION = 1.0; OTHER_LDFLAGS = "-lc++"; PRODUCT_BUNDLE_IDENTIFIER = com.cmlad.cterm; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_COMPILATION_MODE = wholemodule; SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor; SWIFT_STRICT_CONCURRENCY = complete; SWIFT_VERSION = 6.0;}; name = Release; };
+		A00000000000000000000903 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; COMBINE_HIDPI_IMAGES = YES; CURRENT_PROJECT_VERSION = 1; ENABLE_APP_SANDBOX = NO; ENABLE_HARDENED_RUNTIME = NO; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = cterm/Info.plist; INFOPLIST_KEY_CFBundleDisplayName = cterm; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools"; INFOPLIST_KEY_NSHighResolutionCapable = YES; INFOPLIST_KEY_NSPrincipalClass = NSApplication; MARKETING_VERSION = 1.0; OTHER_LDFLAGS = "-lc++"; PRODUCT_BUNDLE_IDENTIFIER = com.cmlad.cterm; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor; SWIFT_OBJC_BRIDGING_HEADER = "cterm/cterm-Bridging-Header.h"; SWIFT_STRICT_CONCURRENCY = complete; SWIFT_VERSION = 6.0;}; name = Debug; };
+		A00000000000000000000904 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; COMBINE_HIDPI_IMAGES = YES; CURRENT_PROJECT_VERSION = 1; ENABLE_APP_SANDBOX = NO; ENABLE_HARDENED_RUNTIME = NO; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = cterm/Info.plist; INFOPLIST_KEY_CFBundleDisplayName = cterm; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools"; INFOPLIST_KEY_NSHighResolutionCapable = YES; INFOPLIST_KEY_NSPrincipalClass = NSApplication; MARKETING_VERSION = 1.0; OTHER_LDFLAGS = "-lc++"; PRODUCT_BUNDLE_IDENTIFIER = com.cmlad.cterm; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_COMPILATION_MODE = wholemodule; SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor; SWIFT_OBJC_BRIDGING_HEADER = "cterm/cterm-Bridging-Header.h"; SWIFT_STRICT_CONCURRENCY = complete; SWIFT_VERSION = 6.0;}; name = Release; };
 		A00000000000000000000905 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; MACOSX_DEPLOYMENT_TARGET = 13.0; PRODUCT_BUNDLE_IDENTIFIER = com.cmlad.ctermTests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_STRICT_CONCURRENCY = complete; SWIFT_VERSION = 6.0;}; name = Debug; };
 		A00000000000000000000906 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; MACOSX_DEPLOYMENT_TARGET = 13.0; PRODUCT_BUNDLE_IDENTIFIER = com.cmlad.ctermTests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_COMPILATION_MODE = wholemodule; SWIFT_STRICT_CONCURRENCY = complete; SWIFT_VERSION = 6.0;}; name = Release; };
+		A00000000000000000000907 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {CLANG_ENABLE_MODULES = YES; CODE_SIGN_STYLE = Automatic; CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)/cterm-mux-products"; MACOSX_DEPLOYMENT_TARGET = 13.0; PRODUCT_NAME = "$(TARGET_NAME)"; SKIP_INSTALL = YES; SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated; SWIFT_OBJC_BRIDGING_HEADER = "ctermMux/ctermMux-Bridging-Header.h"; SWIFT_STRICT_CONCURRENCY = complete; SWIFT_VERSION = 6.0;}; name = Debug; };
+		A00000000000000000000908 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {CLANG_ENABLE_MODULES = YES; CODE_SIGN_STYLE = Automatic; CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)/cterm-mux-products"; MACOSX_DEPLOYMENT_TARGET = 13.0; PRODUCT_NAME = "$(TARGET_NAME)"; SKIP_INSTALL = YES; SWIFT_COMPILATION_MODE = wholemodule; SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated; SWIFT_OBJC_BRIDGING_HEADER = "ctermMux/ctermMux-Bridging-Header.h"; SWIFT_STRICT_CONCURRENCY = complete; SWIFT_VERSION = 6.0;}; name = Release; };
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
 		A00000000000000000000801 /* Build configuration list for PBXProject "cterm" */ = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000901 /* Debug */, A00000000000000000000902 /* Release */,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		A00000000000000000000802 /* Build configuration list for PBXNativeTarget "cterm" */ = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000903 /* Debug */, A00000000000000000000904 /* Release */,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		A00000000000000000000803 /* Build configuration list for PBXNativeTarget "ctermTests" */ = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000905 /* Debug */, A00000000000000000000906 /* Release */,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A00000000000000000000804 /* Build configuration list for PBXNativeTarget "cterm-mux" */ = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000907 /* Debug */, A00000000000000000000908 /* Release */,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 /* End XCConfigurationList section */
+/* Begin PBXContainerItemProxy section */
+		A00000000000000000000A01 /* PBXContainerItemProxy */ = {isa = PBXContainerItemProxy; containerPortal = A00000000000000000000701 /* Project object */; proxyType = 1; remoteGlobalIDString = A00000000000000000000503; remoteInfo = "cterm-mux"; };
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXTargetDependency section */
+		A00000000000000000000B01 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = A00000000000000000000503 /* cterm-mux */; targetProxy = A00000000000000000000A01 /* PBXContainerItemProxy */; };
+/* End PBXTargetDependency section */
 	};
 	rootObject = A00000000000000000000701 /* Project object */;
 }

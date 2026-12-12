@@ -1,3 +1,4 @@
+import CryptoKit
 import AppKit
 import XCTest
 
@@ -111,36 +112,11 @@ final class TspTests: XCTestCase {
 
     // MARK: - Handshake, Credit Backpressure & No-Leak Exit (§3.2, §4.4, §6.1)
 
-    func testSynchronousHelloReplyValidatesVersionOne() throws {
-        let valid = Data(#"q;{"q":"hello","v":[1],"app":"omp","ver":"18.10.0"}"#.utf8)
-        let reply = try XCTUnwrap(TspCapabilities.synchronousHelloReply(
-            afterTspSemi: valid,
-            cols: 120,
-            cellW: 8,
-            cellH: 16,
-            dark: true,
-            hour12: false
-        ))
-        let text = try XCTUnwrap(String(data: reply, encoding: .utf8))
-        XCTAssertTrue(text.hasPrefix("\u{1B}_tsp;r;"))
-        XCTAssertTrue(text.hasSuffix("\u{1B}\\"))
-        XCTAssertTrue(text.contains(#""r":"hello""#))
-        XCTAssertTrue(text.contains(#""cols":120"#))
-
-        // Unsupported version must produce NO reply at all (§3.2).
-        let v2Only = Data(#"q;{"q":"hello","v":[2],"app":"omp"}"#.utf8)
-        XCTAssertNil(TspCapabilities.synchronousHelloReply(
-            afterTspSemi: v2Only,
-            cols: 120,
-            cellW: 8,
-            cellH: 16
-        ))
-    }
 
     @MainActor
     func testCreditBackpressureCoalesces100FramesIntoSingleAckAndZeroLeakOnExit() throws {
         var sent: [String] = []
-        let session = TspSession(replyToHelloOnMainActor: true) { data in
+        let session = TspSession(role: .authoritative) { data in
             sent.append(String(decoding: data, as: UTF8.self))
         }
 
@@ -190,7 +166,7 @@ final class TspTests: XCTestCase {
         for path in existing {
             let content = try String(contentsOfFile: path, encoding: .utf8)
             var sentErrors: [String] = []
-            let session = TspSession(replyToHelloOnMainActor: true) { data in
+            let session = TspSession(role: .authoritative) { data in
                 let s = String(decoding: data, as: UTF8.self)
                 if s.contains(#""ev":"error""#) { sentErrors.append(s) }
             }
@@ -221,7 +197,7 @@ final class TspTests: XCTestCase {
     @MainActor
     func testProportionalNonBoldAndCopyOnSelect() throws {
         _ = NSApplication.shared
-        let session = TspSession(replyToHelloOnMainActor: false) { _ in }
+        let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
         session.handleApcPayload(Data(##"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","m","main",null,{"id":"m","k":"md","p":{"text":"# Heading\n\nSome **strong** copyable text"}}]]}"##.utf8))
 
@@ -272,7 +248,7 @@ final class TspTests: XCTestCase {
     func testTspOverlayDoesNotBlockSplitOrEqualizeAndNativeEditEmitsProtocolEvent() throws {
         _ = NSApplication.shared
         var events: [String] = []
-        let session = TspSession(replyToHelloOnMainActor: false) { data in
+        let session = TspSession(role: .authoritative) { data in
             events.append(String(decoding: data, as: UTF8.self))
         }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
@@ -314,7 +290,7 @@ final class TspTests: XCTestCase {
     @MainActor
     func testFocusLifecycleOnStartupRebuildAndExitAndFullScreenPickerStartsAtTop() throws {
         _ = NSApplication.shared
-        let session = TspSession(replyToHelloOnMainActor: false) { _ in }
+        let session = TspSession(role: .authoritative) { _ in }
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
             styleMask: [.titled],
@@ -441,7 +417,7 @@ final class TspTests: XCTestCase {
     @MainActor
     func testMarkdownListsAndNativeTablesAndSmoothDuration() throws {
         _ = NSApplication.shared
-        let session = TspSession(replyToHelloOnMainActor: false) { _ in }
+        let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
         session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
         let md = "Intro:\n\n- Bullet A\n  - Nested B\n\n1. First\n2. Second\n\n| Name | Value |\n| :--- | ---: |\n| alpha | 42 |\n| beta | 99 |"
@@ -495,7 +471,7 @@ final class TspTests: XCTestCase {
     func testModelClickHitTestEmitsStatusModelAndBlurKeepsNativeEditorStable() throws {
         _ = NSApplication.shared
         var emitted: [String] = []
-        let session = TspSession(replyToHelloOnMainActor: false) { data in
+        let session = TspSession(role: .authoritative) { data in
             emitted.append(String(decoding: data, as: UTF8.self))
         }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
@@ -570,7 +546,7 @@ final class TspTests: XCTestCase {
     @MainActor
     func testComposerFooterStacksTitleOnNarrowWidthAndExposesTooltips() throws {
         _ = NSApplication.shared
-        let session = TspSession(replyToHelloOnMainActor: false) { _ in }
+        let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
         session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
         let frame = #"""
@@ -745,7 +721,7 @@ final class TspTests: XCTestCase {
             "https://github.com/cmlad/cterm/pull/1245"
         )
 
-        let session = TspSession(replyToHelloOnMainActor: false) { _ in }
+        let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
         session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
         let frame = #"""
@@ -820,7 +796,7 @@ final class TspTests: XCTestCase {
         let proseAttr = TspTextFormatter.attributedString(forMarkdown: "every margin_transparency_reprice incremental", sans: true)
         XCTAssertEqual(proseAttr.string, "every margin_transparency_reprice incremental")
 
-        let session = TspSession(replyToHelloOnMainActor: false) { _ in }
+        let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
         let payload = TspValue.object([
             "sf": .string("s:1"),
@@ -871,7 +847,7 @@ final class TspTests: XCTestCase {
     func testBlobUploadQueryComposerChipAndInlinePromptImage() throws {
         _ = NSApplication.shared
         var replies: [String] = []
-        let session = TspSession(replyToHelloOnMainActor: false) { data in
+        let session = TspSession(role: .authoritative) { data in
             replies.append(String(decoding: data, as: UTF8.self))
         }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
@@ -1113,7 +1089,7 @@ final class TspTests: XCTestCase {
 
     @MainActor
     func testAtAndAtTildeMentionPickerRendersWithConcreteWidthAndHomeDirItems() throws {
-        let session = TspSession(replyToHelloOnMainActor: true, writePty: { _ in })
+        let session = TspSession(role: .authoritative, writePty: { _ in })
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"],"ver":"19.5.1"}"#.utf8))
         session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","layer","s:1",null,{"id":"layer","k":"col"}],["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"@","cursor":1}}],["focus","ed"],["add","complete","layer",null,{"id":"complete","k":"picker","p":{"role":"omp.mention-picker","modal":false,"size":"md","density":"snug","layout":"rows","search":"bar","flow":"up","query":"","scopes":[{"id":"files","label":"Files","icon":"file","count":2},{"id":"models","label":"Models","icon":"cpu"}],"preview":"none","anchor":{"caret":"ed"},"columns":[{"id":"right","format":"text"}],"items":[{"id":"file:cterm/","label":"cterm/","icon":"folder","mono":true,"facts":{"right":"dir"}},{"id":"file:README.md","label":"README.md","icon":"file","mono":true}],"order":["file:cterm/","file:README.md"],"selected":"file:cterm/"}}]]}"#.utf8))
@@ -1160,7 +1136,7 @@ final class TspTests: XCTestCase {
 
     @MainActor
     func testSlashSkillsAutocompleteDropdownUsesScrollableTspListViewWithSelection() throws {
-        let session = TspSession(replyToHelloOnMainActor: true, writePty: { _ in })
+        let session = TspSession(role: .authoritative, writePty: { _ in })
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"],"ver":"19.5.1"}"#.utf8))
         session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
 
@@ -1224,7 +1200,7 @@ final class TspTests: XCTestCase {
         // 2. Enter on a concrete skill item emits ev:activate (inserts inline with lightbulb);
         //    Enter on the `skill:` prefix stub or a non-skill command returns false so Enter forwards normally.
         var sentPayloads: [String] = []
-        let session = TspSession(replyToHelloOnMainActor: true, writePty: { data in
+        let session = TspSession(role: .authoritative, writePty: { data in
             sentPayloads.append(String(decoding: data, as: UTF8.self))
         })
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"],"ver":"19.5.1"}"#.utf8))
@@ -1265,7 +1241,7 @@ final class TspTests: XCTestCase {
     @MainActor
     func testContextSummaryIsNonClickableAndDoesNotEmitStatusContext() throws {
         var sentPayloads: [String] = []
-        let session = TspSession(replyToHelloOnMainActor: true, writePty: { data in
+        let session = TspSession(role: .authoritative, writePty: { data in
             sentPayloads.append(String(decoding: data, as: UTF8.self))
         })
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"],"ver":"19.5.1"}"#.utf8))
@@ -1386,7 +1362,7 @@ final class TspTests: XCTestCase {
     @MainActor
     func testRapidBackspaceIgnoresStaleGhostUpdateAndAtomDeletesInOnePressAndOverlayArrowsWriteAnsi() throws {
         var sentRaw: [Data] = []
-        let session = TspSession(replyToHelloOnMainActor: true, writePty: { data in
+        let session = TspSession(role: .authoritative, writePty: { data in
             sentRaw.append(data)
         })
         let hello = #"q;{"q":"hello","v":[1],"app":"omp","ver":"19.5.1","features":["edit","undo","send"]}"#
@@ -1492,4 +1468,348 @@ final class TspTests: XCTestCase {
         let listView = try XCTUnwrap(findListView(in: surfaceView))
         XCTAssertEqual(listView.rows.count, 2)
     }
+
+    func testCanonicalRestorePreservesBlobAgesSettledSuspendedAndFocus() throws {
+        var now = 1_000.0
+        let authority = TspSession(role: .authoritative, nowMsProvider: { now }) { _ in }
+        authority.handleApcPayload(Data(
+            #"q;{"q":"hello","v":[1],"app":"omp","features":["blobs"]}"#.utf8
+        ))
+        let blob = Data("canonical-image".utf8)
+        let blobID = SHA256.hash(data: blob).map { String(format: "%02x", $0) }.joined()
+        authority.handleApcPayload(Data(
+            "b;mime=image/png;\(blob.base64EncodedString())".utf8
+        ))
+        authority.handleApcPayload(Data(
+            #"o;{"id":"s:restore","mode":"inline","title":"Restore","listen":true}"#.utf8
+        ))
+        authority.handleApcPayload(Data(#"""
+        f;{"sf":"s:restore","s":1,"ops":[
+          ["add","main","s:restore",null,{"id":"main","k":"col"}],
+          ["add","agent","main",null,{"id":"agent","k":"tool","p":{"age":100,"stats":{"age":40},"image":"\#(blobID)"}}],
+          ["settle","agent"],
+          ["focus","agent"],
+          ["suspend"]
+        ]}
+        """#.utf8))
+        now = 4_000
+
+        let mirror = TspSession(role: .mirror, nowMsProvider: { now }) { _ in }
+        for update in authority.canonicalRestoreUpdates() {
+            mirror.handleAppliedPayload(update)
+        }
+        let surface = try XCTUnwrap(mirror.inlineSurface)
+        let node = try XCTUnwrap(surface.document.node("agent"))
+        XCTAssertTrue(node.settled)
+        XCTAssertTrue(surface.document.suspended)
+        XCTAssertEqual(surface.document.focusedId, "agent")
+        XCTAssertEqual(node.props["age"]?.numberValue ?? -1, 3_100, accuracy: 0.1)
+        XCTAssertEqual(
+            node.props["stats"]?.objectValue?["age"]?.numberValue ?? -1,
+            3_040,
+            accuracy: 0.1
+        )
+        XCTAssertEqual(mirror.blobData(for: blobID), blob)
+    }
+
+    func testCanonicalRestoreChunksRetainedSubtreeLargerThanSingleMessage() throws {
+        let document = TspDocument(surfaceId: "s:large", nowMs: 0)
+        _ = document.applyFrame(
+            ops: [.array([
+                .string("add"), .string("main"), .string("s:large"), .null,
+                .object(["id": .string("main"), "k": .string("col")]),
+            ])],
+            allowedKinds: TspCapabilities.supportedKindsSet,
+            nowMs: 0
+        )
+        let text = String(repeating: "x", count: 1_000_000)
+        for index in 0..<26 {
+            let id = "node-\(index)"
+            let result = document.applyFrame(
+                ops: [.array([
+                    .string("add"), .string(id), .string("main"), .null,
+                    .object([
+                        "id": .string(id), "k": .string("md"),
+                        "p": .object(["text": .string(text)]),
+                    ]),
+                ])],
+                allowedKinds: TspCapabilities.supportedKindsSet,
+                nowMs: 0
+            )
+            XCTAssertTrue(result.errors.isEmpty)
+        }
+
+        let groups = document.canonicalRestoreOps(nowMs: 0)
+        XCTAssertGreaterThan(groups.count, 1)
+        let mirror = TspDocument(surfaceId: "s:large", nowMs: 0)
+        for (index, group) in groups.enumerated() {
+            let encoded = try TspValue.object([
+                "sf": .string("s:large"), "s": .number(Double(index + 1)),
+                "ops": .array(group),
+            ]).toJSONData()
+            XCTAssertLessThan(encoded.count, TspWire.maxMessageReassembledBytes)
+            let result = mirror.applyFrame(
+                ops: group,
+                allowedKinds: TspCapabilities.supportedKindsSet,
+                nowMs: 0
+            )
+            XCTAssertTrue(result.errors.isEmpty)
+        }
+        XCTAssertEqual(mirror.node("node-25")?.props["text"]?.stringValue?.count, text.count)
+    }
+
+    func testPromptResetPublishesCanonicalCloseToAttachedMirror() throws {
+        var updates: [TspAppliedUpdate] = []
+        let authority = TspSession(role: .authoritative) { _ in }
+        authority.onAppliedUpdate = { updates.append($0) }
+        authority.handleApcPayload(Data(#"o;{"id":"s:reset","mode":"inline"}"#.utf8))
+        let mirror = TspSession(role: .mirror) { _ in }
+        for update in updates { mirror.handleAppliedPayload(update) }
+        XCTAssertNotNil(mirror.inlineSurface)
+
+        updates.removeAll()
+        authority.handlePromptStart()
+        XCTAssertEqual(updates.count, 2)
+        XCTAssertTrue(String(decoding: updates[0].payload, as: UTF8.self).hasPrefix("x;"))
+        XCTAssertTrue(updates[1].reset)
+        for update in updates { mirror.handleAppliedPayload(update) }
+        XCTAssertNil(mirror.inlineSurface)
+        updates.removeAll()
+        authority.handlePromptStart()
+        XCTAssertTrue(updates.isEmpty, "Resetting empty authority must not emit another reset")
+
+    }
+
+
+    func testRejectedGrowthIsAtomicAndLaterOperationsContinue() {
+        let document = TspDocument(surfaceId: "s:pool", nowMs: 0)
+        let initialBytes = document.totalEstimatedBytes
+        let result = document.applyFrame(
+            ops: [
+                .array([
+                    .string("add"), .string("main"), .string("s:pool"), .null,
+                    .object(["id": .string("main"), "k": .string("col")]),
+                ]),
+                .array([.string("focus"), .string("s:pool")]),
+            ],
+            allowedKinds: TspCapabilities.supportedKindsSet,
+            nowMs: 0,
+            producerSequence: 1,
+            requestRetainedCapacity: { _, _ in false }
+        )
+        XCTAssertEqual(result.errors.count, 1)
+        XCTAssertNil(document.node("main"))
+        XCTAssertEqual(document.focusedId, "s:pool")
+        XCTAssertEqual(document.totalEstimatedBytes, initialBytes)
+        XCTAssertEqual(result.canonicalOperations.count, 1)
+    }
+
+    func testFailedGrowthKeepsPublishedReclamationConvergedWithMirror() throws {
+        var updates: [TspAppliedUpdate] = []
+        let authority = TspSession(role: .authoritative) { _ in }
+        authority.onAppliedUpdate = { updates.append($0) }
+        authority.handleApcPayload(Data(
+            #"o;{"id":"s:admission","mode":"inline","listen":true}"#.utf8
+        ))
+        authority.setVisible(false)
+        authority.handleApcPayload(Data(#"""
+        f;{"sf":"s:admission","s":1,"ops":[
+          ["add","main","s:admission",null,{"id":"main","k":"col"}],
+          ["add","settled","main",null,{"id":"settled","k":"text","p":{"text":"reclaim me"}}],
+          ["settle","settled"],
+          ["add","target","main",null,{"id":"target","k":"text","p":{"text":"before"}}]
+        ]}
+        """#.utf8))
+
+        let mirror = TspSession(role: .mirror) { _ in }
+        for update in authority.canonicalRestoreUpdates() {
+            mirror.handleAppliedPayload(update)
+        }
+        updates.removeAll()
+        authority.requestRetainedCapacity = { _, protection in
+            _ = authority.reclaimRetainedState(toward: 0, protection: protection)
+            return false
+        }
+        authority.handleApcPayload(Data(
+            #"f;{"sf":"s:admission","s":2,"ops":[["set","target",{"text":"rejected growth that is deliberately longer"}]]}"#.utf8
+        ))
+        for update in updates { mirror.handleAppliedPayload(update) }
+
+        let authoritativeDocument = try XCTUnwrap(authority.inlineSurface?.document)
+        let mirrorDocument = try XCTUnwrap(mirror.inlineSurface?.document)
+        XCTAssertNil(authoritativeDocument.node("settled"))
+        XCTAssertNil(mirrorDocument.node("settled"))
+        XCTAssertEqual(
+            authoritativeDocument.node("target")?.props["text"]?.stringValue,
+            "before"
+        )
+        XCTAssertEqual(
+            mirrorDocument.node("target")?.props["text"]?.stringValue,
+            "before"
+        )
+    }
+
+    func testSurfaceIncarnationRejectsStaleRenderWatermark() throws {
+        var writes: [String] = []
+        var updates: [TspAppliedUpdate] = []
+        let session = TspSession(role: .authoritative) {
+            writes.append(String(decoding: $0, as: UTF8.self))
+        }
+        session.onAppliedUpdate = { updates.append($0) }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp"}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:same","mode":"inline"}"#.utf8))
+        let first = try XCTUnwrap(session.inlineSurface?.incarnation)
+        session.handleApcPayload(Data(#"x;{"id":"s:same"}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:same","mode":"inline"}"#.utf8))
+        let second = try XCTUnwrap(session.inlineSurface?.incarnation)
+        XCTAssertGreaterThan(second, first)
+        session.handleApcPayload(Data(
+            #"f;{"sf":"s:same","s":7,"ops":[["add","main","s:same",null,{"id":"main","k":"col"}]]}"#.utf8
+        ))
+        let frame = try XCTUnwrap(updates.last(where: { $0.producerSequence == 7 }))
+        writes.removeAll()
+        session.applyRenderedWatermark(
+            surfaceID: "s:same", incarnation: first,
+            updateSequence: frame.updateSequence, consumedTransients: false
+        )
+        XCTAssertFalse(writes.contains(where: { $0.contains(#""ev":"ack""#) }))
+        session.applyRenderedWatermark(
+            surfaceID: "s:same", incarnation: second,
+            updateSequence: frame.updateSequence, consumedTransients: false
+        )
+        XCTAssertTrue(writes.contains(where: { $0.contains(#""ev":"ack""#) }))
+    }
+
+    func testTransientOperationsAreNotRestoredAndConsumeOnce() throws {
+        var updates: [TspAppliedUpdate] = []
+        let session = TspSession(role: .authoritative) { _ in }
+        session.onAppliedUpdate = { updates.append($0) }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp"}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:transient","mode":"inline"}"#.utf8))
+        session.handleApcPayload(Data(
+            #"f;{"sf":"s:transient","s":1,"ops":[["add","main","s:transient",null,{"id":"main","k":"col"}],["reveal","main","nearest"]]}"#.utf8
+        ))
+        let transient = try XCTUnwrap(updates.last(where: \.transient))
+        XCTAssertNotNil(session.inlineSurface?.document.pendingReveal)
+        let restoredNames = session.inlineSurface?.document
+            .canonicalRestoreOps()
+            .flatMap { $0 }
+            .compactMap { $0.arrayValue?.first?.stringValue } ?? []
+        XCTAssertFalse(restoredNames.contains("reveal"))
+        session.applyRenderedWatermark(
+            surfaceID: "s:transient",
+            incarnation: try XCTUnwrap(session.inlineSurface?.incarnation),
+            updateSequence: transient.updateSequence,
+            consumedTransients: true
+        )
+        XCTAssertNil(session.inlineSurface?.document.pendingReveal)
+    }
+    func testDetachedAuthorityAcknowledgesAndMirrorInteractionUsesIncarnation() throws {
+        var authorityWrites: [Data] = []
+        let authority = TspSession(role: .authoritative) { authorityWrites.append($0) }
+        authority.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp"}"#.utf8))
+        authority.handleApcPayload(Data(#"o;{"id":"s:edit","mode":"inline","listen":true}"#.utf8))
+        authority.handleApcPayload(Data(#"x;{"id":"s:edit"}"#.utf8))
+        authority.handleApcPayload(Data(#"o;{"id":"s:edit","mode":"inline","listen":true}"#.utf8))
+        let restoredIncarnation = try XCTUnwrap(authority.inlineSurface?.incarnation)
+        XCTAssertEqual(restoredIncarnation, 2)
+        authority.setVisible(false)
+        authorityWrites.removeAll()
+        authority.handleApcPayload(Data(
+            #"f;{"sf":"s:edit","s":9,"ops":[["add","main","s:edit",null,{"id":"main","k":"col"}],["add","editor","main",null,{"id":"editor","k":"editor","p":{"text":"","cursor":0}}]]}"#.utf8
+        ))
+        XCTAssertTrue(authorityWrites.map { String(decoding: $0, as: UTF8.self) }.contains {
+            $0.contains(#""ev":"ack""#) && $0.contains(#""s":9"#)
+        })
+
+        let mirror = TspSession(role: .mirror) { _ in }
+        let restoreUpdates = authority.canonicalRestoreUpdates()
+        XCTAssertTrue(restoreUpdates.allSatisfy { $0.producerSequence == nil })
+        for update in restoreUpdates {
+            mirror.handleAppliedPayload(update)
+        }
+        var interaction: (String, UInt64, Data)?
+        mirror.onMirrorInteraction = { interaction = ($0, $1, $2) }
+        mirror.sendEdit(
+            surfaceId: "s:edit",
+            nodeId: "editor",
+            from: 0,
+            to: 0,
+            text: "x",
+            cursor: 1,
+            len: 1
+        )
+        let forwarded = try XCTUnwrap(interaction)
+        XCTAssertEqual(forwarded.0, "s:edit")
+        XCTAssertEqual(forwarded.1, restoredIncarnation)
+        var rendered: (String, UInt64, UInt64)?
+        mirror.onRendered = { id, incarnation, sequence, _ in
+            rendered = (id, incarnation, sequence)
+        }
+        mirror.didDrawFrame()
+        XCTAssertEqual(rendered?.0, "s:edit")
+        XCTAssertEqual(rendered?.1, restoredIncarnation)
+
+        authorityWrites.removeAll()
+        authority.forwardClientInteraction(
+            surfaceID: forwarded.0,
+            incarnation: forwarded.1 &+ 1,
+            payload: forwarded.2
+        )
+        XCTAssertTrue(authorityWrites.isEmpty)
+        authority.forwardClientInteraction(
+            surfaceID: forwarded.0,
+            incarnation: forwarded.1,
+            payload: forwarded.2
+        )
+        XCTAssertEqual(authorityWrites, [forwarded.2])
+    }
+
+    func testUnrepresentableIntegerIsRejectedWithoutKillingSession() {
+        XCTAssertNil(TspValue.number(Double(Int.max)).intValue)
+
+        var writes: [Data] = []
+        let session = TspSession(role: .authoritative) { writes.append($0) }
+        session.handleApcPayload(Data(#"o;{"id":"s:int","mode":"inline"}"#.utf8))
+        session.handleApcPayload(Data(
+            #"f;{"sf":"s:int","s":9223372036854775808,"ops":[]}"#.utf8
+        ))
+        session.handleApcPayload(Data(
+            #"f;{"sf":"s:int","s":1,"ops":[["add","main","s:int",null,{"id":"main","k":"col"}]]}"#.utf8
+        ))
+        XCTAssertNotNil(session.inlineSurface?.document.node("main"))
+        XCTAssertTrue(writes.map { String(decoding: $0, as: UTF8.self) }.contains {
+            $0.contains("frame sequence must be an integer")
+        })
+    }
+
+    func testCanonicalBlobEvictionAndResetConvergeMirror() throws {
+        var applied: [TspAppliedUpdate] = []
+        let authority = TspSession(role: .authoritative) { _ in }
+        authority.onAppliedUpdate = { applied.append($0) }
+        authority.requestRetainedCapacity = { _, _ in true }
+        let blob = Data("evict-me".utf8)
+        let blobID = SHA256.hash(data: blob).map { String(format: "%02x", $0) }.joined()
+        authority.handleApcPayload(Data("b;mime=image/png;\(blob.base64EncodedString())".utf8))
+
+        let mirror = TspSession(role: .mirror) { _ in }
+        for update in authority.canonicalRestoreUpdates() { mirror.handleAppliedPayload(update) }
+        XCTAssertEqual(mirror.blobData(for: blobID), blob)
+
+        applied.removeAll()
+        _ = authority.reclaimRetainedState(toward: 0, protection: TspReclaimProtection())
+        for update in applied { mirror.handleAppliedPayload(update) }
+        XCTAssertNil(mirror.blobData(for: blobID))
+
+        authority.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp"}"#.utf8))
+        authority.handleApcPayload(Data(#"o;{"id":"s:reset","mode":"inline"}"#.utf8))
+        for update in authority.canonicalRestoreUpdates() { mirror.handleAppliedPayload(update) }
+        XCTAssertNotNil(mirror.inlineSurface)
+        applied.removeAll()
+        authority.handleFullReset()
+        for update in applied { mirror.handleAppliedPayload(update) }
+        XCTAssertNil(mirror.inlineSurface)
+        XCTAssertEqual(mirror.programState, .none)
+    }
+
 }

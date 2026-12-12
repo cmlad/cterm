@@ -5,20 +5,24 @@ ghostty_repo="https://github.com/ghostty-org/ghostty.git"
 expected_commit="83fb95624b0439ee660c2679b43b38c8b63769cd"
 expected_zig="0.17.1"
 root="$(cd "$(dirname "$0")/.." && pwd)"
-ghostty="$root/Vendor/ghostty"
-
-if [[ ! -d "$ghostty/.git" && ! -f "$ghostty/.git" ]]; then
-  mkdir -p "$(dirname "$ghostty")"
-  git clone --no-checkout "$ghostty_repo" "$ghostty"
-  git -C "$ghostty" checkout --detach "$expected_commit"
+vendor_ghostty="$root/Vendor/ghostty"
+ghostty="$root/.build/ghostty-source-$expected_commit-v4"
+if [[ ! -d "$vendor_ghostty/.git" && ! -f "$vendor_ghostty/.git" ]]; then
+  mkdir -p "$(dirname "$vendor_ghostty")"
+  git clone --no-checkout "$ghostty_repo" "$vendor_ghostty"
+  git -C "$vendor_ghostty" checkout --detach "$expected_commit"
 fi
 
+mkdir -p "$root/.build"
+if [[ ! -e "$ghostty/.git" ]]; then
+  git -C "$vendor_ghostty" worktree add --detach "$ghostty" "$expected_commit"
+fi
 actual_commit="$(git -C "$ghostty" rev-parse HEAD 2>/dev/null || true)"
 if [[ "$actual_commit" != "$expected_commit" ]]; then
-  echo "error: Ghostty HEAD is '$actual_commit'; expected '$expected_commit'" >&2
-  echo "hint: run 'git -C Vendor/ghostty fetch origin && git -C Vendor/ghostty checkout --detach $expected_commit'" >&2
+  echo "error: Ghostty source is '$actual_commit'; expected '$expected_commit'" >&2
   exit 1
 fi
+
 
 tsp_patch="$root/Patches/ghostty-tsp.patch"
 if [[ -f "$tsp_patch" ]]; then
@@ -35,7 +39,7 @@ if [[ "$actual_zig" != "$expected_zig" ]]; then
   exit 1
 fi
 
-mkdir -p "$root/.build"
+# Dependencies and compiler caches are kept outside the source worktree.
 
 # Zig 0.17.1 cannot safely reuse the normalized package archives it creates
 # as its regular global cache. Prepare them as a system package directory
@@ -108,3 +112,33 @@ ZIG_GLOBAL_CACHE_DIR="$build_cache" zig build \
   -Demit-termcap=false \
   -Demit-themes=false \
   -Doptimize=ReleaseFast
+
+ZIG_GLOBAL_CACHE_DIR="$build_cache" zig build \
+  --system "$system_deps" \
+  -Dapp-runtime=none \
+  -Dsentry=false \
+  -Demit-lib-vt=true \
+  -Demit-xcframework=true \
+  -Demit-macos-app=false \
+  -Demit-docs=false \
+  -Dxcframework-target=universal \
+  -Demit-terminfo=false \
+  -Demit-termcap=false \
+  -Demit-themes=false \
+  -Doptimize=ReleaseFast
+
+ghostty_vt="$ghostty/zig-out/lib/ghostty-vt.xcframework"
+ghostty_kit="$ghostty/macos/GhosttyKit.xcframework"
+install_dir="$vendor_ghostty/macos"
+[[ -d "$ghostty_kit" ]] || {
+  echo "error: GhosttyKit.xcframework was not produced" >&2
+  exit 1
+}
+[[ -d "$ghostty_vt" ]] || {
+  echo "error: ghostty-vt.xcframework was not produced" >&2
+  exit 1
+}
+mkdir -p "$install_dir"
+rm -rf "$install_dir/GhosttyKit.xcframework" "$install_dir/GhosttyVt.xcframework"
+cp -R "$ghostty_kit" "$install_dir/GhosttyKit.xcframework"
+cp -R "$ghostty_vt" "$install_dir/GhosttyVt.xcframework"

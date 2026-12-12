@@ -6,6 +6,24 @@ struct TspFrameError: Equatable, Sendable {
     let message: String
 }
 
+struct TspReclaimProtection: Equatable, Sendable {
+    var nodeIDsBySurface: [String: Set<String>] = [:]
+    var blobIDs: Set<String> = []
+
+    func protects(surfaceID: String, nodeID: String) -> Bool {
+        nodeIDsBySurface[surfaceID]?.contains(nodeID) == true
+    }
+}
+
+struct TspFrameApplyResult: Sendable {
+    var errors: [TspFrameError]
+    var retainedByteDelta: Int
+    var canonicalOperations: [TspValue]
+
+    var isEmpty: Bool { errors.isEmpty }
+    var count: Int { errors.count }
+}
+
 /// Retained node inside a TSP `Document` (§5.1).
 final class TspNode {
     let id: String
@@ -18,6 +36,7 @@ final class TspNode {
     var subtreeVersion: UInt64
     /// Monotonic local start timestamps (`nowMs - age`) for duration keys (§5.4).
     var ageStarts: [String: Double] = [:]
+    var lastMutationSequence: Int = 0
     var estimatedBytes: Int = 0
 
     init(
@@ -144,23 +163,213 @@ final class TspDocument {
         return false
     }
 
-    /// Apply all ops in a frame sequentially; invalid ops are skipped with per-op errors (§5.2).
+    /// Apply all ops in a frame sequentially. Growing operations reserve from the
+    /// daemon-wide pool before their mutation is committed; rejected operations
+    /// leave the document byte-for-byte unchanged while later operations continue.
     func applyFrame(
         ops: [TspValue],
         allowedKinds: Set<String>,
-        nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000
-    ) -> [TspFrameError] {
+        nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000,
+        producerSequence: Int? = nil,
+        requestRetainedCapacity: ((Int, TspReclaimProtection) -> Bool)? = nil
+    ) -> TspFrameApplyResult {
+        let initialBytes = totalEstimatedBytes
         var errors: [TspFrameError] = []
+        var canonical: [TspValue] = []
         for (idx, rawOp) in ops.enumerated() {
             guard let arr = rawOp.arrayValue, let opName = arr.first?.stringValue else {
                 errors.append(TspFrameError(opIndex: idx, message: "malformed op"))
                 continue
             }
+            let snapshot = snapshotState()
+            let before = totalEstimatedBytes
             if let err = applyOp(opName, args: arr, allowedKinds: allowedKinds, nowMs: nowMs) {
                 errors.append(TspFrameError(opIndex: idx, message: err))
+                continue
+            }
+            let delta = totalEstimatedBytes - before
+            if delta > 0, let requestRetainedCapacity {
+                let protection = reclaimProtection(for: arr)
+                // Admission may reclaim settled siblings from this document
+                // and publish their canonical deletes. Restore the staged
+                // operation before asking so those reclaims remain committed
+                // even if the new growth is rejected.
+                restoreState(snapshot)
+                guard requestRetainedCapacity(delta, protection) else {
+                    errors.append(TspFrameError(
+                        opIndex: idx,
+                        message: "retained-state pool exhausted"
+                    ))
+                    continue
+                }
+                if let err = applyOp(
+                    opName,
+                    args: arr,
+                    allowedKinds: allowedKinds,
+                    nowMs: nowMs
+                ) {
+                    errors.append(TspFrameError(opIndex: idx, message: err))
+                    continue
+                }
+            }
+            if let producerSequence {
+                markMutation(for: arr, sequence: producerSequence)
+            }
+            canonical.append(rawOp)
+        }
+        return TspFrameApplyResult(
+            errors: errors,
+            retainedByteDelta: totalEstimatedBytes - initialBytes,
+            canonicalOperations: canonical
+        )
+    }
+
+    /// Recreate retained state using existing TSP operations. Transient reveal and
+    /// scroll requests are intentionally omitted.
+    func canonicalRestoreOps(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000) -> [[TspValue]] {
+        var operations: [(value: TspValue, encodedBytes: Int)] = []
+        var longTexts: [(String, String)] = []
+
+        func append(_ operation: TspValue) {
+            let body: TspValue = .object([
+                "sf": .string(surfaceId), "s": .number(1), "ops": .array([operation]),
+            ])
+            operations.append((operation, (try? body.toJSONData())?.count ?? Int.max))
+        }
+
+        func restoredProps(_ node: TspNode) -> [String: TspValue] {
+            var props = node.props
+            for (path, start) in node.ageStarts {
+                let elapsed = TspValue.number(max(0, nowMs - start))
+                if path == "age" {
+                    props["age"] = elapsed
+                } else {
+                    let parts = path.split(separator: ".", maxSplits: 1).map(String.init)
+                    guard parts.count == 2 else { continue }
+                    var nested = props[parts[0]]?.objectValue ?? [:]
+                    nested[parts[1]] = elapsed
+                    props[parts[0]] = .object(nested)
+                }
+            }
+            if let text = props["text"]?.stringValue,
+               text.utf8.count > TspWire.advertisedApcBytes {
+                props["text"] = .string("")
+                longTexts.append((node.id, text))
+            }
+            return props
+        }
+
+        // Restore one node at a time in parent-first order. A subtree may
+        // have grown across many valid producer frames and therefore cannot
+        // safely be encoded as one recursive add operation.
+        func appendNode(_ node: TspNode, parentID: String) {
+            append(.array([
+                .string("add"), .string(node.id), .string(parentID), .null,
+                .object(["id": .string(node.id), "k": .string(node.kind)]),
+            ]))
+            let props = restoredProps(node)
+            for key in props.keys.sorted() {
+                guard let value = props[key] else { continue }
+                append(.array([
+                    .string("set"), .string(node.id), .object([key: value]),
+                ]))
+            }
+            for childID in node.children {
+                if let child = nodes[childID] { appendNode(child, parentID: node.id) }
             }
         }
-        return errors
+
+        for childID in root.children {
+            if let child = nodes[childID] { appendNode(child, parentID: surfaceId) }
+        }
+        for (id, text) in longTexts {
+            var utf16Offset = 0
+            var start = text.startIndex
+            while start < text.endIndex {
+                var end = start
+                var bytes = 0
+                while end < text.endIndex {
+                    let next = text.index(after: end)
+                    let amount = text[end..<next].utf8.count
+                    if bytes + amount > TspWire.advertisedApcBytes, end > start { break }
+                    bytes += amount
+                    end = next
+                }
+                let chunk = String(text[start..<end])
+                append(.array([
+                    .string("splice"), .string(id), .number(Double(utf16Offset)),
+                    .number(0), .string(chunk),
+                ]))
+                utf16Offset += chunk.utf16.count
+                start = end
+            }
+        }
+        for node in nodes.values where node.id != surfaceId && node.settled {
+            append(.array([.string("settle"), .string(node.id)]))
+        }
+        if suspended { append(.array([.string("suspend")])) }
+        if let focusedId { append(.array([.string("focus"), .string(focusedId)])) }
+
+        var groups: [[TspValue]] = []
+        var current: [TspValue] = []
+        var currentBytes = 0
+        for operation in operations {
+            if !current.isEmpty,
+               operation.encodedBytes > TspWire.maxMessageReassembledBytes
+                    - min(TspWire.maxMessageReassembledBytes, currentBytes) {
+                groups.append(current)
+                current = []
+                currentBytes = 0
+            }
+            current.append(operation.value)
+            currentBytes = min(
+                TspWire.maxMessageReassembledBytes,
+                currentBytes + operation.encodedBytes
+            )
+        }
+        if !current.isEmpty { groups.append(current) }
+        return groups
+    }
+
+    /// Remove acknowledged settled direct children of `main`, oldest first.
+    func reclaimSettledMainChildren(
+        bytes: Int,
+        acknowledgedThrough: Int,
+        excluding protection: TspReclaimProtection
+    ) -> (ids: [String], freedBytes: Int) {
+        guard bytes > 0, let main = nodes["main"] else { return ([], 0) }
+        var ids: [String] = []
+        var freed = 0
+        for childID in main.children {
+            guard freed < bytes, let child = nodes[childID], child.settled,
+                  child.lastMutationSequence <= acknowledgedThrough,
+                  !subtree(childID).contains(where: {
+                      protection.protects(surfaceID: surfaceId, nodeID: $0)
+                  }) else { continue }
+            let before = totalEstimatedBytes
+            removeSubtree(childID)
+            freed += max(0, before - totalEstimatedBytes)
+            ids.append(childID)
+        }
+        return (ids, freed)
+    }
+
+    var referencedBlobIDs: Set<String> {
+        var result = Set<String>()
+        func visit(_ value: TspValue) {
+            switch value {
+            case .string(let string):
+                let normalized = string.lowercased()
+                if normalized.count == 64, normalized.allSatisfy(\.isHexDigit) {
+                    result.insert(normalized)
+                }
+            case .array(let values): values.forEach(visit)
+            case .object(let values): values.values.forEach(visit)
+            case .null, .bool, .number: break
+            }
+        }
+        for node in nodes.values { node.props.values.forEach(visit) }
+        return result
     }
 
     /// Evict oldest settled direct children of `main` until `totalEstimatedBytes <= budgetBytes` (§6.3).
@@ -184,6 +393,109 @@ final class TspDocument {
         focusedId = nil
         pendingReveal = nil
         pendingScroll = nil
+    }
+
+    private struct DocumentState {
+        var nodes: [String: TspNode]
+        var versionClock: UInt64
+        var totalEstimatedBytes: Int
+        var focusedId: String?
+        var suspended: Bool
+        var pendingReveal: (id: String, align: String)?
+        var pendingScroll: (id: String, amount: String)?
+    }
+
+    private func snapshotState() -> DocumentState {
+        var copies: [String: TspNode] = [:]
+        copies.reserveCapacity(nodes.count)
+        for (id, node) in nodes {
+            let copy = TspNode(
+                id: node.id,
+                kind: node.kind,
+                props: node.props,
+                parentId: node.parentId,
+                version: node.version,
+                nowMs: 0
+            )
+            copy.children = node.children
+            copy.settled = node.settled
+            copy.subtreeVersion = node.subtreeVersion
+            copy.ageStarts = node.ageStarts
+            copy.lastMutationSequence = node.lastMutationSequence
+            copy.estimatedBytes = node.estimatedBytes
+            copies[id] = copy
+        }
+        return DocumentState(
+            nodes: copies,
+            versionClock: versionClock,
+            totalEstimatedBytes: totalEstimatedBytes,
+            focusedId: focusedId,
+            suspended: suspended,
+            pendingReveal: pendingReveal,
+            pendingScroll: pendingScroll
+        )
+    }
+
+    private func restoreState(_ state: DocumentState) {
+        nodes = state.nodes
+        versionClock = state.versionClock
+        totalEstimatedBytes = state.totalEstimatedBytes
+        focusedId = state.focusedId
+        suspended = state.suspended
+        pendingReveal = state.pendingReveal
+        pendingScroll = state.pendingScroll
+    }
+
+    private func subtree(_ id: String) -> [String] {
+        guard let node = nodes[id] else { return [] }
+        return [id] + node.children.flatMap(subtree)
+    }
+
+    private func reclaimProtection(for operation: [TspValue]) -> TspReclaimProtection {
+        var nodeIDs = Set<String>()
+        if operation.count > 1, let id = operation[1].stringValue {
+            var current: String? = id
+            while let value = current {
+                nodeIDs.insert(value)
+                current = nodes[value]?.parentId
+            }
+        }
+        if operation.count > 2, let parent = operation[2].stringValue {
+            var current: String? = parent
+            while let value = current {
+                nodeIDs.insert(value)
+                current = nodes[value]?.parentId
+            }
+        }
+        var blobIDs = Set<String>()
+        func collect(_ value: TspValue) {
+            switch value {
+            case .string(let string):
+                let normalized = string.lowercased()
+                if normalized.count == 64,
+                   normalized.allSatisfy({ $0.isHexDigit }) {
+                    blobIDs.insert(normalized)
+                }
+            case .array(let values):
+                values.forEach(collect)
+            case .object(let values):
+                values.values.forEach(collect)
+            case .null, .bool, .number:
+                break
+            }
+        }
+        operation.forEach(collect)
+        return TspReclaimProtection(
+            nodeIDsBySurface: [surfaceId: nodeIDs],
+            blobIDs: blobIDs
+        )
+    }
+
+    private func markMutation(for operation: [TspValue], sequence: Int) {
+        let protection = reclaimProtection(for: operation)
+        for id in protection.nodeIDsBySurface[surfaceId] ?? [] {
+            nodes[id]?.lastMutationSequence = sequence
+        }
     }
 
     // MARK: - Private Op Implementations

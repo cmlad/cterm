@@ -35,19 +35,30 @@ final class TerminalWindow: NSWindow {
 final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
     @MainActor
     final class TerminalTab {
+        let id: MuxTabID
         let paneTree: PaneTree<GhosttySurfaceView>
         weak var focusedSurface: GhosttySurfaceView?
         var autoTitle: String
         var customTitle: String?
         var title: String { customTitle ?? autoTitle }
 
-        init(surface: GhosttySurfaceView) {
+        init(id: MuxTabID = MuxTabID(), surface: GhosttySurfaceView) {
+            self.id = id
             paneTree = PaneTree(root: surface)
             focusedSurface = surface
             autoTitle = surface.displayTitle
         }
+
+        init(id: MuxTabID, paneTree: PaneTree<GhosttySurfaceView>, focused: GhosttySurfaceView?, title: String?) {
+            self.id = id
+            self.paneTree = paneTree
+            focusedSurface = focused
+            customTitle = title
+            autoTitle = focused?.displayTitle ?? "Terminal"
+        }
     }
 
+    let muxWindowID: MuxWindowID
     unowned let appDelegate: AppDelegate
     let runtime: GhosttyRuntime
     private(set) var tabs: [TerminalTab]
@@ -58,7 +69,6 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     private let tabBarView: TabBarView
     private let tabBarAccessory: TabBarAccessoryViewController
 
-    private var titleRefreshTimer: Timer?
     private var focusDwellTimer: Timer?
     private var focusDwellSurfaceID: UUID?
     private static let focusDwellSeconds: TimeInterval = 1.0
@@ -70,7 +80,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     var selectedTab: TerminalTab { tabs[selectedTabIndex] }
 
     var canMutatePanes: Bool {
-        !tabs.isEmpty && selectedTab.focusedSurface != nil
+        appDelegate.structuralMutationEnabled
+            && !tabs.isEmpty
+            && selectedTab.focusedSurface != nil
     }
 
     convenience init(
@@ -80,21 +92,25 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     ) throws {
         let surface = try GhosttySurfaceView(
             runtime: runtime,
-            workingDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
-            context: initialContext,
-            forkSocketPath: appDelegate.forkSocketPath
+            muxClient: appDelegate.muxClient,
+            paneID: MuxPaneID()
         )
-        self.init(runtime: runtime, appDelegate: appDelegate, existingTab: TerminalTab(surface: surface), windowOrigin: nil)
+        self.init(
+            runtime: runtime, appDelegate: appDelegate,
+            existingTab: TerminalTab(surface: surface), windowOrigin: nil
+        )
     }
 
     init(
         runtime: GhosttyRuntime,
         appDelegate: AppDelegate,
         existingTab initialTab: TerminalTab,
-        windowOrigin: NSPoint?
+        windowOrigin: NSPoint?,
+        muxWindowID: MuxWindowID = MuxWindowID()
     ) {
         self.runtime = runtime
         self.appDelegate = appDelegate
+        self.muxWindowID = muxWindowID
         tabs = [initialTab]
 
         let initialSize = NSSize(width: 920, height: 620)
@@ -221,11 +237,6 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         installTrafficLightObservers()
         adjustTrafficLights()
         refreshTabBar()
-        titleRefreshTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.refreshTabTitlesFromForegroundProcesses()
-            }
-        }
     }
 
     required init?(coder: NSCoder) {
@@ -234,27 +245,99 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     private func makeSurface(
         context: ghostty_surface_context_e,
-        workingDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        initialInput: String? = nil
+        paneID: MuxPaneID = MuxPaneID()
     ) throws -> GhosttySurfaceView {
         let surface = try GhosttySurfaceView(
             runtime: runtime,
-            workingDirectory: workingDirectory,
-            context: context,
-            forkSocketPath: appDelegate.forkSocketPath,
-            initialInput: initialInput
+            muxClient: appDelegate.muxClient,
+            paneID: paneID
         )
         surface.owner = self
         return surface
     }
 
+    private func structuralProposal() -> (MuxWorkspaceManifest, Int)? {
+        var workspace = appDelegate.authoritativeWorkspaceManifest
+        guard let index = workspace.windows.firstIndex(where: { $0.id == muxWindowID }),
+              let current = manifest() else { return nil }
+        workspace.windows[index] = current
+        return (workspace, index)
+    }
+
+    convenience init(
+        runtime: GhosttyRuntime,
+        appDelegate: AppDelegate,
+        manifest: MuxWindowManifest
+    ) throws {
+        var surfaces: [MuxPaneID: GhosttySurfaceView] = [:]
+        for paneID in manifest.tabs.flatMap({ $0.root.paneIDs }) {
+            surfaces[paneID] = try GhosttySurfaceView(
+                runtime: runtime, muxClient: appDelegate.muxClient, paneID: paneID
+            )
+        }
+        let tabs = manifest.tabs.map { tab -> TerminalTab in
+            let tree = PaneTree<GhosttySurfaceView>(muxNode: tab.root) { surfaces[$0]! }
+            return TerminalTab(
+                id: tab.id, paneTree: tree,
+                focused: surfaces[tab.focusedPaneID], title: tab.customTitle
+            )
+        }
+        guard let first = tabs.first else { throw GhosttySurfaceView.SurfaceError.allocationFailed }
+        self.init(
+            runtime: runtime, appDelegate: appDelegate, existingTab: first,
+            windowOrigin: NSPoint(x: manifest.frame.x, y: manifest.frame.y),
+            muxWindowID: manifest.id
+        )
+        self.tabs = tabs
+        self.selectedTabIndex = max(0, tabs.firstIndex { $0.id == manifest.selectedTabID } ?? 0)
+        for tab in tabs {
+            for surface in tab.paneTree.leaves {
+                surface.owner = self
+                self.attachTspOverlay(to: surface, in: tab.paneTree)
+            }
+            tab.paneTree.onDividerTrackingEnded = { [weak self] in self?.publishLayout() }
+            if let zoomedPaneID = manifest.tabs.first(where: { $0.id == tab.id })?.zoomedPaneID,
+               let zoomed = surfaces[zoomedPaneID] {
+                tab.paneTree.setZoomed(zoomed)
+            }
+        }
+        if let window = self.window {
+            window.setFrame(
+                NSRect(x: manifest.frame.x, y: manifest.frame.y, width: manifest.frame.width, height: manifest.frame.height),
+                display: false
+            )
+        }
+        self.mountSelectedTab()
+    }
+
     func addNewTab() {
+        guard appDelegate.structuralMutationEnabled,
+              var (workspace, windowIndex) = structuralProposal() else { return }
+        let paneID = MuxPaneID()
+        let tabID = MuxTabID()
         do {
-            let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_TAB)
-            let tab = TerminalTab(surface: surface)
-            attachTspOverlay(to: surface, in: tab.paneTree)
-            tabs.append(tab)
-            selectTab(at: tabs.count - 1)
+            let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_TAB, paneID: paneID)
+            workspace.windows[windowIndex].tabs.append(MuxTabManifest(
+                id: tabID,
+                customTitle: nil,
+                root: .pane(paneID),
+                focusedPaneID: paneID,
+                zoomedPaneID: nil
+            ))
+            workspace.windows[windowIndex].selectedTabID = tabID
+            appDelegate.proposeStructuralChange(workspace) { [weak self, surface] _ in
+                guard let self else {
+                    surface.shutdown()
+                    return
+                }
+                let tab = TerminalTab(id: tabID, surface: surface)
+                self.attachTspOverlay(to: surface, in: tab.paneTree)
+                self.tabs.append(tab)
+                self.selectTab(at: self.tabs.count - 1)
+            } reject: { [surface] in
+                surface.owner = nil
+                surface.shutdown()
+            }
         } catch {
             presentSurfaceError(error)
         }
@@ -264,10 +347,28 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         guard tabs.indices.contains(index) else { return }
         selectedTabIndex = index
         mountSelectedTab()
+        publishLayout()
     }
 
     func closeTab(at index: Int) {
-        guard tabs.indices.contains(index) else { return }
+        guard appDelegate.structuralMutationEnabled,
+              tabs.indices.contains(index),
+              var (workspace, windowIndex) = structuralProposal() else { return }
+        let tabID = tabs[index].id
+        workspace.windows[windowIndex].tabs.remove(at: index)
+        if workspace.windows[windowIndex].tabs.isEmpty {
+            workspace.windows.remove(at: windowIndex)
+        } else if workspace.windows[windowIndex].selectedTabID == tabID {
+            workspace.windows[windowIndex].selectedTabID =
+                workspace.windows[windowIndex].tabs[min(index, workspace.windows[windowIndex].tabs.count - 1)].id
+        }
+        appDelegate.proposeStructuralChange(workspace) { [weak self] _ in
+            self?.applyCloseTab(id: tabID)
+        }
+    }
+
+    private func applyCloseTab(id: MuxTabID) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
         let tab = tabs[index]
         for surface in tab.paneTree.leaves {
             appDelegate.withdrawNotification(surfaceID: surface.id)
@@ -286,26 +387,27 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             selectedTabIndex = min(index, tabs.count - 1)
             mountSelectedTab()
         } else {
-            if index < selectedTabIndex {
-                selectedTabIndex -= 1
-            }
+            if index < selectedTabIndex { selectedTabIndex -= 1 }
             refreshTabBar()
             appDelegate.updateDockBadge()
         }
+        publishLayout()
     }
 
     func moveTab(from sourceIndex: Int, to destinationIndex: Int) {
-        guard tabs.indices.contains(sourceIndex),
+        guard appDelegate.structuralMutationEnabled,
+              tabs.indices.contains(sourceIndex),
               tabs.indices.contains(destinationIndex),
               sourceIndex != destinationIndex else { return }
         let moved = tabs.remove(at: sourceIndex)
         tabs.insert(moved, at: destinationIndex)
         selectedTabIndex = destinationIndex
         refreshTabBar()
+        publishLayout()
     }
 
-    func detachTab(at index: Int) -> TerminalTab? {
-        guard tabs.indices.contains(index) else { return nil }
+    func detachTab(id: MuxTabID) -> TerminalTab? {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return nil }
         let wasSelected = index == selectedTabIndex
         let tab = tabs.remove(at: index)
         if wasSelected, let root = tab.paneTree.rootViewController {
@@ -323,6 +425,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 refreshTabBar()
             }
         }
+        publishLayout()
         return tab
     }
 
@@ -335,6 +438,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         selectedTabIndex = clamped
         mountSelectedTab()
         window?.makeKeyAndOrderFront(nil)
+        publishLayout()
     }
 
     func dropInsertionIndex(at screenPoint: NSPoint) -> Int? {
@@ -385,6 +489,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                     self.window?.title = tab.title
                 }
                 self.refreshTabBar()
+                self.publishLayout()
             }
         }
     }
@@ -398,26 +503,54 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     private func splitFocusedPane(axis: PaneTree<GhosttySurfaceView>.Axis) {
-        guard canMutatePanes, let focused = selectedTab.focusedSurface else { return }
-        let tab = selectedTab
-        if tab.paneTree.zoomedLeaf != nil { restoreZoom() }
+        let targetTab = selectedTab
+        let targetTabID = targetTab.id
+        guard canMutatePanes,
+              let focused = targetTab.focusedSurface,
+              var (workspace, windowIndex) = structuralProposal(),
+              let tabIndex = workspace.windows[windowIndex].tabs.firstIndex(where: { $0.id == targetTabID })
+        else { return }
+        let paneID = MuxPaneID()
+        let muxAxis: MuxSplitAxis = axis == .sideBySide ? .sideBySide : .stacked
+        let replacement = MuxPaneNode.split(
+            axis: muxAxis,
+            firstFraction: 0.5,
+            first: .pane(focused.paneID),
+            second: .pane(paneID)
+        )
+        workspace.windows[windowIndex].tabs[tabIndex].root =
+            workspace.windows[windowIndex].tabs[tabIndex].root.replacing(focused.paneID, with: replacement)
+        workspace.windows[windowIndex].tabs[tabIndex].focusedPaneID = paneID
+        workspace.windows[windowIndex].tabs[tabIndex].zoomedPaneID = nil
         do {
-            let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_SPLIT)
-            switch tab.paneTree.split(focused, with: surface, axis: axis) {
-            case .notFound:
+            let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_SPLIT, paneID: paneID)
+            appDelegate.proposeStructuralChange(workspace) { [weak self, weak focused, surface] _ in
+                guard let self, let focused,
+                      let tab = self.tabs.first(where: { $0.id == targetTabID }) else {
+                    surface.shutdown()
+                    return
+                }
+                if tab.paneTree.zoomedLeaf != nil { self.restoreZoom(in: tab) }
+                switch tab.paneTree.split(focused, with: surface, axis: axis) {
+                case .notFound:
+                    surface.owner = nil
+                    surface.shutdown()
+                case .updated:
+                    self.attachTspOverlay(to: surface, in: tab.paneTree)
+                    self.installPaneRoot()
+                    tab.focusedSurface = surface
+                    tab.autoTitle = surface.displayTitle
+                    self.window?.contentView?.layoutSubtreeIfNeeded()
+                    self.window?.makeFirstResponder(surface)
+                    self.synchronizeSurfaceState()
+                    tab.paneTree.updateDimming(activeLeaf: surface, enabled: true)
+                    self.window?.title = tab.title
+                    self.refreshTabBar()
+                    self.publishLayout()
+                }
+            } reject: { [surface] in
                 surface.owner = nil
                 surface.shutdown()
-            case .updated:
-                attachTspOverlay(to: surface, in: tab.paneTree)
-                installPaneRoot()
-                tab.focusedSurface = surface
-                tab.autoTitle = surface.displayTitle
-                window?.contentView?.layoutSubtreeIfNeeded()
-                window?.makeFirstResponder(surface)
-                synchronizeSurfaceState()
-                tab.paneTree.updateDimming(activeLeaf: surface, enabled: true)
-                window?.title = tab.title
-                refreshTabBar()
             }
         } catch {
             presentSurfaceError(error)
@@ -427,75 +560,114 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// Handles an `omp` `/fork` request for `paneNumber`, opening a split pane (or a new tab
     /// right after the source tab when `openInNewTab` is true) running `omp --fork <sessionFile>`.
     func forkPane(paneNumber: Int, openInNewTab: Bool, direction: String?) -> OmpForkResponse? {
-        guard let tabIdx = tabs.firstIndex(where: { tab in
+        guard let tabIndex = tabs.firstIndex(where: { tab in
             tab.paneTree.leaves.contains(where: { $0.paneNumber == paneNumber })
         }),
-              let source = tabs[tabIdx].paneTree.leaves.first(where: { $0.paneNumber == paneNumber }) else {
+              let source = tabs[tabIndex].paneTree.leaves.first(where: { $0.paneNumber == paneNumber }) else {
             return nil
+        }
+        guard appDelegate.structuralMutationEnabled else {
+            return .error(kind: "busy", message: "cterm is applying another workspace change")
         }
         guard let sessionFile = source.ompSessionFile, !sessionFile.isEmpty else {
             return .error(kind: "not_agent", message: "Pane \(paneNumber) has no active omp session")
         }
-        guard FileManager.default.fileExists(atPath: sessionFile) else {
-            return .error(kind: "not_agent", message: "Session file does not exist on disk")
+        guard var (workspace, windowIndex) = structuralProposal() else {
+            return .error(kind: "failed", message: "Workspace is not attached")
         }
-        let cwd = source.workingDirectory.isEmpty
-            ? FileManager.default.homeDirectoryForCurrentUser.path
-            : source.workingDirectory
+
+        let paneID = MuxPaneID()
         let initialInput = OmpForkCommand.shellCommand(sessionFile: sessionFile)
-
-        if openInNewTab {
-            do {
-                let newSurface = try makeSurface(
-                    context: GHOSTTY_SURFACE_CONTEXT_TAB,
-                    workingDirectory: cwd,
-                    initialInput: initialInput
-                )
-                let newTab = TerminalTab(surface: newSurface)
-                attachTspOverlay(to: newSurface, in: newTab.paneTree)
-                let insertAt = tabIdx + 1
-                tabs.insert(newTab, at: insertAt)
-                selectTab(at: insertAt)
-                window?.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-                return .ok(block: newSurface.paneNumber, tab: insertAt + 1)
-            } catch {
-                return .error(kind: "failed", message: error.localizedDescription)
-            }
-        }
-
-        let tab = tabs[tabIdx]
-        if tabIdx != selectedTabIndex {
-            selectTab(at: tabIdx)
-        }
-        if tab.paneTree.zoomedLeaf != nil { restoreZoom() }
-        let axis: PaneTree<GhosttySurfaceView>.Axis = direction == "down" ? .stacked : .sideBySide
         do {
-            let newSurface = try makeSurface(
-                context: GHOSTTY_SURFACE_CONTEXT_SPLIT,
-                workingDirectory: cwd,
-                initialInput: initialInput
+            let context = openInNewTab ? GHOSTTY_SURFACE_CONTEXT_TAB : GHOSTTY_SURFACE_CONTEXT_SPLIT
+            let newSurface = try makeSurface(context: context, paneID: paneID)
+            newSurface.queueInitialInput(initialInput)
+
+            if openInNewTab {
+                let tabID = MuxTabID()
+                let insertAt = tabIndex + 1
+                workspace.windows[windowIndex].tabs.insert(MuxTabManifest(
+                    id: tabID,
+                    customTitle: nil,
+                    root: .pane(paneID),
+                    focusedPaneID: paneID,
+                    zoomedPaneID: nil
+                ), at: insertAt)
+                workspace.windows[windowIndex].selectedTabID = tabID
+                appDelegate.proposeStructuralChange(
+                    workspace,
+                    launchSources: [paneID: source.paneID]
+                ) { [weak self, newSurface] _ in
+                    guard let self else {
+                        newSurface.shutdown()
+                        return
+                    }
+                    let newTab = TerminalTab(id: tabID, surface: newSurface)
+                    self.attachTspOverlay(to: newSurface, in: newTab.paneTree)
+                    self.tabs.insert(newTab, at: min(insertAt, self.tabs.count))
+                    self.selectTab(at: min(insertAt, self.tabs.count - 1))
+                    self.window?.makeKeyAndOrderFront(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                } reject: { [newSurface] in
+                    newSurface.owner = nil
+                    newSurface.shutdown()
+                }
+                return .ok(block: newSurface.paneNumber, tab: insertAt + 1)
+            }
+
+            let targetTab = tabs[tabIndex]
+            let axis: PaneTree<GhosttySurfaceView>.Axis =
+                direction == "down" ? .stacked : .sideBySide
+            let muxAxis: MuxSplitAxis = axis == .sideBySide ? .sideBySide : .stacked
+            guard let manifestTabIndex = workspace.windows[windowIndex].tabs.firstIndex(
+                where: { $0.id == targetTab.id }
+            ) else {
+                newSurface.shutdown()
+                return .error(kind: "not_found", message: "Source tab disappeared before split")
+            }
+            let replacement = MuxPaneNode.split(
+                axis: muxAxis,
+                firstFraction: 0.5,
+                first: .pane(source.paneID),
+                second: .pane(paneID)
             )
-            switch tab.paneTree.split(source, with: newSurface, axis: axis) {
-            case .notFound:
+            workspace.windows[windowIndex].tabs[manifestTabIndex].root =
+                workspace.windows[windowIndex].tabs[manifestTabIndex].root.replacing(
+                    source.paneID,
+                    with: replacement
+                )
+            workspace.windows[windowIndex].tabs[manifestTabIndex].focusedPaneID = paneID
+            workspace.windows[windowIndex].tabs[manifestTabIndex].zoomedPaneID = nil
+            appDelegate.proposeStructuralChange(workspace) { [weak self, weak source, newSurface] _ in
+                guard let self, let source,
+                      let tab = self.tabs.first(where: { $0.id == targetTab.id }) else {
+                    newSurface.shutdown()
+                    return
+                }
+                if tab.paneTree.zoomedLeaf != nil { self.restoreZoom(in: tab) }
+                switch tab.paneTree.split(source, with: newSurface, axis: axis) {
+                case .notFound:
+                    newSurface.owner = nil
+                    newSurface.shutdown()
+                case .updated:
+                    self.attachTspOverlay(to: newSurface, in: tab.paneTree)
+                    self.installPaneRoot()
+                    tab.focusedSurface = newSurface
+                    tab.autoTitle = newSurface.displayTitle
+                    self.window?.contentView?.layoutSubtreeIfNeeded()
+                    self.window?.makeFirstResponder(newSurface)
+                    self.synchronizeSurfaceState()
+                    tab.paneTree.updateDimming(activeLeaf: newSurface, enabled: true)
+                    self.window?.title = tab.title
+                    self.refreshTabBar()
+                    self.window?.makeKeyAndOrderFront(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+            } reject: { [newSurface] in
                 newSurface.owner = nil
                 newSurface.shutdown()
-                return .error(kind: "not_found", message: "Source pane disappeared before split")
-            case .updated:
-                attachTspOverlay(to: newSurface, in: tab.paneTree)
-                installPaneRoot()
-                tab.focusedSurface = newSurface
-                tab.autoTitle = newSurface.displayTitle
-                window?.contentView?.layoutSubtreeIfNeeded()
-                window?.makeFirstResponder(newSurface)
-                synchronizeSurfaceState()
-                tab.paneTree.updateDimming(activeLeaf: newSurface, enabled: true)
-                window?.title = tab.title
-                refreshTabBar()
-                window?.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-                return .ok(block: newSurface.paneNumber, tab: nil)
             }
+            return .ok(block: newSurface.paneNumber, tab: nil)
         } catch {
             return .error(kind: "failed", message: error.localizedDescription)
         }
@@ -523,6 +695,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let tab = selectedTab
         guard tab.paneTree.leaves.count > 1, tab.paneTree.zoomedLeaf == nil else { return }
         tab.paneTree.equalizeAllPanes()
+        publishLayout()
     }
 
     @IBAction func findInPane(_ sender: Any?) {
@@ -545,9 +718,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         surface.searchSelectionAction()
     }
 
-    private func restoreZoom() {
+    private func restoreZoom(in targetTab: TerminalTab? = nil) {
         guard !tabs.isEmpty else { return }
-        let tab = selectedTab
+        let tab = targetTab ?? selectedTab
         tab.paneTree.setZoomed(nil)
         synchronizeSurfaceState()
         tab.paneTree.updateDimming(activeLeaf: tab.focusedSurface, enabled: true)
@@ -576,7 +749,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func focusInitialSurface() {
-        guard !tabs.isEmpty, let surface = selectedTab.paneTree.leaves.first else { return }
+        guard !tabs.isEmpty,
+              let surface = selectedTab.focusedSurface ?? selectedTab.paneTree.leaves.first else { return }
         selectedTab.focusedSurface = surface
         window?.makeFirstResponder(surface)
         surfaceDidFocus(surface)
@@ -586,12 +760,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     func closeFocusedPane(_ sender: Any?) {
         guard canMutatePanes, let surface = selectedTab.focusedSurface else { return }
-        surface.requestClose()
+        requestRemoveSurface(surface)
     }
 
     func shutdown() {
-        titleRefreshTimer?.invalidate()
-        titleRefreshTimer = nil
         cancelFocusDwell()
         for observer in trafficLightObservers {
             NotificationCenter.default.removeObserver(observer)
@@ -608,19 +780,62 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func surfaceDidRequestClose(_ surface: GhosttySurfaceView, processAlive: Bool) {
-        removeSurface(surface)
+        requestRemoveSurface(surface)
     }
 
-    private func removeSurface(_ surface: GhosttySurfaceView) {
+    private func requestRemoveSurface(_ surface: GhosttySurfaceView) {
+        guard appDelegate.structuralMutationEnabled,
+              let localTabIndex = tabIndex(containing: surface),
+              var (workspace, windowIndex) = structuralProposal(),
+              let workspaceTabIndex = workspace.windows[windowIndex].tabs.firstIndex(
+                where: { $0.id == tabs[localTabIndex].id }
+              ) else { return }
+        let tabID = tabs[localTabIndex].id
+        if let root = workspace.windows[windowIndex].tabs[workspaceTabIndex].root.removing(surface.paneID) {
+            workspace.windows[windowIndex].tabs[workspaceTabIndex].root = root
+            let fallback = root.paneIDs.first!
+            if workspace.windows[windowIndex].tabs[workspaceTabIndex].focusedPaneID == surface.paneID {
+                workspace.windows[windowIndex].tabs[workspaceTabIndex].focusedPaneID = fallback
+            }
+            if workspace.windows[windowIndex].tabs[workspaceTabIndex].zoomedPaneID == surface.paneID {
+                workspace.windows[windowIndex].tabs[workspaceTabIndex].zoomedPaneID = nil
+            }
+        } else {
+            workspace.windows[windowIndex].tabs.remove(at: workspaceTabIndex)
+            if workspace.windows[windowIndex].tabs.isEmpty {
+                workspace.windows.remove(at: windowIndex)
+            } else if workspace.windows[windowIndex].selectedTabID == tabID {
+                workspace.windows[windowIndex].selectedTabID =
+                    workspace.windows[windowIndex].tabs[
+                        min(workspaceTabIndex, workspace.windows[windowIndex].tabs.count - 1)
+                    ].id
+            }
+        }
+        appDelegate.proposeStructuralChange(workspace) { [weak self, weak surface] _ in
+            guard let self, let surface else { return }
+            self.applyRemoveSurface(surface)
+        }
+    }
+
+    func applyAcceptedPaneRemoval(_ paneIDs: Set<MuxPaneID>) {
+        for paneID in paneIDs {
+            guard let surface = allSurfaces.first(where: { $0.paneID == paneID }) else { continue }
+            applyRemoveSurface(surface)
+        }
+    }
+
+    func applyAcceptedWindowClose() {
+        window?.close()
+    }
+
+    private func applyRemoveSurface(_ surface: GhosttySurfaceView) {
         guard let tabIdx = tabIndex(containing: surface) else { return }
         surface.cancelPendingClipboardRequest()
         appDelegate.withdrawNotification(surfaceID: surface.id)
         let tab = tabs[tabIdx]
         let wasSelectedTab = tabIdx == selectedTabIndex
         let previouslyFocused = tab.focusedSurface
-        if tab.paneTree.zoomedLeaf != nil {
-            tab.paneTree.setZoomed(nil)
-        }
+        if tab.paneTree.zoomedLeaf != nil { tab.paneTree.setZoomed(nil) }
         switch tab.paneTree.remove(surface) {
         case .notFound:
             return
@@ -637,9 +852,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 selectedTabIndex = min(tabIdx, tabs.count - 1)
                 mountSelectedTab()
             } else {
-                if tabIdx < selectedTabIndex {
-                    selectedTabIndex -= 1
-                }
+                if tabIdx < selectedTabIndex { selectedTabIndex -= 1 }
                 refreshTabBar()
                 appDelegate.updateDockBadge()
             }
@@ -664,9 +877,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 tab.paneTree.updateDimming(activeLeaf: nextFocus, enabled: true)
                 window?.title = tab.title
             }
-            refreshTabBar()
-            appDelegate.updateDockBadge()
         }
+        refreshTabBar()
+        appDelegate.updateDockBadge()
+        publishLayout()
     }
 
     func surfaceDidFocus(_ surface: GhosttySurfaceView) {
@@ -848,7 +1062,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         refreshTabBar()
         refreshPaneAttentionDots()
         appDelegate.updateDockBadge()
-        appDelegate.postDesktopNotification(title: alert.title, body: alert.body, surfaceID: surface.id)
+        if !surface.isApplyingCheckpoint {
+            appDelegate.postDesktopNotification(title: alert.title, body: alert.body, surfaceID: surface.id)
+        }
     }
 
     func handleApplicationDidBecomeActive() {
@@ -1026,7 +1242,22 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         return false
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        true
+        guard appDelegate.structuralMutationEnabled else { return false }
+        let needsConfirmation = tabs.flatMap(\.paneTree.leaves).contains(where: \.needsConfirmQuit)
+        guard needsConfirmation else {
+            appDelegate.requestCloseWindow(self)
+            return false
+        }
+        let alert = NSAlert()
+        alert.messageText = "Close this terminal window?"
+        alert.informativeText = "Running programs in this window will be terminated."
+        alert.addButton(withTitle: "Close")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: sender) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            self.appDelegate.requestCloseWindow(self)
+        }
+        return false
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -1050,6 +1281,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     func windowDidResize(_ notification: Notification) {
         adjustTrafficLights()
         refreshTabBar()
+        publishLayout()
     }
 
     func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame newFrame: NSRect) -> NSRect {
@@ -1113,23 +1345,6 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
     }
 
-    private func refreshTabTitlesFromForegroundProcesses() {
-        guard !tabs.isEmpty else { return }
-        var changed = false
-        for (index, tab) in tabs.enumerated() {
-            guard let surface = tab.focusedSurface else { continue }
-            if surface.refreshForegroundProcess() {
-                tab.autoTitle = surface.displayTitle
-                if index == selectedTabIndex {
-                    window?.title = tab.title
-                }
-                changed = true
-            }
-        }
-        if changed {
-            refreshTabBar()
-        }
-    }
 
     private func installTrafficLightObservers() {
         guard let window else { return }
@@ -1274,6 +1489,34 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         default:
             return true
         }
+    }
+
+    var allSurfaces: [GhosttySurfaceView] {
+        tabs.flatMap { $0.paneTree.leaves }
+    }
+
+    func manifest() -> MuxWindowManifest? {
+        guard !tabs.isEmpty, let window else { return nil }
+        let tabManifests = tabs.compactMap { tab -> MuxTabManifest? in
+            guard let root = tab.paneTree.muxNode(paneID: { $0.paneID }),
+                  let focused = tab.focusedSurface ?? tab.paneTree.leaves.first else { return nil }
+            return MuxTabManifest(
+                id: tab.id, customTitle: tab.customTitle, root: root,
+                focusedPaneID: focused.paneID, zoomedPaneID: tab.paneTree.zoomedLeaf?.paneID
+            )
+        }
+        guard tabs.indices.contains(selectedTabIndex) else { return nil }
+        let frame = window.frame
+        return MuxWindowManifest(
+            id: muxWindowID,
+            frame: MuxRect(x: frame.minX, y: frame.minY, width: frame.width, height: frame.height),
+            tabs: tabManifests,
+            selectedTabID: tabs[selectedTabIndex].id
+        )
+    }
+
+    fileprivate func publishLayout() {
+        appDelegate.workspaceDidChange()
     }
 
     private func installPaneRoot() {

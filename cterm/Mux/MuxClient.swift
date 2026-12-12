@@ -1,0 +1,518 @@
+import Darwin
+import Foundation
+import ServiceManagement
+
+@MainActor
+protocol MuxClientDelegate: AnyObject {
+    func muxClient(_ client: MuxClient, attached manifest: MuxWorkspaceManifest)
+    func muxClientReady(_ client: MuxClient)
+    func muxClient(_ client: MuxClient, received message: MuxMessage) -> Bool
+    func muxClient(_ client: MuxClient, paneID: MuxPaneID, generation: UInt64, checkpoint: Data) -> Bool
+    func muxClient(_ client: MuxClient, paneID: MuxPaneID, liveDisplay: Data) -> Bool
+
+    func muxClient(_ client: MuxClient, failed error: Error)
+    func muxClientWasDisplaced(_ client: MuxClient)
+    func muxClientTransportClosed(_ client: MuxClient)
+}
+
+@MainActor
+final class MuxClient {
+    enum State: Equatable {
+        case disconnected
+        case connecting
+        case bootstrapping
+        case attached(UUID)
+        case displaced
+        case failed(String)
+    }
+
+    weak var delegate: MuxClientDelegate?
+    private(set) var state: State = .disconnected
+    private(set) var manifest = MuxWorkspaceManifest.empty
+    private(set) var endpoint: MuxEndpoint
+    private var instance: UUID?
+    private(set) var replacedServerInstance = false
+    private var token = UUID()
+    private var fd: Int32 = -1
+    private var decoder = MuxFrameDecoder()
+    private var frameDelivery = MuxFrameDeliveryPump()
+    private var framePumpScheduled = false
+    private var readSourceSuspended = false
+    private var transportGeneration: UInt64 = 0
+
+    private var readSource: DispatchSourceRead?
+    private var writeSource: DispatchSourceWrite?
+    private var outbound = Data()
+    private var didStartDefault = false
+    private var startupAttemptsRemaining = 0
+    private let ioQueue = DispatchQueue.main
+    private var reconnectDelayMilliseconds = 100
+    private var flushCompletion: (() -> Void)?
+    private var detachedReapers: [pid_t: DispatchSourceProcess] = [:]
+
+    var canSendOperations: Bool {
+        switch state {
+        case .bootstrapping, .attached: true
+        default: false
+        }
+    }
+
+    init(endpoint: MuxEndpoint) {
+        self.endpoint = endpoint
+    }
+
+    convenience init(arguments: [String] = CommandLine.arguments, environment: [String: String] = ProcessInfo.processInfo.environment) throws {
+        try self.init(endpoint: MuxEndpoint.resolve(arguments: arguments, environment: environment))
+    }
+
+    func connect() {
+        guard state != .connecting, state != .displaced else { return }
+        state = .connecting
+        let path = endpoint.path
+        connectOnQueue(path: path)
+    }
+
+    func reloadAuthoritativeWorkspace() {
+        guard state != .displaced else { return }
+        disconnectTransport()
+        state = .disconnected
+        connect()
+    }
+
+    private func connectOnQueue(path: String) {
+        let socketFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard socketFD >= 0 else { reportConnectFailure(errno) ; return }
+        guard configureDescriptor(socketFD) else { close(socketFD); reportConnectFailure(errno); return }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(socketFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout.size(ofValue: noSigPipe)))
+        do {
+            let socket = try socketAddress(path)
+            let result = withUnsafePointer(to: socket.address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(socketFD, $0, socket.length)
+                }
+            }
+            if result < 0, errno != EINPROGRESS {
+                let error = errno
+                close(socketFD)
+                reportConnectFailure(error)
+                return
+            }
+            Task { @MainActor [weak self] in self?.adoptConnectedSocket(socketFD) }
+        } catch {
+            close(socketFD)
+            Task { @MainActor [weak self] in self?.fail(error) }
+        }
+    }
+
+    private func reportConnectFailure(_ code: Int32) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let retryable = code == ENOENT || code == ECONNREFUSED
+            guard endpoint.isDefault, retryable else {
+                fail(NSError(domain: NSPOSIXErrorDomain, code: Int(code)))
+                return
+            }
+            do {
+                if !didStartDefault {
+                    didStartDefault = true
+                    startupAttemptsRemaining = 50
+                    try await startDefaultDaemon()
+                }
+                guard startupAttemptsRemaining > 0 else {
+                    fail(NSError(domain: NSPOSIXErrorDomain, code: Int(code)))
+                    return
+                }
+                startupAttemptsRemaining -= 1
+                state = .disconnected
+                try await Task.sleep(for: .milliseconds(100))
+                connect()
+            } catch {
+                fail(error)
+            }
+        }
+    }
+
+    private func adoptConnectedSocket(_ socketFD: Int32) {
+        disconnectTransport()
+        fd = socketFD
+        state = .bootstrapping
+        let generation = transportGeneration
+        let read = DispatchSource.makeReadSource(fileDescriptor: socketFD, queue: ioQueue)
+        readSource = read
+        read.setEventHandler { [weak self] in self?.readReady(generation: generation) }
+        read.resume()
+        send(.clientHello(major: MuxProtocolVersion.major))
+    }
+
+
+    private func readReady(generation: UInt64) {
+        guard generation == transportGeneration,
+              !frameDelivery.shouldPauseReads else { return }
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = recv(fd, &buffer, buffer.count, 0)
+            if count > 0 {
+                do {
+                    frameDelivery.append(contentsOf: try decoder.append(Data(buffer.prefix(count))))
+                    if frameDelivery.shouldPauseReads {
+                        suspendReadsForFrameDelivery()
+                        scheduleFramePump(generation: generation)
+                    }
+                } catch {
+                    fail(error)
+                }
+                return
+            }
+            if count == 0 {
+                transportClosed()
+                return
+            }
+            if errno == EAGAIN || errno == EWOULDBLOCK { return }
+            if errno == EINTR { continue }
+            fail(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))
+            return
+        }
+    }
+
+    private func suspendReadsForFrameDelivery() {
+        guard frameDelivery.shouldPauseReads, !readSourceSuspended,
+              let readSource else { return }
+        readSource.suspend()
+        readSourceSuspended = true
+    }
+
+    private func resumeReadsAfterFrameDelivery() {
+        guard frameDelivery.isEmpty, readSourceSuspended,
+              let readSource else { return }
+        readSource.resume()
+        readSourceSuspended = false
+    }
+
+    private func scheduleFramePump(generation: UInt64) {
+        guard generation == transportGeneration,
+              !framePumpScheduled, !frameDelivery.isEmpty else { return }
+        framePumpScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            self?.pumpFrames(generation: generation)
+        }
+    }
+
+    private func scheduleBlockedFrameRetry(generation: UInt64) {
+        guard generation == transportGeneration,
+              !framePumpScheduled, !frameDelivery.isEmpty else { return }
+        framePumpScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(2)) { [weak self] in
+            guard let self, generation == self.transportGeneration else { return }
+            self.pumpFrames(generation: generation)
+        }
+    }
+
+    private func pumpFrames(generation: UInt64) {
+        guard generation == transportGeneration else { return }
+        framePumpScheduled = false
+        for _ in 0..<MuxFrameDeliveryPump.framesPerTurn {
+            guard let frame = frameDelivery.first else { break }
+            let delivered = handle(frame)
+            // Handling displacement or a protocol error may tear down the old
+            // transport and clear its queue.
+            guard generation == transportGeneration else { return }
+            if !delivered {
+                scheduleBlockedFrameRetry(generation: generation)
+                return
+            }
+            frameDelivery.removeFirst()
+        }
+        if frameDelivery.isEmpty {
+            resumeReadsAfterFrameDelivery()
+        } else {
+            scheduleFramePump(generation: generation)
+        }
+    }
+
+    private func handle(_ frame: MuxFrame) -> Bool {
+        do {
+            switch MuxFrameTag(rawValue: frame.tag) {
+            case .control:
+                let message = try MuxFrameEncoder.decodeControl(frame.payload)
+                return handle(message)
+            case .paneCheckpoint:
+                let (paneID, generation, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
+                return delegate?.muxClient(
+                    self, paneID: paneID, generation: generation, checkpoint: bytes
+                ) ?? true
+            case .paneDisplayLive:
+                let (paneID, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
+                return delegate?.muxClient(self, paneID: paneID, liveDisplay: bytes) ?? true
+            default:
+                return true
+            }
+        } catch {
+            fail(error)
+            return true
+        }
+    }
+
+    private func handle(_ message: MuxMessage) -> Bool {
+        switch message {
+        case .serverHello(let major, let serverInstance):
+            guard major == MuxProtocolVersion.major else {
+                fail(MuxProtocolError.malformedMessage("mux protocol version mismatch"))
+                return true
+            }
+            let sameInstance = instance == serverInstance
+            replacedServerInstance = instance != nil && !sameInstance
+            instance = serverInstance
+            if !sameInstance { token = UUID() }
+            send(.attach(kind: sameInstance ? .resume : .newOrReplace, token: token))
+            return true
+        case .attachManifest(let attached):
+            manifest = attached
+            state = .bootstrapping
+            delegate?.muxClient(self, attached: attached)
+            return true
+        case .attachReady:
+            if let instance { state = .attached(instance) }
+            didStartDefault = false
+            startupAttemptsRemaining = 0
+            reconnectDelayMilliseconds = 100
+            delegate?.muxClientReady(self)
+            return true
+        case .structuralResult(_, let authoritative, _):
+            manifest = authoritative
+            return delegate?.muxClient(self, received: message) ?? true
+        case .displaced:
+            state = .displaced
+            disconnectTransport()
+            delegate?.muxClientWasDisplaced(self)
+            return true
+        case .attachRejected(let error) where error.code == "displaced" || error.code == "token":
+            state = .displaced
+            disconnectTransport()
+            delegate?.muxClientWasDisplaced(self)
+            return true
+        default:
+            return delegate?.muxClient(self, received: message) ?? true
+        }
+    }
+
+    func send(_ message: MuxMessage) {
+        do { enqueue(try MuxFrameEncoder.control(message)) }
+        catch { fail(error) }
+    }
+
+    @discardableResult
+    func sendInput(_ data: Data, paneID: MuxPaneID) -> Bool {
+        guard case .attached = state else { return false }
+        guard !data.isEmpty else { return true }
+        // One external write is one input operation. Keeping it in one mux
+        // frame lets the daemon accept or reject the operation atomically.
+        guard data.count <= MuxLimits.paneInputQueueBytes else { return false }
+        do {
+            let frame = try MuxFrameEncoder.paneBytes(
+                tag: .paneInput,
+                paneID: paneID,
+                bytes: data
+            )
+            guard outbound.count <= MuxLimits.clientQueueBytes - frame.count else { return false }
+            enqueue(frame)
+            return true
+        } catch {
+            fail(error)
+            return false
+        }
+    }
+
+    func commit(_ commit: MuxStructuralCommit) {
+        guard canSendOperations else { return }
+        send(.structuralCommit(commit))
+    }
+    func updateLayout(_ manifest: MuxWorkspaceManifest) {
+        guard canSendOperations else { return }
+        send(.layoutUpdate(manifest))
+    }
+    func resize(_ paneID: MuxPaneID, size: MuxPaneSize) {
+        guard canSendOperations else { return }
+        send(.paneResize(paneID: paneID, size: size))
+    }
+    func focus(_ paneID: MuxPaneID, focused: Bool) {
+        guard canSendOperations else { return }
+        send(.paneFocus(paneID: paneID, focused: focused))
+    }
+    func visibility(_ paneID: MuxPaneID, visible: Bool) {
+        guard canSendOperations else { return }
+        send(.paneVisibility(paneID: paneID, visible: visible))
+    }
+    func clear(_ paneID: MuxPaneID, kind: MuxClearKind) {
+        guard canSendOperations else { return }
+        send(.paneClear(paneID: paneID, kind: kind))
+    }
+    func paneReady(_ paneID: MuxPaneID, generation: UInt64) {
+        guard canSendOperations else { return }
+        send(.paneBootstrapReady(paneID: paneID, generation: generation))
+    }
+
+    func detach(finalManifest: MuxWorkspaceManifest, completion: @escaping () -> Void) {
+        guard fd >= 0 else {
+            completion()
+            return
+        }
+        flushCompletion = completion
+        send(.detach(finalManifest))
+        writeReady()
+        finishFlushIfNeeded()
+    }
+
+    private func finishFlushIfNeeded() {
+        guard outbound.isEmpty, let completion = flushCompletion else { return }
+        flushCompletion = nil
+        completion()
+    }
+
+    private func enqueue(_ data: Data) {
+        guard outbound.count <= MuxLimits.clientQueueBytes - min(MuxLimits.clientQueueBytes, data.count) else {
+            fail(MuxProtocolError.oversizedFrame(data.count))
+            return
+        }
+        outbound.append(data)
+        if writeSource == nil, fd >= 0 {
+            let source = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: ioQueue)
+            writeSource = source
+            source.setEventHandler { [weak self] in self?.writeReady() }
+            source.resume()
+        }
+    }
+
+    private func writeReady() {
+        guard fd >= 0, !outbound.isEmpty else {
+            writeSource?.cancel(); writeSource = nil
+            return
+        }
+        let count = outbound.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
+        if count > 0 { outbound.removeFirst(count) }
+        else if count < 0, errno != EAGAIN, errno != EWOULDBLOCK, errno != EINTR {
+            Task { @MainActor [weak self] in self?.transportClosed() }
+            return
+        }
+        if outbound.isEmpty {
+            writeSource?.cancel(); writeSource = nil
+            finishFlushIfNeeded()
+        }
+    }
+
+    private func transportClosed() {
+        disconnectTransport()
+        guard state != .displaced else { return }
+        delegate?.muxClientTransportClosed(self)
+        state = .disconnected
+        let delay = reconnectDelayMilliseconds
+        reconnectDelayMilliseconds = min(2_000, reconnectDelayMilliseconds * 2)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delay))
+            guard let self, state == .disconnected else { return }
+            connect()
+        }
+    }
+
+    private func disconnectTransport() {
+        transportGeneration &+= 1
+        if readSourceSuspended {
+            readSource?.resume()
+            readSourceSuspended = false
+        }
+        readSource?.cancel(); readSource = nil
+        writeSource?.cancel(); writeSource = nil
+        if fd >= 0 { close(fd); fd = -1 }
+        outbound.removeAll(keepingCapacity: false)
+        decoder = MuxFrameDecoder()
+        frameDelivery.removeAll()
+        framePumpScheduled = false
+        let completion = flushCompletion
+        flushCompletion = nil
+        completion?()
+    }
+
+    private func fail(_ error: Error) {
+        disconnectTransport()
+        state = .failed(error.localizedDescription)
+        delegate?.muxClient(self, failed: error)
+    }
+
+    private func startDefaultDaemon() async throws {
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/cterm-mux").path
+        let plist = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents/com.cmlad.cterm.mux.plist").path
+        if FileManager.default.isExecutableFile(atPath: helper), FileManager.default.fileExists(atPath: plist) {
+            let service = SMAppService.agent(plistName: "com.cmlad.cterm.mux.plist")
+            if service.status != .enabled { try service.register() }
+            do {
+                try await runLaunchctl(["kickstart", "gui/\(getuid())/com.cmlad.cterm.mux"])
+            } catch {
+                guard service.status == .enabled else { throw error }
+                try await service.unregister()
+                try service.register()
+                try await runLaunchctl(["kickstart", "gui/\(getuid())/com.cmlad.cterm.mux"])
+            }
+        } else {
+            var child: pid_t = 0
+            let result = helper.withCString { executable in
+                cterm_spawn_detached_mux(executable, &child)
+            }
+            guard result == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(result)) }
+            reapDetachedChild(child)
+        }
+    }
+    
+    private func reapDetachedChild(_ child: pid_t) {
+        guard child > 0 else { return }
+        let source = DispatchSource.makeProcessSource(identifier: child, eventMask: .exit, queue: ioQueue)
+        detachedReapers[child] = source
+        source.setEventHandler { [weak self, weak source] in
+            var status: Int32 = 0
+            while waitpid(child, &status, 0) < 0, errno == EINTR {}
+            source?.cancel()
+            self?.detachedReapers.removeValue(forKey: child)
+        }
+        source.resume()
+    }
+
+    private func runLaunchctl(_ arguments: [String]) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                process.arguments = arguments
+                process.standardInput = FileHandle.nullDevice
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+                do {
+                    try process.run(); process.waitUntilExit()
+                    if process.terminationStatus == 0 { continuation.resume() }
+                    else { continuation.resume(throwing: NSError(domain: "cterm.launchctl", code: Int(process.terminationStatus))) }
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
+    private nonisolated func configureDescriptor(_ fd: Int32) -> Bool {
+        let descriptorFlags = fcntl(fd, F_GETFD)
+        guard descriptorFlags >= 0,
+              fcntl(fd, F_SETFD, descriptorFlags | FD_CLOEXEC) == 0 else { return false }
+        let statusFlags = fcntl(fd, F_GETFL)
+        return statusFlags >= 0 && fcntl(fd, F_SETFL, statusFlags | O_NONBLOCK) == 0
+    }
+
+    private nonisolated func socketAddress(_ path: String) throws -> (address: sockaddr_un, length: socklen_t) {
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8CString)
+        guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
+            throw MuxProtocolError.invalidEndpoint("Unix socket path is too long")
+        }
+        withUnsafeMutablePointer(to: &address.sun_path) { pointer in
+            pointer.withMemoryRebound(to: CChar.self, capacity: bytes.count) { destination in
+                for (index, byte) in bytes.enumerated() { destination[index] = byte }
+            }
+        }
+        return (address, socklen_t(MemoryLayout<sa_family_t>.size + bytes.count))
+    }
+}

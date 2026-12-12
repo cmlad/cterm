@@ -1,0 +1,638 @@
+import Foundation
+
+nonisolated enum MuxProtocolVersion {
+    static let major = 1
+}
+
+nonisolated enum MuxLimits {
+    static let retainedBytes = 256 * 1024 * 1024
+    static let frameBytes = 4 * 1024 * 1024
+    static let dataChunkBytes = 1024 * 1024
+    static let tspMessageBytes = 24 * 1024 * 1024
+    static let serverQueueBytes = 8 * 1024 * 1024
+    static let clientQueueBytes = 16 * 1024 * 1024
+    static let paneWriteQueueBytes = 1024 * 1024
+    // User input cannot consume the final 64 KiB, preserving headroom for
+    // parser, device, and TSP replies even when a child stops reading.
+    static let paneReplyReserveBytes = 64 * 1024
+    static let paneInputQueueBytes = paneWriteQueueBytes - paneReplyReserveBytes
+}
+
+nonisolated enum MuxPaneWriteSource: Sendable {
+    case input
+    case terminalReply
+}
+
+nonisolated enum MuxPaneWriteAdmission {
+    static func accepts(
+        pendingBytes: Int,
+        incomingBytes: Int,
+        source: MuxPaneWriteSource
+    ) -> Bool {
+        guard pendingBytes >= 0, incomingBytes >= 0 else { return false }
+        let limit = source == .input
+            ? MuxLimits.paneInputQueueBytes
+            : MuxLimits.paneWriteQueueBytes
+        return incomingBytes <= limit && pendingBytes <= limit - incomingBytes
+    }
+}
+
+nonisolated enum MuxRetention {
+    static func primaryScrollbackLimit(
+        primaryResidentBytes: Int,
+        totalRetainedBytes: Int,
+        targetRetainedBytes: Int
+    ) -> Int {
+        let reclaim = max(0, totalRetainedBytes - targetRetainedBytes)
+        return max(0, primaryResidentBytes - reclaim)
+    }
+}
+
+/// Accounts only live events waiting behind the active transfer. The active
+/// retained-state transfer may legitimately exceed the socket queue limit and
+/// is streamed in bounded frames.
+nonisolated struct MuxLiveTransferBudget: Sendable {
+    private let limit: Int
+    private(set) var activeBytes: Int?
+    private var waiting: [Int] = []
+    private(set) var waitingBytes = 0
+
+    init(limit: Int = MuxLimits.serverQueueBytes) {
+        self.limit = limit
+    }
+
+    mutating func enqueue(bytes: Int, occupiedBytes: Int = 0) -> Bool {
+        guard bytes >= 0, occupiedBytes >= 0 else { return false }
+        if activeBytes == nil {
+            activeBytes = bytes
+            return true
+        }
+        let occupied = min(limit, occupiedBytes)
+        guard waitingBytes <= limit - occupied,
+              bytes <= limit - occupied - waitingBytes else { return false }
+        waiting.append(bytes)
+        waitingBytes += bytes
+        return true
+    }
+
+    mutating func completeActive() {
+        guard activeBytes != nil else { return }
+        if waiting.isEmpty {
+            activeBytes = nil
+            return
+        }
+        let promoted = waiting.removeFirst()
+        waitingBytes -= promoted
+        activeBytes = promoted
+    }
+}
+
+nonisolated struct MuxEndpoint: Equatable, Sendable {
+    let socketPath: String
+    let isDefault: Bool
+    var path: String { socketPath }
+    var parentDirectory: String { (socketPath as NSString).deletingLastPathComponent }
+    var lockPath: String { socketPath + ".lock" }
+
+    static func resolve(
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) throws -> MuxEndpoint {
+        var argumentPath: String?
+        var index = 1
+        while index < arguments.count {
+            if arguments[index] == "--mux-socket" {
+                guard index + 1 < arguments.count, !arguments[index + 1].isEmpty else {
+                    throw MuxProtocolError.invalidEndpoint("--mux-socket requires a path")
+                }
+                argumentPath = arguments[index + 1]
+                index += 2
+            } else {
+                index += 1
+            }
+        }
+        if let argumentPath {
+            try validateSocketPath(argumentPath)
+            return MuxEndpoint(socketPath: argumentPath, isDefault: false)
+        }
+        if let environmentPath = environment["CTERM_MUX_SOCKET"], !environmentPath.isEmpty {
+            try validateSocketPath(environmentPath)
+            return MuxEndpoint(socketPath: environmentPath, isDefault: false)
+        }
+        let path = (homeDirectory as NSString)
+            .appendingPathComponent("Library/Application Support/cterm/mux-v1.sock")
+        try validateSocketPath(path)
+        return MuxEndpoint(socketPath: path, isDefault: true)
+    }
+
+    static func validateSocketPath(_ path: String) throws {
+        guard path.utf8.count < 104 else {
+            throw MuxProtocolError.invalidEndpoint("Unix socket path is too long")
+        }
+        guard path.hasPrefix("/") else {
+            throw MuxProtocolError.invalidEndpoint("Unix socket path must be absolute")
+        }
+    }
+}
+
+nonisolated protocol MuxIdentifier: RawRepresentable, Codable, Hashable, Sendable where RawValue == UUID {
+    init(rawValue: UUID)
+}
+
+nonisolated extension MuxIdentifier {
+    init() { self.init(rawValue: UUID()) }
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        guard let uuid = UUID(uuidString: value) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid UUID"))
+        }
+        self.init(rawValue: uuid)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue.uuidString)
+    }
+}
+
+nonisolated struct MuxWindowID: MuxIdentifier { let rawValue: UUID; init(rawValue: UUID) { self.rawValue = rawValue } }
+nonisolated struct MuxTabID: MuxIdentifier { let rawValue: UUID; init(rawValue: UUID) { self.rawValue = rawValue } }
+nonisolated struct MuxPaneID: MuxIdentifier { let rawValue: UUID; init(rawValue: UUID) { self.rawValue = rawValue } }
+
+nonisolated extension MuxPaneID {
+    var ompPaneNumber: Int {
+        let prefix = rawValue.uuidString.prefix(8)
+        let value = UInt32(prefix, radix: 16) ?? 1
+        return Int(max(1, value & 0x7fff_ffff))
+    }
+}
+
+nonisolated struct MuxClipboardPromptQueue: Sendable {
+    private struct Entry: Equatable, Sendable {
+        let requestID: UUID
+        let paneID: MuxPaneID
+    }
+
+    private var waiting: [Entry] = []
+    private var active: Entry?
+
+    mutating func enqueue(requestID: UUID, paneID: MuxPaneID) {
+        guard active?.requestID != requestID,
+              !waiting.contains(where: { $0.requestID == requestID }) else { return }
+        waiting.append(Entry(requestID: requestID, paneID: paneID))
+    }
+
+    mutating func beginNext() -> UUID? {
+        guard active == nil, !waiting.isEmpty else { return nil }
+        active = waiting.removeFirst()
+        return active?.requestID
+    }
+
+    mutating func complete(requestID: UUID) {
+        if active?.requestID == requestID { active = nil }
+    }
+
+    mutating func cancel(paneID: MuxPaneID? = nil) {
+        if let active, paneID == nil || active.paneID == paneID {
+            self.active = nil
+        }
+        waiting.removeAll { entry in
+            paneID == nil || entry.paneID == paneID
+        }
+    }
+}
+
+nonisolated enum MuxSplitAxis: String, Codable, Sendable {
+    case sideBySide
+    case stacked
+}
+
+nonisolated indirect enum MuxPaneNode: Codable, Equatable, Sendable {
+    case pane(MuxPaneID)
+    case split(axis: MuxSplitAxis, firstFraction: Double, first: MuxPaneNode, second: MuxPaneNode)
+
+    private enum CodingKeys: String, CodingKey { case kind, pane, axis, firstFraction, first, second }
+    private enum Kind: String, Codable { case pane, split }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        switch try c.decode(Kind.self, forKey: .kind) {
+        case .pane:
+            self = .pane(try c.decode(MuxPaneID.self, forKey: .pane))
+        case .split:
+            self = .split(
+                axis: try c.decode(MuxSplitAxis.self, forKey: .axis),
+                firstFraction: try c.decode(Double.self, forKey: .firstFraction),
+                first: try c.decode(MuxPaneNode.self, forKey: .first),
+                second: try c.decode(MuxPaneNode.self, forKey: .second)
+            )
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .pane(let id):
+            try c.encode(Kind.pane, forKey: .kind)
+            try c.encode(id, forKey: .pane)
+        case .split(let axis, let fraction, let first, let second):
+            try c.encode(Kind.split, forKey: .kind)
+            try c.encode(axis, forKey: .axis)
+            try c.encode(min(1, max(0, fraction)), forKey: .firstFraction)
+            try c.encode(first, forKey: .first)
+            try c.encode(second, forKey: .second)
+        }
+    }
+
+    var paneIDs: [MuxPaneID] {
+        switch self {
+        case .pane(let id): [id]
+        case .split(_, _, let first, let second): first.paneIDs + second.paneIDs
+        }
+    }
+
+    func replacing(_ paneID: MuxPaneID, with replacement: MuxPaneNode) -> MuxPaneNode {
+        switch self {
+        case .pane(let id): id == paneID ? replacement : self
+        case .split(let axis, let fraction, let first, let second):
+            .split(
+                axis: axis,
+                firstFraction: fraction,
+                first: first.replacing(paneID, with: replacement),
+                second: second.replacing(paneID, with: replacement)
+            )
+        }
+    }
+
+    func removing(_ paneID: MuxPaneID) -> MuxPaneNode? {
+        switch self {
+        case .pane(let id): return id == paneID ? nil : self
+        case .split(let axis, let fraction, let first, let second):
+            let a = first.removing(paneID)
+            let b = second.removing(paneID)
+            switch (a, b) {
+            case (nil, nil): return nil
+            case (let survivor?, nil), (nil, let survivor?): return survivor
+            case (let a?, let b?): return .split(axis: axis, firstFraction: fraction, first: a, second: b)
+            }
+        }
+    }
+}
+
+nonisolated struct MuxRect: Codable, Equatable, Sendable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+}
+
+nonisolated struct MuxPaneSize: Codable, Equatable, Sendable {
+    var rows: UInt16
+    var columns: UInt16
+    var cellWidthPixels: UInt16
+    var cellHeightPixels: UInt16
+    var cellWidthPoints: Double
+    var cellHeightPoints: Double
+
+    static let initial = MuxPaneSize(
+        rows: 24, columns: 80,
+        cellWidthPixels: 8, cellHeightPixels: 16,
+        cellWidthPoints: 8, cellHeightPoints: 16
+    )
+}
+
+nonisolated struct MuxProcessMetadata: Codable, Equatable, Sendable {
+    var foregroundPID: Int32?
+    var executableBasename: String?
+    var workingDirectory: String?
+    var echoEnabled: Bool
+}
+
+nonisolated enum MuxClipboardLocation: Int32, Codable, Sendable {
+    case standard = 0
+    case selection = 1
+    case primary = 2
+}
+
+nonisolated enum MuxClipboardKind: String, Codable, Sendable {
+    case read
+    case write
+}
+
+nonisolated enum MuxClipboardResult: String, Codable, Sendable {
+    case success
+    case denied
+    case unsupported
+    case busy
+    case invalidData
+    case ioError
+}
+
+nonisolated struct MuxClipboardContentDescriptor: Codable, Equatable, Sendable {
+    var mime: String
+    var byteCount: Int
+}
+
+nonisolated struct MuxClipboardRequest: Codable, Equatable, Sendable {
+    var id: UUID
+    var paneID: MuxPaneID
+    var token: UInt64
+    var kind: MuxClipboardKind
+    var location: MuxClipboardLocation
+    var name: String
+    var granted: Bool
+    var canRemember: Bool
+    var mimes: [String]
+    var list: Bool
+    var contents: [MuxClipboardContentDescriptor]
+}
+
+nonisolated struct MuxClipboardChunk: Codable, Equatable, Sendable {
+    var requestID: UUID
+    var contentIndex: Int
+    var offset: Int
+    var final: Bool
+    var data: Data
+}
+
+nonisolated struct MuxClipboardResponse: Codable, Equatable, Sendable {
+    var requestID: UUID
+    var result: MuxClipboardResult
+    var contents: [MuxClipboardContentDescriptor]
+    var available: [String]
+    var remember: Bool
+}
+nonisolated struct MuxTspApplied: Codable, Equatable, Sendable {
+    var paneID: MuxPaneID
+    var surfaceID: String?
+    var incarnation: UInt64?
+    var producerSequence: Int?
+    var updateSequence: UInt64
+    var offset: Int
+    var final: Bool
+    var transient: Bool
+    var payload: Data
+    var reset: Bool?
+    var removedBlobIDs: [String]?
+}
+
+nonisolated struct MuxTspRendered: Codable, Equatable, Sendable {
+    var paneID: MuxPaneID
+    var surfaceID: String
+    var incarnation: UInt64
+    var updateSequence: UInt64
+    var consumedTransients: Bool
+}
+
+nonisolated struct MuxTspInteraction: Codable, Equatable, Sendable {
+    var paneID: MuxPaneID
+    var surfaceID: String
+    var incarnation: UInt64
+    var payload: Data
+}
+
+
+nonisolated struct MuxTabManifest: Codable, Equatable, Sendable {
+    var id: MuxTabID
+    var customTitle: String?
+    var root: MuxPaneNode
+    var focusedPaneID: MuxPaneID
+    var zoomedPaneID: MuxPaneID?
+}
+
+nonisolated struct MuxWindowManifest: Codable, Equatable, Sendable {
+    var id: MuxWindowID
+    var frame: MuxRect
+    var tabs: [MuxTabManifest]
+    var selectedTabID: MuxTabID
+}
+
+nonisolated struct MuxWorkspaceManifest: Codable, Equatable, Sendable {
+    var windows: [MuxWindowManifest]
+    static let empty = MuxWorkspaceManifest(windows: [])
+
+    var paneIDs: [MuxPaneID] {
+        windows.flatMap(\.tabs).flatMap { $0.root.paneIDs }
+    }
+}
+
+nonisolated struct MuxPaneLaunch: Codable, Equatable, Sendable {
+    var paneID: MuxPaneID
+    var inheritWorkingDirectoryFrom: MuxPaneID?
+    var initialSize: MuxPaneSize
+    var forkSocketPath: String? = nil
+}
+
+nonisolated struct MuxStructuralCommit: Codable, Equatable, Sendable {
+    var id: UUID
+    var manifest: MuxWorkspaceManifest
+    var launches: [MuxPaneLaunch]
+    var destroy: [MuxPaneID]
+}
+
+nonisolated enum MuxAttachKind: String, Codable, Sendable {
+    case newOrReplace
+    case resume
+}
+
+nonisolated enum MuxClearKind: String, Codable, Sendable {
+    case viewport
+    case history
+}
+
+nonisolated struct MuxErrorPayload: Codable, Equatable, Sendable {
+    var code: String
+    var message: String
+}
+
+nonisolated enum MuxMessage: Codable, Sendable {
+    case clientHello(major: Int)
+    case serverHello(major: Int, instance: UUID)
+    case attach(kind: MuxAttachKind, token: UUID)
+    case attachManifest(MuxWorkspaceManifest)
+    case attachReady
+    case attachRejected(MuxErrorPayload)
+    case displaced
+    case detach(MuxWorkspaceManifest)
+    case layoutUpdate(MuxWorkspaceManifest)
+    case structuralCommit(MuxStructuralCommit)
+    case structuralResult(id: UUID, manifest: MuxWorkspaceManifest, error: MuxErrorPayload?)
+    case paneBootstrapBegin(paneID: MuxPaneID, generation: UInt64)
+    case paneReset(paneID: MuxPaneID, generation: UInt64)
+    case paneBootstrapGrid(paneID: MuxPaneID, generation: UInt64, size: MuxPaneSize)
+    case paneBootstrapEnd(paneID: MuxPaneID, generation: UInt64)
+    case paneBootstrapReady(paneID: MuxPaneID, generation: UInt64)
+    case paneResize(paneID: MuxPaneID, size: MuxPaneSize)
+    case paneResizeApplied(paneID: MuxPaneID, size: MuxPaneSize)
+    case paneFocus(paneID: MuxPaneID, focused: Bool)
+    case paneVisibility(paneID: MuxPaneID, visible: Bool)
+    case paneClear(paneID: MuxPaneID, kind: MuxClearKind)
+    case paneClearApplied(paneID: MuxPaneID, kind: MuxClearKind)
+    case paneProcessSnapshot(paneID: MuxPaneID, metadata: MuxProcessMetadata)
+    case paneProcessMetadata(paneID: MuxPaneID, metadata: MuxProcessMetadata)
+    case paneExit(paneID: MuxPaneID, status: Int32)
+    case tspApplied(MuxTspApplied)
+    case tspInteraction(MuxTspInteraction)
+    case tspRendered(MuxTspRendered)
+    case clipboardRequest(MuxClipboardRequest)
+    case clipboardChunk(MuxClipboardChunk)
+    case clipboardResponse(MuxClipboardResponse)
+    case desktopNotification(paneID: MuxPaneID, title: String, body: String)
+    case error(MuxErrorPayload)
+}
+
+nonisolated enum MuxFrameTag: UInt8, Sendable {
+    case control = 1
+    case paneInput = 2
+    case paneDisplayLive = 3
+    case paneCheckpoint = 4
+}
+
+nonisolated struct MuxFrame: Equatable, Sendable {
+    let tag: UInt8
+    let payload: Data
+}
+
+nonisolated struct MuxFrameDeliveryPump: Sendable {
+    static let framesPerTurn = 8
+    private static let compactionThreshold = 32
+
+    private var frames: [MuxFrame?] = []
+    private var nextIndex = 0
+
+    var isEmpty: Bool { nextIndex >= frames.count }
+    var shouldPauseReads: Bool { !isEmpty }
+    var bufferedCount: Int { frames.count - nextIndex }
+    var storageSlotCount: Int { frames.count }
+    var first: MuxFrame? {
+        guard nextIndex < frames.count else { return nil }
+        return frames[nextIndex]
+    }
+
+    mutating func append(contentsOf newFrames: [MuxFrame]) {
+        guard !newFrames.isEmpty else { return }
+        if isEmpty {
+            frames = newFrames.map(Optional.some)
+            nextIndex = 0
+        } else {
+            frames.append(contentsOf: newFrames.map(Optional.some))
+        }
+    }
+
+    mutating func removeFirst() {
+        guard nextIndex < frames.count else { return }
+        // Release the frame's Data immediately. Compact periodically rather
+        // than retaining every delivered slot until the whole backlog drains.
+        frames[nextIndex] = nil
+        nextIndex += 1
+        if isEmpty {
+            removeAll()
+        } else if nextIndex >= Self.compactionThreshold,
+                  nextIndex * 2 >= frames.count {
+            frames.removeFirst(nextIndex)
+            nextIndex = 0
+        }
+    }
+
+    mutating func removeAll() {
+        frames.removeAll(keepingCapacity: false)
+        nextIndex = 0
+    }
+}
+
+nonisolated enum MuxProtocolError: LocalizedError, Equatable, Sendable {
+    case invalidEndpoint(String)
+    case oversizedFrame(Int)
+    case malformedFrame(String)
+    case malformedMessage(String)
+    case chunkOrder
+    case chunkLimit
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidEndpoint(let message), .malformedFrame(let message), .malformedMessage(let message): message
+        case .oversizedFrame(let bytes): "mux frame exceeds limit (\(bytes) bytes)"
+        case .chunkOrder: "out-of-order mux data chunk"
+        case .chunkLimit: "mux data transfer exceeds limit"
+        }
+    }
+}
+
+nonisolated enum MuxFrameEncoder {
+    private static let jsonEncoder = JSONEncoder()
+    private static let jsonDecoder = JSONDecoder()
+
+    static func encode(tag: UInt8, payload: Data) throws -> Data {
+        let length = payload.count + 1
+        guard length <= MuxLimits.frameBytes else { throw MuxProtocolError.oversizedFrame(length) }
+        var result = Data(capacity: length + 4)
+        var big = UInt32(length).bigEndian
+        withUnsafeBytes(of: &big) { result.append(contentsOf: $0) }
+        result.append(tag)
+        result.append(payload)
+        return result
+    }
+
+    static func control(_ message: MuxMessage) throws -> Data {
+        try encode(tag: MuxFrameTag.control.rawValue, payload: jsonEncoder.encode(message))
+    }
+
+    static func decodeControl(_ payload: Data) throws -> MuxMessage {
+        do { return try jsonDecoder.decode(MuxMessage.self, from: payload) }
+        catch { throw MuxProtocolError.malformedMessage(error.localizedDescription) }
+    }
+
+    static func paneBytes(tag: MuxFrameTag, paneID: MuxPaneID, generation: UInt64 = 0, bytes: Data) throws -> Data {
+        guard bytes.count <= MuxLimits.dataChunkBytes else { throw MuxProtocolError.oversizedFrame(bytes.count) }
+        var payload = Data(capacity: 24 + bytes.count)
+        var uuid = paneID.rawValue.uuid
+        withUnsafeBytes(of: &uuid) { payload.append(contentsOf: $0) }
+        var bigGeneration = generation.bigEndian
+        withUnsafeBytes(of: &bigGeneration) { payload.append(contentsOf: $0) }
+        payload.append(bytes)
+        return try encode(tag: tag.rawValue, payload: payload)
+    }
+
+    static func decodePaneBytes(_ payload: Data) throws -> (MuxPaneID, UInt64, Data) {
+        guard payload.count >= 24 else { throw MuxProtocolError.malformedFrame("pane frame is truncated") }
+        let uuidBytes = payload.prefix(16)
+        let tuple: uuid_t = uuidBytes.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            return (b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15])
+        }
+        let generation = payload.subdata(in: 16..<24).withUnsafeBytes { UInt64(bigEndian: $0.loadUnaligned(as: UInt64.self)) }
+        return (MuxPaneID(rawValue: UUID(uuid: tuple)), generation, Data(payload.dropFirst(24)))
+    }
+}
+
+nonisolated struct MuxFrameDecoder: Sendable {
+    private var buffer = Data()
+    private var expectedLength: Int?
+
+    mutating func append(_ data: Data) throws -> [MuxFrame] {
+        if !data.isEmpty { buffer.append(data) }
+        var frames: [MuxFrame] = []
+        while true {
+            if expectedLength == nil {
+                guard buffer.count >= 4 else { break }
+                let length = buffer.prefix(4).withUnsafeBytes { Int(UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self))) }
+                guard length > 0 else { throw MuxProtocolError.malformedFrame("zero-length mux frame") }
+                guard length <= MuxLimits.frameBytes else {
+                    buffer.removeAll(keepingCapacity: false)
+                    throw MuxProtocolError.oversizedFrame(length)
+                }
+                buffer.removeFirst(4)
+                expectedLength = length
+            }
+            guard let length = expectedLength, buffer.count >= length else { break }
+            let body = buffer.prefix(length)
+            frames.append(MuxFrame(tag: body[body.startIndex], payload: Data(body.dropFirst())))
+            buffer.removeFirst(length)
+            expectedLength = nil
+        }
+        return frames
+    }
+}
+

@@ -105,7 +105,7 @@ final class AgentAttentionTests: XCTestCase {
     @MainActor
     func testTspPromptEnrichmentAndTabBarDotConfiguration() throws {
         _ = NSApplication.shared
-        let session = TspSession(replyToHelloOnMainActor: false) { _ in }
+        let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
         session.handleApcPayload(Data(##"f;{"sf":"s:1","s":1,"ops":[["add","layer","s:1",null,{"id":"layer","k":"col"}],["add","ov","layer",null,{"id":"ov","k":"overlay","p":{"role":"omp.overlay.permission","title":"Run shell command"},"c":[{"id":"ov/t","k":"text","p":{"text":"git status"}}]}]]}"##.utf8))
 

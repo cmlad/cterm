@@ -1,6 +1,5 @@
 import AppKit
 import CoreText
-import Darwin
 import GhosttyKit
 
 @MainActor
@@ -12,16 +11,20 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     private let runtime: GhosttyRuntime
+    private unowned let muxClient: MuxClient
+    let paneID: MuxPaneID
     private var surface: ghostty_surface_t?
     weak var owner: TerminalWindowController?
-    private static var nextPaneNumber = 1
     let paneNumber: Int
     private(set) var ompSessionFile: String?
+    private var pendingInitialInput: Data?
 
     private(set) var terminalTitle = ""
-    private var titleOwnerPid: pid_t = 0
     private(set) var workingDirectory: String
     private(set) var executableName: String
+    private(set) var hasExited = false
+    private(set) var isMuxReady = false
+    private var bootstrapGeneration: UInt64?
 
     var displayTitle: String {
         let trimmed = terminalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -94,10 +97,9 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     let id = UUID()
     let attentionTracker = AgentAttentionTracker()
     weak var tspOverlayView: TspSurfaceView?
+    private(set) var isApplyingCheckpoint = false
     private(set) lazy var tspSession: TspSession = {
-        let session = TspSession(replyToHelloOnMainActor: false) { [weak self] data in
-            self?.writePtyRaw(data)
-        }
+        let session = TspSession(role: .mirror) { _ in }
         session.onUpdate = { [weak self] in
             self?.tspOverlayView?.scheduleRender()
         }
@@ -111,27 +113,46 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
             guard let self else { return }
             self.owner?.surfaceDidReceiveUserInput(self)
         }
+        session.onRendered = { [weak self] surfaceID, incarnation, sequence, consumed in
+            guard let self else { return }
+            self.muxClient.send(.tspRendered(MuxTspRendered(
+                paneID: self.paneID,
+                surfaceID: surfaceID,
+                incarnation: incarnation,
+                updateSequence: sequence,
+                consumedTransients: consumed
+            )))
+        }
+        session.onMirrorInteraction = { [weak self] surfaceID, incarnation, payload in
+            guard let self else { return }
+            self.muxClient.send(.tspInteraction(MuxTspInteraction(
+                paneID: self.paneID,
+                surfaceID: surfaceID,
+                incarnation: incarnation,
+                payload: payload
+            )))
+        }
         return session
     }()
     var cSurface: ghostty_surface_t? { surface }
-    var needsConfirmQuit: Bool { surface.map(ghostty_surface_needs_confirm_quit) ?? false }
+    var needsConfirmQuit: Bool {
+        !hasExited && (surface.map(ghostty_surface_needs_confirm_quit) ?? false)
+    }
     var hasSelection: Bool { surface.map(ghostty_surface_has_selection) ?? false }
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { false }
 
     init(
         runtime: GhosttyRuntime,
-        workingDirectory: String,
-        context: ghostty_surface_context_e,
-        forkSocketPath: String? = nil,
-        initialInput: String? = nil
+        muxClient: MuxClient,
+        paneID: MuxPaneID
     ) throws {
         self.runtime = runtime
-        self.workingDirectory = workingDirectory
+        self.muxClient = muxClient
+        self.paneID = paneID
+        self.workingDirectory = FileManager.default.homeDirectoryForCurrentUser.path
         self.executableName = Self.defaultShellName()
-        let assignedPaneNumber = Self.nextPaneNumber
-        Self.nextPaneNumber += 1
-        self.paneNumber = assignedPaneNumber
+        self.paneNumber = paneID.ompPaneNumber
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         appearance = NSAppearance(named: .darkAqua)
 
@@ -142,41 +163,10 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         ))
         config.userdata = Unmanaged.passUnretained(self).toOpaque()
         config.scale_factor = Double(NSScreen.main?.backingScaleFactor ?? 1)
-        config.context = context
+        config.context = GHOSTTY_SURFACE_CONTEXT_WINDOW
+        config.external = true
 
-        let termProgram = (forkSocketPath?.isEmpty == false) ? "tern" : TspCapabilities.termName
-        var envPairs: [(String, String)] = [
-            ("TERM_PROGRAM", termProgram),
-            ("TERM_PROGRAM_VERSION", TspCapabilities.termVersion),
-        ]
-        if let forkSocketPath, !forkSocketPath.isEmpty {
-            envPairs.append(("TERN_PANE_SOCKET", forkSocketPath))
-            envPairs.append(("TERN_PANE", String(assignedPaneNumber)))
-            envPairs.append(("PI_BROWSER_TERN", "0"))
-        }
-        let cKeys = envPairs.map { strdup($0.0) }
-        let cVals = envPairs.map { strdup($0.1) }
-        let cInitialInput = initialInput.flatMap { $0.isEmpty ? nil : strdup($0) }
-        defer {
-            cKeys.forEach { free($0) }
-            cVals.forEach { free($0) }
-            if let cInitialInput { free(cInitialInput) }
-        }
-        var envVars: [ghostty_env_var_s] = zip(cKeys, cVals).map { k, v in
-            ghostty_env_var_s(key: k, value: v)
-        }
-        if let cInitialInput {
-            config.initial_input = UnsafePointer(cInitialInput)
-        }
-
-        let created: ghostty_surface_t? = workingDirectory.withCString { pointer in
-            config.working_directory = pointer
-            return envVars.withUnsafeMutableBufferPointer { buf in
-                config.env_vars = buf.baseAddress
-                config.env_var_count = buf.count
-                return ghostty_surface_new(runtime.cApp, &config)
-            }
-        }
+        let created = ghostty_surface_new(runtime.cApp, &config)
         guard let created else { throw SurfaceError.allocationFailed }
         surface = created
         ghostty_surface_set_color_scheme(created, GHOSTTY_COLOR_SCHEME_DARK)
@@ -213,7 +203,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     func shutdown() {
         cancelPendingSearch()
-        tspSession.handleProcessExit()
+        isMuxReady = false
         cancelPendingClipboardRequest()
         if let eventMonitor {
             NSEvent.removeMonitor(eventMonitor)
@@ -245,6 +235,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         occluded = value
         if let surface { ghostty_surface_set_occlusion(surface, !value) }
         tspSession.setVisible(!value)
+        muxClient.visibility(paneID, visible: !value)
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -286,6 +277,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         guard focused != value else { return }
         focused = value
         if let surface { ghostty_surface_set_focus(surface, value) }
+        muxClient.focus(paneID, focused: value)
         if passwordInput {
             SecureInput.shared.setScoped(ObjectIdentifier(self), focused: value)
         }
@@ -868,6 +860,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     func handleDesktopNotification(title: String, body: String) {
+        guard !isApplyingCheckpoint else { return }
         owner?.surfaceDidPostNotification(self, title: title, body: body)
     }
 
@@ -886,33 +879,160 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         }
     }
 
-    func handleTspApc(_ data: Data) {
-        tspSession.handleApcPayload(data)
+    func handleTspApplied(_ update: MuxTspApplied, payload: Data) {
+        let removedBlobIDs = update.removedBlobIDs ?? []
+        guard !payload.isEmpty || update.reset == true || !removedBlobIDs.isEmpty else { return }
+        tspSession.handleAppliedPayload(TspAppliedUpdate(
+            payload: payload,
+            surfaceID: update.surfaceID,
+            incarnation: update.incarnation,
+            producerSequence: update.producerSequence,
+            updateSequence: update.updateSequence,
+            transient: update.transient,
+            reset: update.reset == true,
+            removedBlobIDs: removedBlobIDs
+        ))
     }
 
     func handleTspPromptStart() {
-        tspSession.handlePromptStart()
         ompSessionFile = nil
         owner?.surfacePromptDidStart(self)
     }
 
     func handleTspFullReset() {
-        tspSession.handleFullReset()
         ompSessionFile = nil
         owner?.surfaceDidFullReset(self)
     }
 
-    func handleTspProcessExit() {
+
+    func forwardExternalWrite(_ data: Data) {
+        guard isMuxReady, !hasExited, !data.isEmpty else { return }
+        guard muxClient.sendInput(data, paneID: paneID) else {
+            NSSound.beep()
+            return
+        }
+        owner?.surfaceDidReceiveUserInput(self)
+    }
+
+    func forwardExternalResize(_ size: MuxPaneSize) {
+        guard !hasExited else { return }
+        muxClient.send(.paneResize(paneID: paneID, size: size))
+    }
+
+    func beginBootstrap(generation: UInt64) {
+        bootstrapGeneration = generation
+        isMuxReady = false
+        hasExited = false
+        isApplyingCheckpoint = true
+        // Bootstrap is a replacement snapshot. The daemon may have closed an
+        // overlay while this same mirror was disconnected.
+        tspSession.handleFullReset()
+    }
+
+    func applyBootstrapReset(generation: UInt64) -> Bool {
+        runtime.drainPendingActionsBeforeExternalEnqueue()
+        guard bootstrapGeneration == generation else { return true }
+        guard let surface else { return true }
+        return ghostty_surface_external_reset(surface)
+    }
+
+    func applyBootstrapGrid(generation: UInt64, size: MuxPaneSize) -> Bool {
+        runtime.drainPendingActionsBeforeExternalEnqueue()
+        guard bootstrapGeneration == generation else { return true }
+        guard let surface else { return true }
+        return ghostty_surface_external_resize(
+            surface, size.rows, size.columns, UInt32(size.cellWidthPixels), UInt32(size.cellHeightPixels)
+        )
+    }
+
+    func applyCheckpoint(generation: UInt64, data: Data) -> Bool {
+        guard bootstrapGeneration == generation else { return true }
+        return applyExternalInput(data, policy: GHOSTTY_EXTERNAL_INPUT_CHECKPOINT)
+    }
+
+    func applyLiveDisplay(_ data: Data) -> Bool {
+        guard isMuxReady else { return true }
+        return applyExternalInput(data, policy: GHOSTTY_EXTERNAL_INPUT_LIVE)
+    }
+
+    func finishBootstrapTransport(generation: UInt64) -> Bool {
+        runtime.drainPendingActionsBeforeExternalEnqueue()
+        guard bootstrapGeneration == generation else { return true }
+        guard let surface else { return true }
+        return ghostty_surface_external_barrier(surface, generation)
+    }
+    func queueInitialInput(_ input: String) {
+        pendingInitialInput = Data(input.utf8)
+        flushPendingInitialInput()
+    }
+
+    private func flushPendingInitialInput() {
+        guard isMuxReady, let pendingInitialInput else { return }
+        if muxClient.sendInput(pendingInitialInput, paneID: paneID) {
+            self.pendingInitialInput = nil
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10)) { [weak self] in
+            self?.flushPendingInitialInput()
+        }
+    }
+
+
+    func externalInputDidComplete(generation: UInt64) {
+        guard bootstrapGeneration == generation else { return }
+        isMuxReady = true
+        isApplyingCheckpoint = false
+        muxClient.send(.paneBootstrapReady(paneID: paneID, generation: generation))
+        flushPendingInitialInput()
+    }
+
+    func applyAuthoritativeResize(_ size: MuxPaneSize) -> Bool {
+        runtime.drainPendingActionsBeforeExternalEnqueue()
+        guard let surface else { return true }
+        return ghostty_surface_external_resize(
+            surface, size.rows, size.columns, UInt32(size.cellWidthPixels), UInt32(size.cellHeightPixels)
+        )
+    }
+
+    func applyAuthoritativeClear(_ kind: MuxClearKind) -> Bool {
+        runtime.drainPendingActionsBeforeExternalEnqueue()
+        guard let surface else { return true }
+        return ghostty_surface_external_clear(surface, kind == .history)
+    }
+
+    func applyProcessMetadata(_ metadata: MuxProcessMetadata) {
+        if let cwd = metadata.workingDirectory { workingDirectory = cwd }
+        if let executable = metadata.executableBasename { executableName = executable }
+        passwordInput = !metadata.echoEnabled
+        updateSecureInput()
+        owner?.surfaceTitleDidChange(self)
+    }
+
+    func applyExit(status: Int32) {
+        guard !hasExited else { return }
+        hasExited = true
+        isApplyingCheckpoint = false
+        isMuxReady = false
+        passwordInput = false
+        updateSecureInput()
         tspSession.handleProcessExit()
         ompSessionFile = nil
         owner?.surfaceProcessDidExit(self)
     }
 
-    func writePtyRaw(_ data: Data) {
-        guard let surface, !data.isEmpty else { return }
-        data.withUnsafeBytes { raw in
-            guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return }
-            ghostty_surface_write_pty(surface, base, UInt(data.count))
+    private func applyExternalInput(
+        _ data: Data,
+        policy: ghostty_external_input_policy_e
+    ) -> Bool {
+        // Action handlers can release this surface, so drain before looking up
+        // the pointer. The nonblocking enqueue lets the client retain and retry
+        // the mux frame if Ghostty's bounded termio mailbox is still full.
+        runtime.drainPendingActionsBeforeExternalEnqueue()
+        guard !data.isEmpty else { return true }
+        guard let surface else { return true }
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return true }
+            return ghostty_surface_external_input(surface, base, UInt(data.count), policy)
         }
     }
 
@@ -996,12 +1116,6 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     func setTerminalTitle(_ value: String) {
         terminalTitle = value
-        if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            titleOwnerPid = 0
-        } else if let surface {
-            let rawPid = ghostty_surface_foreground_pid(surface)
-            titleOwnerPid = rawPid > 0 ? (pid_t(exactly: rawPid) ?? 0) : 0
-        }
         owner?.surfaceTitleDidChange(self)
         tspOverlayView?.invalidateDockForChromeUpdate()
     }
@@ -1013,45 +1127,13 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         tspOverlayView?.invalidateDockForChromeUpdate()
     }
 
-    @discardableResult
-    func refreshForegroundProcess() -> Bool {
-        guard let surface else { return false }
-        let rawPid = ghostty_surface_foreground_pid(surface)
-        guard rawPid > 0, let pid = pid_t(exactly: rawPid) else { return false }
 
-        let previousTitle = displayTitle
-        if !terminalTitle.isEmpty, titleOwnerPid > 0, pid != titleOwnerPid {
-            terminalTitle = ""
-            titleOwnerPid = 0
+    private func updateSecureInput() {
+        if passwordInput && focused && isMuxReady && !hasExited {
+            SecureInput.shared.setScoped(ObjectIdentifier(self), focused: true)
+        } else {
+            SecureInput.shared.removeScoped(ObjectIdentifier(self))
         }
-        var pathBuffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
-        if pathLen > 0 {
-            let fullPath = String(
-                decoding: pathBuffer.prefix(Int(pathLen)).map { UInt8(bitPattern: $0) },
-                as: UTF8.self
-            )
-            let base = (fullPath as NSString).lastPathComponent
-            if !base.isEmpty {
-                executableName = base.hasPrefix("-") ? String(base.dropFirst()) : base
-            }
-        }
-
-        var vnodeInfo = proc_vnodepathinfo()
-        let vnodeSize = Int32(MemoryLayout<proc_vnodepathinfo>.stride)
-        if proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vnodeInfo, vnodeSize) == vnodeSize {
-            let path = withUnsafePointer(to: vnodeInfo.pvi_cdir.vip_path) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
-                    String(cString: $0)
-                }
-            }
-            if !path.isEmpty, path != workingDirectory {
-                workingDirectory = path
-                tspOverlayView?.invalidateDockForChromeUpdate()
-            }
-        }
-
-        return displayTitle != previousTitle
     }
 
     func setSecureInput(_ mode: ghostty_action_secure_input_e) {
@@ -1112,6 +1194,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     func ringBell() {
+        guard !isApplyingCheckpoint else { return }
         if window?.isKeyWindow == true { NSSound.beep() }
         else { NSApp.requestUserAttention(.informationalRequest) }
     }

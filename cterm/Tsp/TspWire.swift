@@ -25,9 +25,8 @@ nonisolated enum TspValue: Equatable, Hashable, Sendable {
     }
 
     var intValue: Int? {
-        guard case let .number(n) = self, n.isFinite, n.rounded() == n,
-              n >= Double(Int.min), n <= Double(Int.max) else { return nil }
-        return Int(n)
+        guard case let .number(n) = self, n.isFinite, n.rounded() == n else { return nil }
+        return Int(exactly: n)
     }
 
     var arrayValue: [TspValue]? {
@@ -100,8 +99,8 @@ nonisolated enum TspValue: Equatable, Hashable, Sendable {
         case let .bool(b):
             return b
         case let .number(n):
-            if n.isFinite, n.rounded() == n, n >= Double(Int.min), n <= Double(Int.max) {
-                return Int(n)
+            if n.isFinite, n.rounded() == n, let exact = Int(exactly: n) {
+                return exact
             }
             return n
         case let .string(s):
@@ -146,10 +145,8 @@ nonisolated enum TspWire {
     static let maxSingleApcBytes = 262_144
     /// Advertised chunk boundary in `hello` (§2.1).
     static let advertisedApcBytes = 65_536
-    /// Maximum reassembled payload size for frame (`f`) verb (§2.4).
-    static let maxFrameReassembledBytes = 400_000_000
-    /// Maximum reassembled payload size for non-frame verbs (§2.4).
-    static let maxOtherReassembledBytes = 24 * 1024 * 1024
+    /// Maximum encoded/reassembled bytes in one producer message (§2.4).
+    static let maxMessageReassembledBytes = 24 * 1024 * 1024
 
     private static func isKeyByte(_ b: UInt8) -> Bool {
         (b >= 0x41 && b <= 0x5A) // A-Z
@@ -203,6 +200,21 @@ nonisolated enum TspWire {
             pos = bytes.index(after: nextSemi)
         }
         return TspMessage(verb: verb, params: params, body: Data(bytes[pos...]))
+    }
+
+    static func payload(_ message: TspMessage) -> Data {
+        var result = Data(message.verb.utf8)
+        for (key, value) in message.params {
+            result.append(0x3B)
+            result.append(contentsOf: key.utf8)
+            result.append(0x3D)
+            result.append(contentsOf: value.utf8)
+        }
+        if !message.body.isEmpty {
+            result.append(0x3B)
+            result.append(message.body)
+        }
+        return result
     }
 
     /// Encode a Terminal → Program TSP APC sequence: `ESC _ tsp;<verb>;<json> ESC \`.
@@ -266,13 +278,13 @@ final class TspReassembler {
         }
 
         guard let chunkId else {
-            // Unchunked single message.
+            guard msg.body.count <= TspWire.maxMessageReassembledBytes else {
+                return TspReassemblerOutput(errorMessage: "TSP message exceeds 24 MiB", completeMessage: nil)
+            }
             return TspReassemblerOutput(errorMessage: errorMsg, completeMessage: msg)
         }
 
-        let limit = msg.verb == "f"
-            ? TspWire.maxFrameReassembledBytes
-            : TspWire.maxOtherReassembledBytes
+        let limit = TspWire.maxMessageReassembledBytes
 
         if var active = pending {
             // Continuing an existing chunked sequence.
@@ -282,7 +294,7 @@ final class TspReassembler {
                 }
                 return TspReassemblerOutput(errorMessage: nil, completeMessage: nil)
             }
-            if active.body.count + msg.body.count > limit {
+            if msg.body.count > limit - active.body.count {
                 active.body.removeAll(keepingCapacity: false)
                 active.poisoned = true
                 if more {
