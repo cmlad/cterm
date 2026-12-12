@@ -1,5 +1,38 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Musl)
+import CMuxProcess
+import Dispatch
+import Musl
+#else
+import CMuxProcess
+import Dispatch
+import Glibc
+#endif
 import Foundation
+
+#if canImport(Darwin)
+private let muxStreamSocketType: Int32 = SOCK_STREAM
+private func muxDisableSigPipe(_ fd: Int32) {
+    var one: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
+}
+private func muxSocketSend(_ fd: Int32, _ pointer: UnsafeRawPointer?, _ length: Int) -> Int {
+    Darwin.send(fd, pointer, length, 0)
+}
+#elseif canImport(Musl)
+private let muxStreamSocketType: Int32 = SOCK_STREAM
+private func muxDisableSigPipe(_ fd: Int32) {}
+private func muxSocketSend(_ fd: Int32, _ pointer: UnsafeRawPointer?, _ length: Int) -> Int {
+    Musl.send(fd, pointer, length, Int32(MSG_NOSIGNAL))
+}
+#else
+private let muxStreamSocketType: Int32 = Int32(SOCK_STREAM.rawValue)
+private func muxDisableSigPipe(_ fd: Int32) {}
+private func muxSocketSend(_ fd: Int32, _ pointer: UnsafeRawPointer?, _ length: Int) -> Int {
+    Glibc.send(fd, pointer, length, Int32(MSG_NOSIGNAL))
+}
+#endif
 
 nonisolated final class MuxServer: @unchecked Sendable {
     enum ServerError: LocalizedError {
@@ -174,7 +207,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 throw ServerError.endpoint("mux endpoint exists and is not a socket: \(endpoint.path)")
             }
             let probe = try socketAddress(endpoint.path)
-            let probeFD = socket(AF_UNIX, SOCK_STREAM, 0)
+            let probeFD = socket(AF_UNIX, muxStreamSocketType, 0)
             if probeFD >= 0 {
                 defer { close(probeFD) }
                 let result = withUnsafePointer(to: probe.address) { pointer in
@@ -191,11 +224,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
             throw ServerError.socket(errno)
         }
 
-        listenerFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        listenerFD = socket(AF_UNIX, muxStreamSocketType, 0)
         guard listenerFD >= 0 else { throw ServerError.socket(errno) }
         try configureDescriptor(listenerFD, nonblocking: true)
-        var noSigPipe: Int32 = 1
-        _ = setsockopt(listenerFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout.size(ofValue: noSigPipe)))
+        muxDisableSigPipe(listenerFD)
         let socket = try socketAddress(endpoint.path)
         let bindResult = withUnsafePointer(to: socket.address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -248,8 +280,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 close(fd)
                 continue
             }
-            var noSigPipe: Int32 = 1
-            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout.size(ofValue: noSigPipe)))
+            muxDisableSigPipe(fd)
             let newClient = Client(fd: fd)
             handshakingClients[fd] = newClient
             armRead(newClient)
@@ -984,7 +1015,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
             return
         }
         let count = candidate.outbound.withUnsafeBytes {
-            Darwin.send(candidate.fd, $0.baseAddress, $0.count, 0)
+            muxSocketSend(candidate.fd, $0.baseAddress, $0.count)
         }
         if count > 0 {
             candidate.outbound.removeFirst(count)
@@ -1080,7 +1111,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 for (index, byte) in bytes.enumerated() { destination[index] = byte }
             }
         }
-        let length = socklen_t(MemoryLayout<sa_family_t>.size + bytes.count)
+        let pathOffset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path) ?? MemoryLayout<sa_family_t>.size
+        let length = socklen_t(pathOffset + bytes.count)
         return (address, length)
     }
 }

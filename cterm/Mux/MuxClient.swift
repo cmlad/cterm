@@ -26,10 +26,30 @@ final class MuxClient {
         case failed(String)
     }
 
+    enum Transport: Equatable, Sendable {
+        case unixSocket(MuxEndpoint)
+        case ssh(host: String)
+    }
+
     weak var delegate: MuxClientDelegate?
+    var onConnectionStatus: ((String) -> Void)?
     private(set) var state: State = .disconnected
     private(set) var manifest = MuxWorkspaceManifest.empty
-    private(set) var endpoint: MuxEndpoint
+    private(set) var transport: Transport
+    var endpoint: MuxEndpoint {
+        switch transport {
+        case .unixSocket(let ep): ep
+        case .ssh(let host): MuxEndpoint(socketPath: "ssh://\(host)", isDefault: false)
+        }
+    }
+    var isDefaultLocal: Bool {
+        if case .unixSocket(let ep) = transport { return ep.isDefault }
+        return false
+    }
+    var sshHost: String? {
+        if case .ssh(let host) = transport { return host }
+        return nil
+    }
     private var instance: UUID?
     private(set) var replacedServerInstance = false
     private var token = UUID()
@@ -49,6 +69,12 @@ final class MuxClient {
     private var reconnectDelayMilliseconds = 100
     private var flushCompletion: (() -> Void)?
     private var detachedReapers: [pid_t: DispatchSourceProcess] = [:]
+    private var sshConnectTask: Task<Void, Never>?
+    private var sshProxyPID: pid_t = -1
+    private var sshStderrFD: Int32 = -1
+    private var sshStderrSource: DispatchSourceRead?
+    private var sshStderrBuffer = Data()
+    private var intentionallyDisconnected = false
 
     var canSendOperations: Bool {
         switch state {
@@ -58,7 +84,11 @@ final class MuxClient {
     }
 
     init(endpoint: MuxEndpoint) {
-        self.endpoint = endpoint
+        self.transport = .unixSocket(endpoint)
+    }
+
+    init(sshHost: String) {
+        self.transport = .ssh(host: sshHost)
     }
 
     convenience init(arguments: [String] = CommandLine.arguments, environment: [String: String] = ProcessInfo.processInfo.environment) throws {
@@ -66,20 +96,60 @@ final class MuxClient {
     }
 
     func connect() {
-        guard state != .connecting, state != .displaced else { return }
+        guard !intentionallyDisconnected, state != .connecting, state != .displaced else { return }
         state = .connecting
-        let path = endpoint.path
-        connectOnQueue(path: path)
+        switch transport {
+        case .unixSocket(let ep):
+            connectOnQueue(path: ep.path)
+        case .ssh(let host):
+            connectOverSsh(host: host)
+        }
     }
 
     func retryConnect() {
-        guard state != .displaced else { return }
+        guard !intentionallyDisconnected, state != .displaced else { return }
         disconnectTransport()
         didStartDefault = false
         startupAttemptsRemaining = 0
         reconnectDelayMilliseconds = 100
         state = .disconnected
         connect()
+    }
+
+    func disconnectPermanently() {
+        intentionallyDisconnected = true
+        disconnectTransport()
+        state = .disconnected
+    }
+
+    private func connectOverSsh(host: String) {
+        sshConnectTask?.cancel()
+        sshConnectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let connection = try await MuxSshBootstrap.prepareAndConnect(host: host) { [weak self] status in
+                    Task { @MainActor [weak self] in
+                        self?.onConnectionStatus?(status)
+                    }
+                }
+                guard !Task.isCancelled, !self.intentionallyDisconnected else {
+                    close(connection.socketFD)
+                    if connection.stderrFD >= 0 { close(connection.stderrFD) }
+                    if connection.pid > 0 { _ = kill(connection.pid, SIGTERM) }
+                    return
+                }
+                self.adoptConnectedSocket(
+                    connection.socketFD,
+                    sshPID: connection.pid,
+                    sshStderrFD: connection.stderrFD
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !self.intentionallyDisconnected else { return }
+                self.fail(error)
+            }
+        }
     }
 
     private func connectOnQueue(path: String) {
@@ -136,9 +206,22 @@ final class MuxClient {
         }
     }
 
-    private func adoptConnectedSocket(_ socketFD: Int32) {
+    private func adoptConnectedSocket(
+        _ socketFD: Int32,
+        sshPID: pid_t = -1,
+        sshStderrFD: Int32 = -1
+    ) {
         disconnectTransport()
         fd = socketFD
+        sshProxyPID = sshPID
+        self.sshStderrFD = sshStderrFD
+        sshStderrBuffer.removeAll(keepingCapacity: false)
+        if sshStderrFD >= 0 {
+            let errSource = DispatchSource.makeReadSource(fileDescriptor: sshStderrFD, queue: ioQueue)
+            sshStderrSource = errSource
+            errSource.setEventHandler { [weak self] in self?.readSshStderr() }
+            errSource.resume()
+        }
         state = .bootstrapping
         let generation = transportGeneration
         let read = DispatchSource.makeReadSource(fileDescriptor: socketFD, queue: ioQueue)
@@ -146,6 +229,26 @@ final class MuxClient {
         read.setEventHandler { [weak self] in self?.readReady(generation: generation) }
         read.resume()
         send(.clientHello(major: MuxProtocolVersion.major))
+    }
+
+    private func readSshStderr() {
+        guard sshStderrFD >= 0 else { return }
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = read(sshStderrFD, &buf, buf.count)
+            if n > 0 {
+                if sshStderrBuffer.count < 8192 {
+                    sshStderrBuffer.append(contentsOf: buf.prefix(n))
+                }
+                continue
+            }
+            if n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                sshStderrSource?.cancel(); sshStderrSource = nil
+                close(sshStderrFD); sshStderrFD = -1
+                return
+            }
+            return
+        }
     }
 
 
@@ -404,20 +507,31 @@ final class MuxClient {
     }
 
     private func transportClosed() {
+        let hadAttachedInstance = instance != nil
+        let stderrText = String(decoding: sshStderrBuffer, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         disconnectTransport()
-        guard state != .displaced else { return }
+        guard !intentionallyDisconnected, state != .displaced else { return }
+        if case .ssh(let host) = transport, !hadAttachedInstance {
+            let detail = stderrText.isEmpty
+                ? "SSH connection to \(host) closed before multiplexer handshake."
+                : stderrText
+            fail(MuxSshError.sshFailed(detail))
+            return
+        }
         delegate?.muxClientTransportClosed(self)
         state = .disconnected
         let delay = reconnectDelayMilliseconds
         reconnectDelayMilliseconds = min(2_000, reconnectDelayMilliseconds * 2)
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(delay))
-            guard let self, state == .disconnected else { return }
+            guard let self, !self.intentionallyDisconnected, state == .disconnected else { return }
             connect()
         }
     }
 
     private func disconnectTransport() {
+        sshConnectTask?.cancel(); sshConnectTask = nil
         transportGeneration &+= 1
         if readSourceSuspended {
             readSource?.resume()
@@ -426,6 +540,14 @@ final class MuxClient {
         readSource?.cancel(); readSource = nil
         writeSource?.cancel(); writeSource = nil
         if fd >= 0 { close(fd); fd = -1 }
+        sshStderrSource?.cancel(); sshStderrSource = nil
+        if sshStderrFD >= 0 { close(sshStderrFD); sshStderrFD = -1 }
+        if sshProxyPID > 0 {
+            let pid = sshProxyPID
+            sshProxyPID = -1
+            _ = kill(pid, SIGTERM)
+            reapDetachedChild(pid)
+        }
         outbound.removeAll(keepingCapacity: false)
         decoder = MuxFrameDecoder()
         frameDelivery.removeAll()

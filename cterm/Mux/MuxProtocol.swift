@@ -1,7 +1,15 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 
 nonisolated enum MuxProtocolVersion {
     static let major = 1
+    static let daemonBuildTag = "cterm-mux-v1-2026-12-12"
 }
 
 nonisolated enum MuxLimits {
@@ -120,10 +128,28 @@ nonisolated struct MuxEndpoint: Equatable, Sendable {
             try validateSocketPath(environmentPath)
             return MuxEndpoint(socketPath: environmentPath, isDefault: false)
         }
-        let path = (homeDirectory as NSString)
-            .appendingPathComponent("Library/Application Support/cterm/mux-v1.sock")
+        let path = defaultSocketPath(environment: environment, homeDirectory: homeDirectory)
         try validateSocketPath(path)
         return MuxEndpoint(socketPath: path, isDefault: true)
+    }
+
+    private static func defaultSocketPath(
+        environment: [String: String],
+        homeDirectory: String
+    ) -> String {
+        #if os(Linux)
+        if let runtimeDir = environment["XDG_RUNTIME_DIR"], !runtimeDir.isEmpty {
+            let candidate = (runtimeDir as NSString).appendingPathComponent("cterm/mux-v1.sock")
+            if candidate.utf8.count < 104 { return candidate }
+        }
+        let stateCandidate = (homeDirectory as NSString)
+            .appendingPathComponent(".local/state/cterm/mux-v1.sock")
+        if stateCandidate.utf8.count < 104 { return stateCandidate }
+        return "/tmp/cterm-\(getuid())/mux-v1.sock"
+        #else
+        return (homeDirectory as NSString)
+            .appendingPathComponent("Library/Application Support/cterm/mux-v1.sock")
+        #endif
     }
 
     static func validateSocketPath(_ path: String) throws {

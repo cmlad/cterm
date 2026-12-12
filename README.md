@@ -68,17 +68,23 @@ Bundled builds register the per-user `com.cmlad.cterm.mux` LaunchAgent on demand
 
 Application quit only detaches mirrors. Explicitly closing a pane, tab, or window destroys its daemon-owned process. The newest compatible client is the sole attached client. Sessions are in memory and do not survive daemon exit, reboot, or logout.
 
-### Remote macOS
+### Remote Linux & macOS over SSH / Tailscale
 
-Start `cterm-mux serve` on the remote Mac, forward its Unix socket through OpenSSH (the SSH host may be a Tailscale IP or MagicDNS name), and launch a second cterm instance against the forwarded socket:
+Build static Linux `cterm-mux` binaries (`x86_64` and `arm64`, zero runtime dependencies) on macOS using Zig + Docker before building `cterm.app`:
 
 ```sh
-dir="$(mktemp -d)" && chmod 700 "$dir"
-ssh -NT -L "$dir/mux.sock":'/Users/remote/Library/Application Support/cterm/mux-v1.sock' user@tailscale-host
-open -n /Applications/cterm.app --args --mux-socket "$dir/mux.sock"
+./Scripts/build-linux-mux.sh
 ```
 
-cterm does not manage SSH credentials, host verification, remote installation, tunnel lifetime, reboot persistence, or automatic reopening of remote endpoints.
+Xcode automatically bundles `.build/linux-mux/cterm-mux-linux-{x86_64,arm64}` into `cterm.app/Contents/Resources/`.
+
+To connect from macOS `cterm.app`:
+
+1. Choose **File → Connect to Server…** (`⇧⌘K`) and pick a host from `~/.ssh/config` (or type any `hostname` / `user@host`), or launch with `--ssh <host>`.
+2. `cterm` connects via `/usr/bin/ssh` (honoring `~/.ssh/config`, keys, `ProxyJump`, and Tailscale SSH), installs or updates `~/.local/bin/cterm-mux` on the remote host automatically when needed, starts the remote multiplexer, and opens a single remote window labeled `[host]`.
+3. Closing that remote window or choosing **File → Disconnect from Server** detaches cleanly without terminating remote sessions. On Linux hosts with `systemd-logind` (`KillUserProcesses=yes`), enable lingering once (`loginctl enable-linger "$USER"`) so detached sessions survive SSH logout.
+
+Manual OpenSSH Unix-socket forwarding against `cterm-mux serve` + `--mux-socket` remains supported as well.
 
 Checkpoint streaming is bounded. If live output grows faster than a forwarded connection can carry it during bootstrap, cterm disconnects and retries from a fresh complete checkpoint rather than truncating retained state; a continuously saturated link may therefore keep retrying until it can catch up.
 

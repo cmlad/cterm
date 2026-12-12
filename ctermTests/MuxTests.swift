@@ -791,4 +791,35 @@ final class MuxTests: XCTestCase {
         """
         XCTAssertEqual(MuxLaunchdSpawnState.parse(spawnFailed), .failed("OS_REASON_CODESIGNING"))
     }
+
+    func testSshConfigParserReadsHostsIncludesAndFiltersWildcards() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cterm-ssh-config-\(UUID().uuidString)")
+        let confD = tempDir.appendingPathComponent("config.d")
+        try FileManager.default.createDirectory(at: confD, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let included = """
+        # extra hosts
+        Host gpu-01 gpu-02 *.internal !excluded
+            User ubuntu
+        Include ../config
+        """
+        try included.write(to: confD.appendingPathComponent("prod.conf"), atomically: true, encoding: .utf8)
+
+        let mainConfig = """
+        Include config.d/*.conf
+        Host *
+            ServerAliveInterval 60
+        Host dev-box bastion # inline comment
+            HostName 100.64.0.10
+        host=gpu-01
+        Host box-?
+        """
+        let mainPath = tempDir.appendingPathComponent("config").path
+        try mainConfig.write(toFile: mainPath, atomically: true, encoding: .utf8)
+
+        let hosts = SshConfigParser.hostAliases(fromConfigAt: mainPath)
+        XCTAssertEqual(hosts, ["gpu-01", "gpu-02", "dev-box", "bastion"])
+    }
 }

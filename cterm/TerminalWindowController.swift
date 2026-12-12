@@ -59,7 +59,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     let muxWindowID: MuxWindowID
-    unowned let appDelegate: AppDelegate
+    unowned let session: MuxWorkspaceSession
     let runtime: GhosttyRuntime
     private(set) var tabs: [TerminalTab]
     private(set) var selectedTabIndex: Int = 0
@@ -80,36 +80,36 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     var selectedTab: TerminalTab { tabs[selectedTabIndex] }
 
     var canMutatePanes: Bool {
-        appDelegate.structuralMutationEnabled
+        session.structuralMutationEnabled
             && !tabs.isEmpty
             && selectedTab.focusedSurface != nil
     }
 
     convenience init(
         runtime: GhosttyRuntime,
-        appDelegate: AppDelegate,
+        session: MuxWorkspaceSession,
         initialContext: ghostty_surface_context_e
     ) throws {
         let surface = try GhosttySurfaceView(
             runtime: runtime,
-            muxClient: appDelegate.muxClient,
+            muxClient: session.muxClient,
             paneID: MuxPaneID()
         )
         self.init(
-            runtime: runtime, appDelegate: appDelegate,
+            runtime: runtime, session: session,
             existingTab: TerminalTab(surface: surface), windowOrigin: nil
         )
     }
 
     init(
         runtime: GhosttyRuntime,
-        appDelegate: AppDelegate,
+        session: MuxWorkspaceSession,
         existingTab initialTab: TerminalTab,
         windowOrigin: NSPoint?,
         muxWindowID: MuxWindowID = MuxWindowID()
     ) {
         self.runtime = runtime
-        self.appDelegate = appDelegate
+        self.session = session
         self.muxWindowID = muxWindowID
         tabs = [initialTab]
 
@@ -221,11 +221,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
         tabBarView.onDragUpdate = { [weak self] _, screenPoint in
             guard let self else { return }
-            self.appDelegate.updateTabDrag(from: self, screenPoint: screenPoint)
+            self.session.updateTabDrag(from: self, screenPoint: screenPoint)
         }
         tabBarView.onDragEnd = { [weak self] index, screenPoint, detached in
             guard let self else { return }
-            self.appDelegate.finishTabDrag(from: self, tabIndex: index, screenPoint: screenPoint, detached: detached)
+            self.session.finishTabDrag(from: self, tabIndex: index, screenPoint: screenPoint, detached: detached)
         }
         for surface in initialTab.paneTree.leaves {
             surface.owner = self
@@ -249,7 +249,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     ) throws -> GhosttySurfaceView {
         let surface = try GhosttySurfaceView(
             runtime: runtime,
-            muxClient: appDelegate.muxClient,
+            muxClient: session.muxClient,
             paneID: paneID
         )
         surface.owner = self
@@ -257,7 +257,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     private func structuralProposal() -> (MuxWorkspaceManifest, Int)? {
-        var workspace = appDelegate.authoritativeWorkspaceManifest
+        var workspace = session.authoritativeWorkspaceManifest
         guard let index = workspace.windows.firstIndex(where: { $0.id == muxWindowID }),
               let current = manifest() else { return nil }
         workspace.windows[index] = current
@@ -266,13 +266,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     convenience init(
         runtime: GhosttyRuntime,
-        appDelegate: AppDelegate,
+        session: MuxWorkspaceSession,
         manifest: MuxWindowManifest
     ) throws {
         var surfaces: [MuxPaneID: GhosttySurfaceView] = [:]
         for paneID in manifest.tabs.flatMap({ $0.root.paneIDs }) {
             surfaces[paneID] = try GhosttySurfaceView(
-                runtime: runtime, muxClient: appDelegate.muxClient, paneID: paneID
+                runtime: runtime, muxClient: session.muxClient, paneID: paneID
             )
         }
         let tabs = manifest.tabs.map { tab -> TerminalTab in
@@ -284,7 +284,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
         guard let first = tabs.first else { throw GhosttySurfaceView.SurfaceError.allocationFailed }
         self.init(
-            runtime: runtime, appDelegate: appDelegate, existingTab: first,
+            runtime: runtime, session: session, existingTab: first,
             windowOrigin: NSPoint(x: manifest.frame.x, y: manifest.frame.y),
             muxWindowID: manifest.id
         )
@@ -311,7 +311,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func addNewTab() {
-        guard appDelegate.structuralMutationEnabled,
+        guard session.structuralMutationEnabled,
               var (workspace, windowIndex) = structuralProposal() else { return }
         let paneID = MuxPaneID()
         let tabID = MuxTabID()
@@ -325,7 +325,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 zoomedPaneID: nil
             ))
             workspace.windows[windowIndex].selectedTabID = tabID
-            appDelegate.proposeStructuralChange(workspace) { [weak self, surface] _ in
+            session.proposeStructuralChange(workspace) { [weak self, surface] _ in
                 guard let self else {
                     surface.shutdown()
                     return
@@ -351,7 +351,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func closeTab(at index: Int) {
-        guard appDelegate.structuralMutationEnabled,
+        guard session.structuralMutationEnabled,
               tabs.indices.contains(index),
               var (workspace, windowIndex) = structuralProposal() else { return }
         let tabID = tabs[index].id
@@ -362,7 +362,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             workspace.windows[windowIndex].selectedTabID =
                 workspace.windows[windowIndex].tabs[min(index, workspace.windows[windowIndex].tabs.count - 1)].id
         }
-        appDelegate.proposeStructuralChange(workspace) { [weak self] _ in
+        session.proposeStructuralChange(workspace) { [weak self] _ in
             self?.applyCloseTab(id: tabID)
         }
     }
@@ -371,7 +371,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
         let tab = tabs[index]
         for surface in tab.paneTree.leaves {
-            appDelegate.withdrawNotification(surfaceID: surface.id)
+            session.withdrawNotification(surfaceID: surface.id)
             surface.cancelPendingClipboardRequest()
             surface.owner = nil
             surface.shutdown()
@@ -389,13 +389,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         } else {
             if index < selectedTabIndex { selectedTabIndex -= 1 }
             refreshTabBar()
-            appDelegate.updateDockBadge()
+            session.updateDockBadge()
         }
         publishLayout()
     }
 
     func moveTab(from sourceIndex: Int, to destinationIndex: Int) {
-        guard appDelegate.structuralMutationEnabled,
+        guard session.structuralMutationEnabled,
               tabs.indices.contains(sourceIndex),
               tabs.indices.contains(destinationIndex),
               sourceIndex != destinationIndex else { return }
@@ -486,7 +486,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 let trimmed = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 tab.customTitle = trimmed.isEmpty ? nil : trimmed
                 if !self.tabs.isEmpty, self.selectedTab === tab {
-                    self.window?.title = tab.title
+                    self.window?.title = self.session.formattedWindowTitle(tab.title)
                 }
                 self.refreshTabBar()
                 self.publishLayout()
@@ -524,7 +524,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         workspace.windows[windowIndex].tabs[tabIndex].zoomedPaneID = nil
         do {
             let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_SPLIT, paneID: paneID)
-            appDelegate.proposeStructuralChange(workspace) { [weak self, weak focused, surface] _ in
+            session.proposeStructuralChange(workspace) { [weak self, weak focused, surface] _ in
                 guard let self, let focused,
                       let tab = self.tabs.first(where: { $0.id == targetTabID }) else {
                     surface.shutdown()
@@ -544,7 +544,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                     self.window?.makeFirstResponder(surface)
                     self.synchronizeSurfaceState()
                     tab.paneTree.updateDimming(activeLeaf: surface, enabled: true)
-                    self.window?.title = tab.title
+                    self.window?.title = self.session.formattedWindowTitle(tab.title)
                     self.refreshTabBar()
                     self.publishLayout()
                 }
@@ -566,7 +566,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
               let source = tabs[tabIndex].paneTree.leaves.first(where: { $0.paneNumber == paneNumber }) else {
             return nil
         }
-        guard appDelegate.structuralMutationEnabled else {
+        guard session.structuralMutationEnabled else {
             return .error(kind: "busy", message: "cterm is applying another workspace change")
         }
         guard let sessionFile = source.ompSessionFile, !sessionFile.isEmpty else {
@@ -594,7 +594,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                     zoomedPaneID: nil
                 ), at: insertAt)
                 workspace.windows[windowIndex].selectedTabID = tabID
-                appDelegate.proposeStructuralChange(
+                session.proposeStructuralChange(
                     workspace,
                     launchSources: [paneID: source.paneID]
                 ) { [weak self, newSurface] _ in
@@ -638,7 +638,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 )
             workspace.windows[windowIndex].tabs[manifestTabIndex].focusedPaneID = paneID
             workspace.windows[windowIndex].tabs[manifestTabIndex].zoomedPaneID = nil
-            appDelegate.proposeStructuralChange(workspace) { [weak self, weak source, newSurface] _ in
+            session.proposeStructuralChange(workspace) { [weak self, weak source, newSurface] _ in
                 guard let self, let source,
                       let tab = self.tabs.first(where: { $0.id == targetTab.id }) else {
                     newSurface.shutdown()
@@ -658,7 +658,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                     self.window?.makeFirstResponder(newSurface)
                     self.synchronizeSurfaceState()
                     tab.paneTree.updateDimming(activeLeaf: newSurface, enabled: true)
-                    self.window?.title = tab.title
+                    self.window?.title = self.session.formattedWindowTitle(tab.title)
                     self.refreshTabBar()
                     self.window?.makeKeyAndOrderFront(nil)
                     NSApp.activate(ignoringOtherApps: true)
@@ -771,7 +771,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         trafficLightObservers.removeAll()
         for tab in tabs {
             for surface in tab.paneTree.leaves {
-                appDelegate.withdrawNotification(surfaceID: surface.id)
+                session.withdrawNotification(surfaceID: surface.id)
                 surface.owner = nil
                 surface.shutdown()
             }
@@ -784,7 +784,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     private func requestRemoveSurface(_ surface: GhosttySurfaceView) {
-        guard appDelegate.structuralMutationEnabled,
+        guard session.structuralMutationEnabled,
               let localTabIndex = tabIndex(containing: surface),
               var (workspace, windowIndex) = structuralProposal(),
               let workspaceTabIndex = workspace.windows[windowIndex].tabs.firstIndex(
@@ -811,7 +811,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                     ].id
             }
         }
-        appDelegate.proposeStructuralChange(workspace) { [weak self, weak surface] _ in
+        session.proposeStructuralChange(workspace) { [weak self, weak surface] _ in
             guard let self, let surface else { return }
             self.applyRemoveSurface(surface)
         }
@@ -831,7 +831,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     private func applyRemoveSurface(_ surface: GhosttySurfaceView) {
         guard let tabIdx = tabIndex(containing: surface) else { return }
         surface.cancelPendingClipboardRequest()
-        appDelegate.withdrawNotification(surfaceID: surface.id)
+        session.withdrawNotification(surfaceID: surface.id)
         let tab = tabs[tabIdx]
         let wasSelectedTab = tabIdx == selectedTabIndex
         let previouslyFocused = tab.focusedSurface
@@ -854,7 +854,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             } else {
                 if tabIdx < selectedTabIndex { selectedTabIndex -= 1 }
                 refreshTabBar()
-                appDelegate.updateDockBadge()
+                session.updateDockBadge()
             }
         case .surviving(let survivor):
             surface.owner = nil
@@ -875,11 +875,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 window?.makeFirstResponder(nextFocus)
                 synchronizeSurfaceState()
                 tab.paneTree.updateDimming(activeLeaf: nextFocus, enabled: true)
-                window?.title = tab.title
+                window?.title = session.formattedWindowTitle(tab.title)
             }
         }
         refreshTabBar()
-        appDelegate.updateDockBadge()
+        session.updateDockBadge()
         publishLayout()
     }
 
@@ -890,7 +890,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         tab.autoTitle = surface.displayTitle
         tab.paneTree.updateDimming(activeLeaf: surface, enabled: true)
         if tabIdx == selectedTabIndex {
-            window?.title = tab.title
+            window?.title = session.formattedWindowTitle(tab.title)
         }
         refreshTabBar()
         scheduleFocusDwellIfNeeded(for: surface)
@@ -904,7 +904,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         guard tab.focusedSurface === surface else { return }
         tab.autoTitle = surface.displayTitle
         if tabIdx == selectedTabIndex {
-            window?.title = tab.title
+            window?.title = session.formattedWindowTitle(tab.title)
         }
         refreshTabBar()
     }
@@ -1003,50 +1003,50 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     func surfaceDidReceiveUserInput(_ surface: GhosttySurfaceView) {
         if surface.attentionTracker.handleUserInput() {
-            appDelegate.withdrawNotification(surfaceID: surface.id)
+            session.withdrawNotification(surfaceID: surface.id)
             refreshTabBar()
             refreshPaneAttentionDots()
-            appDelegate.updateDockBadge()
+            session.updateDockBadge()
         }
     }
 
     func surfacePromptDidStart(_ surface: GhosttySurfaceView) {
         if surface.attentionTracker.handlePromptStartOrProcessExit(resetOsc7501Flag: true) {
             if surface.attentionTracker.unreadAlert == nil {
-                appDelegate.withdrawNotification(surfaceID: surface.id)
+                session.withdrawNotification(surfaceID: surface.id)
             }
             refreshTabBar()
             refreshPaneAttentionDots()
-            appDelegate.updateDockBadge()
+            session.updateDockBadge()
         }
     }
 
     func surfaceProcessDidExit(_ surface: GhosttySurfaceView) {
         if surface.attentionTracker.handlePromptStartOrProcessExit(resetOsc7501Flag: false) {
             if surface.attentionTracker.unreadAlert == nil {
-                appDelegate.withdrawNotification(surfaceID: surface.id)
+                session.withdrawNotification(surfaceID: surface.id)
             }
             refreshTabBar()
             refreshPaneAttentionDots()
-            appDelegate.updateDockBadge()
+            session.updateDockBadge()
         }
     }
 
     func surfaceDidFullReset(_ surface: GhosttySurfaceView) {
         if surface.attentionTracker.handleFullReset() {
-            appDelegate.withdrawNotification(surfaceID: surface.id)
+            session.withdrawNotification(surfaceID: surface.id)
             refreshTabBar()
             refreshPaneAttentionDots()
-            appDelegate.updateDockBadge()
+            session.updateDockBadge()
         }
     }
 
     private func handleAttentionTransition(_ transition: AgentTransition, for surface: GhosttySurfaceView) {
         if transition.alertCleared {
-            appDelegate.withdrawNotification(surfaceID: surface.id)
+            session.withdrawNotification(surfaceID: surface.id)
             refreshTabBar()
             refreshPaneAttentionDots()
-            appDelegate.updateDockBadge()
+            session.updateDockBadge()
             return
         }
         guard let alert = transition.alert else {
@@ -1061,9 +1061,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         surface.attentionTracker.recordUnreadAlert(alert)
         refreshTabBar()
         refreshPaneAttentionDots()
-        appDelegate.updateDockBadge()
+        session.updateDockBadge()
         if !surface.isApplyingCheckpoint {
-            appDelegate.postDesktopNotification(title: alert.title, body: alert.body, surfaceID: surface.id)
+            session.postDesktopNotification(title: alert.title, body: alert.body, surfaceID: surface.id)
         }
     }
 
@@ -1151,10 +1151,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 self.cancelFocusDwell()
                 guard NSApp.isActive, self.isActivelyFocused(surfaceID: targetID) else { return }
                 if surface.attentionTracker.markRead() {
-                    self.appDelegate.withdrawNotification(surfaceID: targetID)
+                    self.session.withdrawNotification(surfaceID: targetID)
                     self.refreshTabBar()
                     self.refreshPaneAttentionDots()
-                    self.appDelegate.updateDockBadge()
+                    self.session.updateDockBadge()
                 }
             }
         }
@@ -1242,10 +1242,14 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         return false
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard appDelegate.structuralMutationEnabled else { return false }
+        if session.isSingleWindow {
+            session.requestCloseWindow(self)
+            return false
+        }
+        guard session.structuralMutationEnabled else { return false }
         let needsConfirmation = tabs.flatMap(\.paneTree.leaves).contains(where: \.needsConfirmQuit)
         guard needsConfirmation else {
-            appDelegate.requestCloseWindow(self)
+            session.requestCloseWindow(self)
             return false
         }
         let alert = NSAlert()
@@ -1255,7 +1259,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: sender) { [weak self] response in
             guard response == .alertFirstButtonReturn, let self else { return }
-            self.appDelegate.requestCloseWindow(self)
+            self.session.requestCloseWindow(self)
         }
         return false
     }
@@ -1319,7 +1323,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     func windowWillClose(_ notification: Notification) {
         shutdown()
-        appDelegate.unregister(self)
+        session.unregister(self)
     }
 
     private func tabIndex(containing surface: GhosttySurfaceView) -> Int? {
@@ -1336,7 +1340,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             window?.makeFirstResponder(target)
             tab.paneTree.updateDimming(activeLeaf: target, enabled: true)
         }
-        window?.title = tab.title
+        window?.title = session.formattedWindowTitle(tab.title)
         synchronizeSurfaceState()
         refreshTabBar()
         refreshPaneAttentionDots()
@@ -1516,7 +1520,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     fileprivate func publishLayout() {
-        appDelegate.workspaceDidChange()
+        session.workspaceDidChange()
     }
 
     private func installPaneRoot() {

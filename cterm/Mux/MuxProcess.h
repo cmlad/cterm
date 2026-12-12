@@ -32,8 +32,28 @@ pid_t cterm_pty_foreground_pid(int master_fd);
 int cterm_pty_echo_enabled(int master_fd, bool *out_enabled);
 int cterm_pty_wait(pid_t pid, int32_t *out_status, bool *out_exited);
 int cterm_pty_terminate(pid_t pid);
+int cterm_proc_info(
+    pid_t pid,
+    char *exe_buf,
+    size_t exe_size,
+    char *cwd_buf,
+    size_t cwd_size
+);
 int cterm_spawn_detached_mux(
     const char *executable_path,
+    pid_t *out_pid
+);
+int cterm_spawn_detached_mux_socket(
+    const char *executable_path,
+    const char *socket_path,
+    pid_t *out_pid
+);
+int cterm_proxy_stdio_to_socket(int sock_fd);
+int cterm_spawn_ssh_proxy(
+    const char *host,
+    const char *remote_command,
+    int *out_socket_fd,
+    int *out_stderr_fd,
     pid_t *out_pid
 );
 

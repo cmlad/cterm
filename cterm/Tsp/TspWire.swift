@@ -71,11 +71,18 @@ nonisolated enum TspValue: Equatable, Hashable, Sendable {
         switch raw {
         case is NSNull:
             return .null
+        #if canImport(Darwin)
         case let num as NSNumber:
             if CFGetTypeID(num) == CFBooleanGetTypeID() {
                 return .bool(num.boolValue)
             }
             return .number(num.doubleValue)
+        #else
+        case let bool as Bool:
+            return .bool(bool)
+        case let num as NSNumber:
+            return .number(num.doubleValue)
+        #endif
         case let str as String:
             return .string(str)
         case let arr as [Any]:

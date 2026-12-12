@@ -1,11 +1,15 @@
+#ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
+#else
+#define _GNU_SOURCE 1
+#endif
 #include "MuxProcess.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <libproc.h>
 #include <limits.h>
 #include <paths.h>
+#include <poll.h>
 #include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
@@ -15,15 +19,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/termios.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/termios.h>
 #include <util.h>
+#else
+#include <pty.h>
+#include <termios.h>
+#endif
 
 extern char **environ;
+#ifdef __APPLE__
 extern int responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *, int)
     __attribute__((weak_import));
+#endif
 
 static int set_nonblocking_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFL);
@@ -141,6 +154,7 @@ int cterm_pty_spawn(
         return error;
     }
 
+#ifdef __APPLE__
     char command[PATH_MAX * 2];
     if (snprintf(command, sizeof(command), "exec -l '%s'", shell) >= (int)sizeof(command)) {
         free(username); free(home); free(shell); free(cwd); free_environment(environment);
@@ -151,6 +165,15 @@ int cterm_pty_spawn(
     if (snprintf(hush_path, sizeof(hush_path), "%s/.hushlogin", home) < (int)sizeof(hush_path)) {
         hush = access(hush_path, F_OK) == 0;
     }
+#else
+    const char *shell_slash = strrchr(shell, '/');
+    const char *shell_base = shell_slash ? shell_slash + 1 : shell;
+    char login_argv0[PATH_MAX];
+    if (snprintf(login_argv0, sizeof(login_argv0), "-%s", shell_base) >= (int)sizeof(login_argv0)) {
+        free(username); free(home); free(shell); free(cwd); free_environment(environment);
+        return ENAMETOOLONG;
+    }
+#endif
 
     int status_pipe[2];
     if (pipe(status_pipe) < 0) {
@@ -192,6 +215,7 @@ int cterm_pty_spawn(
         if ((!cwd || chdir(cwd) < 0) && chdir(home) < 0 && chdir("/") < 0) {
             child_failure(status_pipe[1], 1, errno);
         }
+#ifdef __APPLE__
         char *argv[10];
         size_t a = 0;
         argv[a++] = "/usr/bin/login";
@@ -205,6 +229,12 @@ int cterm_pty_spawn(
         argv[a++] = command;
         argv[a] = NULL;
         execve(argv[0], argv, environment);
+#else
+        char *argv[2];
+        argv[0] = login_argv0;
+        argv[1] = NULL;
+        execve(shell, argv, environment);
+#endif
         child_failure(status_pipe[1], 2, errno);
     }
 
@@ -263,11 +293,100 @@ int cterm_pty_terminate(pid_t pid) {
     return errno;
 }
 
+int cterm_proc_info(
+    pid_t pid,
+    char *exe_buf,
+    size_t exe_size,
+    char *cwd_buf,
+    size_t cwd_size
+) {
+    if (exe_buf && exe_size > 0) exe_buf[0] = '\0';
+    if (cwd_buf && cwd_size > 0) cwd_buf[0] = '\0';
+    if (pid <= 0) return EINVAL;
+#ifdef __APPLE__
+    if (exe_buf && exe_size > 0) {
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        int count = proc_pidpath(pid, path, sizeof(path));
+        if (count > 0) {
+            path[count < (int)sizeof(path) ? count : (int)sizeof(path) - 1] = '\0';
+            const char *slash = strrchr(path, '/');
+            const char *base = slash ? slash + 1 : path;
+            if (base[0] == '-') ++base;
+            snprintf(exe_buf, exe_size, "%s", base);
+        }
+    }
+    if (cwd_buf && cwd_size > 0) {
+        struct proc_vnodepathinfo vnode;
+        int bytes = (int)sizeof(vnode);
+        if (proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vnode, bytes) == bytes) {
+            snprintf(cwd_buf, cwd_size, "%s", vnode.pvi_cdir.vip_path);
+        }
+    }
+#else
+    if (exe_buf && exe_size > 0) {
+        char link_path[64];
+        char target[PATH_MAX];
+        snprintf(link_path, sizeof(link_path), "/proc/%d/exe", (int)pid);
+        ssize_t n = readlink(link_path, target, sizeof(target) - 1);
+        if (n > 0) {
+            target[n] = '\0';
+            const char *slash = strrchr(target, '/');
+            const char *base = slash ? slash + 1 : target;
+            if (base[0] == '-') ++base;
+            snprintf(exe_buf, exe_size, "%s", base);
+        } else {
+            snprintf(link_path, sizeof(link_path), "/proc/%d/comm", (int)pid);
+            int fd = open(link_path, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                ssize_t r = read(fd, target, sizeof(target) - 1);
+                close(fd);
+                if (r > 0) {
+                    while (r > 0 && (target[r - 1] == '\n' || target[r - 1] == '\r')) --r;
+                    target[r] = '\0';
+                    snprintf(exe_buf, exe_size, "%s", target);
+                }
+            }
+        }
+    }
+    if (cwd_buf && cwd_size > 0) {
+        char link_path[64];
+        char target[PATH_MAX];
+        snprintf(link_path, sizeof(link_path), "/proc/%d/cwd", (int)pid);
+        ssize_t n = readlink(link_path, target, sizeof(target) - 1);
+        if (n > 0) {
+            target[n] = '\0';
+            snprintf(cwd_buf, cwd_size, "%s", target);
+        }
+    }
+#endif
+    return 0;
+}
+
 int cterm_spawn_detached_mux(
     const char *executable_path,
     pid_t *out_pid
 ) {
+    return cterm_spawn_detached_mux_socket(executable_path, NULL, out_pid);
+}
+
+int cterm_spawn_detached_mux_socket(
+    const char *executable_path,
+    const char *socket_path,
+    pid_t *out_pid
+) {
     if (!executable_path || !out_pid) return EINVAL;
+    char *argv[6];
+    size_t a = 0;
+    argv[a++] = (char *)executable_path;
+    argv[a++] = "serve";
+    argv[a++] = "--auto-started";
+    if (socket_path && *socket_path) {
+        argv[a++] = "--socket";
+        argv[a++] = (char *)socket_path;
+    }
+    argv[a] = NULL;
+
+#ifdef __APPLE__
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attrs;
     int result = posix_spawn_file_actions_init(&actions);
@@ -292,12 +411,6 @@ int cterm_spawn_detached_mux(
     if (responsibility_spawnattrs_setdisclaim) {
         responsibility_spawnattrs_setdisclaim(&attrs, 1);
     }
-    char *const argv[] = {
-        (char *)executable_path,
-        "serve",
-        "--auto-started",
-        NULL
-    };
     pid_t child = 0;
     result = posix_spawn(&child, executable_path, &actions, &attrs, argv, environ);
     if (result == 0) *out_pid = child;
@@ -306,4 +419,225 @@ done:
     posix_spawnattr_destroy(&attrs);
     posix_spawn_file_actions_destroy(&actions);
     return result;
+#else
+    pid_t child = fork();
+    if (child < 0) return errno;
+    if (child == 0) {
+        (void)setsid();
+        signal(SIGHUP, SIG_IGN);
+        int null_fd = open(_PATH_DEVNULL, O_RDWR);
+        if (null_fd >= 0) {
+            dup2(null_fd, STDIN_FILENO);
+            dup2(null_fd, STDOUT_FILENO);
+            dup2(null_fd, STDERR_FILENO);
+            if (null_fd > 2) close(null_fd);
+        }
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+        for (int fd = 3; fd < (int)max_fd; ++fd) close(fd);
+        execv(executable_path, argv);
+        _exit(127);
+    }
+    *out_pid = child;
+    return 0;
+#endif
+}
+
+int cterm_proxy_stdio_to_socket(int sock_fd) {
+    if (sock_fd < 0) return EINVAL;
+    (void)set_nonblocking_cloexec(sock_fd);
+    int flags_in = fcntl(STDIN_FILENO, F_GETFL);
+    if (flags_in >= 0) (void)fcntl(STDIN_FILENO, F_SETFL, flags_in | O_NONBLOCK);
+    int flags_out = fcntl(STDOUT_FILENO, F_GETFL);
+    if (flags_out >= 0) (void)fcntl(STDOUT_FILENO, F_SETFL, flags_out | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(sock_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    enum { BUF_CAP = 65536 };
+    uint8_t *to_sock = malloc(BUF_CAP);
+    uint8_t *to_out = malloc(BUF_CAP);
+    if (!to_sock || !to_out) { free(to_sock); free(to_out); return ENOMEM; }
+
+    size_t to_sock_head = 0, to_sock_tail = 0;
+    size_t to_out_head = 0, to_out_tail = 0;
+    bool stdin_eof = false;
+    bool sock_eof = false;
+    bool sock_shutdown_wr = false;
+    int exit_err = 0;
+
+    while (!(sock_eof && to_out_head == to_out_tail)) {
+        struct pollfd fds[3];
+        fds[0].fd = (!stdin_eof && to_sock_tail < BUF_CAP) ? STDIN_FILENO : -1;
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+
+        fds[1].fd = sock_fd;
+        fds[1].events = 0;
+        if (!sock_eof && to_out_tail < BUF_CAP) fds[1].events |= POLLIN;
+        if (to_sock_head < to_sock_tail) fds[1].events |= POLLOUT;
+        fds[1].revents = 0;
+
+        fds[2].fd = (to_out_head < to_out_tail) ? STDOUT_FILENO : -1;
+        fds[2].events = POLLOUT;
+        fds[2].revents = 0;
+
+        int ready = poll(fds, 3, -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            exit_err = errno;
+            break;
+        }
+
+        if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            if (to_sock_head == to_sock_tail) { to_sock_head = 0; to_sock_tail = 0; }
+            ssize_t n = read(STDIN_FILENO, to_sock + to_sock_tail, BUF_CAP - to_sock_tail);
+            if (n > 0) {
+                to_sock_tail += (size_t)n;
+            } else if (n == 0) {
+                stdin_eof = true;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                stdin_eof = true;
+            }
+        }
+
+        if (to_sock_head < to_sock_tail && (fds[1].revents & POLLOUT || to_sock_tail > 0)) {
+            int send_flags = 0;
+#ifdef MSG_NOSIGNAL
+            send_flags = MSG_NOSIGNAL;
+#endif
+            ssize_t n = send(sock_fd, to_sock + to_sock_head, to_sock_tail - to_sock_head, send_flags);
+            if (n > 0) {
+                to_sock_head += (size_t)n;
+                if (to_sock_head == to_sock_tail) { to_sock_head = 0; to_sock_tail = 0; }
+            } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                exit_err = errno;
+                break;
+            }
+        }
+
+        if (stdin_eof && to_sock_head == to_sock_tail && !sock_shutdown_wr) {
+            (void)shutdown(sock_fd, SHUT_WR);
+            sock_shutdown_wr = true;
+        }
+
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            if (to_out_head == to_out_tail) { to_out_head = 0; to_out_tail = 0; }
+            ssize_t n = recv(sock_fd, to_out + to_out_tail, BUF_CAP - to_out_tail, 0);
+            if (n > 0) {
+                to_out_tail += (size_t)n;
+            } else if (n == 0) {
+                sock_eof = true;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                sock_eof = true;
+            }
+        }
+
+        if (to_out_head < to_out_tail) {
+            ssize_t n = write(STDOUT_FILENO, to_out + to_out_head, to_out_tail - to_out_head);
+            if (n > 0) {
+                to_out_head += (size_t)n;
+                if (to_out_head == to_out_tail) { to_out_head = 0; to_out_tail = 0; }
+            } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                exit_err = errno;
+                break;
+            }
+        }
+    }
+
+    free(to_sock);
+    free(to_out);
+    return exit_err;
+}
+
+int cterm_spawn_ssh_proxy(
+    const char *host,
+    const char *remote_command,
+    int *out_socket_fd,
+    int *out_stderr_fd,
+    pid_t *out_pid
+) {
+    if (!host || !*host || !remote_command || !*remote_command || !out_socket_fd || !out_stderr_fd || !out_pid) {
+        return EINVAL;
+    }
+    *out_socket_fd = -1;
+    *out_stderr_fd = -1;
+    *out_pid = -1;
+
+    int pair[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) return errno;
+    int err_pipe[2] = {-1, -1};
+    if (pipe(err_pipe) < 0) {
+        int e = errno;
+        close(pair[0]); close(pair[1]);
+        return e;
+    }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attrs;
+    int result = posix_spawn_file_actions_init(&actions);
+    if (result) {
+        close(pair[0]); close(pair[1]); close(err_pipe[0]); close(err_pipe[1]);
+        return result;
+    }
+    result = posix_spawnattr_init(&attrs);
+    if (result) {
+        posix_spawn_file_actions_destroy(&actions);
+        close(pair[0]); close(pair[1]); close(err_pipe[0]); close(err_pipe[1]);
+        return result;
+    }
+
+    result = posix_spawn_file_actions_adddup2(&actions, pair[1], STDIN_FILENO);
+    if (!result) result = posix_spawn_file_actions_adddup2(&actions, pair[1], STDOUT_FILENO);
+    if (!result) result = posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
+    if (!result) result = posix_spawn_file_actions_addclose(&actions, pair[0]);
+    if (!result) result = posix_spawn_file_actions_addclose(&actions, pair[1]);
+    if (!result) result = posix_spawn_file_actions_addclose(&actions, err_pipe[0]);
+    if (!result) result = posix_spawn_file_actions_addclose(&actions, err_pipe[1]);
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+    if (!result) result = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_CLOEXEC_DEFAULT);
+#endif
+    char *const argv[] = {
+        "/usr/bin/ssh",
+        "-T",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+        "--",
+        (char *)host,
+        (char *)remote_command,
+        NULL
+    };
+    pid_t child = 0;
+    if (!result) {
+        result = posix_spawn(&child, "/usr/bin/ssh", &actions, &attrs, argv, environ);
+    }
+
+    posix_spawnattr_destroy(&attrs);
+    posix_spawn_file_actions_destroy(&actions);
+    close(pair[1]);
+    close(err_pipe[1]);
+
+    if (result) {
+        close(pair[0]);
+        close(err_pipe[0]);
+        return result;
+    }
+
+    int err = set_nonblocking_cloexec(pair[0]);
+    if (!err) err = set_nonblocking_cloexec(err_pipe[0]);
+    if (err) {
+        close(pair[0]); close(err_pipe[0]);
+        kill(child, SIGTERM);
+        return err;
+    }
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    *out_socket_fd = pair[0];
+    *out_stderr_fd = err_pipe[0];
+    *out_pid = child;
+    return 0;
 }

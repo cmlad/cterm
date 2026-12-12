@@ -1,4 +1,14 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Musl)
+import CMuxProcess
+import Dispatch
+import Musl
+#else
+import CMuxProcess
+import Dispatch
+import Glibc
+#endif
 import Foundation
 import GhosttyVt
 
@@ -20,7 +30,7 @@ nonisolated private func muxCheckpointWrite(
     let spool = Unmanaged<MuxCheckpointSpool>.fromOpaque(userdata).takeUnretainedValue()
     var offset = 0
     while offset < count {
-        let written = Darwin.write(spool.fd, bytes.advanced(by: offset), count - offset)
+        let written = write(spool.fd, bytes.advanced(by: offset), count - offset)
         if written > 0 { offset += written; continue }
         if written < 0, errno == EINTR { continue }
         return false
@@ -240,7 +250,11 @@ nonisolated final class MuxPane: @unchecked Sendable {
     private var readSource: DispatchSourceRead?
     private var writeSource: DispatchSourceWrite?
     private var statusSource: DispatchSourceRead?
+    #if canImport(Darwin)
     private var processSource: DispatchSourceProcess?
+    #else
+    private var processPollTimer: DispatchSourceTimer?
+    #endif
     private var reapTimer: DispatchSourceTimer?
     private var reapKeepAlive: MuxPane?
     private var reportExitWhenReaped = false
@@ -833,7 +847,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
         }
         let request = MuxClipboardRequest(
             id: UUID(), paneID: id, token: value.token, kind: .write,
-            location: MuxClipboardLocation(rawValue: value.location.rawValue) ?? .standard,
+            location: MuxClipboardLocation(rawValue: Int32(value.location.rawValue)) ?? .standard,
             name: copiedString(value.name), granted: value.granted,
             canRemember: value.can_remember, mimes: [], list: false, contents: descriptors
         )
@@ -852,7 +866,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
         }
         let request = MuxClipboardRequest(
             id: UUID(), paneID: id, token: value.token, kind: .read,
-            location: MuxClipboardLocation(rawValue: value.location.rawValue) ?? .standard,
+            location: MuxClipboardLocation(rawValue: Int32(value.location.rawValue)) ?? .standard,
             name: copiedString(value.name), granted: value.granted,
             canRemember: value.can_remember, mimes: mimes, list: value.list, contents: []
         )
@@ -996,20 +1010,17 @@ nonisolated final class MuxPane: @unchecked Sendable {
         var executable: String?
         var cwd: String?
         if foreground > 0 {
-            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-            let count = proc_pidpath(foreground, &path, UInt32(path.count))
-            if count > 0 {
-                let string = String(decoding: path.prefix(Int(count)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-                let base = (string as NSString).lastPathComponent
-                executable = base.hasPrefix("-") ? String(base.dropFirst()) : base
-            }
-            var vnode = proc_vnodepathinfo()
-            let bytes = Int32(MemoryLayout<proc_vnodepathinfo>.stride)
-            if proc_pidinfo(foreground, PROC_PIDVNODEPATHINFO, 0, &vnode, bytes) == bytes {
-                cwd = withUnsafePointer(to: vnode.pvi_cdir.vip_path) { pointer in
-                    pointer.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
-                }
-            }
+            var exeBuffer = [CChar](repeating: 0, count: 1024)
+            var cwdBuffer = [CChar](repeating: 0, count: 4096)
+            _ = cterm_proc_info(
+                foreground,
+                &exeBuffer, exeBuffer.count,
+                &cwdBuffer, cwdBuffer.count
+            )
+            let exeString = decodeCStringBuffer(exeBuffer)
+            if !exeString.isEmpty { executable = exeString }
+            let cwdString = decodeCStringBuffer(cwdBuffer)
+            if !cwdString.isEmpty { cwd = cwdString }
         }
         var echo = true
         _ = cterm_pty_echo_enabled(masterFD, &echo)
@@ -1090,8 +1101,21 @@ nonisolated final class MuxPane: @unchecked Sendable {
         beginReap(reportExit: reportExit, forceAfterDelay: true)
     }
 
+    private func decodeCStringBuffer(_ buffer: [CChar]) -> String {
+        let count = buffer.firstIndex(of: 0) ?? buffer.count
+        return String(decoding: buffer.prefix(count).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    private var isReaping: Bool {
+        #if canImport(Darwin)
+        processSource != nil
+        #else
+        processPollTimer != nil
+        #endif
+    }
+
     private func finishExit() {
-        guard exitedStatus == nil, processSource == nil else { return }
+        guard exitedStatus == nil, !isReaping else { return }
         readSource?.cancel(); readSource = nil
         writeSource?.cancel(); writeSource = nil
         closed = true
@@ -1102,6 +1126,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
         reportExitWhenReaped = reportExitWhenReaped || reportExit
         if reapChildIfReady() { return }
         reapKeepAlive = self
+        #if canImport(Darwin)
         if processSource == nil {
             let source = DispatchSource.makeProcessSource(
                 identifier: childPID,
@@ -1114,6 +1139,17 @@ nonisolated final class MuxPane: @unchecked Sendable {
             }
             source.resume()
         }
+        #else
+        if processPollTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            processPollTimer = timer
+            timer.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25))
+            timer.setEventHandler { [weak self] in
+                _ = self?.reapChildIfReady()
+            }
+            timer.resume()
+        }
+        #endif
         if forceAfterDelay, reapTimer == nil {
             let timer = DispatchSource.makeTimerSource(queue: queue)
             reapTimer = timer
@@ -1135,7 +1171,11 @@ nonisolated final class MuxPane: @unchecked Sendable {
         let result = cterm_pty_wait(childPID, &status, &exited)
         guard result == 0, exited else { return false }
         exitedStatus = status
+        #if canImport(Darwin)
         processSource?.cancel(); processSource = nil
+        #else
+        processPollTimer?.cancel(); processPollTimer = nil
+        #endif
         reapTimer?.cancel(); reapTimer = nil
         tspSession.handleProcessExit()
         if published, reportExitWhenReaped { onExit?(id, status) }
