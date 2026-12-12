@@ -429,6 +429,35 @@ final class PaneTreeTests: XCTestCase {
         XCTAssertTrue(scroller.isHidden)
     }
     @MainActor
+    func testMuxManifestRoundTripsNestedPaneOrderAndAxes() {
+        let first = MuxPaneID()
+        let second = MuxPaneID()
+        let third = MuxPaneID()
+        let manifest: MuxPaneNode = .split(
+            axis: .sideBySide,
+            firstFraction: 0.4,
+            first: .pane(first),
+            second: .split(
+                axis: .stacked,
+                firstFraction: 0.65,
+                first: .pane(second),
+                second: .pane(third)
+            )
+        )
+        var ids: [ObjectIdentifier: MuxPaneID] = [:]
+        let tree = PaneTree<NSView>(muxNode: manifest) { id in
+            let view = NSView(frame: .zero)
+            ids[ObjectIdentifier(view)] = id
+            return view
+        }
+        let exported = tree.muxNode { ids[ObjectIdentifier($0)]! }
+        XCTAssertEqual(exported?.paneIDs, [first, second, third])
+        guard case .split(.sideBySide, _, .pane(first), .split(.stacked, _, .pane(second), .pane(third))) = exported else {
+            return XCTFail("unexpected exported split topology")
+        }
+    }
+
+    @MainActor
     private func drainMainQueue() {
         let queueDrained = XCTestExpectation(description: "main queue drained")
         DispatchQueue.main.async { queueDrained.fulfill() }

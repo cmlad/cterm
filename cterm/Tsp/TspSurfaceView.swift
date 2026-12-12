@@ -3221,6 +3221,7 @@ final class TspSurfaceView: NSView {
         // Second pass settles multi-line NSTextField & editor intrinsic heights once final widths are known.
         layoutSubtreeIfNeeded()
         // 4. Honor `reveal`, `scroll`, or sticky-bottom scrolling (inline chat only; screen surfaces start at top).
+        let consumedTransients = doc.pendingScroll != nil || doc.pendingReveal != nil
         if let pendingScroll = doc.pendingScroll {
             doc.pendingScroll = nil
             applyScrollAmount(pendingScroll.amount)
@@ -3258,9 +3259,12 @@ final class TspSurfaceView: NSView {
         updateClockTimer(needed: hasLiveClockNodes || (!isUsingNativeEditor && doc.focusedId != nil))
         // 7. Emit resize + single coalesced frame `ack` (§6.1).
         if let geom = geometryProvider?() {
-            session.didDrawFrame(cols: geom.cols, cellW: geom.cellW, cellH: geom.cellH)
+            session.didDrawFrame(
+                cols: geom.cols, cellW: geom.cellW, cellH: geom.cellH,
+                consumedTransients: consumedTransients
+            )
         } else {
-            session.didDrawFrame()
+            session.didDrawFrame(consumedTransients: consumedTransients)
         }
     }
 

@@ -82,35 +82,6 @@ nonisolated private func ghosttyCloseSurfaceCallback(
     GhosttyRuntime.closeSurface(userdata, processAlive: processAlive)
 }
 
-nonisolated private func ghosttyTspSyncCallback(
-    _ userdata: UnsafeMutableRawPointer?,
-    _ ptr: UnsafePointer<CChar>?,
-    _ len: Int,
-    _ cols: UInt16,
-    _ cellW: Double,
-    _ cellH: Double,
-    _ outBuf: UnsafeMutablePointer<CChar>?,
-    _ outCap: Int
-) -> Int {
-    guard let ptr, let outBuf, len > 0, outCap > 0 else { return 0 }
-    let payload = Data(bytes: ptr, count: len)
-    guard let reply = TspCapabilities.synchronousHelloReply(
-        afterTspSemi: payload,
-        cols: Int(cols),
-        cellW: cellW,
-        cellH: cellH,
-        dark: true,
-        hour12: TspCapabilities.systemUses12HourClock()
-    ) else {
-        return 0
-    }
-    guard reply.count <= outCap else { return 0 }
-    reply.withUnsafeBytes { raw in
-        guard let base = raw.baseAddress else { return }
-        memcpy(outBuf, base, reply.count)
-    }
-    return reply.count
-}
 
 @MainActor
 final class GhosttyRuntime {
@@ -156,6 +127,11 @@ final class GhosttyRuntime {
     struct ClipboardContent {
         let mime: String
         let data: Data
+
+        init(mime: String, data: Data) {
+            self.mime = mime
+            self.data = data
+        }
 
         init?(cValue: ghostty_clipboard_content_s) {
             mime = String(cString: cValue.mime)
@@ -207,46 +183,7 @@ final class GhosttyRuntime {
         }
     }
 
-    static let configurationArguments = [
-        "cterm",
-        "--keybind=clear",
-        "--keybind=shift+enter=text:\\n",
-        "--term=xterm-256color",
-        "--shell-integration=none",
-        "--window-theme=dark",
-        "--copy-on-select=clipboard",
-        "--cursor-style=block",
-        "--cursor-style-blink=false",
-        "--scrollback-limit=500000000",
-        "--selection-word-chars= \t'\"│`|:;()[]{}<>$@",
-        "--font-family=Monaco",
-        "--font-size=12",
-        "--font-thicken=true",
-        "--font-thicken-strength=200",
-        "--bold-color=bright",
-        "--background=#000000",
-        "--foreground=#c7c7c7",
-        "--cursor-color=#c7c7c7",
-        "--cursor-text=#ffffff",
-        "--selection-background=#c1def8",
-        "--selection-foreground=#000000",
-        "--palette=0=#000000",
-        "--palette=1=#ff2600",
-        "--palette=2=#00f900",
-        "--palette=3=#fff900",
-        "--palette=4=#5783dd",
-        "--palette=5=#ac28ac",
-        "--palette=6=#00fdff",
-        "--palette=7=#c7c7c7",
-        "--palette=8=#808080",
-        "--palette=9=#ff2600",
-        "--palette=10=#00f900",
-        "--palette=11=#fff900",
-        "--palette=12=#5783dd",
-        "--palette=13=#ac28ac",
-        "--palette=14=#00fdff",
-        "--palette=15=#ffffff",
-    ]
+    static let configurationArguments = MuxTerminalProfile.ghosttyConfigurationArguments
 
     private let arguments: CArgumentVector
     private let callbackContext = GhosttyCallbackContext()
@@ -281,7 +218,7 @@ final class GhosttyRuntime {
             confirm_read_clipboard_cb: ghosttyConfirmReadClipboardCallback,
             write_clipboard_cb: ghosttyWriteClipboardCallback,
             close_surface_cb: ghosttyCloseSurfaceCallback,
-            tsp_sync_cb: ghosttyTspSyncCallback
+            tsp_sync_cb: nil
         )
         guard let app = ghostty_app_new(&runtimeConfig, config) else {
             throw StartupError.applicationAllocationFailed
@@ -345,6 +282,10 @@ final class GhosttyRuntime {
 
     private func tick() {
         if let app { ghostty_app_tick(app) }
+    }
+
+    func drainPendingActionsBeforeExternalEnqueue() {
+        tick()
     }
 
     nonisolated fileprivate static func wakeup(_ userdata: UnsafeMutableRawPointer?) {
@@ -472,13 +413,9 @@ final class GhosttyRuntime {
             surfaceView.handleProgressReport(state)
             return true
         case GHOSTTY_ACTION_TSP_APC:
-            guard let surfaceView else { return false }
-            let apc = action.action.tsp_apc
-            let data = (apc.ptr != nil && apc.len > 0)
-                ? Data(bytes: apc.ptr!, count: apc.len)
-                : Data()
-            surfaceView.handleTspApc(data)
-            return true
+            // External mirrors never consume producer TSP. The daemon applies it
+            // authoritatively and sends canonical updates over the mux protocol.
+            return surfaceView != nil
         case GHOSTTY_ACTION_TSP_RESET:
             guard let surfaceView else { return false }
             switch action.action.tsp_reset {
@@ -506,9 +443,31 @@ final class GhosttyRuntime {
                 : Data()
             surfaceView.handleUserVar(data)
             return true
-        case GHOSTTY_ACTION_SHOW_CHILD_EXITED:
+        case GHOSTTY_ACTION_EXTERNAL_WRITE:
             guard let surfaceView else { return false }
-            surfaceView.handleTspProcessExit()
+            let write = action.action.external_write
+            guard let pointer = write.ptr, write.len > 0 else { return true }
+            surfaceView.forwardExternalWrite(Data(bytes: pointer, count: write.len))
+            return true
+        case GHOSTTY_ACTION_EXTERNAL_RESIZE_REQUEST:
+            guard let surfaceView else { return false }
+            let resize = action.action.external_resize_request
+            surfaceView.forwardExternalResize(MuxPaneSize(
+                rows: resize.rows,
+                columns: resize.columns,
+                cellWidthPixels: UInt16(clamping: Int(resize.cell_width_px)),
+                cellHeightPixels: UInt16(clamping: Int(resize.cell_height_px)),
+                cellWidthPoints: resize.cell_width_points,
+                cellHeightPoints: resize.cell_height_points
+            ))
+            return true
+        case GHOSTTY_ACTION_EXTERNAL_INPUT_COMPLETE:
+            guard let surfaceView else { return false }
+            surfaceView.externalInputDidComplete(generation: action.action.external_input_complete)
+            return true
+        case GHOSTTY_ACTION_SHOW_CHILD_EXITED:
+            // External mirrors own no child process. Only daemon paneExit
+            // messages may transition a mirror into the exited state.
             return false
         default:
             return false
@@ -637,6 +596,9 @@ final class GhosttyRuntime {
             guard let view = surfaceView(from: userdata), let surface = view.cSurface else {
                 return GHOSTTY_CLIPBOARD_READ_UNSUPPORTED
             }
+            guard !view.isApplyingCheckpoint else {
+                return GHOSTTY_CLIPBOARD_READ_UNAVAILABLE
+            }
             guard let pasteboard = pasteboard(for: location) else {
                 return GHOSTTY_CLIPBOARD_READ_UNSUPPORTED
             }
@@ -669,6 +631,10 @@ final class GhosttyRuntime {
         MainActor.assumeIsolated {
             let (userdata, confirmation, state, request) = arguments.value
             guard let view = surfaceView(from: userdata), let surface = view.cSurface else { return }
+            if view.isApplyingCheckpoint {
+                ghostty_surface_deny_clipboard_request(surface, state)
+                return
+            }
             guard let confirmation else {
                 ghostty_surface_deny_clipboard_request(surface, state)
                 return
@@ -731,6 +697,7 @@ final class GhosttyRuntime {
                   let surface = view.cSurface,
                   let pasteboard = pasteboard(for: location),
                   let contents, count > 0 else { return }
+            guard !view.isApplyingCheckpoint else { return }
             let copied = (0..<count).compactMap { ClipboardContent(cValue: contents[$0]) }
             guard !copied.isEmpty else { return }
             let write = { writeClipboardContents(copied, to: pasteboard) }
@@ -750,6 +717,88 @@ final class GhosttyRuntime {
             }
             view.installClipboardRequest(pending)
             presentClipboardRequest(pending, for: view)
+        }
+    }
+
+    typealias MuxClipboardPromptPresenter = (
+        NSAlert,
+        @escaping (Bool) -> Void
+    ) -> Void
+
+    func fulfillMuxClipboard(
+        _ request: MuxClipboardRequest,
+        payloads: [Data],
+        isValid: @escaping () -> Bool,
+        promptPresenter: MuxClipboardPromptPresenter?,
+        completion: @escaping (
+            [MuxClipboardContentDescriptor],
+            [Data],
+            [String],
+            MuxClipboardResult
+        ) -> Void
+    ) {
+        let perform = { (allowed: Bool) in
+            guard allowed, isValid() else {
+                completion([], [], [], .denied)
+                return
+            }
+            guard let pasteboard = Self.pasteboard(for: request.location) else {
+                completion([], [], [], .unsupported)
+                return
+            }
+            switch request.kind {
+            case .read:
+                let values = request.mimes.compactMap { mime -> (String, Data)? in
+                    Self.requestedData(mime: mime, pasteboard: pasteboard).map { (mime, $0) }
+                }
+                let available = request.list ? Self.availableMIMETypes(from: pasteboard) : []
+                if values.isEmpty, !request.list {
+                    completion([], [], [], .busy)
+                } else {
+                    completion(
+                        values.map { .init(mime: $0.0, byteCount: $0.1.count) },
+                        values.map(\.1), available, .success
+                    )
+                }
+            case .write:
+                guard payloads.count == request.contents.count else {
+                    completion([], [], [], .invalidData)
+                    return
+                }
+                let values = zip(request.contents, payloads).map {
+                    ClipboardContent(mime: $0.0.mime, data: $0.1)
+                }
+                Self.writeClipboardContents(values, to: pasteboard)
+                completion([], [], [], .success)
+            }
+        }
+
+        guard !request.granted else {
+            perform(true)
+            return
+        }
+        guard let promptPresenter else {
+            perform(false)
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = request.kind == .read
+            ? "A terminal program wants to read your clipboard."
+            : "A terminal program wants to write to your clipboard."
+        if !request.name.isEmpty {
+            alert.informativeText = "Requesting program: \(request.name)"
+        }
+        alert.addButton(withTitle: "Allow")
+        alert.addButton(withTitle: "Deny")
+        promptPresenter(alert, perform)
+    }
+
+    private static func pasteboard(for location: MuxClipboardLocation) -> NSPasteboard? {
+        switch location {
+        case .standard: .general
+        case .selection: selectionPasteboard
+        case .primary: nil
         }
     }
 
@@ -974,9 +1023,3 @@ final class GhosttyRuntime {
     }
 }
 
-private extension GhosttyRuntime.ClipboardContent {
-    init(mime: String, data: Data) {
-        self.mime = mime
-        self.data = data
-    }
-}

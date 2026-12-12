@@ -1,8 +1,16 @@
 diff --git a/include/ghostty.h b/include/ghostty.h
-index 9a12b9cad..3b1104917 100644
+index 9a12b9cad80f9db18d0be58616be206acfb6d891..7e82b65b35ea2399bee90e2054149e4649864fa9 100644
 --- a/include/ghostty.h
 +++ b/include/ghostty.h
-@@ -944,6 +944,30 @@ typedef struct {
+@@ -518,6 +518,7 @@ typedef struct {
+   const char* initial_input;
+   bool wait_after_command;
+   ghostty_surface_context_e context;
++  bool external;
+ } ghostty_surface_config_s;
+ 
+ typedef struct {
+@@ -944,6 +945,48 @@ typedef struct {
    uint64_t len;
  } ghostty_action_scrollbar_s;
  
@@ -30,10 +38,28 @@ index 9a12b9cad..3b1104917 100644
 +  size_t len;
 +} ghostty_action_user_var_s;
 +
++typedef enum {
++  GHOSTTY_EXTERNAL_INPUT_CHECKPOINT,
++  GHOSTTY_EXTERNAL_INPUT_LIVE,
++} ghostty_external_input_policy_e;
++
++typedef struct {
++  const char* ptr;
++  size_t len;
++} ghostty_action_external_write_s;
++
++typedef struct {
++  uint16_t rows;
++  uint16_t columns;
++  uint32_t cell_width_px;
++  uint32_t cell_height_px;
++  double cell_width_points;
++  double cell_height_points;
++} ghostty_action_external_resize_request_s;
  // apprt.Action.Key
  typedef enum {
    GHOSTTY_ACTION_QUIT,
-@@ -1016,6 +1040,10 @@ typedef enum {
+@@ -1016,6 +1059,13 @@ typedef enum {
    GHOSTTY_ACTION_COPY_TITLE_TO_CLIPBOARD,
    GHOSTTY_ACTION_MOVE_TAB_TO_NEW_WINDOW,
    GHOSTTY_ACTION_RESIZE_WINDOW,
@@ -41,10 +67,13 @@ index 9a12b9cad..3b1104917 100644
 +  GHOSTTY_ACTION_TSP_RESET,
 +  GHOSTTY_ACTION_PROGRAM_STATUS,
 +  GHOSTTY_ACTION_USER_VAR,
++  GHOSTTY_ACTION_EXTERNAL_WRITE,
++  GHOSTTY_ACTION_EXTERNAL_RESIZE_REQUEST,
++  GHOSTTY_ACTION_EXTERNAL_INPUT_COMPLETE,
  } ghostty_action_tag_e;
  
  typedef union {
-@@ -1060,6 +1088,10 @@ typedef union {
+@@ -1060,6 +1110,13 @@ typedef union {
    ghostty_action_search_selected_s search_selected;
    ghostty_action_readonly_e readonly;
    ghostty_action_open_config_e open_config;
@@ -52,10 +81,13 @@ index 9a12b9cad..3b1104917 100644
 +  ghostty_action_tsp_reset_e tsp_reset;
 +  ghostty_action_program_status_s program_status;
 +  ghostty_action_user_var_s user_var;
++  ghostty_action_external_write_s external_write;
++  ghostty_action_external_resize_request_s external_resize_request;
++  uint64_t external_input_complete;
  } ghostty_action_u;
  
  typedef struct {
-@@ -1089,6 +1121,14 @@ typedef void (*ghostty_runtime_close_surface_cb)(void*, bool);
+@@ -1089,6 +1146,14 @@ typedef void (*ghostty_runtime_close_surface_cb)(void*, bool);
  typedef bool (*ghostty_runtime_action_cb)(ghostty_app_t,
                                            ghostty_target_s,
                                            ghostty_action_s);
@@ -70,7 +102,7 @@ index 9a12b9cad..3b1104917 100644
  
  typedef struct {
    void* userdata;
-@@ -1099,6 +1139,7 @@ typedef struct {
+@@ -1099,6 +1164,7 @@ typedef struct {
    ghostty_runtime_confirm_read_clipboard_cb confirm_read_clipboard_cb;
    ghostty_runtime_write_clipboard_cb write_clipboard_cb;
    ghostty_runtime_close_surface_cb close_surface_cb;
@@ -78,19 +110,285 @@ index 9a12b9cad..3b1104917 100644
  } ghostty_runtime_config_s;
  
  // apprt.ipc.Target.Key
-@@ -1202,6 +1243,7 @@ GHOSTTY_API bool ghostty_surface_key_is_binding(ghostty_surface_t,
+@@ -1202,7 +1268,20 @@ GHOSTTY_API bool ghostty_surface_key_is_binding(ghostty_surface_t,
                                                     ghostty_input_key_s,
                                                     ghostty_binding_flags_e*);
  GHOSTTY_API void ghostty_surface_text(ghostty_surface_t, const char*, uintptr_t);
 +GHOSTTY_API void ghostty_surface_write_pty(ghostty_surface_t, const char*, uintptr_t);
  GHOSTTY_API void ghostty_surface_paste_text(ghostty_surface_t, const char*, uintptr_t);
++GHOSTTY_API bool ghostty_surface_external_reset(ghostty_surface_t);
++GHOSTTY_API bool ghostty_surface_external_input(ghostty_surface_t,
++                                                const char*,
++                                                uintptr_t,
++                                                ghostty_external_input_policy_e);
++GHOSTTY_API bool ghostty_surface_external_resize(ghostty_surface_t,
++                                                 uint16_t,
++                                                 uint16_t,
++                                                 uint32_t,
++                                                 uint32_t);
++GHOSTTY_API bool ghostty_surface_external_barrier(ghostty_surface_t, uint64_t);
++GHOSTTY_API bool ghostty_surface_external_clear(ghostty_surface_t, bool);
  GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char*, uintptr_t);
  GHOSTTY_API bool ghostty_surface_mouse_captured(ghostty_surface_t);
+ GHOSTTY_API bool ghostty_surface_mouse_button(ghostty_surface_t,
+diff --git a/include/ghostty/vt/formatter.h b/include/ghostty/vt/formatter.h
+index 938fc4b39cd8d2df87645d611191a656d447bf5d..53ef2b9e2f9bede25b064da5a0c10c240f52029f 100644
+--- a/include/ghostty/vt/formatter.h
++++ b/include/ghostty/vt/formatter.h
+@@ -142,6 +142,17 @@ GHOSTTY_API GhosttyResult ghostty_formatter_terminal_new(
+     GhosttyTerminal terminal,
+     GhosttyFormatterTerminalOptions options);
+ 
++/**
++ * Create a VT formatter that reconstructs both retained terminal screens.
++ * The output restores the originally active screen and includes retained
++ * primary scrollback plus cursor and mode state requested by options.
++ */
++GHOSTTY_API GhosttyResult ghostty_formatter_terminal_checkpoint_new(
++    const GhosttyAllocator* allocator,
++    GhosttyFormatter* formatter,
++    GhosttyTerminal terminal,
++    GhosttyFormatterTerminalOptions options);
++
+ /**
+  * Run the formatter and stream output to a writer.
+  *
+diff --git a/include/ghostty/vt/terminal.h b/include/ghostty/vt/terminal.h
+index b5865565971796090e412ad8d02e838b672f08f9..f90c4dda24ffb1245c8ba92970b4d36f14e866f9 100644
+--- a/include/ghostty/vt/terminal.h
++++ b/include/ghostty/vt/terminal.h
+@@ -1281,6 +1281,44 @@ struct GhosttyClipboardRead {
+   GhosttyClipboardReadReplyFn reply;
+ };
+ 
++/**
++ * Deferred clipboard callbacks copy their borrowed fields before returning
++ * and later complete the terminal-owned token with the matching completion
++ * function. Tokens are invalidated by reset and terminal destruction.
++ */
++typedef struct {
++  size_t size;
++  uint64_t token;
++  GhosttyClipboardLocation location;
++  const GhosttyClipboardContent* contents;
++  size_t contents_len;
++  GhosttyString name;
++  bool granted;
++  bool can_remember;
++} GhosttyDeferredClipboardWrite;
++
++typedef struct {
++  size_t size;
++  uint64_t token;
++  GhosttyClipboardLocation location;
++  const GhosttyString* mimes;
++  size_t mimes_len;
++  bool list;
++  GhosttyString name;
++  bool granted;
++  bool can_remember;
++} GhosttyDeferredClipboardRead;
++
++typedef void (*GhosttyTerminalDeferredClipboardWriteFn)(
++    GhosttyTerminal terminal,
++    void* userdata,
++    const GhosttyDeferredClipboardWrite* write);
++
++typedef void (*GhosttyTerminalDeferredClipboardReadFn)(
++    GhosttyTerminal terminal,
++    void* userdata,
++    const GhosttyDeferredClipboardRead* read);
++
+ /**
+  * Callback function type for clipboard_read.
+  *
+@@ -2780,6 +2818,18 @@ typedef enum GHOSTTY_ENUM_TYPED {
+    * Input type: GhosttyTerminalResizeWindowFn
+    */
+   GHOSTTY_TERMINAL_OPT_RESIZE_WINDOW = 47,
++
++  /**
++   * Deferred clipboard write callback. The request is borrowed during the
++   * callback; copy it and later call ghostty_terminal_clipboard_write_complete.
++   */
++  GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_DEFERRED = 48,
++
++  /**
++   * Deferred clipboard read callback. The request is borrowed during the
++   * callback; copy it and later call ghostty_terminal_clipboard_read_complete.
++   */
++  GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ_DEFERRED = 49,
+   GHOSTTY_TERMINAL_OPT_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
+ } GhosttyTerminalOption;
+ 
+@@ -3292,6 +3342,18 @@ GHOSTTY_API GhosttyResult ghostty_terminal_resize(GhosttyTerminal terminal,
+                                       uint32_t cell_width_px,
+                                       uint32_t cell_height_px);
+ 
++/** Emit an authoritative focus report when the mode is enabled. */
++GHOSTTY_API GhosttyResult ghostty_terminal_set_focus(GhosttyTerminal terminal,
++                                                     bool focused);
++
++/** Update visibility and emit a mode-2033 report when enabled. */
++GHOSTTY_API GhosttyResult ghostty_terminal_set_visibility(GhosttyTerminal terminal,
++                                                          bool visible);
++
++/** Apply Ghostty's emulator-level clear operation without local PTY I/O. */
++GHOSTTY_API GhosttyResult ghostty_terminal_clear_screen(GhosttyTerminal terminal,
++                                                        bool history);
++
+ /**
+  * Set an option on the terminal.
+  *
+@@ -3318,6 +3380,21 @@ GHOSTTY_API GhosttyResult ghostty_terminal_set(GhosttyTerminal terminal,
+                                    GhosttyTerminalOption option,
+                                    const void* value);
+ 
++/**
++ * Complete a deferred clipboard write or read. Completion must be serialized
++ * with all other operations on the terminal. GHOSTTY_NO_VALUE means the token
++ * was completed or invalidated already.
++ */
++GHOSTTY_API GhosttyResult ghostty_terminal_clipboard_write_complete(
++    GhosttyTerminal terminal,
++    uint64_t token,
++    const GhosttyClipboardWriteReply* reply);
++
++GHOSTTY_API GhosttyResult ghostty_terminal_clipboard_read_complete(
++    GhosttyTerminal terminal,
++    uint64_t token,
++    const GhosttyClipboardReadReply* reply);
++
+ /**
+  * Write VT-encoded data to the terminal for processing.
+  *
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 369bb2399..0902f3b60 100644
+index 369bb2399ec84118545bbd043beac36a039b3417..60ebc5ee9fee5fff9569f4a292626ac469c3535a 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
-@@ -1237,6 +1237,40 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
+@@ -78,6 +78,9 @@ app: *App,
+ rt_app: *apprt.runtime.App,
+ rt_surface: *apprt.runtime.Surface,
+ 
++/// True when process/PTY ownership lives outside Ghostty.
++external: bool,
++
+ /// The font structures
+ font_grid_key: font.SharedGridSet.Key,
+ font_size: font.face.DesiredSize,
+@@ -481,6 +484,7 @@ pub fn init(
+     app: *App,
+     rt_app: *apprt.runtime.App,
+     rt_surface: *apprt.runtime.Surface,
++    external: bool,
+ ) !void {
+     // Apply our conditional state. If we fail to apply the conditional state
+     // then we log and attempt to move forward with the old config.
+@@ -624,6 +628,7 @@ pub fn init(
+         .app = app,
+         .rt_app = rt_app,
+         .rt_surface = rt_surface,
++        .external = external,
+         .font_grid_key = font_grid_key,
+         .font_size = font_size,
+         .font_size_adjusted = false,
+@@ -662,43 +667,39 @@ pub fn init(
+     // This separate block ({}) is important because our errdefers must
+     // be scoped here to be valid.
+     {
+-        // Exec.init takes ownership of the env even if it fails, so the
+-        // errdefer for it must not reach past the call.
+-        const env = termio_env: {
+-            var env = rt_surface.defaultTermioEnv() catch |err| env: {
+-                // If an error occurs, we don't want to block surface startup.
+-                log.warn("error getting env map for surface err={}", .{err});
+-                break :env global.environMap() catch std.process.Environ.Map.init(alloc);
++        var io_backend: termio.Backend = if (external)
++            .{ .external = .{} }
++        else backend: {
++            const env = termio_env: {
++                var env = rt_surface.defaultTermioEnv() catch |err| env: {
++                    log.warn("error getting env map for surface err={}", .{err});
++                    break :env global.environMap() catch std.process.Environ.Map.init(alloc);
++                };
++                errdefer env.deinit();
++                _ = env.orderedRemove("GHOSTTY_LOG");
++                var buf: [18]u8 = undefined;
++                try env.put(
++                    "GHOSTTY_SURFACE_ID",
++                    std.mem.print(&buf, "0x{x:0>16}", .{self.id}) catch unreachable,
++                );
++                break :termio_env env;
+             };
+-            errdefer env.deinit();
+-
+-            // don't leak GHOSTTY_LOG to any subprocesses
+-            _ = env.orderedRemove("GHOSTTY_LOG");
+-
+-            var buf: [18]u8 = undefined;
+-            try env.put(
+-                "GHOSTTY_SURFACE_ID",
+-                std.mem.print(&buf, "0x{x:0>16}", .{self.id}) catch unreachable,
+-            );
+-
+-            break :termio_env env;
++            const io_exec = try termio.Exec.init(alloc, .{
++                .command = command,
++                .env = env,
++                .env_override = config.env,
++                .shell_integration = config.@"shell-integration",
++                .shell_integration_features = config.@"shell-integration-features",
++                .cursor_blink = config.@"cursor-style-blink",
++                .working_directory = if (config.@"working-directory") |wd| wd.value() else null,
++                .resources_dir = global.resourcesDir().host(),
++                .term = config.term,
++                .rt_pre_exec_info = .init(config),
++                .rt_post_fork_info = .init(config),
++            });
++            break :backend .{ .exec = io_exec };
+         };
+-
+-        // Initialize our IO backend
+-        var io_exec = try termio.Exec.init(alloc, .{
+-            .command = command,
+-            .env = env,
+-            .env_override = config.env,
+-            .shell_integration = config.@"shell-integration",
+-            .shell_integration_features = config.@"shell-integration-features",
+-            .cursor_blink = config.@"cursor-style-blink",
+-            .working_directory = if (config.@"working-directory") |wd| wd.value() else null,
+-            .resources_dir = global.resourcesDir().host(),
+-            .term = config.term,
+-            .rt_pre_exec_info = .init(config),
+-            .rt_post_fork_info = .init(config),
+-        });
+-        errdefer io_exec.deinit();
++        errdefer io_backend.deinit();
+ 
+         // Initialize our IO mailbox
+         var io_mailbox = try termio.Mailbox.initSPSC(alloc);
+@@ -712,7 +713,7 @@ pub fn init(
+             .size = size,
+             .full_config = config,
+             .config = io_config,
+-            .backend = .{ .exec = io_exec },
++            .backend = io_backend,
+             .mailbox = io_mailbox,
+             .renderer_state = &self.renderer_state,
+             .renderer_wakeup = render_thread.wakeup,
+@@ -904,9 +905,8 @@ fn queueIo(
+     // In readonly mode, we don't allow any writes through to the pty.
+     if (self.readonly) {
+         switch (msg) {
+-            .write_small,
+-            .write_stable,
+-            .write_alloc,
++            .write_small, .write_stable, .write_alloc,
++            .user_write_small, .user_write_stable, .user_write_alloc,
+             => {
+                 msg.deinit();
+                 return;
+@@ -1237,6 +1237,64 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
                  .{ .selected = v },
              );
          },
@@ -128,10 +426,125 @@ index 369bb2399..0902f3b60 100644
 +                .{ .data = w.slice() },
 +            );
 +        },
++
++        .external_write => |w| switch (w) {
++            .small => |v| _ = try self.rt_app.performAction(
++                .{ .surface = self }, .external_write,
++                .{ .data = v.data[0..v.len] },
++            ),
++            .stable => |v| _ = try self.rt_app.performAction(
++                .{ .surface = self }, .external_write, .{ .data = v },
++            ),
++            .alloc => |v| {
++                defer v.alloc.free(v.data);
++                _ = try self.rt_app.performAction(
++                    .{ .surface = self }, .external_write, .{ .data = v.data },
++                );
++            },
++        },
++
++        .external_input_complete => |generation| {
++            _ = try self.rt_app.performAction(
++                .{ .surface = self },
++                .external_input_complete,
++                .{ .generation = generation },
++            );
++        },
      }
  }
  
-@@ -3431,6 +3465,17 @@ pub fn textCallback(self: *Surface, text: []const u8) !void {
+@@ -1386,6 +1444,7 @@ fn childExitedAbnormally(
+     // Build up our command for the error message
+     const command = try std.mem.join(alloc, " ", switch (self.io.backend) {
+         .exec => |*exec| exec.subprocess.args,
++        .external => return,
+     });
+     const runtime_str = try alloc.print("{d} ms", .{info.runtime_ms});
+ 
+@@ -2508,12 +2567,13 @@ fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !void {
+ /// Change the cell size for the terminal grid. This can happen as
+ /// a result of changing the font size at runtime.
+ fn setCellSize(self: *Surface, size: rendererpkg.CellSize) !void {
+-    // Update our cell size within our size struct
+     self.size.cell = size;
+     self.balancePaddingIfNeeded();
+-
+-    // Notify the terminal
+-    self.queueIo(.{ .resize = self.size }, .unlocked);
++    if (self.external) {
++        try self.externalResizeRequest();
++    } else {
++        self.queueIo(.{ .resize = self.size }, .unlocked);
++    }
+ 
+     // Update our terminal default size if necessary.
+     self.recomputeInitialSize() catch |err| {
+@@ -2634,8 +2694,13 @@ fn resize(self: *Surface, size: rendererpkg.ScreenSize) !void {
+             "set. Is your padding reasonable?", .{});
+     }
+ 
+-    // Mail the IO thread
+-    self.queueIo(.{ .resize = self.size }, .unlocked);
++    // External mirrors request authority geometry but do not mutate their
++    // terminal grid until the server's ordered resize is applied.
++    if (self.external) {
++        try self.externalResizeRequest();
++    } else {
++        self.queueIo(.{ .resize = self.size }, .unlocked);
++    }
+ 
+     // Mail the render thread so it updates its padding and screen size.
+     _ = self.renderer_thread.mailbox.push(
+@@ -2648,6 +2713,22 @@ fn resize(self: *Surface, size: rendererpkg.ScreenSize) !void {
+     };
+ }
+ 
++fn externalResizeRequest(self: *Surface) !void {
++    const grid = self.size.grid();
++    _ = try self.rt_app.performAction(
++        .{ .surface = self },
++        .external_resize_request,
++        .{
++            .rows = grid.rows,
++            .columns = grid.columns,
++            .cell_width_px = self.size.cell.width,
++            .cell_height_px = self.size.cell.height,
++            .cell_width_points = @floatFromInt(self.size.cell.width),
++            .cell_height_points = @floatFromInt(self.size.cell.height),
++        },
++    );
++}
++
+ /// Recalculate the balanced padding if needed.
+ fn balancePaddingIfNeeded(self: *Surface) void {
+     if (self.config.window_padding_balance == .false) return;
+@@ -2951,9 +3032,9 @@ pub fn keyCallback(
+         }
+ 
+         self.queueIo(switch (write_req) {
+-            .small => |v| .{ .write_small = v },
+-            .stable => |v| .{ .write_stable = v },
+-            .alloc => |v| .{ .write_alloc = v },
++            .small => |v| .{ .user_write_small = v },
++            .stable => |v| .{ .user_write_stable = v },
++            .alloc => |v| .{ .user_write_alloc = v },
+         }, .unlocked);
+     } else {
+         // No valid request means that we didn't encode anything.
+@@ -3305,9 +3386,9 @@ fn endKeySequence(
+     switch (action) {
+         .flush => for (self.keyboard.sequence_queued.items) |write_req| {
+             self.queueIo(switch (write_req) {
+-                .small => |v| .{ .write_small = v },
+-                .stable => |v| .{ .write_stable = v },
+-                .alloc => |v| .{ .write_alloc = v },
++                .small => |v| .{ .user_write_small = v },
++                .stable => |v| .{ .user_write_stable = v },
++                .alloc => |v| .{ .user_write_alloc = v },
+             }, .unlocked);
+         },
+ 
+@@ -3431,6 +3512,17 @@ pub fn textCallback(self: *Surface, text: []const u8) !void {
      try self.completeClipboardPaste(text, true);
  }
  
@@ -149,11 +562,93 @@ index 369bb2399..0902f3b60 100644
  /// Callback for when the surface is fully visible or not, regardless
  /// of focus state. This is used to pause rendering when the surface
  /// is not visible, and also re-render when it becomes visible again.
+@@ -3449,7 +3541,7 @@ pub fn occlusionCallback(self: *Surface, visible: bool) !void {
+     self.io.terminal.flags.visible = visible;
+     const report_visibility = self.io.terminal.modes.get(.report_visibility);
+     self.renderer_state.mutex.unlock(global.io());
+-    if (report_visibility) {
++    if (report_visibility and !self.external) {
+         self.queueIo(.{ .visibility_report = .{
+             .visible = visible,
+             .force = false,
+@@ -3547,7 +3639,7 @@ pub fn focusCallback(self: *Surface, focused: bool) !void {
+         self.renderer_state.mutex.lockUncancelable(global.io());
+         self.io.terminal.flags.focused = focused;
+         self.renderer_state.mutex.unlock(global.io());
+-        self.queueIo(.{ .focused = focused }, .unlocked);
++        if (!self.external) self.queueIo(.{ .focused = focused }, .unlocked);
+     }
+ }
+ 
+@@ -3715,7 +3807,7 @@ pub fn scrollCallback(
+                     };
+                 };
+                 for (0..y.magnitude()) |_| {
+-                    self.queueIo(.{ .write_stable = seq }, .locked);
++                    self.queueIo(.{ .user_write_stable = seq }, .locked);
+                 }
+             }
+ 
+@@ -3868,7 +3960,7 @@ fn mouseReport(
+     const written = writer.buffered();
+     if (written.len == 0) return;
+ 
+-    self.queueIo(.{ .write_small = .{
++    self.queueIo(.{ .user_write_small = .{
+         .data = data,
+         .len = @intCast(written.len),
+     } }, .locked);
+@@ -4395,7 +4487,7 @@ fn maybePromptClick(self: *Surface) !bool {
+             );
+ 
+             // Ask our IO thread to write the data
+-            self.queueIo(.{ .write_small = .{
++            self.queueIo(.{ .user_write_small = .{
+                 .data = data,
+                 .len = @intCast(resp.len),
+             } }, .locked);
+@@ -4408,13 +4500,13 @@ fn maybePromptClick(self: *Surface) !bool {
+             const move = screen.promptClickMove(click_pin);
+             for (0..move.left) |_| {
+                 self.queueIo(
+-                    .{ .write_stable = left_arrow },
++                    .{ .user_write_stable = left_arrow },
+                     .locked,
+                 );
+             }
+             for (0..move.right) |_| {
+                 self.queueIo(
+-                    .{ .write_stable = right_arrow },
++                    .{ .user_write_stable = right_arrow },
+                     .locked,
+                 );
+             }
+@@ -5044,9 +5136,9 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+             };
+ 
+             if (normal) {
+-                self.queueIo(.{ .write_stable = ck.normal }, .unlocked);
++                self.queueIo(.{ .user_write_stable = ck.normal }, .unlocked);
+             } else {
+-                self.queueIo(.{ .write_stable = ck.application }, .unlocked);
++                self.queueIo(.{ .user_write_stable = ck.application }, .unlocked);
+             }
+         },
+ 
+@@ -6390,7 +6482,7 @@ fn completeClipboardPasteEvent(
+     });
+     if (!pasted) return false;
+ 
+-    self.queueIo(.{ .write_alloc = .{
++    self.queueIo(.{ .user_write_alloc = .{
+         .alloc = self.alloc,
+         .data = try aw.toOwnedSlice(),
+     } }, .locked);
 diff --git a/src/apprt/action.zig b/src/apprt/action.zig
-index 708898e76..1c6050dc3 100644
+index 708898e768cc080539ee21cac0afcdf5869b105a..24fcb5c9dc3cd033fde4f5a1937103b7edf58fd6 100644
 --- a/src/apprt/action.zig
 +++ b/src/apprt/action.zig
-@@ -363,6 +363,17 @@ pub const Action = union(Key) {
+@@ -363,6 +363,24 @@ pub const Action = union(Key) {
      /// and apprts may ignore it, for example if the surface is in a
      /// split or the window is fullscreen.
      resize_window: ResizeWindow,
@@ -168,10 +663,17 @@ index 708898e76..1c6050dc3 100644
 +
 +    /// Incoming OSC 1337 SetUserVar payload (`key=base64value`).
 +    user_var: UserVar,
++
++    /// User-originated bytes encoded by an external terminal surface.
++    external_write: ExternalWrite,
++    /// A resize requested by an external terminal surface.
++    external_resize_request: ExternalResizeRequest,
++    /// Completion of all external input queued before a barrier.
++    external_input_complete: ExternalInputComplete,
  
      /// Sync with: ghostty_action_tag_e
      pub const Key = enum(c_int) {
-@@ -436,6 +447,10 @@ pub const Action = union(Key) {
+@@ -436,6 +454,13 @@ pub const Action = union(Key) {
          copy_title_to_clipboard,
          move_tab_to_new_window,
          resize_window,
@@ -179,10 +681,31 @@ index 708898e76..1c6050dc3 100644
 +        tsp_reset,
 +        program_status,
 +        user_var,
++        external_write,
++        external_resize_request,
++        external_input_complete,
  
          test "ghostty.h Action.Key" {
              try lib.checkGhosttyHEnum(Key, "GHOSTTY_ACTION_");
-@@ -1083,6 +1098,62 @@ pub const OpenConfig = enum(c_int) {
+@@ -477,14 +502,15 @@ pub const Action = union(Key) {
+         // At the time of writing, we don't promise ABI compatibility
+         // so we can change this but I want to be aware of it.
+         assert(@sizeOf(CValue) == switch (@sizeOf(usize)) {
+-            4 => 24,
+-            8 => 24,
++            4 => 32,
++            8 => 32,
+             else => unreachable,
+         });
+     }
+ 
+     /// Returns the value type for the given key.
+     pub fn Value(comptime key: Key) type {
++        @setEvalBranchQuota(2000);
+         inline for (@typeInfo(Action).@"union".field_names, @typeInfo(Action).@"union".field_types) |field_name, field_type| {
+             const field_key = @field(Key, field_name);
+             if (field_key == key) return field_type;
+@@ -1083,6 +1109,92 @@ pub const OpenConfig = enum(c_int) {
          try lib.checkGhosttyHEnum(OpenConfig, "GHOSTTY_ACTION_OPEN_CONFIG_");
      }
  };
@@ -227,6 +750,36 @@ index 708898e76..1c6050dc3 100644
 +    }
 +};
 +
++pub const ExternalWrite = struct {
++    data: []const u8,
++
++    pub const C = extern struct {
++        ptr: [*]const u8,
++        len: usize,
++    };
++
++    pub fn cval(self: ExternalWrite) C {
++        return .{ .ptr = self.data.ptr, .len = self.data.len };
++    }
++};
++
++pub const ExternalResizeRequest = extern struct {
++    rows: u16,
++    columns: u16,
++    cell_width_px: u32,
++    cell_height_px: u32,
++    cell_width_points: f64,
++    cell_height_points: f64,
++};
++
++pub const ExternalInputComplete = struct {
++    generation: u64,
++    pub const C = u64;
++    pub fn cval(self: ExternalInputComplete) C {
++        return self.generation;
++    }
++};
++
 +pub const UserVar = struct {
 +    data: []const u8,
 +
@@ -246,7 +799,7 @@ index 708898e76..1c6050dc3 100644
  test {
      _ = compat_testing.refAllDeclsRecursive(@This());
 diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
-index 697f0a786..8d1fa6412 100644
+index 697f0a786b27676c250d8146959fff483e5d3e8f..e09630ac04f518df45580f506ec6111a64191984 100644
 --- a/src/apprt/embedded.zig
 +++ b/src/apprt/embedded.zig
 @@ -97,6 +97,19 @@ pub const App = struct {
@@ -269,7 +822,86 @@ index 697f0a786..8d1fa6412 100644
      };
  
      /// This is the key event sent for ghostty_surface_key and
-@@ -2115,6 +2128,17 @@ pub const CAPI = struct {
+@@ -499,6 +512,9 @@ pub const Surface = struct {
+ 
+         /// Context for the new surface
+         context: apprt.surface.NewSurfaceContext = .window,
++        /// When true, use a renderer-only terminal backend. The embedder owns
++        /// the process and feeds display bytes through the external APIs.
++        external: bool = false,
+     };
+ 
+     pub fn init(self: *Surface, app: *App, opts: Options) !void {
+@@ -620,6 +636,7 @@ pub const Surface = struct {
+             app.core_app,
+             app,
+             self,
++            opts.external,
+         );
+         errdefer self.core_surface.deinit();
+ 
+@@ -1997,6 +2014,60 @@ pub const CAPI = struct {
+         surface.updateSize(w, h);
+     }
+ 
++    export fn ghostty_surface_external_reset(surface: *Surface) bool {
++        if (!surface.core_surface.external) return false;
++        return surface.core_surface.io.tryQueueMessage(.{ .external_reset = {} });
++    }
++
++    export fn ghostty_surface_external_input(
++        surface: *Surface,
++        bytes: [*]const u8,
++        len: usize,
++        policy: c_int,
++    ) bool {
++        _ = policy;
++        if (!surface.core_surface.external) return false;
++        if (len == 0) return true;
++        const alloc = surface.app.core_app.alloc;
++        const copy = alloc.dupe(u8, bytes[0..len]) catch return false;
++        if (!surface.core_surface.io.tryQueueMessage(.{ .external_input_alloc = .{
++            .alloc = alloc,
++            .data = copy,
++        } })) {
++            alloc.free(copy);
++            return false;
++        }
++        return true;
++    }
++
++    export fn ghostty_surface_external_resize(
++        surface: *Surface,
++        rows: u16,
++        columns: u16,
++        cell_width: u32,
++        cell_height: u32,
++    ) bool {
++        if (!surface.core_surface.external) return false;
++        if (rows == 0 or columns == 0) return true;
++        var size = surface.core_surface.size;
++        size.cell = .{ .width = cell_width, .height = cell_height };
++        size.screen = .{
++            .width = @as(u32, columns) *| cell_width +| size.padding.left +| size.padding.right,
++            .height = @as(u32, rows) *| cell_height +| size.padding.top +| size.padding.bottom,
++        };
++        return surface.core_surface.io.tryQueueMessage(.{ .external_resize = size });
++    }
++
++    export fn ghostty_surface_external_barrier(surface: *Surface, generation: u64) bool {
++        if (!surface.core_surface.external) return false;
++        return surface.core_surface.io.tryQueueMessage(.{ .external_barrier = generation });
++    }
++
++    export fn ghostty_surface_external_clear(surface: *Surface, history: bool) bool {
++        if (!surface.core_surface.external) return false;
++        return surface.core_surface.io.tryQueueMessage(.{ .clear_screen = .{ .history = history } });
++    }
++
+     /// Return the size information a surface has.
+     export fn ghostty_surface_size(surface: *Surface) SurfaceSize {
+         const grid_size = surface.core_surface.size.grid();
+@@ -2115,6 +2186,17 @@ pub const CAPI = struct {
          surface.textCallback(ptr[0..len]);
      }
  
@@ -288,10 +920,10 @@ index 697f0a786..8d1fa6412 100644
      /// Unlike ghostty_surface_text, this applies paste protection, so
      /// unsafe text (e.g. containing newlines) requests confirmation via
 diff --git a/src/apprt/surface.zig b/src/apprt/surface.zig
-index 3b1a04d8a..f607c4b4a 100644
+index 3b1a04d8a3c693dfcabd672e7639e2198ec662c9..512b057d80874531f0ad44dcda752c72221d3671 100644
 --- a/src/apprt/surface.zig
 +++ b/src/apprt/surface.zig
-@@ -159,6 +159,17 @@ pub const Message = union(enum) {
+@@ -159,6 +159,22 @@ pub const Message = union(enum) {
  
      /// Renderer pushed a new frame, redraw this surface.
      redraw,
@@ -306,11 +938,41 @@ index 3b1a04d8a..f607c4b4a 100644
 +
 +    /// Incoming OSC 1337 SetUserVar payload (`key=base64value`).
 +    user_var: WriteReq,
++
++    /// User-originated bytes encoded by an external surface.
++    external_write: WriteReq,
++    /// Completion marker for external terminal input.
++    external_input_complete: u64,
  
      pub const ReportTitleStyle = enum {
          csi_21_t,
+diff --git a/src/lib_vt.zig b/src/lib_vt.zig
+index 06252080a2facbfc7593cd13ace3b16d1f8375b3..ac688eb9ff518cc6958e2ce15c762260190ced3e 100644
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -286,6 +286,7 @@ comptime {
+         @export(&c.sgr_attribute_value, .{ .name = "ghostty_sgr_attribute_value" });
+         if (features.formatter) {
+             @export(&c.formatter_terminal_new, .{ .name = "ghostty_formatter_terminal_new" });
++            @export(&c.formatter_terminal_checkpoint_new, .{ .name = "ghostty_formatter_terminal_checkpoint_new" });
+             @export(&c.formatter_format, .{ .name = "ghostty_formatter_format" });
+             @export(&c.formatter_format_buf, .{ .name = "ghostty_formatter_format_buf" });
+             @export(&c.formatter_format_alloc, .{ .name = "ghostty_formatter_format_alloc" });
+@@ -328,7 +329,12 @@ comptime {
+         @export(&c.terminal_free, .{ .name = "ghostty_terminal_free" });
+         @export(&c.terminal_reset, .{ .name = "ghostty_terminal_reset" });
+         @export(&c.terminal_resize, .{ .name = "ghostty_terminal_resize" });
++        @export(&c.terminal_set_focus, .{ .name = "ghostty_terminal_set_focus" });
++        @export(&c.terminal_set_visibility, .{ .name = "ghostty_terminal_set_visibility" });
++        @export(&c.terminal_clear_screen, .{ .name = "ghostty_terminal_clear_screen" });
+         @export(&c.terminal_set, .{ .name = "ghostty_terminal_set" });
++        @export(&c.terminal_clipboard_read_complete, .{ .name = "ghostty_terminal_clipboard_read_complete" });
++        @export(&c.terminal_clipboard_write_complete, .{ .name = "ghostty_terminal_clipboard_write_complete" });
+         @export(&c.terminal_vt_write, .{ .name = "ghostty_terminal_vt_write" });
+         @export(&c.terminal_vt_write_until, .{ .name = "ghostty_terminal_vt_write_until" });
+         @export(&c.terminal_scroll_viewport, .{ .name = "ghostty_terminal_scroll_viewport" });
 diff --git a/src/terminal/apc.zig b/src/terminal/apc.zig
-index 17a8e0fc4..c471a3058 100644
+index 17a8e0fc48b3811744d170c22b3a8e6697c9d40a..c471a305803513e180d1beef303b314d4ae6fe43 100644
 --- a/src/terminal/apc.zig
 +++ b/src/terminal/apc.zig
 @@ -24,6 +24,7 @@ pub const Handler = struct {
@@ -486,8 +1148,1316 @@ index 17a8e0fc4..c471a3058 100644
              .unknown => |*v| v.deinit(alloc),
          }
      }
+diff --git a/src/terminal/c/formatter.zig b/src/terminal/c/formatter.zig
+index 00239d6373191aa4a1cc33935bae9137b2bcf56e..bc8b99f3aa7423898e0753ab0ab572b8f79f6412 100644
+--- a/src/terminal/c/formatter.zig
++++ b/src/terminal/c/formatter.zig
+@@ -7,7 +7,9 @@ const terminal_c = @import("terminal.zig");
+ const grid_ref = @import("grid_ref.zig");
+ const selection_c = @import("selection.zig");
+ const ZigTerminal = @import("../Terminal.zig");
++const Screen = @import("../Screen.zig");
+ const formatterpkg = @import("../formatter.zig");
++const modespkg = @import("../modes.zig");
+ const Result = @import("result.zig").Result;
+ 
+ /// Wrapper around formatter that tracks the allocator for C API usage.
+@@ -17,9 +19,186 @@ const FormatterWrapper = struct {
+ 
+     const Kind = union(enum) {
+         terminal: formatterpkg.TerminalFormatter,
++        checkpoint: CheckpointFormatter,
+     };
+ };
+ 
++const CheckpointFormatter = struct {
++    terminal: *ZigTerminal,
++    opts: formatterpkg.Options,
++    extra: formatterpkg.TerminalFormatter.Extra,
++
++    fn format(self: *CheckpointFormatter, writer: *std.Io.Writer) !void {
++        // Emit global state that is safe before painting. Modes, margins, and
++        // per-screen cursor state are restored only after both buffers have
++        // been populated under known replay geometry.
++        var prefix: formatterpkg.TerminalFormatter = .init(self.terminal, self.opts);
++        prefix.content = .none;
++        prefix.extra = self.extra;
++        prefix.extra.modes = false;
++        prefix.extra.scrolling_region = false;
++        prefix.extra.pwd = false;
++        prefix.extra.keyboard = false;
++        prefix.extra.screen = .none;
++        try prefix.format(writer);
++
++        // Paint from a deterministic origin with full margins. Reset every
++        // switch bit independently; they are not a single selector.
++        try writer.writeAll(
++            "\x1b[?6l\x1b[?69l\x1b[r\x1b[?7h" ++
++                "\x1b[?47l\x1b[?1047l\x1b[?1049l\x1b[2J\x1b[H",
++        );
++        var screen_opts = self.opts;
++        screen_opts.trim = false;
++        const primary_screen = self.terminal.screens.get(.primary).?;
++        var primary: formatterpkg.ScreenFormatter = .init(primary_screen, screen_opts);
++        primary.content = .{ .selection = null };
++        primary.extra = .none;
++        try primary.format(writer);
++        try self.formatSavedCursor(primary_screen, writer);
++
++        const mode47 = self.terminal.modes.get(.alt_screen_legacy);
++        const mode1047 = self.terminal.modes.get(.alt_screen);
++        const mode1049 = self.terminal.modes.get(.alt_screen_save_cursor_clear_enter);
++        if (mode1049) {
++            // Recreate 1049 before later switch bits. In particular, a source
++            // sequence of 1049h then 47h saved only the primary cursor; doing
++            // 47h first here would make 1049h invent an alternate save.
++            if (primary_screen.saved_cursor != null) {
++                try self.formatSavedCursorState(primary_screen, writer);
++            } else if (self.terminal.screens.get(.alternate)) |screen| {
++                try writer.writeAll("\x1b[?47h");
++                try self.formatSavedCursorState(screen, writer);
++            }
++            try writer.writeAll("\x1b[?1049h");
++        }
++        if (mode47) try writer.writeAll("\x1b[?47h");
++        if (mode1047) try writer.writeAll("\x1b[?1047h");
++
++        if (self.terminal.screens.get(.alternate)) |screen| {
++            if (!mode47 and !mode1047 and !mode1049) {
++                try writer.writeAll("\x1b[?47h");
++            }
++            try writer.writeAll("\x1b[2J\x1b[H");
++            var alternate: formatterpkg.ScreenFormatter = .init(screen, screen_opts);
++            alternate.content = .{ .selection = null };
++            alternate.extra = .none;
++            try alternate.format(writer);
++            try self.formatSavedCursor(screen, writer);
++            // Saving the independent alternate cursor leaves the replay
++            // cursor at that saved position; restore its current cursor
++            // before any final screen switch copies it.
++            var alternate_state: formatterpkg.ScreenFormatter = .init(screen, self.opts);
++            alternate_state.content = .none;
++            alternate_state.extra = self.extra.screen;
++            try alternate_state.format(writer);
++
++            if (self.terminal.screens.active_key == .primary) {
++                // Disable a bit that is already false to select primary while
++                // preserving every independent 47/1047/1049 value.
++                if (!mode47) {
++                    try writer.writeAll("\x1b[?47l");
++                } else if (!mode1049) {
++                    try writer.writeAll("\x1b[?1049l");
++                } else {
++                    try writer.writeAll("\x1b[?1047l");
++                }
++            }
++        }
++
++        // Restore every non-switch mode after painting. The selector above
++        // already established the exact active buffer and 47/1047/1049 bit.
++        if (self.opts.emit == .vt and self.extra.modes) {
++            inline for (
++                @typeInfo(modespkg.Mode).@"enum".field_names,
++                @typeInfo(modespkg.Mode).@"enum".field_values,
++            ) |field, field_value| {
++                const mode: modespkg.Mode = @fromBackingInt(field_value);
++                if (mode == .alt_screen_legacy or
++                    mode == .alt_screen or
++                    mode == .alt_screen_save_cursor_clear_enter) continue;
++                const current = self.terminal.modes.get(mode);
++                const default_val = @field(self.terminal.modes.default, field);
++                if (current != default_val) {
++                    const tag: modespkg.ModeTag = @bitCast(@backingInt(mode));
++                    try writer.print(
++                        "\x1b[{s}{d}{s}",
++                        .{ if (tag.ansi) "" else "?", tag.value, if (current) "h" else "l" },
++                    );
++                }
++            }
++        }
++
++        var suffix: formatterpkg.TerminalFormatter = .init(self.terminal, self.opts);
++        suffix.content = .none;
++        suffix.extra = .none;
++        suffix.extra.scrolling_region = self.extra.scrolling_region;
++        suffix.extra.pwd = self.extra.pwd;
++        suffix.extra.keyboard = self.extra.keyboard;
++        try suffix.format(writer);
++
++        const active = self.terminal.screens.active;
++        var state: formatterpkg.ScreenFormatter = .init(active, self.opts);
++        state.content = .none;
++        state.extra = self.extra.screen;
++        if (self.extra.modes and
++            self.extra.scrolling_region and
++            self.terminal.modes.get(.origin))
++        {
++            state.cursor_origin = .{
++                .x = self.terminal.scrolling_region.left,
++                .y = self.terminal.scrolling_region.top,
++            };
++        }
++        try state.format(writer);
++    }
++
++    fn formatSavedCursor(
++        self: *CheckpointFormatter,
++        screen: *const Screen,
++        writer: *std.Io.Writer,
++    ) !void {
++        if (screen.saved_cursor == null) return;
++        try self.formatSavedCursorState(screen, writer);
++        try writer.writeAll("\x1b7");
++    }
++
++    fn formatSavedCursorState(
++        self: *CheckpointFormatter,
++        screen: *const Screen,
++        writer: *std.Io.Writer,
++    ) !void {
++        const saved = screen.saved_cursor orelse return;
++        var copy = screen.*;
++        var pin = screen.pages.getTopLeft(.screen);
++        pin = pin.down(saved.y).?;
++        pin.x = saved.x;
++        const row_cell = pin.rowAndCell();
++        copy.cursor.x = saved.x;
++        copy.cursor.y = saved.y;
++        copy.cursor.style = saved.style;
++        copy.cursor.protected = saved.protected;
++        copy.cursor.pending_wrap = saved.pending_wrap;
++        copy.cursor.hyperlink_id = 0;
++        copy.cursor.hyperlink = null;
++        copy.cursor.page_pin = &pin;
++        copy.cursor.page_row = row_cell.row;
++        copy.cursor.page_cell = row_cell.cell;
++        copy.charset = saved.charset;
++        try writer.writeAll(if (saved.origin) "\x1b[?6h" else "\x1b[?6l");
++        var state: formatterpkg.ScreenFormatter = .init(&copy, self.opts);
++        state.content = .none;
++        state.extra = self.extra.screen;
++        if (saved.origin and self.extra.scrolling_region) {
++            state.cursor_origin = .{
++                .x = self.terminal.scrolling_region.left,
++                .y = self.terminal.scrolling_region.top,
++            };
++        }
++        try state.format(writer);
++    }
++};
++
+ /// C: GhosttyFormatter
+ pub const Formatter = ?*FormatterWrapper;
+ 
+@@ -161,6 +340,27 @@ fn terminal_new_(
+     return ptr;
+ }
+ 
++pub fn terminal_checkpoint_new(
++    alloc_: ?*const CAllocator,
++    result: *Formatter,
++    terminal_: terminal_c.Terminal,
++    opts: TerminalOptions,
++) callconv(lib.calling_conv) Result {
++    const t: *ZigTerminal = (terminal_ orelse return .invalid_value).terminal;
++    const alloc = lib.alloc.default(alloc_);
++    const ptr = alloc.create(FormatterWrapper) catch return .out_of_memory;
++    ptr.* = .{
++        .kind = .{ .checkpoint = .{
++            .terminal = t,
++            .opts = .{ .emit = opts.emit, .unwrap = opts.unwrap, .trim = opts.trim },
++            .extra = opts.extra.toZig(),
++        } },
++        .alloc = alloc,
++    };
++    result.* = ptr;
++    return .success;
++}
++
+ /// Format directly to a synchronous C writer callback.
+ pub fn format(
+     formatter_: Formatter,
+@@ -177,6 +377,7 @@ pub fn format(
+     format_: {
+         switch (wrapper.kind) {
+             .terminal => |*t| t.format(adapter.writer()) catch break :format_,
++            .checkpoint => |*checkpoint| checkpoint.format(adapter.writer()) catch break :format_,
+         }
+         adapter.writer().flush() catch break :format_;
+         return .success;
+@@ -203,14 +404,18 @@ pub fn format_buf(
+     switch (wrapper.kind) {
+         .terminal => |*t| t.format(&writer) catch |err| switch (err) {
+             error.WriteFailed => {
+-                // On write failed we always report how much
+-                // space we actually needed.
+                 var discarding: std.Io.Writer.Discarding = .init(&.{});
+                 t.format(&discarding.writer) catch unreachable;
+                 out_written.* = @intCast(discarding.count);
+                 return .out_of_space;
+             },
+         },
++        .checkpoint => |*checkpoint| checkpoint.format(&writer) catch {
++            var discarding: std.Io.Writer.Discarding = .init(&.{});
++            checkpoint.format(&discarding.writer) catch unreachable;
++            out_written.* = @intCast(discarding.count);
++            return .out_of_space;
++        },
+     }
+ 
+     out_written.* = writer.end;
+@@ -231,6 +436,7 @@ pub fn format_alloc(
+ 
+     switch (wrapper.kind) {
+         .terminal => |*t| t.format(&aw.writer) catch return .out_of_memory,
++        .checkpoint => |*checkpoint| checkpoint.format(&aw.writer) catch return .out_of_memory,
+     }
+ 
+     const buf = aw.toOwnedSlice() catch return .out_of_memory;
+@@ -641,3 +847,312 @@ test "format html" {
+     try testing.expect(written > 0);
+     try testing.expect(std.mem.indexOf(u8, buf[0..written], "Html") != null);
+ }
++
++test "checkpoint formatter restores primary and alternate screens" {
++    const S = struct {
++        fn activeText(t: terminal_c.Terminal, buf: []u8) ![]const u8 {
++            var f: Formatter = null;
++            try testing.expectEqual(Result.success, terminal_new(
++                &lib.alloc.test_allocator,
++                &f,
++                t,
++                .{ .emit = .plain, .unwrap = false, .trim = true, .extra = .{ .palette = false, .modes = false, .scrolling_region = false, .tabstops = false, .pwd = false, .keyboard = false, .screen = .{ .cursor = false, .style = false, .hyperlink = false, .protection = false, .kitty_keyboard = false, .charsets = false } } },
++            ));
++            defer free(f);
++            var len: usize = 0;
++            try testing.expectEqual(Result.success, format_buf(f, buf.ptr, buf.len, &len));
++            return buf[0..len];
++        }
++    };
++
++    const cases = [_]struct { enter: []const u8, leave: []const u8 }{
++        .{ .enter = "\x1b[?47h", .leave = "\x1b[?47l" },
++        .{ .enter = "\x1b[?1047h", .leave = "\x1b[?1047l" },
++        .{ .enter = "\x1b[?1049h", .leave = "\x1b[?1049l" },
++    };
++    for (cases) |case| {
++        var source: terminal_c.Terminal = null;
++        try testing.expectEqual(Result.success, terminal_c.new(
++            &lib.alloc.test_allocator,
++            &source,
++            80,
++            24,
++        ));
++        defer terminal_c.free(source);
++        terminal_c.vt_write(
++            source,
++            "primary-one\r\nprimary-two\x1b[5;7Hprimary-cursor",
++            "primary-one\r\nprimary-two\x1b[5;7Hprimary-cursor".len,
++        );
++        terminal_c.vt_write(source, case.enter.ptr, case.enter.len);
++        terminal_c.vt_write(
++            source,
++            "\x1b[4;6Halternate-cursor",
++            "\x1b[4;6Halternate-cursor".len,
++        );
++
++        var checkpoint: Formatter = null;
++        try testing.expectEqual(Result.success, terminal_checkpoint_new(
++            &lib.alloc.test_allocator,
++            &checkpoint,
++            source,
++            .{ .emit = .vt, .unwrap = false, .trim = false, .extra = .{ .palette = true, .modes = true, .scrolling_region = true, .tabstops = true, .pwd = true, .keyboard = true, .screen = .{ .cursor = true, .style = true, .hyperlink = true, .protection = true, .kitty_keyboard = true, .charsets = true } } },
++        ));
++        defer free(checkpoint);
++
++        var checkpoint_bytes: [65536]u8 = undefined;
++        var checkpoint_len: usize = 0;
++        try testing.expectEqual(Result.success, format_buf(
++            checkpoint,
++            &checkpoint_bytes,
++            checkpoint_bytes.len,
++            &checkpoint_len,
++        ));
++
++        var mirror: terminal_c.Terminal = null;
++        try testing.expectEqual(Result.success, terminal_c.new(
++            &lib.alloc.test_allocator,
++            &mirror,
++            80,
++            24,
++        ));
++        defer terminal_c.free(mirror);
++        terminal_c.vt_write(mirror, &checkpoint_bytes, checkpoint_len);
++
++        var source_text: [8192]u8 = undefined;
++        var mirror_text: [8192]u8 = undefined;
++        try testing.expectEqualStrings(
++            try S.activeText(source, &source_text),
++            try S.activeText(mirror, &mirror_text),
++        );
++        try testing.expectEqual(
++            source.?.terminal.screens.active.cursor.x,
++            mirror.?.terminal.screens.active.cursor.x,
++        );
++        try testing.expectEqual(
++            source.?.terminal.screens.active.cursor.y,
++            mirror.?.terminal.screens.active.cursor.y,
++        );
++        terminal_c.vt_write(source, case.leave.ptr, case.leave.len);
++        terminal_c.vt_write(mirror, case.leave.ptr, case.leave.len);
++        try testing.expectEqualStrings(
++            try S.activeText(source, &source_text),
++            try S.activeText(mirror, &mirror_text),
++        );
++        try testing.expectEqual(
++            source.?.terminal.screens.active.cursor.x,
++            mirror.?.terminal.screens.active.cursor.x,
++        );
++        try testing.expectEqual(
++            source.?.terminal.screens.active.cursor.y,
++            mirror.?.terminal.screens.active.cursor.y,
++        );
++    }
++}
++
++test "checkpoint formatter preserves independent switch modes and saved cursors" {
++    var source: terminal_c.Terminal = null;
++    try testing.expectEqual(Result.success, terminal_c.new(
++        &lib.alloc.test_allocator, &source, 80, 24,
++    ));
++    defer terminal_c.free(source);
++    const setup =
++        "primary\x1b[3;4H\x1b7\x1b[7;8H" ++
++        "\x1b[?47halt\x1b[5;6H\x1b7\x1b[9;10H" ++
++        "\x1b[?1047h\x1b[?1049hfinal-alt\x1b[11;12H\x1b7\x1b[13;14H" ++
++        "\x1b[?47l";
++    terminal_c.vt_write(source, setup, setup.len);
++
++    var checkpoint: Formatter = null;
++    try testing.expectEqual(Result.success, terminal_checkpoint_new(
++        &lib.alloc.test_allocator,
++        &checkpoint,
++        source,
++        .{ .emit = .vt, .unwrap = false, .trim = false, .extra = .{
++            .palette = true, .modes = true, .scrolling_region = true,
++            .tabstops = true, .pwd = true, .keyboard = true,
++            .screen = .{
++                .cursor = true, .style = true, .hyperlink = true,
++                .protection = true, .kitty_keyboard = true, .charsets = true,
++            },
++        } },
++    ));
++    defer free(checkpoint);
++    var bytes: [65536]u8 = undefined;
++    var len: usize = 0;
++    try testing.expectEqual(Result.success, format_buf(
++        checkpoint, &bytes, bytes.len, &len,
++    ));
++    var mirror: terminal_c.Terminal = null;
++    try testing.expectEqual(Result.success, terminal_c.new(
++        &lib.alloc.test_allocator, &mirror, 80, 24,
++    ));
++    defer terminal_c.free(mirror);
++    terminal_c.vt_write(mirror, &bytes, len);
++
++    const modes = [_]modespkg.Mode{
++        .alt_screen_legacy,
++        .alt_screen,
++        .alt_screen_save_cursor_clear_enter,
++    };
++    for (modes) |mode| {
++        try testing.expectEqual(
++            source.?.terminal.modes.get(mode),
++            mirror.?.terminal.modes.get(mode),
++        );
++    }
++    try testing.expectEqual(
++        source.?.terminal.screens.active_key,
++        mirror.?.terminal.screens.active_key,
++    );
++    const expected_primary = source.?.terminal.screens.get(.primary).?;
++    const actual_primary = mirror.?.terminal.screens.get(.primary).?;
++    try testing.expectEqual(expected_primary.cursor.x, actual_primary.cursor.x);
++    try testing.expectEqual(expected_primary.cursor.y, actual_primary.cursor.y);
++    try testing.expectEqual(expected_primary.saved_cursor.?.x, actual_primary.saved_cursor.?.x);
++    try testing.expectEqual(expected_primary.saved_cursor.?.y, actual_primary.saved_cursor.?.y);
++    const expected_alternate = source.?.terminal.screens.get(.alternate).?;
++    const actual_alternate = mirror.?.terminal.screens.get(.alternate).?;
++    try testing.expectEqual(expected_alternate.cursor.x, actual_alternate.cursor.x);
++    try testing.expectEqual(expected_alternate.cursor.y, actual_alternate.cursor.y);
++    try testing.expectEqual(expected_alternate.saved_cursor.?.x, actual_alternate.saved_cursor.?.x);
++    try testing.expectEqual(expected_alternate.saved_cursor.?.y, actual_alternate.saved_cursor.?.y);
++
++    const leave = "\x1b[?1049l";
++    terminal_c.vt_write(source, leave, leave.len);
++    terminal_c.vt_write(mirror, leave, leave.len);
++    try testing.expectEqual(
++        source.?.terminal.screens.active.cursor.x,
++        mirror.?.terminal.screens.active.cursor.x,
++    );
++    try testing.expectEqual(
++        source.?.terminal.screens.active.cursor.y,
++        mirror.?.terminal.screens.active.cursor.y,
++    );
++}
++
++test "checkpoint formatter does not invent primary save for alternate 1049" {
++    var source: terminal_c.Terminal = null;
++    try testing.expectEqual(Result.success, terminal_c.new(
++        &lib.alloc.test_allocator, &source, 80, 24,
++    ));
++    defer terminal_c.free(source);
++    const setup =
++        "primary\x1b[3;4H" ++
++        "\x1b[?47halt\x1b[5;6H" ++
++        "\x1b[?1049h\x1b[7;8H\x1b[?47l\x1b[9;10H";
++    terminal_c.vt_write(source, setup, setup.len);
++    try testing.expect(source.?.terminal.screens.get(.primary).?.saved_cursor == null);
++    try testing.expect(source.?.terminal.screens.get(.alternate).?.saved_cursor != null);
++
++    var checkpoint: Formatter = null;
++    try testing.expectEqual(Result.success, terminal_checkpoint_new(
++        &lib.alloc.test_allocator,
++        &checkpoint,
++        source,
++        .{ .emit = .vt, .unwrap = false, .trim = false, .extra = .{
++            .palette = true, .modes = true, .scrolling_region = true,
++            .tabstops = true, .pwd = true, .keyboard = true,
++            .screen = .{
++                .cursor = true, .style = true, .hyperlink = true,
++                .protection = true, .kitty_keyboard = true, .charsets = true,
++            },
++        } },
++    ));
++    defer free(checkpoint);
++    var bytes: [65536]u8 = undefined;
++    var len: usize = 0;
++    try testing.expectEqual(Result.success, format_buf(
++        checkpoint, &bytes, bytes.len, &len,
++    ));
++
++    var mirror: terminal_c.Terminal = null;
++    try testing.expectEqual(Result.success, terminal_c.new(
++        &lib.alloc.test_allocator, &mirror, 80, 24,
++    ));
++    defer terminal_c.free(mirror);
++    terminal_c.vt_write(mirror, &bytes, len);
++    try testing.expect(mirror.?.terminal.screens.get(.primary).?.saved_cursor == null);
++    try testing.expect(mirror.?.terminal.screens.get(.alternate).?.saved_cursor != null);
++
++    const leave = "\x1b[?1049l";
++    terminal_c.vt_write(source, leave, leave.len);
++    terminal_c.vt_write(mirror, leave, leave.len);
++    try testing.expectEqual(
++        source.?.terminal.screens.active.cursor.x,
++        mirror.?.terminal.screens.active.cursor.x,
++    );
++    try testing.expectEqual(
++        source.?.terminal.screens.active.cursor.y,
++        mirror.?.terminal.screens.active.cursor.y,
++    );
++}
++
++test "checkpoint formatter preserves 1049 then 47 cursor ownership" {
++    var source: terminal_c.Terminal = null;
++    try testing.expectEqual(Result.success, terminal_c.new(
++        &lib.alloc.test_allocator, &source, 80, 24,
++    ));
++    defer terminal_c.free(source);
++    const setup =
++        "primary\x1b[3;4H" ++
++        "\x1b[?1049halt\x1b[5;6H" ++
++        "\x1b[?47h\x1b[9;10H";
++    terminal_c.vt_write(source, setup, setup.len);
++    try testing.expect(source.?.terminal.screens.get(.primary).?.saved_cursor != null);
++    try testing.expect(source.?.terminal.screens.get(.alternate).?.saved_cursor == null);
++
++    var checkpoint: Formatter = null;
++    try testing.expectEqual(Result.success, terminal_checkpoint_new(
++        &lib.alloc.test_allocator,
++        &checkpoint,
++        source,
++        .{ .emit = .vt, .unwrap = false, .trim = false, .extra = .{
++            .palette = true, .modes = true, .scrolling_region = true,
++            .tabstops = true, .pwd = true, .keyboard = true,
++            .screen = .{
++                .cursor = true, .style = true, .hyperlink = true,
++                .protection = true, .kitty_keyboard = true, .charsets = true,
++            },
++        } },
++    ));
++    defer free(checkpoint);
++    var bytes: [65536]u8 = undefined;
++    var len: usize = 0;
++    try testing.expectEqual(Result.success, format_buf(
++        checkpoint, &bytes, bytes.len, &len,
++    ));
++
++    var mirror: terminal_c.Terminal = null;
++    try testing.expectEqual(Result.success, terminal_c.new(
++        &lib.alloc.test_allocator, &mirror, 80, 24,
++    ));
++    defer terminal_c.free(mirror);
++    terminal_c.vt_write(mirror, &bytes, len);
++    try testing.expect(mirror.?.terminal.screens.get(.primary).?.saved_cursor != null);
++    try testing.expect(mirror.?.terminal.screens.get(.alternate).?.saved_cursor == null);
++
++    const restore = "\x1b8";
++    terminal_c.vt_write(source, restore, restore.len);
++    terminal_c.vt_write(mirror, restore, restore.len);
++    try testing.expectEqual(
++        source.?.terminal.screens.active.cursor.x,
++        mirror.?.terminal.screens.active.cursor.x,
++    );
++    try testing.expectEqual(
++        source.?.terminal.screens.active.cursor.y,
++        mirror.?.terminal.screens.active.cursor.y,
++    );
++
++    const leave = "\x1b[?1049l";
++    terminal_c.vt_write(source, leave, leave.len);
++    terminal_c.vt_write(mirror, leave, leave.len);
++    try testing.expectEqual(
++        source.?.terminal.screens.active.cursor.x,
++        mirror.?.terminal.screens.active.cursor.x,
++    );
++    try testing.expectEqual(
++        source.?.terminal.screens.active.cursor.y,
++        mirror.?.terminal.screens.active.cursor.y,
++    );
++}
+diff --git a/src/terminal/c/main.zig b/src/terminal/c/main.zig
+index a0c0dc33cf3485d17db3a6ba1ee7351e2509b458..76607238f735014112244465ef63ab03a8fcaf2e 100644
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -81,6 +81,7 @@ pub const focus_encode = focus.encode;
+ pub const mode_report_encode = modes.report_encode;
+ 
+ pub const formatter_terminal_new = formatter.terminal_new;
++pub const formatter_terminal_checkpoint_new = formatter.terminal_checkpoint_new;
+ pub const formatter_format = formatter.format;
+ pub const formatter_format_buf = formatter.format_buf;
+ pub const formatter_format_alloc = formatter.format_alloc;
+@@ -191,7 +192,12 @@ pub const terminal_new = terminal.new;
+ pub const terminal_free = terminal.free;
+ pub const terminal_reset = terminal.reset;
+ pub const terminal_resize = terminal.resize;
++pub const terminal_set_focus = terminal.set_focus;
++pub const terminal_set_visibility = terminal.set_visibility;
++pub const terminal_clear_screen = terminal.clear_screen;
+ pub const terminal_set = terminal.set;
++pub const terminal_clipboard_write_complete = terminal.clipboard_write_complete;
++pub const terminal_clipboard_read_complete = terminal.clipboard_read_complete;
+ pub const terminal_vt_write = terminal.vt_write;
+ pub const terminal_vt_write_until = terminal.vt_write_until;
+ pub const terminal_scroll_viewport = terminal.scroll_viewport;
+diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
+index 5f047f489083060ec33ec2e7471e8d0e1c8db204..9e222911ac5d9f65f7771df2c5ac6a8db3ffe800 100644
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -88,6 +88,8 @@ const TerminalWrapper = struct {
+     effects: Effects = .{},
+     tracked_grid_refs: std.AutoArrayHashMapUnmanaged(*grid_ref_tracked_c.TrackedGridRef, void) = .{},
+     searches: std.AutoArrayHashMapUnmanaged(*search_c.SearchWrapper, void) = .{},
++    pending_clipboard: std.AutoArrayHashMapUnmanaged(u64, PendingClipboard) = .{},
++    next_clipboard_token: u64 = 1,
+ 
+     /// Fetches a `TerminalWrapper` reference from a `Handler`.
+     fn fromHandler(handler: *Handler) *TerminalWrapper {
+@@ -172,6 +174,38 @@ pub const ClipboardRead = extern struct {
+ /// C: GhosttyClipboardReadReplyFn
+ pub const ClipboardReadReplyFn = *const fn (*const ClipboardRead, *const ClipboardReadReply) callconv(lib.calling_conv) void;
+ 
++/// Borrowed deferred clipboard write request. Completion happens through
++/// terminal_clipboard_write_complete with the generated token.
++pub const DeferredClipboardWrite = extern struct {
++    size: usize,
++    token: u64,
++    location: clipboard.Location,
++    contents: ?[*]const ClipboardContent,
++    contents_len: usize,
++    name: lib.String,
++    granted: bool,
++    can_remember: bool,
++};
++
++/// Borrowed deferred clipboard read request. Completion happens through
++/// terminal_clipboard_read_complete with the generated token.
++pub const DeferredClipboardRead = extern struct {
++    size: usize,
++    token: u64,
++    location: clipboard.Location,
++    mimes: ?[*]const lib.String,
++    mimes_len: usize,
++    list: bool,
++    name: lib.String,
++    granted: bool,
++    can_remember: bool,
++};
++
++const PendingClipboard = union(enum) {
++    read: clipboard.Read,
++    write: clipboard.Write,
++};
++
+ /// A request to show a desktop notification.
+ ///
+ /// C: GhosttyTerminalDesktopNotification
+@@ -356,6 +390,8 @@ const Effects = struct {
+     size_cb: ?SizeFn = null,
+     clipboard_write: ?ClipboardWriteFn = null,
+     clipboard_read: ?ClipboardReadFn = null,
++    clipboard_write_deferred: ?DeferredClipboardWriteFn = null,
++    clipboard_read_deferred: ?DeferredClipboardReadFn = null,
+     unknown_sequence: ?UnknownSequenceFn = null,
+     render_hold: ?RenderHoldFn = null,
+     resize_window: ?ResizeWindowFn = null,
+@@ -399,6 +435,18 @@ const Effects = struct {
+     /// its reply function before the callback returns.
+     pub const ClipboardReadFn = *const fn (Terminal, ?*anyopaque, *const ClipboardRead) callconv(lib.calling_conv) void;
+ 
++    pub const DeferredClipboardWriteFn = *const fn (
++        Terminal,
++        ?*anyopaque,
++        *const DeferredClipboardWrite,
++    ) callconv(lib.calling_conv) void;
++
++    pub const DeferredClipboardReadFn = *const fn (
++        Terminal,
++        ?*anyopaque,
++        *const DeferredClipboardRead,
++    ) callconv(lib.calling_conv) void;
++
+     /// C function pointer type for the desktop_notification callback. The
+     /// request and its strings are borrowed for the callback duration.
+     pub const DesktopNotificationFn = *const fn (Terminal, ?*anyopaque, *const DesktopNotification) callconv(lib.calling_conv) void;
+@@ -635,6 +683,97 @@ const Effects = struct {
+         } });
+     }
+ 
++    const max_pending_clipboard = 32;
++
++    fn nextClipboardToken(wrapper: *TerminalWrapper) u64 {
++        while (true) {
++            const token = wrapper.next_clipboard_token;
++            wrapper.next_clipboard_token +%= 1;
++            if (wrapper.next_clipboard_token == 0) wrapper.next_clipboard_token = 1;
++            if (token != 0 and !wrapper.pending_clipboard.contains(token)) return token;
++        }
++    }
++
++    fn clipboardWriteDeferredTrampoline(handler: *Handler, write: clipboard.Write) void {
++        const wrapper = TerminalWrapper.fromHandler(handler);
++        const func = wrapper.effects.clipboard_write_deferred orelse
++            return write.reply(.unsupported);
++        if (wrapper.pending_clipboard.count() >= max_pending_clipboard)
++            return write.reply(.busy);
++        if (!write.markDeferred()) return write.reply(.unsupported);
++
++        const token = nextClipboardToken(wrapper);
++        wrapper.pending_clipboard.put(
++            wrapper.terminal.gpa(),
++            token,
++            .{ .write = write },
++        ) catch return write.reply(.io_error);
++
++        var stack_contents: [4]ClipboardContent = undefined;
++        const contents: []ClipboardContent = if (write.contents.len <= stack_contents.len)
++            stack_contents[0..write.contents.len]
++        else
++            wrapper.terminal.gpa().alloc(ClipboardContent, write.contents.len) catch {
++                _ = wrapper.pending_clipboard.swapRemove(token);
++                return write.reply(.io_error);
++            };
++        defer if (write.contents.len > stack_contents.len)
++            wrapper.terminal.gpa().free(contents);
++        for (contents, write.contents) |*c_content, content| {
++            c_content.* = .{ .mime = .init(content.mime), .data = .init(content.data) };
++        }
++        const request: DeferredClipboardWrite = .{
++            .size = @sizeOf(DeferredClipboardWrite),
++            .token = token,
++            .location = write.location,
++            .contents = if (contents.len > 0) contents.ptr else null,
++            .contents_len = contents.len,
++            .name = .init(write.name),
++            .granted = write.granted,
++            .can_remember = write.can_remember,
++        };
++        func(@ptrCast(wrapper), wrapper.effects.userdata, &request);
++    }
++
++    fn clipboardReadDeferredTrampoline(handler: *Handler, read: clipboard.Read) void {
++        const wrapper = TerminalWrapper.fromHandler(handler);
++        const func = wrapper.effects.clipboard_read_deferred orelse
++            return read.reply(.unsupported);
++        if (wrapper.pending_clipboard.count() >= max_pending_clipboard)
++            return read.reply(.busy);
++        if (!read.markDeferred()) return read.reply(.unsupported);
++
++        const token = nextClipboardToken(wrapper);
++        wrapper.pending_clipboard.put(
++            wrapper.terminal.gpa(),
++            token,
++            .{ .read = read },
++        ) catch return read.reply(.io_error);
++
++        var stack_mimes: [8]lib.String = undefined;
++        const mimes: []lib.String = if (read.mimes.len <= stack_mimes.len)
++            stack_mimes[0..read.mimes.len]
++        else
++            wrapper.terminal.gpa().alloc(lib.String, read.mimes.len) catch {
++                _ = wrapper.pending_clipboard.swapRemove(token);
++                return read.reply(.io_error);
++            };
++        defer if (read.mimes.len > stack_mimes.len) wrapper.terminal.gpa().free(mimes);
++        for (mimes, read.mimes) |*dst, mime| dst.* = .init(mime);
++        const request: DeferredClipboardRead = .{
++            .size = @sizeOf(DeferredClipboardRead),
++            .token = token,
++            .location = read.location,
++            .mimes = if (mimes.len > 0) mimes.ptr else null,
++            .mimes_len = mimes.len,
++            .list = read.list,
++            .name = .init(read.name),
++            .granted = read.granted,
++            .can_remember = read.can_remember,
++        };
++        func(@ptrCast(wrapper), wrapper.effects.userdata, &request);
++    }
++
+     fn desktopNotificationTrampoline(
+         handler: *Handler,
+         notification: Action.ShowDesktopNotification,
+@@ -786,6 +925,7 @@ const Effects = struct {
+ 
+     fn resetTrampoline(handler: *Handler) void {
+         const wrapper = TerminalWrapper.fromHandler(handler);
++        invalidatePendingClipboard(wrapper);
+         const func = wrapper.effects.reset orelse return;
+         func(@ptrCast(wrapper), wrapper.effects.userdata);
+     }
+@@ -1485,6 +1625,8 @@ pub const Option = enum(c_int) {
+     xt_checksum_extension = 45,
+     program_status = 46,
+     resize_window = 47,
++    clipboard_write_deferred = 48,
++    clipboard_read_deferred = 49,
+ 
+     /// Input type expected for setting the option.
+     pub fn InType(comptime self: Option) type {
+@@ -1504,6 +1646,8 @@ pub const Option = enum(c_int) {
+             .size_cb => ?Effects.SizeFn,
+             .clipboard_write => ?Effects.ClipboardWriteFn,
+             .clipboard_read => ?Effects.ClipboardReadFn,
++            .clipboard_write_deferred => ?Effects.DeferredClipboardWriteFn,
++            .clipboard_read_deferred => ?Effects.DeferredClipboardReadFn,
+             .unknown_sequence => ?Effects.UnknownSequenceFn,
+             .render_hold => ?Effects.RenderHoldFn,
+             .semantic_prompt => ?Effects.SemanticPromptFn,
+@@ -1585,14 +1729,40 @@ fn setTyped(
+         .reset => wrapper.effects.reset = value,
+         .clipboard_write => {
+             wrapper.effects.clipboard_write = value;
++            if (value != null) wrapper.effects.clipboard_write_deferred = null;
+             wrapper.stream.handler.effects.clipboard_write = if (value != null)
+                 &Effects.clipboardWriteTrampoline
++            else if (wrapper.effects.clipboard_write_deferred != null)
++                &Effects.clipboardWriteDeferredTrampoline
+             else
+                 null;
+         },
+         .clipboard_read => {
+             wrapper.effects.clipboard_read = value;
++            if (value != null) wrapper.effects.clipboard_read_deferred = null;
++            wrapper.stream.handler.effects.clipboard_read = if (value != null)
++                &Effects.clipboardReadTrampoline
++            else if (wrapper.effects.clipboard_read_deferred != null)
++                &Effects.clipboardReadDeferredTrampoline
++            else
++                null;
++        },
++        .clipboard_write_deferred => {
++            wrapper.effects.clipboard_write_deferred = value;
++            if (value != null) wrapper.effects.clipboard_write = null;
++            wrapper.stream.handler.effects.clipboard_write = if (value != null)
++                &Effects.clipboardWriteDeferredTrampoline
++            else if (wrapper.effects.clipboard_write != null)
++                &Effects.clipboardWriteTrampoline
++            else
++                null;
++        },
++        .clipboard_read_deferred => {
++            wrapper.effects.clipboard_read_deferred = value;
++            if (value != null) wrapper.effects.clipboard_read = null;
+             wrapper.stream.handler.effects.clipboard_read = if (value != null)
++                &Effects.clipboardReadDeferredTrampoline
++            else if (wrapper.effects.clipboard_read != null)
+                 &Effects.clipboardReadTrampoline
+             else
+                 null;
+@@ -1849,6 +2019,7 @@ pub fn resize(
+ 
+ pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
+     const wrapper = terminal_ orelse return;
++    invalidatePendingClipboard(wrapper);
+     const t: *ZigTerminal = wrapper.terminal;
+ 
+     // A reset always turns off synchronized output, ending its hold.
+@@ -1857,6 +2028,54 @@ pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
+     if (sync) Effects.renderHoldTrampoline(&wrapper.stream.handler, false);
+ }
+ 
++pub fn set_focus(
++    terminal_: Terminal,
++    focused: bool,
++) callconv(lib.calling_conv) Result {
++    const wrapper = terminal_ orelse return .invalid_value;
++    if (!wrapper.terminal.modes.get(.focus_event)) return .success;
++    const callback = wrapper.effects.write_pty orelse return .success;
++    const bytes = if (focused) "\x1b[I" else "\x1b[O";
++    callback(terminal_, wrapper.effects.userdata, bytes.ptr, bytes.len);
++    return .success;
++}
++
++pub fn set_visibility(
++    terminal_: Terminal,
++    visible: bool,
++) callconv(lib.calling_conv) Result {
++    const wrapper = terminal_ orelse return .invalid_value;
++    wrapper.terminal.flags.visible = visible;
++    if (!wrapper.terminal.modes.get(.report_visibility)) return .success;
++    const callback = wrapper.effects.write_pty orelse return .success;
++    var buf: [16]u8 = undefined;
++    var writer: std.Io.Writer = .fixed(&buf);
++    device_status.encodeVisibilityReport(
++        &writer,
++        if (visible) .potentially_visible else .not_visible,
++    ) catch return .out_of_space;
++    const bytes = writer.buffered();
++    callback(terminal_, wrapper.effects.userdata, bytes.ptr, bytes.len);
++    return .success;
++}
++
++pub fn clear_screen(
++    terminal_: Terminal,
++    history: bool,
++) callconv(lib.calling_conv) Result {
++    const wrapper = terminal_ orelse return .invalid_value;
++    const t = wrapper.terminal;
++    if (t.screens.active_key == .alternate) return .success;
++    t.screens.active.clearSelection();
++    if (history) t.eraseDisplay(.scrollback, false);
++    if (t.cursorIsAtPrompt()) {
++        t.eraseDisplay(.complete, false);
++    } else if (t.screens.active.cursor.y > 0) {
++        t.screens.active.eraseActive(t.screens.active.cursor.y - 1);
++    }
++    return .success;
++}
++
+ /// C: GhosttyKittyGraphics
+ pub const KittyGraphics = kitty_gfx_c.KittyGraphics;
+ 
+@@ -2239,6 +2458,76 @@ pub fn point_from_grid_ref(
+     return .success;
+ }
+ 
++pub fn clipboard_write_complete(
++    terminal_: Terminal,
++    token: u64,
++    reply: *const ClipboardWriteReply,
++) callconv(lib.calling_conv) Result {
++    const wrapper = terminal_ orelse return .invalid_value;
++    const pending = wrapper.pending_clipboard.get(token) orelse return .no_value;
++    const write = switch (pending) {
++        .write => |value| value,
++        else => return .no_value,
++    };
++    _ = wrapper.pending_clipboard.swapRemove(token);
++    const ctx: Effects.ClipboardWriteCtx = .{ .write = write };
++    const request: ClipboardWrite = .{
++        .size = @sizeOf(ClipboardWrite),
++        .location = write.location,
++        .contents = null,
++        .contents_len = 0,
++        .name = .init(@as([]const u8, "")),
++        .granted = write.granted,
++        .can_remember = write.can_remember,
++        .ctx = &ctx,
++        .reply = &Effects.clipboardWriteReplyTrampoline,
++    };
++    Effects.clipboardWriteReplyTrampoline(&request, reply);
++    return .success;
++}
++
++pub fn clipboard_read_complete(
++    terminal_: Terminal,
++    token: u64,
++    reply: *const ClipboardReadReply,
++) callconv(lib.calling_conv) Result {
++    const wrapper = terminal_ orelse return .invalid_value;
++    const pending = wrapper.pending_clipboard.get(token) orelse return .no_value;
++    const read = switch (pending) {
++        .read => |value| value,
++        else => return .no_value,
++    };
++    _ = wrapper.pending_clipboard.swapRemove(token);
++    const ctx: Effects.ClipboardReadCtx = .{ .read = read, .wrapper = wrapper };
++    const request: ClipboardRead = .{
++        .size = @sizeOf(ClipboardRead),
++        .location = read.location,
++        .mimes = null,
++        .mimes_len = 0,
++        .list = read.list,
++        .name = .init(@as([]const u8, "")),
++        .granted = read.granted,
++        .can_remember = read.can_remember,
++        .ctx = &ctx,
++        .reply = &Effects.clipboardReadReplyTrampoline,
++    };
++    Effects.clipboardReadReplyTrampoline(&request, reply);
++    return .success;
++}
++
++fn invalidatePendingClipboard(wrapper: *TerminalWrapper) void {
++    while (wrapper.pending_clipboard.count() > 0) {
++        const keys = wrapper.pending_clipboard.keys();
++        const token = keys[keys.len - 1];
++        const pending = wrapper.pending_clipboard.get(token).?;
++        _ = wrapper.pending_clipboard.swapRemove(token);
++        switch (pending) {
++            .read => |read| read.reply(.denied),
++            .write => |write| write.reply(.denied),
++        }
++    }
++}
++
+ pub fn free(terminal_: Terminal) callconv(lib.calling_conv) void {
+     const wrapper = terminal_ orelse return;
+     const t = wrapper.terminal;
+@@ -2248,6 +2537,8 @@ pub fn free(terminal_: Terminal) callconv(lib.calling_conv) void {
+     wrapper.tracked_grid_refs.deinit(alloc);
+     for (wrapper.searches.keys()) |search| search.terminal = null;
+     wrapper.searches.deinit(alloc);
++    invalidatePendingClipboard(wrapper);
++    wrapper.pending_clipboard.deinit(alloc);
+     wrapper.stream.deinit();
+     t.deinit(alloc);
+     if (wrapper.tmp_dir_path) |path| alloc.free(path);
+@@ -6112,6 +6403,243 @@ test "set unknown_sequence callback" {
+     try testing.expectEqual(@as(usize, 4), S.count);
+ }
+ 
++test "TSP payload is prefix-free and delivered before DA1 reply" {
++    var t: Terminal = null;
++    try testing.expectEqual(Result.success, new(
++        &lib.alloc.test_allocator,
++        &t,
++        80,
++        24,
++    ));
++    defer free(t);
++
++    const S = struct {
++        var tsp_seen = false;
++        var reply_after_tsp = false;
++        var payload: [64]u8 = undefined;
++        var payload_len: usize = 0;
++        var reply: [64]u8 = undefined;
++        var reply_len: usize = 0;
++
++        fn unknown(
++            _: Terminal,
++            _: ?*anyopaque,
++            sequence: *const UnknownSequence.C,
++        ) callconv(lib.calling_conv) void {
++            const value = sequence.value.apc;
++            payload_len = @min(value.content.len, payload.len);
++            @memcpy(payload[0..payload_len], value.content.ptr[0..payload_len]);
++            tsp_seen = true;
++        }
++
++        fn writePty(
++            _: Terminal,
++            _: ?*anyopaque,
++            bytes: [*]const u8,
++            len: usize,
++        ) callconv(lib.calling_conv) void {
++            reply_after_tsp = tsp_seen;
++            reply_len = @min(len, reply.len);
++            @memcpy(reply[0..reply_len], bytes[0..reply_len]);
++        }
++
++        fn da(
++            _: Terminal,
++            _: ?*anyopaque,
++            out: *Effects.CDeviceAttributes,
++        ) callconv(lib.calling_conv) bool {
++            out.* = .{
++                .primary = primary: {
++                    var value: Effects.CDeviceAttributes.Primary = .{
++                        .conformance_level = 62,
++                        .features = @splat(0),
++                        .num_features = 2,
++                    };
++                    value.features[0] = 22;
++                    value.features[1] = 52;
++                    break :primary value;
++                },
++                .secondary = .{
++                    .device_type = 1,
++                    .firmware_version = 10,
++                    .rom_cartridge = 0,
++                },
++                .tertiary = .{ .unit_id = 0 },
++            };
++            return true;
++        }
++    };
++    S.tsp_seen = false;
++    S.reply_after_tsp = false;
++    S.payload_len = 0;
++    S.reply_len = 0;
++    try testing.expectEqual(Result.success, set(
++        t,
++        .unknown_sequence,
++        @ptrCast(&S.unknown),
++    ));
++    try testing.expectEqual(Result.success, set(
++        t,
++        .write_pty,
++        @ptrCast(&S.writePty),
++    ));
++    try testing.expectEqual(Result.success, set(
++        t,
++        .device_attributes,
++        @ptrCast(&S.da),
++    ));
++
++    const bytes = "\x1b_tsp;q;hello\x1b\\\x1b[c";
++    vt_write(t, bytes, bytes.len);
++    try testing.expect(S.tsp_seen);
++    try testing.expectEqualStrings("q;hello", S.payload[0..S.payload_len]);
++    try testing.expect(S.reply_after_tsp);
++    try testing.expectEqualStrings("\x1b[?62;22;52c", S.reply[0..S.reply_len]);
++}
++
++test "deferred clipboard read and write completion invalidates tokens" {
++    var t: Terminal = null;
++    try testing.expectEqual(Result.success, new(
++        &lib.alloc.test_allocator,
++        &t,
++        80,
++        24,
++    ));
++    defer free(t);
++
++    const S = struct {
++        var read_token: u64 = 0;
++        var write_token: u64 = 0;
++        var complete_synchronously = false;
++        var read_completion: Result = .no_value;
++        var write_completion: Result = .no_value;
++
++        fn readCallback(
++            terminal: Terminal,
++            _: ?*anyopaque,
++            request: *const DeferredClipboardRead,
++        ) callconv(lib.calling_conv) void {
++            read_token = request.token;
++            if (complete_synchronously) {
++                const reply: ClipboardReadReply = .{
++                    .size = @sizeOf(ClipboardReadReply),
++                    .result = .denied,
++                    .contents = null,
++                    .contents_len = 0,
++                    .available = null,
++                    .available_len = 0,
++                    .remember = false,
++                };
++                read_completion = clipboard_read_complete(terminal, request.token, &reply);
++            }
++        }
++
++        fn writeCallback(
++            terminal: Terminal,
++            _: ?*anyopaque,
++            request: *const DeferredClipboardWrite,
++        ) callconv(lib.calling_conv) void {
++            write_token = request.token;
++            if (complete_synchronously) {
++                const reply: ClipboardWriteReply = .{
++                    .size = @sizeOf(ClipboardWriteReply),
++                    .result = .denied,
++                    .remember = false,
++                };
++                write_completion = clipboard_write_complete(terminal, request.token, &reply);
++            }
++        }
++    };
++    S.read_token = 0;
++    S.write_token = 0;
++    S.complete_synchronously = false;
++    S.read_completion = .no_value;
++    S.write_completion = .no_value;
++    try testing.expectEqual(Result.success, set(
++        t,
++        .clipboard_read_deferred,
++        @ptrCast(&S.readCallback),
++    ));
++    try testing.expectEqual(Result.success, set(
++        t,
++        .clipboard_write_deferred,
++        @ptrCast(&S.writeCallback),
++    ));
++
++    const read_bytes = "\x1b]52;c;?\x07";
++    vt_write(t, read_bytes, read_bytes.len);
++    try testing.expect(S.read_token != 0);
++    const content = [_]ClipboardContent{.{
++        .mime = .init(@as([]const u8, "text/plain")),
++        .data = .init(@as([]const u8, "hello")),
++    }};
++    const read_reply: ClipboardReadReply = .{
++        .size = @sizeOf(ClipboardReadReply),
++        .result = .success,
++        .contents = &content,
++        .contents_len = content.len,
++        .available = null,
++        .available_len = 0,
++        .remember = false,
++    };
++    try testing.expectEqual(
++        Result.success,
++        clipboard_read_complete(t, S.read_token, &read_reply),
++    );
++    try testing.expectEqual(
++        Result.no_value,
++        clipboard_read_complete(t, S.read_token, &read_reply),
++    );
++
++    const write_bytes = "\x1b]52;c;aGVsbG8=\x07";
++    vt_write(t, write_bytes, write_bytes.len);
++    try testing.expect(S.write_token != 0);
++    const write_reply: ClipboardWriteReply = .{
++        .size = @sizeOf(ClipboardWriteReply),
++        .result = .success,
++        .remember = false,
++    };
++    try testing.expectEqual(
++        Result.success,
++        clipboard_write_complete(t, S.write_token, &write_reply),
++    );
++    try testing.expectEqual(
++        Result.no_value,
++        clipboard_write_complete(t, S.write_token, &write_reply),
++    );
++
++    // Completing inside the callback must not free parser state before the
++    // callback frame unwinds. Exercise both real OSC 52 paths.
++    S.complete_synchronously = true;
++    S.read_token = 0;
++    S.write_token = 0;
++    vt_write(t, read_bytes, read_bytes.len);
++    try testing.expectEqual(Result.success, S.read_completion);
++    try testing.expect(S.read_token != 0);
++    try testing.expectEqual(
++        Result.no_value,
++        clipboard_read_complete(t, S.read_token, &read_reply),
++    );
++    vt_write(t, write_bytes, write_bytes.len);
++    try testing.expectEqual(Result.success, S.write_completion);
++    try testing.expect(S.write_token != 0);
++    try testing.expectEqual(
++        Result.no_value,
++        clipboard_write_complete(t, S.write_token, &write_reply),
++    );
++    S.complete_synchronously = false;
++
++    S.read_token = 0;
++    vt_write(t, read_bytes, read_bytes.len);
++    const invalidated = S.read_token;
++    try testing.expect(invalidated != 0);
++    reset(t);
++    try testing.expectEqual(
++        Result.no_value,
++        clipboard_read_complete(t, invalidated, &read_reply),
++    );
++}
++
+ test "set pwd_changed callback" {
+     var t: Terminal = null;
+     try testing.expectEqual(Result.success, new(
+diff --git a/src/terminal/c/types.zig b/src/terminal/c/types.zig
+index db75bfddf2a0594edff74a84d295bef66d5d9e49..79fa4d002faeea6a8a90dd7a8c29e13990b38c27 100644
+--- a/src/terminal/c/types.zig
++++ b/src/terminal/c/types.zig
+@@ -180,6 +180,8 @@ const type_decls = [_]TypeDecl{
+     .initStruct("GhosttyClipboardReadReply", terminal.ClipboardReadReply),
+     .initStruct("GhosttyClipboardWrite", terminal.ClipboardWrite),
+     .initStruct("GhosttyClipboardWriteReply", terminal.ClipboardWriteReply),
++    .initStruct("GhosttyDeferredClipboardRead", terminal.DeferredClipboardRead),
++    .initStruct("GhosttyDeferredClipboardWrite", terminal.DeferredClipboardWrite),
+     .initStruct("GhosttyCodepoints", Codepoints),
+     .initStruct("GhosttyColorPaletteMask", color_c.PaletteMask),
+     .initStruct("GhosttyColorRgb", color.RGB.C),
+diff --git a/src/terminal/clipboard.zig b/src/terminal/clipboard.zig
+index 0a1c5a7ae6f2146d4f5107dbd548352267199d8f..7f29e9e4ae2744e74581269cf70777ad9b0633cf 100644
+--- a/src/terminal/clipboard.zig
++++ b/src/terminal/clipboard.zig
+@@ -101,12 +101,24 @@ pub const Write = struct {
+     reply_ctx: *anyopaque,
+     reply_fn: *const fn (*anyopaque, Result) void,
+ 
++    /// Set by a consumer that retains the reply for asynchronous completion.
++    /// The producer owns this flag and keeps the reply state alive until the
++    /// deferred reply or cancellation.
++    defer_flag: ?*bool = null,
++
+     /// Answer the write. May be called at most once; later calls are
+     /// ignored.
+     pub fn reply(self: Write, result: Result) void {
+         self.reply_fn(self.reply_ctx, result);
+     }
+ 
++    /// Keep this reply valid after the effect callback returns.
++    pub fn markDeferred(self: Write) bool {
++        const flag = self.defer_flag orelse return false;
++        flag.* = true;
++        return true;
++    }
++
+     /// The status of a clipboard write reply.
+     pub const Status = enum(c_int) {
+         success = 0,
+@@ -193,6 +205,9 @@ pub const Read = struct {
+     reply_ctx: *anyopaque,
+     reply_fn: *const fn (*anyopaque, Result) void,
+ 
++    /// Set by a consumer that retains the reply for asynchronous completion.
++    defer_flag: ?*bool = null,
++
+     /// Answer the read. May be called at most once; later calls are
+     /// ignored. Result memory is borrowed only for the duration of this
+     /// call.
+@@ -200,6 +215,13 @@ pub const Read = struct {
+         self.reply_fn(self.reply_ctx, result);
+     }
+ 
++    /// Keep this reply valid after the effect callback returns.
++    pub fn markDeferred(self: Read) bool {
++        const flag = self.defer_flag orelse return false;
++        flag.* = true;
++        return true;
++    }
++
+     /// The status of a clipboard read reply.
+     pub const Status = enum(c_int) {
+         success = 0,
 diff --git a/src/terminal/osc.zig b/src/terminal/osc.zig
-index 1b4b0fee6..c935ab908 100644
+index 1b4b0fee6f66b6dc49d597607b751cc52666f34a..c935ab908b82c1ef6c55f8f77b33376196025038 100644
 --- a/src/terminal/osc.zig
 +++ b/src/terminal/osc.zig
 @@ -178,6 +178,11 @@ pub const Command = union(Key) {
@@ -519,7 +2489,7 @@ index 1b4b0fee6..c935ab908 100644
          }
  
 diff --git a/src/terminal/osc/parsers/iterm2.zig b/src/terminal/osc/parsers/iterm2.zig
-index 3de5fb805..9dbdd30d7 100644
+index 3de5fb805d75b400804985ea8a4af4e76ec9854a..9dbdd30d71bdc422f3a6f02287ff9d6cd70988bb 100644
 --- a/src/terminal/osc/parsers/iterm2.zig
 +++ b/src/terminal/osc/parsers/iterm2.zig
 @@ -155,6 +155,23 @@ pub fn parse(parser: *Parser, _: ?u8) ?*Command {
@@ -554,24 +2524,8 @@ index 3de5fb805..9dbdd30d7 100644
          .ShellIntegrationVersion,
          .StealFocus,
          .UnicodeVersion,
-diff --git a/src/terminal/parse_table.zig b/src/terminal/parse_table.zig
-index 98fda9f3a..0e602a14d 100644
---- a/src/terminal/parse_table.zig
-+++ b/src/terminal/parse_table.zig
-@@ -117,6 +117,11 @@ fn genTable() Table {
-         range(&result, 0, 0x17, source, source, .apc_put);
-         range(&result, 0x1C, 0x1F, source, source, .apc_put);
-         range(&result, 0x20, 0x7F, source, source, .apc_put);
-+        // Accept BEL (0x07) defensively as an APC terminator (matching Kitty/Tern).
-+        single(&result, 0x07, source, .ground, .none);
-+        // High bytes are UTF-8 payload data, overriding "anywhere" C1 transitions
-+        // (including 0x9C) just like dcs_passthrough and osc_string.
-+        range(&result, 0x80, 0xFF, source, source, .apc_put);
-     }
- 
-     // escape
 diff --git a/src/terminal/stream.zig b/src/terminal/stream.zig
-index 250685b8a..28f080de5 100644
+index 250685b8ae75fdb90ff162c731be4da4c15d6e48..28f080de5e12fabab6ddfcb643da3f156bf26158 100644
 --- a/src/terminal/stream.zig
 +++ b/src/terminal/stream.zig
 @@ -138,6 +138,7 @@ pub const Action = union(Key) {
@@ -663,7 +2617,7 @@ index 250685b8a..28f080de5 100644
                      @branchHint(.unlikely);
                      self.handler.vt(.osc_unknown, v);
 diff --git a/src/terminal/stream_terminal.zig b/src/terminal/stream_terminal.zig
-index aa61fb9eb..3ddb863a1 100644
+index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb61a54bd71 100644
 --- a/src/terminal/stream_terminal.zig
 +++ b/src/terminal/stream_terminal.zig
 @@ -810,6 +810,7 @@ pub const Handler = struct {
@@ -674,28 +2628,799 @@ index aa61fb9eb..3ddb863a1 100644
              => {},
          }
      }
-@@ -2330,6 +2331,7 @@ pub const Handler = struct {
+@@ -1027,15 +1028,26 @@ pub const Handler = struct {
+ 
+         // OSC 52 uses an empty payload to clear the selected clipboard.
+         if (data.len == 0) {
++            const alloc = self.terminal.gpa();
++            const state = alloc.create(ClipboardWriteState) catch return;
++            state.* = .{ .handler = self };
+             func(self, .{
+                 .location = location,
+                 .contents = &.{},
+                 .name = "",
+                 .granted = false,
+                 .can_remember = false,
+-                .reply_ctx = self,
+-                .reply_fn = &ignoreWriteReply,
++                .reply_ctx = state,
++                .reply_fn = &ClipboardWriteState.reply,
++                .defer_flag = &state.deferred,
+             });
++            state.callback_active = false;
++            if (state.destroy_after_callback) {
++                alloc.destroy(state);
++                return;
++            }
++            if (state.deferred) return;
++            alloc.destroy(state);
+             return;
+         }
+ 
+@@ -1059,21 +1071,46 @@ pub const Handler = struct {
+             .mime = "text/plain",
+             .data = decoded,
+         }};
++        const state = try alloc.create(ClipboardWriteState);
++        state.* = .{ .handler = self };
+         func(self, .{
+             .location = location,
+             .contents = &contents,
+             .name = "",
+             .granted = false,
+             .can_remember = false,
+-            .reply_ctx = self,
+-            .reply_fn = &ignoreWriteReply,
++            .reply_ctx = state,
++            .reply_fn = &ClipboardWriteState.reply,
++            .defer_flag = &state.deferred,
+         });
++        state.callback_active = false;
++        if (state.destroy_after_callback) {
++            alloc.destroy(state);
++            return;
++        }
++        if (state.deferred) return;
++        alloc.destroy(state);
+     }
+ 
+-    /// Reply target for clipboard writes on protocols without a write
+-    /// acknowledgement (OSC 52, OSC 1337 Copy): the reply is accepted
+-    /// and discarded.
+-    fn ignoreWriteReply(_: *anyopaque, _: clipboard.Write.Result) void {}
++    const ClipboardWriteState = struct {
++        handler: *Handler,
++        replied: bool = false,
++        deferred: bool = false,
++        callback_active: bool = true,
++        destroy_after_callback: bool = false,
++
++        fn reply(ctx: *anyopaque, _: clipboard.Write.Result) void {
++            const self: *ClipboardWriteState = @ptrCast(@alignCast(ctx));
++            if (self.replied) return;
++            self.replied = true;
++            if (!self.deferred) return;
++            if (self.callback_active) {
++                self.destroy_after_callback = true;
++            } else {
++                self.handler.terminal.gpa().destroy(self);
++            }
++        }
++    };
+ 
+     fn clipboardRead(
+         self: *Handler,
+@@ -1082,7 +1119,9 @@ pub const Handler = struct {
+     ) void {
+         const func = self.effects.clipboard_read orelse return;
+ 
+-        var state: ClipboardReadState = .{
++        const alloc = self.terminal.gpa();
++        const state = alloc.create(ClipboardReadState) catch return;
++        state.* = .{
+             .handler = self,
+             .location = location,
+             .terminator = terminator,
+@@ -1094,10 +1133,17 @@ pub const Handler = struct {
+             .name = "",
+             .granted = false,
+             .can_remember = false,
+-            .reply_ctx = &state,
++            .reply_ctx = state,
+             .reply_fn = &ClipboardReadState.reply,
++            .defer_flag = &state.deferred,
+         });
+-
++        state.callback_active = false;
++        if (state.destroy_after_callback) {
++            alloc.destroy(state);
++            return;
++        }
++        if (state.deferred) return;
++        defer alloc.destroy(state);
+         // The program is waiting on us, so a callback that returned
+         // without a (successful) reply gets an empty clipboard rather
+         // than silence.
+@@ -1106,16 +1152,26 @@ pub const Handler = struct {
+         };
+     }
+ 
+-    /// Reply state for one synchronous clipboard read. This lives on the
+-    /// clipboardRead stack frame, so it is only valid during the callback.
++    /// Reply state for one clipboard read. Deferred C embedders keep this
++    /// heap allocation alive until completion or invalidation.
+     const ClipboardReadState = struct {
+         handler: *Handler,
+         location: clipboard.Location,
+         terminator: osc.Terminator,
+         replied: bool = false,
++        deferred: bool = false,
++        callback_active: bool = true,
++        destroy_after_callback: bool = false,
+ 
+         fn reply(ctx: *anyopaque, result: clipboard.Read.Result) void {
+             const self: *ClipboardReadState = @ptrCast(@alignCast(ctx));
++            defer if (self.deferred) {
++                if (self.callback_active) {
++                    self.destroy_after_callback = true;
++                } else {
++                    self.handler.terminal.gpa().destroy(self);
++                }
++            };
+             if (self.replied) {
+                 log.warn("clipboard read replied more than once, ignoring", .{});
+                 return;
+@@ -1262,15 +1318,25 @@ pub const Handler = struct {
+         const granted = !kitty_clipboard.readPromptExempt(mimes.len) and
+             self.kitty_clipboard_grants.use(alloc, pw, .read);
+ 
+-        var state: KittyClipboardReadState = .{
++        const state = try alloc.create(KittyClipboardReadState);
++        errdefer alloc.destroy(state);
++        state.* = .{
+             .handler = self,
++            .arena = .init(alloc),
+             .primary = meta.loc == .primary,
+-            .id = meta.id,
+-            .pw = pw,
+-            .mimes = mimes,
++            .id = "",
++            .pw = "",
++            .mimes = &.{},
+             .list = list,
+             .terminator = terminator,
+         };
++        errdefer state.arena.deinit();
++        const owned = state.arena.allocator();
++        state.id = try owned.dupe(u8, meta.id);
++        state.pw = try owned.dupe(u8, pw);
++        const owned_mimes = try owned.alloc([]const u8, mimes.len);
++        for (owned_mimes, mimes) |*dst, mime| dst.* = try owned.dupe(u8, mime);
++        state.mimes = owned_mimes;
+         func(self, .{
+             .location = meta.loc,
+             .mimes = mimes,
+@@ -1278,20 +1344,27 @@ pub const Handler = struct {
+             .name = meta.name,
+             .granted = granted,
+             .can_remember = pw.len > 0,
+-            .reply_ctx = &state,
++            .reply_ctx = state,
+             .reply_fn = &KittyClipboardReadState.reply,
++            .defer_flag = &state.deferred,
+         });
+-
++        state.callback_active = false;
++        if (state.destroy_after_callback) {
++            state.deinit();
++            return;
++        }
++        if (state.deferred) return;
++        defer state.deinit();
+         // The program is waiting on us, so a callback that returned
+         // without a reply is answered as a denial rather than silence.
+         if (!state.replied) state.respondStatus(.EPERM);
+     }
+ 
+-    /// Reply state for one synchronous Kitty clipboard read. This lives
+-    /// on the kittyClipboardRead stack frame, so it is only valid during
+-    /// the callback.
++    /// Reply state for one Kitty clipboard read. It owns every value used
++    /// by a deferred reply.
+     const KittyClipboardReadState = struct {
+         handler: *Handler,
++        arena: std.heap.ArenaAllocator,
+         primary: bool,
+         id: []const u8,
+ 
+@@ -1303,9 +1376,24 @@ pub const Handler = struct {
+         list: bool,
+         terminator: osc.Terminator,
+         replied: bool = false,
++        deferred: bool = false,
++        callback_active: bool = true,
++        destroy_after_callback: bool = false,
++        fn deinit(self: *KittyClipboardReadState) void {
++            const alloc = self.handler.terminal.gpa();
++            self.arena.deinit();
++            alloc.destroy(self);
++        }
+ 
+         fn reply(ctx: *anyopaque, result: clipboard.Read.Result) void {
+             const self: *KittyClipboardReadState = @ptrCast(@alignCast(ctx));
++            defer if (self.deferred) {
++                if (self.callback_active) {
++                    self.destroy_after_callback = true;
++                } else {
++                    self.deinit();
++                }
++            };
+             if (self.replied) {
+                 log.warn("clipboard read replied more than once, ignoring", .{});
+                 return;
+@@ -1547,9 +1635,13 @@ pub const Handler = struct {
+         const pw: []const u8 = if (committed.name.len > 0) committed.pw else "";
+         const granted = self.kitty_clipboard_grants.use(alloc, pw, .write);
+ 
+-        var reply_state: KittyClipboardWriteReplyState = .{
++        const reply_state = try alloc.create(KittyClipboardWriteReplyState);
++        errdefer alloc.destroy(reply_state);
++        reply_state.* = .{
+             .handler = self,
+-            .pw = pw,
++            .write_state = state,
++            .terminator = terminator,
++            .pw = try alloc.dupe(u8, pw),
+         };
+         func(self, .{
+             .location = committed.loc,
+@@ -1557,10 +1649,17 @@ pub const Handler = struct {
+             .name = committed.name,
+             .granted = granted,
+             .can_remember = pw.len > 0,
+-            .reply_ctx = &reply_state,
++            .reply_ctx = reply_state,
+             .reply_fn = &KittyClipboardWriteReplyState.reply,
++            .defer_flag = &reply_state.deferred,
+         });
+-
++        reply_state.callback_active = false;
++        if (reply_state.destroy_after_callback) {
++            reply_state.deinit();
++            return;
++        }
++        if (reply_state.deferred) return;
++        defer reply_state.deinit();
+         // The program is waiting on the commit status, so a callback
+         // that returned without a reply is answered as a denial rather
+         // than silence.
+@@ -1571,18 +1670,25 @@ pub const Handler = struct {
+         );
+     }
+ 
+-    /// Reply state for one synchronous Kitty clipboard write. This lives
+-    /// on the kittyClipboardCommit stack frame, so it is only valid
+-    /// during the callback.
++    /// Reply state for one Kitty clipboard write. It owns the password and
++    /// transaction identity required for deferred completion.
+     const KittyClipboardWriteReplyState = struct {
+         handler: *Handler,
+-
++        write_state: *kitty_clipboard.WriteState,
++        terminator: osc.Terminator,
+         /// The effective password, empty when the request had none.
+-        pw: []const u8,
+-
++        pw: []u8,
+         /// The replied commit status, mapped 1:1 from the reply result;
+         /// null until the callback replies.
+         status: ?kitty_clipboard.Status = null,
++        deferred: bool = false,
++        callback_active: bool = true,
++        destroy_after_callback: bool = false,
++        fn deinit(self: *KittyClipboardWriteReplyState) void {
++            const alloc = self.handler.terminal.gpa();
++            alloc.free(self.pw);
++            alloc.destroy(self);
++        }
+ 
+         fn reply(ctx: *anyopaque, result: clipboard.Write.Result) void {
+             const self: *KittyClipboardWriteReplyState = @ptrCast(@alignCast(ctx));
+@@ -1612,6 +1718,18 @@ pub const Handler = struct {
+                     break :status .DONE;
+                 },
+             };
++            if (self.deferred) {
++                self.handler.kittyClipboardFinish(
++                    self.write_state,
++                    self.status.?,
++                    self.terminator,
++                );
++                if (self.callback_active) {
++                    self.destroy_after_callback = true;
++                } else {
++                    self.deinit();
++                }
++            }
+         }
+     };
+ 
+@@ -2330,6 +2448,10 @@ pub const Handler = struct {
                      self.writePty(final[0 .. final.len - 1 :0]);
                  }
              },
-+            .tsp => {},
++            .tsp => |*tsp| self.unknownSequence(.{ .apc = .{
++                .content = tsp.data,
++                .truncated = false,
++            } }),
          }
      }
  };
+diff --git a/src/termio.zig b/src/termio.zig
+index b168851092fc7c1a8ccdfc182832562d5ed2719f..f0dab45bb7a08661189240ca7b54e54864ec0541 100644
+--- a/src/termio.zig
++++ b/src/termio.zig
+@@ -23,6 +23,7 @@ const message = @import("termio/message.zig");
+ pub const backend = @import("termio/backend.zig");
+ pub const mailbox = @import("termio/mailbox.zig");
+ pub const Exec = @import("termio/Exec.zig");
++pub const External = @import("termio/External.zig");
+ pub const Options = @import("termio/Options.zig");
+ pub const Termio = @import("termio/Termio.zig");
+ pub const Thread = @import("termio/Thread.zig");
+diff --git a/src/termio/External.zig b/src/termio/External.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec5542c6488474974583e68d48341223ae105a59
+--- /dev/null
++++ b/src/termio/External.zig
+@@ -0,0 +1,44 @@
++const External = @This();
++
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++const renderer = @import("../renderer.zig");
++const terminal = @import("../terminal/main.zig");
++const termio = @import("../termio.zig");
++const ProcessInfo = @import("../pty.zig").ProcessInfo;
++
++pub fn deinit(_: *External) void {}
++pub fn initTerminal(_: *External, _: *terminal.Terminal) void {}
++
++pub fn threadEnter(
++    _: *External,
++    _: Allocator,
++    _: *termio.Termio,
++    td: *termio.Termio.ThreadData,
++) !void {
++    td.backend = .{ .external = .{} };
++}
++
++pub fn threadExit(_: *External, _: *termio.Termio.ThreadData) void {}
++pub fn focusGained(_: *External, _: *termio.Termio.ThreadData, _: bool) !void {}
++pub fn resize(_: *External, _: renderer.GridSize, _: renderer.ScreenSize) !void {}
++
++pub fn queueWrite(
++    _: *External,
++    _: Allocator,
++    _: *termio.Termio.ThreadData,
++    _: []const u8,
++    _: bool,
++) !void {
++    // Parser/device replies belong to the daemon's authoritative terminal.
++}
++
++pub fn childExitedAbnormally(_: *External, _: Allocator, _: *terminal.Terminal, _: u32, _: u64) !void {}
++
++pub fn getProcessInfo(_: *External, comptime info: ProcessInfo) ?ProcessInfo.Type(info) {
++    return null;
++}
++
++pub const ThreadData = struct {
++    pub fn deinit(_: *ThreadData, _: Allocator) void {}
++};
+diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
+index 49bd6e0cdf656796714581879b6263abee84a324..7b61f965f5405ef1bf675c2d808c1d8e5e940cf3 100644
+--- a/src/termio/Termio.zig
++++ b/src/termio/Termio.zig
+@@ -320,6 +320,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
+         .renderer_mailbox = opts.renderer_mailbox,
+         .size = &self.size,
+         .terminal = &self.terminal,
++        .external = backend == .external,
+         .osc_color_report_format = opts.config.osc_color_report_format,
+         .clipboard_write = opts.config.clipboard_write,
+         .clipboard_write_limit = opts.config.clipboard_write_limit,
+@@ -446,6 +447,14 @@ pub fn queueMessage(
+     self.mailbox.notify();
+ }
+ 
++/// Attempt to queue without blocking the caller. The caller retains message
++/// ownership when the bounded mailbox is full.
++pub fn tryQueueMessage(self: *Termio, msg: termio.Message) bool {
++    if (!self.mailbox.trySend(msg)) return false;
++    self.mailbox.notify();
++    return true;
++}
++
+ /// Queue a write directly to the pty.
+ ///
+ /// If you're using termio.Thread, this must ONLY be called from the
+@@ -563,6 +572,57 @@ pub fn resize(
+     self.renderer_wakeup.notify() catch {};
+ }
+ 
++/// Apply daemon-authoritative geometry without resizing a local backend or
++/// emitting a terminal size report.
++pub fn externalResize(self: *Termio, size: renderer.Size) !void {
++    self.size = size;
++    const grid_size = size.grid();
++    self.renderer_state.mutex.lockUncancelable(global.io());
++    try self.terminal.resize(self.alloc, .{
++        .cols = grid_size.columns,
++        .rows = grid_size.rows,
++        .cell_size_px = .{ .width = size.cell.width, .height = size.cell.height },
++    });
++    self.renderer_state.mutex.unlock(global.io());
++    _ = self.renderer_mailbox.push(global.io(), .{ .resize = size }, .{ .forever = {} });
++    self.renderer_wakeup.notify() catch {};
++}
++
++pub fn externalReset(self: *Termio) void {
++    self.renderer_state.mutex.lockUncancelable(global.io());
++    self.terminal.fullReset();
++    self.renderer_state.mutex.unlock(global.io());
++    self.renderer_wakeup.notify() catch {};
++}
++
++pub fn queueUserWrite(
++    self: *Termio,
++    td: *ThreadData,
++    data: []const u8,
++    linefeed: bool,
++) !void {
++    if (self.backend == .exec) return self.queueWrite(td, data, linefeed);
++
++    var output: []const u8 = data;
++    var owned: ?[]u8 = null;
++    defer if (owned) |buf| self.alloc.free(buf);
++    if (linefeed and std.mem.indexOfScalar(u8, data, '\r') != null) {
++        var writer: std.Io.Writer.Allocating = .init(self.alloc);
++        defer writer.deinit();
++        for (data) |byte| {
++            try writer.writer.writeByte(byte);
++            if (byte == '\r') try writer.writer.writeByte('\n');
++        }
++        owned = try writer.toOwnedSlice();
++        output = owned.?;
++    }
++    const copy = try self.alloc.dupe(u8, output);
++    _ = td.surface_mailbox.push(.{ .external_write = .{ .alloc = .{
++        .alloc = self.alloc,
++        .data = copy,
++    } } }, .{ .forever = {} });
++}
++
+ /// Make a size report.
+ pub fn sizeReport(self: *Termio, td: *ThreadData, style: termio.Message.SizeReport) !void {
+     self.renderer_state.mutex.lockUncancelable(global.io());
+@@ -710,6 +770,16 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
+     self.processOutputLocked(buf);
+ }
+ 
++/// Parse one external-mirror chunk and report whether it contained DECSET
++/// 2026 so the owner thread can refresh its synchronized-output safety timer.
++pub fn processExternalInput(self: *Termio, buf: []const u8) bool {
++    self.terminal_stream.handler.external_synchronized_output_requested = false;
++    self.processOutput(buf);
++    const requested = self.terminal_stream.handler.external_synchronized_output_requested;
++    self.terminal_stream.handler.external_synchronized_output_requested = false;
++    return requested;
++}
++
+ /// Process output from readdata but the lock is already held.
+ fn processOutputLocked(self: *Termio, buf: []const u8) void {
+     // Schedule a render. We can call this first because we have the lock.
+diff --git a/src/termio/Thread.zig b/src/termio/Thread.zig
+index 79cdf89360afc763e33f31233d8f25e4661c5b2e..9b8d50616edf1f65a68ae83868d4a7cbcd6e1b27 100644
+--- a/src/termio/Thread.zig
++++ b/src/termio/Thread.zig
+@@ -364,6 +364,38 @@ fn drainMailbox(
+                     self.flags.linefeed_mode,
+                 );
+             },
++            .user_write_small => |v| try io.queueUserWrite(
++                data,
++                v.data[0..v.len],
++                self.flags.linefeed_mode,
++            ),
++            .user_write_stable => |v| try io.queueUserWrite(
++                data,
++                v,
++                self.flags.linefeed_mode,
++            ),
++            .user_write_alloc => |v| {
++                defer v.alloc.free(v.data);
++                try io.queueUserWrite(data, v.data, self.flags.linefeed_mode);
++            },
++            .external_input_alloc => |v| {
++                defer v.alloc.free(v.data);
++                if (io.processExternalInput(v.data)) {
++                    self.startSynchronizedOutput(cb);
++                }
++                self.flags.linefeed_mode = io.terminal.modes.get(.linefeed);
++            },
++            .external_reset => {
++                io.externalReset();
++                self.flags.linefeed_mode = false;
++            },
++            .external_resize => |v| try io.externalResize(v),
++            .external_barrier => |generation| {
++                _ = data.surface_mailbox.push(
++                    .{ .external_input_complete = generation },
++                    .{ .forever = {} },
++                );
++            },
+         }
+     }
+ 
+diff --git a/src/termio/backend.zig b/src/termio/backend.zig
+index c29009acb11c6ccfcbcd6ca8bc1faf03f4f2b15b..83837eb3d9abc4198ecc443ca11e2b665e1b5b5c 100644
+--- a/src/termio/backend.zig
++++ b/src/termio/backend.zig
+@@ -11,28 +11,31 @@ const ProcessInfo = @import("../pty.zig").ProcessInfo;
+ const WRITE_REQ_PREALLOC = std.math.pow(usize, 2, 5);
+ 
+ /// The kinds of backends.
+-pub const Kind = enum { exec };
++pub const Kind = enum { exec, external };
+ 
+ /// Configuration for the various backend types.
+ pub const Config = union(Kind) {
+-    /// Exec uses posix exec to run a command with a pty.
+     exec: termio.Exec.Config,
++    external: void,
+ };
+ 
+ /// Backend implementations. A backend is responsible for owning the pty
+ /// behavior and providing read/write capabilities.
+ pub const Backend = union(Kind) {
+     exec: termio.Exec,
++    external: termio.External,
+ 
+     pub fn deinit(self: *Backend) void {
+         switch (self.*) {
+             .exec => |*exec| exec.deinit(),
++            .external => |*external| external.deinit(),
+         }
+     }
+ 
+     pub fn initTerminal(self: *Backend, t: *terminal.Terminal) void {
+         switch (self.*) {
+             .exec => |*exec| exec.initTerminal(t),
++            .external => |*external| external.initTerminal(t),
+         }
+     }
+ 
+@@ -44,12 +47,14 @@ pub const Backend = union(Kind) {
+     ) !void {
+         switch (self.*) {
+             .exec => |*exec| try exec.threadEnter(alloc, io, td),
++            .external => |*external| try external.threadEnter(alloc, io, td),
+         }
+     }
+ 
+     pub fn threadExit(self: *Backend, td: *termio.Termio.ThreadData) void {
+         switch (self.*) {
+             .exec => |*exec| exec.threadExit(td),
++            .external => |*external| external.threadExit(td),
+         }
+     }
+ 
+@@ -60,6 +65,7 @@ pub const Backend = union(Kind) {
+     ) !void {
+         switch (self.*) {
+             .exec => |*exec| try exec.focusGained(td, focused),
++            .external => |*external| try external.focusGained(td, focused),
+         }
+     }
+ 
+@@ -70,6 +76,7 @@ pub const Backend = union(Kind) {
+     ) !void {
+         switch (self.*) {
+             .exec => |*exec| try exec.resize(grid_size, screen_size),
++            .external => |*external| try external.resize(grid_size, screen_size),
+         }
+     }
+ 
+@@ -82,6 +89,7 @@ pub const Backend = union(Kind) {
+     ) !void {
+         switch (self.*) {
+             .exec => |*exec| try exec.queueWrite(alloc, td, data, linefeed),
++            .external => |*external| try external.queueWrite(alloc, td, data, linefeed),
+         }
+     }
+ 
+@@ -93,12 +101,8 @@ pub const Backend = union(Kind) {
+         runtime_ms: u64,
+     ) !void {
+         switch (self.*) {
+-            .exec => |*exec| try exec.childExitedAbnormally(
+-                gpa,
+-                t,
+-                exit_code,
+-                runtime_ms,
+-            ),
++            .exec => |*exec| try exec.childExitedAbnormally(gpa, t, exit_code, runtime_ms),
++            .external => |*external| try external.childExitedAbnormally(gpa, t, exit_code, runtime_ms),
+         }
+     }
+ 
+@@ -108,6 +112,7 @@ pub const Backend = union(Kind) {
+     pub fn getProcessInfo(self: *Backend, comptime info: ProcessInfo) ?ProcessInfo.Type(info) {
+         return switch (self.*) {
+             .exec => |*exec| exec.getProcessInfo(info),
++            .external => |*external| external.getProcessInfo(info),
+         };
+     }
+ };
+@@ -115,10 +120,12 @@ pub const Backend = union(Kind) {
+ /// Termio thread data. See termio.ThreadData for docs.
+ pub const ThreadData = union(Kind) {
+     exec: termio.Exec.ThreadData,
++    external: termio.External.ThreadData,
+ 
+     pub fn deinit(self: *ThreadData, alloc: Allocator) void {
+         switch (self.*) {
+             .exec => |*exec| exec.deinit(alloc),
++            .external => |*external| external.deinit(alloc),
+         }
+     }
+ 
+diff --git a/src/termio/mailbox.zig b/src/termio/mailbox.zig
+index a053aaabe94959c42e9eb68ad5a3ce6e18f28f5f..67975eaed7f9c92062855d33d804e8f6d7238b0b 100644
+--- a/src/termio/mailbox.zig
++++ b/src/termio/mailbox.zig
+@@ -97,6 +97,18 @@ pub const Mailbox = union(enum) {
+         }
+     }
+ 
++    /// Attempts to enqueue without blocking. On failure, ownership of the
++    /// message remains with the caller.
++    pub fn trySend(self: *Mailbox, msg: termio.Message) bool {
++        return switch (self.*) {
++            .spsc => |*mb| mb.queue.push(
++                global.io(),
++                msg,
++                .{ .instant = {} },
++            ) > 0,
++        };
++    }
++
+     /// Notify that there are new messages. This may be a noop depending
+     /// on the writer type.
+     pub fn notify(self: *Mailbox) void {
+diff --git a/src/termio/message.zig b/src/termio/message.zig
+index 241687409fa97bcfc61b453a29a974cf1b4b7556..90273d7c29032aedd405ac0689a696645200630b 100644
+--- a/src/termio/message.zig
++++ b/src/termio/message.zig
+@@ -97,6 +97,17 @@ pub const Message = union(enum) {
+     /// Write where the data is allocated and must be freed.
+     write_alloc: WriteReq.Alloc,
+ 
++    /// User-originated writes, kept separate from parser/device replies.
++    user_write_small: WriteReq.Small,
++    user_write_stable: WriteReq.Stable,
++    user_write_alloc: WriteReq.Alloc,
++
++    /// Ordered externally supplied display bytes.
++    external_input_alloc: WriteReq.Alloc,
++    external_reset: void,
++    external_resize: renderer.Size,
++    external_barrier: u64,
++
+     /// The payload of the kitty_clipboard_grant_* messages. The
+     /// password is allocated and must be freed.
+     pub const KittyClipboardGrant = struct {
+@@ -115,6 +126,14 @@ pub const Message = union(enum) {
+         };
+     }
+ 
++    pub fn userWriteReq(alloc: Allocator, data: anytype) !Message {
++        return switch (try WriteReq.init(alloc, data)) {
++            .stable => unreachable,
++            .small => |v| Message{ .user_write_small = v },
++            .alloc => |v| Message{ .user_write_alloc = v },
++        };
++    }
++
+     /// Free resources owned by a message that will not be processed.
+     /// The message is invalid after this call.
+     pub fn deinit(self: *const Message) void {
+@@ -123,7 +142,7 @@ pub const Message = union(enum) {
+                 v.ptr.deinit();
+                 v.alloc.destroy(v.ptr);
+             },
+-            .write_alloc => |v| v.alloc.free(v.data),
++            .write_alloc, .user_write_alloc, .external_input_alloc => |v| v.alloc.free(v.data),
+             .kitty_clipboard_grant_read,
+             .kitty_clipboard_grant_write,
+             => |v| v.alloc.free(v.pw),
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 0f1ee50f7..3272de0db 100644
+index 0f1ee50f76307899793eeada2c44333740bf4945..acf2df582420a929d03c51d6ffae046ed38840e0 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
-@@ -345,6 +345,8 @@ pub const StreamHandler = struct {
+@@ -48,6 +48,14 @@ pub const StreamHandler = struct {
+     /// The color reporting format for OSC requests.
+     osc_color_report_format: configpkg.Config.OSCColorReportFormat,
+ 
++    /// External mirrors render daemon-owned bytes and must not repeat
++    /// parser-originated clipboard or notification side effects.
++    external: bool,
++    /// Set whenever external input contains DECSET 2026. The termio thread
++    /// consumes this after parsing to refresh the synchronized-output timer.
++    external_synchronized_output_requested: bool = false,
++
++
+     /// The clipboard write access configuration.
+     clipboard_write: configpkg.ClipboardAccess,
+ 
+@@ -149,6 +157,29 @@ pub const StreamHandler = struct {
+     }
+ 
+     inline fn messageWriter(self: *StreamHandler, msg: termio.Message) void {
++        if (self.external) switch (msg) {
++            // The mux daemon's authoritative terminal owns every write and
++            // report. Re-enqueueing these while parsing external input can
++            // also deadlock this bounded mailbox.
++            .color_scheme_report,
++            .visibility_report,
++            .size_report,
++            .focused,
++            .write_small,
++            .write_stable,
++            .write_alloc,
++            => {
++                msg.deinit();
++                return;
++            },
++
++            // External mode applies these directly on the termio thread.
++            .start_synchronized_output,
++            .linefeed_mode,
++            => unreachable,
++
++            else => {},
++        };
+         self.termio_mailbox.send(msg, self.renderer_state.mutex);
+         self.termio_messaged = true;
+     }
+@@ -343,10 +374,14 @@ pub const StreamHandler = struct {
+             .decaln => try self.decaln(),
+             .window_title => try self.windowTitle(value.title),
              .report_pwd => try self.reportPwd(value.url),
-             .show_desktop_notification => try self.showDesktopNotification(value.title, value.body),
+-            .show_desktop_notification => try self.showDesktopNotification(value.title, value.body),
++            .show_desktop_notification => if (!self.external)
++                try self.showDesktopNotification(value.title, value.body),
              .progress_report => self.progressReport(value),
 +            .program_status => try self.programStatus(value),
 +            .user_var => try self.userVar(value.data),
              .start_hyperlink => try self.startHyperlink(value.uri, value.id),
-             .clipboard_contents => try self.clipboardContents(value.kind, value.data),
+-            .clipboard_contents => try self.clipboardContents(value.kind, value.data),
++            .clipboard_contents => if (!self.external)
++                try self.clipboardContents(value.kind, value.data),
              .semantic_prompt => try self.semanticPrompt(value),
-@@ -385,7 +387,6 @@ pub const StreamHandler = struct {
+             .mouse_shape => try self.setMouseShape(value),
+             .mouse_shape_reset => try self.setMouseShape(
+@@ -378,14 +413,14 @@ pub const StreamHandler = struct {
+             .apc_end => try self.apcEnd(),
+             .apc_put => self.apc.feed(self.alloc, value),
+             .apc_put_slice => self.apc.feedSlice(self.alloc, value.bytes),
+-            .kitty_clipboard => try self.kittyClipboard(value),
++            .kitty_clipboard => if (!self.external)
++                try self.kittyClipboard(value),
+ 
+             // Unimplemented
+             .title_push,
              .title_pop,
              .kitty_dnd,
              .osc_unknown,
@@ -703,7 +3428,7 @@ index 0f1ee50f7..3272de0db 100644
              => {},
          }
      }
-@@ -541,6 +542,81 @@ pub const StreamHandler = struct {
+@@ -541,6 +576,81 @@ pub const StreamHandler = struct {
                      self.messageWriter(try termio.Message.writeReq(self.alloc, final));
                  }
              },
@@ -785,7 +3510,32 @@ index 0f1ee50f7..3272de0db 100644
          }
      }
  
-@@ -942,6 +1018,7 @@ pub const StreamHandler = struct {
+@@ -739,14 +849,20 @@ pub const StreamHandler = struct {
+                 if (enabled) .@"132_cols" else .@"80_cols",
+             ),
+ 
+-            // We need to start a timer to prevent the emulator being hung
+-            // forever.
++            // External input applies these thread-local effects directly
++            // after parsing so it never re-enqueues into its own mailbox.
+             .synchronized_output => {
+-                if (enabled) self.messageWriter(.{ .start_synchronized_output = {} });
++                if (enabled) {
++                    if (self.external) {
++                        self.external_synchronized_output_requested = true;
++                    } else {
++                        self.messageWriter(.{ .start_synchronized_output = {} });
++                    }
++                }
+             },
+ 
+             .linefeed => {
+-                self.messageWriter(.{ .linefeed_mode = enabled });
++                if (!self.external) self.messageWriter(.{ .linefeed_mode = enabled });
+             },
+ 
+             .in_band_size_reports => if (enabled) self.messageWriter(.{
+@@ -942,6 +1058,7 @@ pub const StreamHandler = struct {
  
          // Clear the progress bar
          self.progressReport(.{ .state = .remove });
@@ -793,7 +3543,7 @@ index 0f1ee50f7..3272de0db 100644
      }
  
      /// Record a Kitty clipboard protocol session grant so future
-@@ -1499,8 +1576,11 @@ pub const StreamHandler = struct {
+@@ -1499,8 +1616,11 @@ pub const StreamHandler = struct {
              .fresh_line,
              .fresh_line_new_prompt,
              .new_command,
@@ -806,3 +3556,23 @@ index 0f1ee50f7..3272de0db 100644
          }
  
          // We do this last so failures are still processed correctly
+@@ -1949,6 +2069,19 @@ pub const StreamHandler = struct {
+     }
+ };
+ 
++test "external parser message burst is discarded before bounded mailbox" {
++    const testing = std.testing;
++    var handler: StreamHandler = undefined;
++    handler.external = true;
++    const payload: [128]u8 = @splat('x');
++    const slice: []const u8 = &payload;
++    // Larger than the mailbox burst that originally deadlocked external
++    // replay. Allocating messages also proves the drop path deinitializes.
++    for (0..128) |_| {
++        handler.messageWriter(try termio.Message.writeReq(testing.allocator, slice));
++    }
++}
++
+ test "kitty clipboard read: targets-only never consumes a one-time grant" {
+     const testing = std.testing;
+ 

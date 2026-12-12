@@ -63,40 +63,6 @@ nonisolated enum TspCapabilities {
         ]
     }
 
-    /// Synchronous IO-thread fast path for `q;hello` (§3.2).
-    /// Returns the wire-encoded `ESC _ tsp;r;... ESC \` bytes to enqueue BEFORE DA1,
-    /// or `nil` if the APC is not a v1 `hello` query.
-    nonisolated static func synchronousHelloReply(
-        afterTspSemi data: Data,
-        cols: Int,
-        cellW: Double,
-        cellH: Double,
-        dark: Bool = true,
-        hour12: Bool = false
-    ) -> Data? {
-        // Fast prefix check before allocating/parsing.
-        guard data.count >= 2, data[data.startIndex] == 0x71 /* 'q' */,
-              data[data.index(after: data.startIndex)] == 0x3B /* ';' */ else {
-            return nil
-        }
-        guard let msg = TspWire.split(data),
-              msg.verb == "q",
-              msg.param("c") == nil,
-              let parsed = try? TspValue.parseJSON(msg.body),
-              parsed["q"]?.stringValue == "hello",
-              let versions = parsed["v"]?.arrayValue,
-              versions.contains(where: { $0.intValue == 1 }) else {
-            return nil
-        }
-        let payload = makeHelloReplyPayload(
-            cols: cols,
-            cellW: cellW,
-            cellH: cellH,
-            dark: dark,
-            hour12: hour12
-        )
-        return TspWire.encode(verb: "r", payload: payload)
-    }
 
     nonisolated static func systemUses12HourClock() -> Bool {
         let format = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: .current) ?? ""
@@ -107,6 +73,18 @@ nonisolated enum TspCapabilities {
 enum TspSurfaceMode: String, Sendable {
     case inline
     case screen
+}
+
+
+struct TspAppliedUpdate: Sendable {
+    var payload: Data
+    var surfaceID: String?
+    var incarnation: UInt64?
+    var producerSequence: Int?
+    var updateSequence: UInt64
+    var transient: Bool
+    var reset = false
+    var removedBlobIDs: [String] = []
 }
 
 /// Live or retained TSP surface instance inside a pane (§4).
@@ -120,6 +98,10 @@ final class TspSurface {
     var chat: Bool
     var font: String
     let document: TspDocument
+    let incarnation: UInt64
+    var highestAppliedUpdateSequence: UInt64 = 0
+    var lastRenderedUpdateSequence: UInt64 = 0
+    var producerSequenceByUpdate: [UInt64: Int] = [:]
 
     var highestAppliedSeq: Int?
     var lastAckedSeq: Int?
@@ -136,6 +118,7 @@ final class TspSurface {
         closable: Bool,
         chat: Bool,
         font: String,
+        incarnation: UInt64,
         nowMs: Double
     ) {
         self.id = id
@@ -146,13 +129,18 @@ final class TspSurface {
         self.closable = closable
         self.chat = chat
         self.font = font
+        self.incarnation = incarnation
         self.document = TspDocument(surfaceId: id, nowMs: nowMs)
     }
 }
 
 /// Per-pane TSP protocol state machine (§3–§7).
-@MainActor
 final class TspSession {
+    enum Role: Sendable {
+        case authoritative
+        case mirror
+    }
+
     enum ProgramState: Equatable {
         case none
         case live(app: String?, version: String?, features: Set<String>)
@@ -163,7 +151,7 @@ final class TspSession {
 
     private let reassembler = TspReassembler()
     private let writePty: (Data) -> Void
-    private let replyToHelloOnMainActor: Bool
+    private let role: Role
     private let nowMsProvider: () -> Double
 
     private(set) var programState: ProgramState = .none
@@ -186,10 +174,17 @@ final class TspSession {
         var seq: UInt64
     }
     private static let maxSingleBlobBytes = 16 * 1024 * 1024
-    private static let maxTotalBlobBytes = 256 * 1024 * 1024
     private var blobs: [String: StoredBlob] = [:]
     private var totalBlobBytes: Int = 0
     private var blobSeq: UInt64 = 0
+    private var incarnationClock: [String: UInt64] = [:]
+    private var applyingCanonicalIncarnation: UInt64?
+    private var appliedUpdateSequence: UInt64 = 0
+    private var pendingAppliedUpdates: [TspAppliedUpdate] = []
+    var onAppliedUpdate: ((TspAppliedUpdate) -> Void)?
+    var onRendered: ((String, UInt64, UInt64, Bool) -> Void)?
+    var onMirrorInteraction: ((String, UInt64, Data) -> Void)?
+    var requestRetainedCapacity: ((Int, TspReclaimProtection) -> Bool)?
     /// Called whenever surface presence, visibility, title, or document content changes.
     var onUpdate: (() -> Void)?
     /// Called when a listening surface sets an initial title (or clears on teardown).
@@ -198,14 +193,15 @@ final class TspSession {
     var onUserInteraction: (() -> Void)?
 
     init(
-        replyToHelloOnMainActor: Bool = false,
+        role: Role = .authoritative,
         nowMsProvider: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime * 1000 },
         writePty: @escaping (Data) -> Void
     ) {
-        self.replyToHelloOnMainActor = replyToHelloOnMainActor
+        self.role = role
         self.nowMsProvider = nowMsProvider
         self.writePty = writePty
     }
+
 
     /// Topmost live, non-suspended surface that should currently own the pane.
     var activeSurface: TspSurface? {
@@ -248,6 +244,7 @@ final class TspSession {
         return nil
     }
 
+
     // MARK: - Inbound APC & Lifecycle
 
     func handleApcPayload(_ afterTspSemi: Data) {
@@ -257,26 +254,68 @@ final class TspSession {
             emitError(sf: nil, seq: nil, op: nil, msg: err)
         }
         guard let msg = out.completeMessage else { return }
+        pendingAppliedUpdates.removeAll(keepingCapacity: true)
         dispatchMessage(msg)
+        guard role == .authoritative else { return }
+        for var update in pendingAppliedUpdates {
+            appliedUpdateSequence &+= 1
+            update.updateSequence = appliedUpdateSequence
+            if let surfaceID = update.surfaceID,
+               let surface = openSurface(id: surfaceID) {
+                surface.highestAppliedUpdateSequence = update.updateSequence
+                if let producerSequence = update.producerSequence,
+                   isVisible || (surface.highestAppliedSeq ?? 0) < producerSequence {
+                    surface.producerSequenceByUpdate[update.updateSequence] = producerSequence
+                }
+            }
+            onAppliedUpdate?(update)
+        }
+    }
+
+    func handleAppliedPayload(_ update: TspAppliedUpdate) {
+        guard role == .mirror else {
+            handleApcPayload(update.payload)
+            return
+        }
+        if update.reset {
+            teardownAll(publishCanonicalClose: false)
+        } else if !update.removedBlobIDs.isEmpty {
+            for id in update.removedBlobIDs {
+                if let blob = blobs.removeValue(forKey: id) { totalBlobBytes -= blob.data.count }
+            }
+            blobVersion &+= 1
+            onUpdate?()
+        }
+        applyingCanonicalIncarnation = update.incarnation
+        defer { applyingCanonicalIncarnation = nil }
+        if !update.payload.isEmpty { handleApcPayload(update.payload) }
+        guard let surfaceID = update.surfaceID,
+              let surface = openSurface(id: surfaceID),
+              surface.incarnation == update.incarnation else { return }
+        surface.highestAppliedUpdateSequence = max(
+            surface.highestAppliedUpdateSequence, update.updateSequence
+        )
     }
 
     /// `OSC 133;A` shell prompt return (§4.4): discard inline & screen, reset reassembler, clear program_state.
     func handlePromptStart() {
-        teardownAll()
+        teardownAll(publishCanonicalClose: true)
     }
 
     /// `ESC c` RIS full reset (§4.4).
     func handleFullReset() {
-        teardownAll()
+        teardownAll(publishCanonicalClose: true)
     }
 
     /// Child process exited (§4.4).
     func handleProcessExit() {
-        teardownAll()
+        teardownAll(publishCanonicalClose: true)
     }
 
-    private func teardownAll() {
-        let hadSurface = hasLiveSurface
+    private func teardownAll(publishCanonicalClose: Bool) {
+        let closingSurfaces = [inlineSurface, screenSurface].compactMap { $0 }
+        let hadSurface = !closingSurfaces.isEmpty
+        let hadState = hadSurface || !blobs.isEmpty || programState != .none
         reassembler.reset()
         screenSurface = nil
         inlineSurface = nil
@@ -284,13 +323,237 @@ final class TspSession {
         localFoldOverrides.removeAll()
         blobs.removeAll()
         totalBlobBytes = 0
-        blobVersion &+= 1
-        if hadSurface {
+        if hadState { blobVersion &+= 1 }
+        pendingAppliedUpdates.removeAll(keepingCapacity: false)
+        if publishCanonicalClose, role == .authoritative, hadState {
+            for surface in closingSurfaces {
+                if let payload = rawPayload(verb: "x", json: ["id": .string(surface.id)]) {
+                    publishApplied(payload, surface: surface, producerSequence: nil)
+                }
+            }
+            publishApplied(Data(), surface: nil, producerSequence: nil, reset: true)
+        }
+        if hadState {
             onTitleChange?(nil)
             onUpdate?()
         }
     }
 
+    func canonicalRestoreUpdates(includeBlobs: Bool = true) -> [TspAppliedUpdate] {
+        var result: [TspAppliedUpdate] = []
+        func append(_ payload: Data, surface: TspSurface? = nil, producerSequence: Int? = nil) {
+            appliedUpdateSequence &+= 1
+            let sequence = appliedUpdateSequence
+            surface?.highestAppliedUpdateSequence = sequence
+            if let producerSequence {
+                surface?.producerSequenceByUpdate[sequence] = producerSequence
+            }
+            result.append(TspAppliedUpdate(
+                payload: payload, surfaceID: surface?.id, incarnation: surface?.incarnation,
+                producerSequence: producerSequence, updateSequence: sequence, transient: false
+            ))
+        }
+        if case let .live(app, version, features) = programState {
+            var hello: [String: TspValue] = [
+                "q": .string("hello"), "v": .array([.number(1)]),
+                "features": .array(features.sorted().map(TspValue.string)),
+            ]
+            if let app { hello["app"] = .string(app) }
+            if let version { hello["ver"] = .string(version) }
+            if let payload = rawPayload(verb: "q", json: hello) { append(payload) }
+        }
+        if includeBlobs {
+            for (id, blob) in blobs.sorted(by: { $0.value.seq < $1.value.seq }) {
+                append(blobPayload(id: id, blob: blob))
+            }
+        }
+        for surface in [inlineSurface, screenSurface].compactMap({ $0 }) {
+            var open: [String: TspValue] = [
+                "id": .string(surface.id), "mode": .string(surface.mode.rawValue),
+                "listen": .bool(surface.listen), "closable": .bool(surface.closable),
+                "chat": .bool(surface.chat), "font": .string(surface.font),
+            ]
+            if let title = surface.title { open["title"] = .string(title) }
+            if let role = surface.role { open["role"] = .string(role) }
+            if let payload = rawPayload(verb: "o", json: open) { append(payload, surface: surface) }
+            var frameSequence = 0
+            for ops in surface.document.canonicalRestoreOps(nowMs: nowMsProvider()) {
+                frameSequence += 1
+                if let payload = rawPayload(verb: "f", json: [
+                    "sf": .string(surface.id), "s": .number(Double(frameSequence)),
+                    "ops": .array(ops),
+                ]) {
+                    append(payload, surface: surface)
+                }
+            }
+        }
+        return result
+    }
+
+    func canonicalRestoreUpdateIterator() -> AnyIterator<TspAppliedUpdate> {
+        let blobSnapshot = blobs.sorted(by: { $0.value.seq < $1.value.seq })
+        let firstBlobSequence = appliedUpdateSequence &+ 1
+        appliedUpdateSequence &+= UInt64(blobSnapshot.count)
+        var tail = canonicalRestoreUpdates(includeBlobs: false).makeIterator()
+        var blobIndex = 0
+        return AnyIterator { [weak self] in
+            guard let self else { return nil }
+            if blobIndex < blobSnapshot.count {
+                let (id, blob) = blobSnapshot[blobIndex]
+                defer { blobIndex += 1 }
+                return TspAppliedUpdate(
+                    payload: blobPayload(id: id, blob: blob),
+                    surfaceID: nil, incarnation: nil, producerSequence: nil,
+                    updateSequence: firstBlobSequence &+ UInt64(blobIndex),
+                    transient: false
+                )
+            }
+            return tail.next()
+        }
+    }
+
+
+    private func rawPayload(verb: String, json: [String: TspValue]) -> Data? {
+        guard let body = try? TspValue.object(json).toJSONData() else { return nil }
+        return TspWire.payload(TspMessage(verb: verb, params: [], body: body))
+    }
+
+    private func blobPayload(id: String, blob: StoredBlob) -> Data {
+        TspWire.payload(TspMessage(
+            verb: "b",
+            params: [("id", id), ("mime", blob.mime)],
+            body: Data(blob.data.base64EncodedString().utf8)
+        ))
+    }
+
+    private func queueApplied(
+        _ payload: Data,
+        surface: TspSurface? = nil,
+        producerSequence: Int? = nil,
+        transient: Bool = false
+    ) {
+        guard role == .authoritative else { return }
+        pendingAppliedUpdates.append(TspAppliedUpdate(
+            payload: payload, surfaceID: surface?.id, incarnation: surface?.incarnation,
+            producerSequence: producerSequence, updateSequence: 0, transient: transient
+        ))
+    }
+
+    private func referencedBlobIDs(in value: TspValue) -> Set<String> {
+        var result = Set<String>()
+        func visit(_ value: TspValue) {
+            switch value {
+            case .string(let string):
+                let id = string.lowercased()
+                if id.count == 64, id.allSatisfy(\.isHexDigit) { result.insert(id) }
+            case .array(let values): values.forEach(visit)
+            case .object(let values): values.values.forEach(visit)
+            case .null, .bool, .number: break
+            }
+        }
+        visit(value)
+        return result
+    }
+
+    var retainedMemoryBytes: Int {
+        let documentBytes = (inlineSurface?.document.totalEstimatedBytes ?? 0)
+            + (screenSurface?.document.totalEstimatedBytes ?? 0)
+        return documentBytes + totalBlobBytes
+    }
+
+    func reclaimableRetainedBytes(protection: TspReclaimProtection) -> Int {
+        let documents = [inlineSurface, screenSurface].compactMap { $0 }
+        var bytes = 0
+        for surface in documents {
+            guard let main = surface.document.mainNode else { continue }
+            let acknowledged = surface.lastAckedSeq ?? (!isVisible ? surface.highestAppliedSeq : nil) ?? 0
+            for childID in main.children {
+                guard let child = surface.document.node(childID), child.settled,
+                      child.lastMutationSequence <= acknowledged,
+                      !protection.protects(surfaceID: surface.id, nodeID: childID)
+                else { continue }
+                bytes += child.estimatedBytes
+            }
+        }
+        let referenced = documents.reduce(into: Set<String>()) {
+            $0.formUnion($1.document.referencedBlobIDs)
+        }
+        bytes += blobs.reduce(0) { partial, item in
+            partial + (!referenced.contains(item.key) && !protection.blobIDs.contains(item.key)
+                ? item.value.data.count : 0)
+        }
+        return bytes
+    }
+
+    @discardableResult
+    func reclaimRetainedState(
+        toward target: Int,
+        protection: TspReclaimProtection
+    ) -> Int {
+        let before = retainedMemoryBytes
+        guard before > target else { return 0 }
+        var needed = before - target
+        let documents = [inlineSurface, screenSurface].compactMap { $0 }
+            .sorted { $0.document.totalEstimatedBytes > $1.document.totalEstimatedBytes }
+        for surface in documents where needed > 0 {
+            let acknowledged = surface.lastAckedSeq ?? (!isVisible ? surface.highestAppliedSeq : nil) ?? 0
+            let reclaimed = surface.document.reclaimSettledMainChildren(
+                bytes: needed, acknowledgedThrough: acknowledged, excluding: protection
+            )
+            needed -= reclaimed.freedBytes
+            guard !reclaimed.ids.isEmpty else { continue }
+            let operations = reclaimed.ids.map {
+                TspValue.array([.string("del"), .string($0)])
+            }
+            if let payload = rawPayload(verb: "f", json: [
+                "sf": .string(surface.id), "s": .number(Double(acknowledged)),
+                "ops": .array(operations),
+            ]) {
+                publishApplied(payload, surface: surface, producerSequence: nil)
+            }
+        }
+        if needed > 0 {
+            let referenced = documents.reduce(into: Set<String>()) {
+                $0.formUnion($1.document.referencedBlobIDs)
+            }
+            var removedBlobIDs: [String] = []
+            for (id, blob) in blobs.sorted(by: { $0.value.seq < $1.value.seq })
+                where needed > 0 && !referenced.contains(id) && !protection.blobIDs.contains(id) {
+                blobs.removeValue(forKey: id)
+                totalBlobBytes -= blob.data.count
+                needed -= blob.data.count
+                blobVersion &+= 1
+                removedBlobIDs.append(id)
+            }
+            if !removedBlobIDs.isEmpty {
+                publishApplied(
+                    Data(), surface: nil, producerSequence: nil,
+                    removedBlobIDs: removedBlobIDs
+                )
+            }
+        }
+        if retainedMemoryBytes < before { onUpdate?() }
+        return max(0, before - retainedMemoryBytes)
+    }
+
+    private func publishApplied(
+        _ payload: Data,
+        surface: TspSurface?,
+        producerSequence: Int?,
+        reset: Bool = false,
+        removedBlobIDs: [String] = []
+    ) {
+        appliedUpdateSequence &+= 1
+        let update = TspAppliedUpdate(
+            payload: payload, surfaceID: surface?.id, incarnation: surface?.incarnation,
+            producerSequence: producerSequence, updateSequence: appliedUpdateSequence,
+            transient: false, reset: reset, removedBlobIDs: removedBlobIDs
+        )
+        if let surface {
+            surface.highestAppliedUpdateSequence = update.updateSequence
+        }
+        onAppliedUpdate?(update)
+    }
     /// Look up a content-addressed binary blob by 64-char SHA-256 hex ID (memory first, then `$TERN_BLOB_DIR`).
     func blobData(for id: String) -> Data? {
         let normalized = id.lowercased()
@@ -300,19 +563,23 @@ final class TspSession {
             blobs[normalized] = hit
             return hit.data
         }
-        guard normalized.count == 64,
+        guard role == .authoritative,
+              normalized.count == 64,
               normalized.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }),
               let dir = ProcessInfo.processInfo.environment["TERN_BLOB_DIR"],
               !dir.isEmpty else {
             return nil
         }
         let path = (dir as NSString).appendingPathComponent(normalized)
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = attributes[.size] as? NSNumber,
+              size.intValue <= Self.maxSingleBlobBytes,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe]),
               data.count <= Self.maxSingleBlobBytes,
-              Self.sha256Hex(data) == normalized else {
+              Self.sha256Hex(data) == normalized,
+              storeBlob(id: normalized, data: data, mime: "application/octet-stream") else {
             return nil
         }
-        storeBlob(id: normalized, data: data, mime: "application/octet-stream")
         return data
     }
 
@@ -338,6 +605,9 @@ final class TspSession {
             guard surface.listen, canSendDirectReply else { continue }
             emitEvent(sf: surface.id, ev: "visible", fields: ["visible": .bool(visible)])
             if !visible {
+                surface.highestAppliedSeq = surface.producerSequenceByUpdate.values.max()
+                    ?? surface.highestAppliedSeq
+                surface.producerSequenceByUpdate.removeAll(keepingCapacity: true)
                 flushAck(for: surface)
             }
         }
@@ -351,13 +621,55 @@ final class TspSession {
     }
 
     /// Called by `TspSurfaceView` once per rendered display frame (§6.1).
-    func didDrawFrame(cols: Int? = nil, cellW: Double? = nil, cellH: Double? = nil) {
+    func didDrawFrame(
+        cols: Int? = nil,
+        cellW: Double? = nil,
+        cellH: Double? = nil,
+        consumedTransients: Bool = false
+    ) {
         if let cols { currentCols = max(1, cols) }
         if let cellW { currentCellW = max(1, cellW.rounded()) }
         if let cellH { currentCellH = max(1, cellH.rounded()) }
 
         guard let surface = activeSurface else { return }
         emitResizeIfNeeded(for: surface)
+        if role == .mirror {
+            let sequence = surface.highestAppliedUpdateSequence
+            guard sequence > surface.lastRenderedUpdateSequence else { return }
+            surface.lastRenderedUpdateSequence = sequence
+            onRendered?(surface.id, surface.incarnation, sequence, consumedTransients)
+        } else {
+            surface.highestAppliedSeq = surface.producerSequenceByUpdate
+                .filter { $0.key <= surface.highestAppliedUpdateSequence }
+                .values.max() ?? surface.highestAppliedSeq
+            flushAck(for: surface)
+        }
+    }
+
+    func applyRenderedWatermark(
+        surfaceID: String,
+        incarnation: UInt64,
+        updateSequence: UInt64,
+        consumedTransients: Bool
+    ) {
+        guard role == .authoritative,
+              let surface = openSurface(id: surfaceID),
+              surface.incarnation == incarnation,
+              updateSequence > surface.lastRenderedUpdateSequence else { return }
+        surface.lastRenderedUpdateSequence = min(updateSequence, surface.highestAppliedUpdateSequence)
+        let acknowledged = surface.producerSequenceByUpdate
+            .filter { $0.key <= surface.lastRenderedUpdateSequence }
+            .values.max()
+        if let acknowledged {
+            surface.highestAppliedSeq = max(surface.highestAppliedSeq ?? acknowledged, acknowledged)
+            surface.producerSequenceByUpdate = surface.producerSequenceByUpdate.filter {
+                $0.key > surface.lastRenderedUpdateSequence
+            }
+        }
+        if consumedTransients {
+            surface.document.pendingReveal = nil
+            surface.document.pendingScroll = nil
+        }
         flushAck(for: surface)
     }
 
@@ -608,6 +920,26 @@ final class TspSession {
         guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
         onUserInteraction?()
         emitEvent(sf: surfaceId, ev: "undo", fields: ["id": .string(nodeId)])
+
+    }
+    func forwardClientInteraction(
+        surfaceID: String,
+        incarnation: UInt64,
+        payload: Data
+    ) {
+        guard role == .authoritative,
+              payload.count <= MuxLimits.dataChunkBytes,
+              let surface = openSurface(id: surfaceID),
+              surface.incarnation == incarnation,
+              surface.listen,
+              payload.count >= 8,
+              payload.starts(with: [0x1B, 0x5F, 0x74, 0x73, 0x70, 0x3B]),
+              payload.suffix(2).elementsEqual([0x1B, 0x5C]) else { return }
+        let inner = Data(payload.dropFirst(6).dropLast(2))
+        guard let message = TspWire.split(inner), message.verb == "e",
+              let body = try? TspValue.parseJSON(message.body),
+              body["sf"]?.stringValue == surfaceID else { return }
+        writePty(payload)
     }
 
     func sendRawPty(_ data: Data) {
@@ -660,7 +992,7 @@ final class TspSession {
             let feats = Set(parsed["features"]?.arrayValue?.compactMap(\.stringValue) ?? [])
             programState = .live(app: app, version: ver, features: feats)
 
-            if replyToHelloOnMainActor {
+            if role == .authoritative {
                 let payload = TspCapabilities.makeHelloReplyPayload(
                     cols: currentCols,
                     cellW: currentCellW,
@@ -672,16 +1004,24 @@ final class TspSession {
                     writePty(encoded)
                 }
             }
+            if let payload = rawPayload(verb: "q", json: parsed.objectValue ?? [:]) {
+                queueApplied(payload)
+            }
         } else if q == "blobs" {
             let ids = parsed["ids"]?.arrayValue?.compactMap(\.stringValue) ?? []
             var have: [TspValue] = []
             have.reserveCapacity(ids.count)
             for id in ids {
+                let normalized = id.lowercased()
+                let missing = blobs[normalized] == nil
                 if blobData(for: id) != nil {
                     have.append(.string(id))
+                    if missing, let blob = blobs[normalized] {
+                        queueApplied(blobPayload(id: normalized, blob: blob))
+                    }
                 }
             }
-            if canSendDirectReply,
+            if role == .authoritative, canSendDirectReply,
                let encoded = TspWire.encode(verb: "r", payload: [
                    "r": .string("blobs"),
                    "have": .array(have),
@@ -702,23 +1042,28 @@ final class TspSession {
         }
         let id = Self.sha256Hex(decoded)
         let mime = msg.param("mime") ?? "application/octet-stream"
-        storeBlob(id: id, data: decoded, mime: mime)
+        guard storeBlob(id: id, data: decoded, mime: mime) else {
+            emitError(sf: nil, seq: nil, op: nil, msg: "retained-state pool exhausted")
+            return
+        }
+        if let blob = blobs[id] { queueApplied(blobPayload(id: id, blob: blob)) }
         onUpdate?()
     }
 
-    private func storeBlob(id: String, data: Data, mime: String) {
-        blobSeq &+= 1
-        if let existing = blobs[id] {
-            totalBlobBytes -= existing.data.count
+    @discardableResult
+    private func storeBlob(id: String, data: Data, mime: String) -> Bool {
+        let existingBytes = blobs[id]?.data.count ?? 0
+        let growth = max(0, data.count - existingBytes)
+        if growth > 0,
+           requestRetainedCapacity?(growth, TspReclaimProtection(blobIDs: [id])) == false {
+            return false
         }
+        blobSeq &+= 1
+        if let existing = blobs[id] { totalBlobBytes -= existing.data.count }
         blobs[id] = StoredBlob(data: data, mime: mime, seq: blobSeq)
         totalBlobBytes += data.count
-        while totalBlobBytes > Self.maxTotalBlobBytes, blobs.count > 1 {
-            guard let victim = blobs.min(by: { $0.value.seq < $1.value.seq })?.key,
-                  let removed = blobs.removeValue(forKey: victim) else { break }
-            totalBlobBytes -= removed.data.count
-        }
         blobVersion &+= 1
+        return true
     }
 
     private static func sha256Hex(_ data: Data) -> String {
@@ -763,6 +1108,8 @@ final class TspSession {
         let chat = (parsed["chat"]?.boolValue ?? false) || (role == "omp.session")
         let font = parsed["font"]?.stringValue ?? "mono"
 
+        let incarnation = applyingCanonicalIncarnation ?? ((incarnationClock[id] ?? 0) &+ 1)
+        incarnationClock[id] = max(incarnationClock[id] ?? 0, incarnation)
         let surface = TspSurface(
             id: id,
             mode: mode,
@@ -772,6 +1119,7 @@ final class TspSession {
             closable: closable,
             chat: chat,
             font: font,
+            incarnation: incarnation,
             nowMs: nowMsProvider()
         )
 
@@ -790,6 +1138,9 @@ final class TspSession {
             onTitleChange?(title)
         }
         onUpdate?()
+        if let payload = rawPayload(verb: "o", json: parsed.objectValue ?? [:]) {
+            queueApplied(payload, surface: surface)
+        }
     }
 
     private func handleFrame(_ body: Data) {
@@ -806,37 +1157,50 @@ final class TspSession {
             emitError(sf: sf, seq: seq, op: nil, msg: "unknown or closed surface '\(sf ?? "")'")
             return
         }
+        guard let seq else {
+            emitError(sf: sf, seq: nil, op: nil, msg: "frame sequence must be an integer")
+            return
+        }
         guard let ops = parsed["ops"]?.arrayValue else {
             emitError(sf: sf, seq: seq, op: nil, msg: "frame ops must be an array")
             return
         }
 
-        let errors = surface.document.applyFrame(
+        for id in referencedBlobIDs(in: .array(ops)) where blobs[id] == nil {
+            if blobData(for: id) != nil, let blob = blobs[id] {
+                queueApplied(blobPayload(id: id, blob: blob))
+            }
+        }
+        let result = surface.document.applyFrame(
             ops: ops,
             allowedKinds: TspCapabilities.supportedKindsSet,
-            nowMs: nowMsProvider()
+            nowMs: nowMsProvider(),
+            producerSequence: seq,
+            requestRetainedCapacity: requestRetainedCapacity
         )
         if surface.listen {
-            for err in errors {
+            for err in result.errors {
                 emitError(sf: sf, seq: seq, op: err.opIndex, msg: err.message)
             }
         }
-
-        if let seq {
-            surface.highestAppliedSeq = seq
+        let accepted = result.canonicalOperations
+        let transient = accepted.contains {
+            guard let name = $0.arrayValue?.first?.stringValue else { return false }
+            return name == "reveal" || name == "scroll"
         }
-
-        // Enforce 64 MiB retention budget (§6.3).
-        let evicted = surface.document.evictSettledMainChildren(budgetBytes: Self.retentionBudgetBytes)
-        if !evicted.isEmpty && surface.listen && canSendDirectReply {
-            emitEvent(sf: sf, ev: "gone", fields: ["ids": .array(evicted.map { .string($0) })])
+        if let payload = rawPayload(verb: "f", json: [
+            "sf": .string(sf),
+            "s": .number(Double(seq)),
+            "ops": .array(accepted),
+        ]) {
+            queueApplied(
+                payload, surface: surface, producerSequence: seq, transient: transient
+            )
         }
-
-        // Hidden panes ack immediately on apply so the program doesn't stall (§6.1).
         if !isVisible {
+            surface.highestAppliedSeq = seq
             flushAck(for: surface)
         }
-
         onUpdate?()
     }
 
@@ -849,20 +1213,23 @@ final class TspSession {
             return
         }
         guard let id = parsed["id"]?.stringValue, !id.isEmpty else { return }
+        let closing = openSurface(id: id)
         if let screen = screenSurface, screen.id == id {
             screenSurface = nil
             onUpdate?()
         } else if let inline = inlineSurface, inline.id == id {
             inline.document.closeKeepMain()
             inlineSurface = nil
-            if !hasLiveSurface {
-                onTitleChange?(nil)
-            }
+            if !hasLiveSurface { onTitleChange?(nil) }
             onUpdate?()
+        }
+        if let closing, let payload = rawPayload(verb: "x", json: parsed.objectValue ?? [:]) {
+            queueApplied(payload, surface: closing)
         }
     }
 
     private func emitError(sf: String?, seq: Int?, op: Int?, msg: String) {
+        guard role == .authoritative else { return }
         guard canSendDirectReply else { return }
         var fields: [String: TspValue] = ["msg": .string(msg)]
         if let seq { fields["s"] = .number(Double(seq)) }
@@ -875,6 +1242,13 @@ final class TspSession {
         payload["ev"] = .string(ev)
         if let sf { payload["sf"] = .string(sf) }
         guard let encoded = TspWire.encode(verb: "e", payload: payload) else { return }
-        writePty(encoded)
+        if role == .authoritative {
+            writePty(encoded)
+            return
+        }
+        let interactions: Set<String> = ["toggle", "focus", "select", "activate", "action", "edit", "undo"]
+        guard role == .mirror, interactions.contains(ev), let sf,
+              let surface = openSurface(id: sf) else { return }
+        onMirrorInteraction?(sf, surface.incarnation, encoded)
     }
 }
