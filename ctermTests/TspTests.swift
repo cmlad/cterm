@@ -578,13 +578,24 @@ final class TspTests: XCTestCase {
           ["add","main","s:1",null,{"id":"main","k":"col"}],
           ["add","dock","s:1",null,{"id":"dock","k":"col"}],
           ["add","layer","s:1",null,{"id":"layer","k":"col"}],
+          ["add","line","dock",null,{"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+            {"id":"line/mode","k":"row","p":{"role":"omp.composer.mode","title":"Shake to <64k on send","actions":{"click":"compaction.cancel"}},"c":[
+              {"id":"line/mode/lbl","k":"text","p":{"spans":[{"s":"accent strong","t":"Shake <64k"}]}}
+            ]},
+            {"id":"line/input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+          ]}],
+          ["add","ctx","dock",null,{"id":"ctx","k":"meter","p":{"role":"omp.composer.context","label":"42%","total":"200K","value":0.42}}],
           ["add","bar","dock",null,{"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
             {"id":"bar/model","k":"row","p":{"role":"omp.composer.model"},"c":[
               {"id":"bar/model/name","k":"text","p":{"spans":[{"t":"Gemini 4 Neon"}]}}
             ]},
+            {"id":"bar/effort","k":"row","p":{"role":"omp.composer.effort"},"c":[
+              {"id":"bar/effort/level","k":"text","p":{"text":"high"}}
+            ]},
             {"id":"bar/extras","k":"status","p":{"role":"omp.composer.extras"},"c":[
               {"id":"bar/extras/git","k":"seg","p":{"icon":"branch","spans":[{"t":"feature/very-long-branch-name"}]}}
-            ]}
+            ]},
+            {"id":"bar/usage","k":"text","p":{"role":"omp.composer.usage","text":"$1.23"}}
           ]}]
         ]}
         """#
@@ -593,41 +604,201 @@ final class TspTests: XCTestCase {
         let view = TspSurfaceView(session: session)
         view.workingDirectoryProvider = { "~/src/very/deep/nested/project/directory" }
         view.sessionNameProvider = { "A very long session title that would crowd the footer" }
-        view.frame = NSRect(x: 0, y: 0, width: 480, height: 400)
+        view.frame = NSRect(x: 0, y: 0, width: 1000, height: 600)
         view.renderNow()
+        view.layoutSubtreeIfNeeded()
 
         func findLabel(_ text: String, in root: NSView) -> TspSelectableLabel? {
             if let l = root as? TspSelectableLabel, l.stringValue == text { return l }
             for sub in root.subviews { if let f = findLabel(text, in: sub) { return f } }
             return nil
         }
+        func findEditor(_ root: NSView) -> TspEditorTextView? {
+            if let e = root as? TspEditorTextView { return e }
+            for sub in root.subviews { if let f = findEditor(sub) { return f } }
+            return nil
+        }
 
         let titleLbl = try XCTUnwrap(findLabel("A very long session title that would crowd the footer", in: view))
+        let shakeLbl = try XCTUnwrap(findLabel("Shake <64k", in: view))
         let dirLbl = try XCTUnwrap(findLabel("~/src/very/deep/nested/project/directory", in: view))
         let branchLbl = try XCTUnwrap(findLabel("feature/very-long-branch-name", in: view))
+        let editor = try XCTUnwrap(findEditor(view))
 
-        // On narrow windows (< 700pt), session title sits on its own row above dir/branch.
         let titleRect = view.convert(titleLbl.bounds, from: titleLbl)
+        let shakeRect = view.convert(shakeLbl.bounds, from: shakeLbl)
+        let editorRect = view.convert(editor.bounds, from: editor)
         let dirRect = view.convert(dirLbl.bounds, from: dirLbl)
-        // `TspSurfaceView` uses standard non-flipped AppKit coordinates (larger Y = visually higher).
-        XCTAssertGreaterThan(titleRect.minY, dirRect.maxY - 1, "Expected session title above dir row on narrow window")
 
-        // Ellipsis truncation + full-value tooltips on title, dir, and branch.
+        XCTAssertGreaterThan(titleRect.minY, editorRect.maxY - 1, "Expected session title above text box")
+        XCTAssertEqual(titleRect.midY, shakeRect.midY, accuracy: 4, "Expected Shake badge on same line as session title")
+        XCTAssertGreaterThan(shakeRect.minX, titleRect.maxX, "Expected Shake badge right of session title")
+        XCTAssertGreaterThan(shakeRect.maxX, editorRect.maxX - 30, "Expected Shake badge aligned to far right")
+        XCTAssertGreaterThan(editorRect.minY, dirRect.maxY - 1, "Expected footer dir row below text box")
+        XCTAssertGreaterThan(editorRect.width, 900)
         XCTAssertEqual(titleLbl.toolTip, "A very long session title that would crowd the footer")
         XCTAssertEqual(dirLbl.toolTip, "~/src/very/deep/nested/project/directory (click to copy)")
         XCTAssertEqual(branchLbl.toolTip, "feature/very-long-branch-name (click to copy)")
         XCTAssertEqual(dirLbl.lineBreakMode, .byTruncatingMiddle)
+        func findBarRow(_ root: NSView) -> TspComposerBarRow? {
+            if let r = root as? TspComposerBarRow { return r }
+            for sub in root.subviews { if let f = findBarRow(sub) { return f } }
+            return nil
+        }
+        let wideModel = try XCTUnwrap(findLabel("Gemini 4 Neon", in: view))
+        let wideEffort = try XCTUnwrap(findLabel("high", in: view))
+        let wideCtx = try XCTUnwrap(findLabel("42% / 200K", in: view))
+        let wideBar = try XCTUnwrap(findBarRow(view))
+        let wideModelRect = view.convert(wideModel.bounds, from: wideModel)
+        let wideEffortRect = view.convert(wideEffort.bounds, from: wideEffort)
+        // Effort sits right after model name (6pt alignment-rect gap ≈ 1-2 spaces, vs 16pt normal spacing).
+        XCTAssertEqual(wideBar.customSpacing(after: try XCTUnwrap(wideBar.modelView)), 6, accuracy: 0.5)
+        XCTAssertLessThan(wideEffortRect.minX - wideModelRect.maxX, 8)
+        XCTAssertEqual(wideBar.spacing, 16, accuracy: 0.5)
+        XCTAssertFalse(wideCtx.isHidden)
         XCTAssertEqual(branchLbl.lineBreakMode, .byTruncatingTail)
 
-        // On wide windows (>= 700pt), session title moves back inline on the same row as dir.
-        view.frame = NSRect(x: 0, y: 0, width: 960, height: 400)
-        view.layoutSubtreeIfNeeded()
+        // On tight widths: spacing halves (16 -> 8), context hides completely, and directory + branch shrink together equally.
+        view.frame = NSRect(x: 0, y: 0, width: 420, height: 400)
         view.renderNow()
-        let titleWide = try XCTUnwrap(findLabel("A very long session title that would crowd the footer", in: view))
-        let dirWide = try XCTUnwrap(findLabel("~/src/very/deep/nested/project/directory", in: view))
-        let titleWideRect = view.convert(titleWide.bounds, from: titleWide)
-        let dirWideRect = view.convert(dirWide.bounds, from: dirWide)
-        XCTAssertEqual(titleWideRect.midY, dirWideRect.midY, accuracy: 4, "Expected session title inline with dir on wide window")
+        view.layoutSubtreeIfNeeded()
+        let tightDir = try XCTUnwrap(findLabel("~/src/very/deep/nested/project/directory", in: view))
+        let tightBranch = try XCTUnwrap(findLabel("feature/very-long-branch-name", in: view))
+        let tightBar = try XCTUnwrap(findBarRow(view))
+        XCTAssertEqual(tightBar.spacing, 8, accuracy: 0.5, "Expected half spacing when bar is tight")
+        XCTAssertEqual(tightBar.contextView?.isHidden, true, "Expected context to hide completely when not enough space")
+        XCTAssertGreaterThan(tightDir.frame.width, 40, "Directory must not collapse to near-zero while branch stays wide")
+        XCTAssertEqual(tightDir.frame.width, tightBranch.frame.width, accuracy: 2.0, "Directory and branch should shrink together equally when constrained")
+    }
+
+    @MainActor
+    func testPullRequestLinkParsingResolutionAndClickableFooterChip() throws {
+        _ = NSApplication.shared
+
+        let parsed1 = TspGitPrHelper.parseSessionAndPr(from: "Fix auth · #1245")
+        XCTAssertEqual(parsed1.sessionName, "Fix auth")
+        XCTAssertEqual(parsed1.prNumber, 1245)
+
+        let parsed2 = TspGitPrHelper.parseSessionAndPr(from: "π · #42")
+        XCTAssertEqual(parsed2.sessionName, "")
+        XCTAssertEqual(parsed2.prNumber, 42)
+
+        let parsed3 = TspGitPrHelper.parseSessionAndPr(from: "· #99")
+        XCTAssertEqual(parsed3.sessionName, "")
+        XCTAssertEqual(parsed3.prNumber, 99)
+
+        let parsedOmp = TspGitPrHelper.parseSessionAndPr(from: "omp · #1245")
+        XCTAssertEqual(parsedOmp.sessionName, "")
+        XCTAssertEqual(parsedOmp.prNumber, 1245)
+
+        let parsedBare = TspGitPrHelper.parseSessionAndPr(from: "#1245")
+        XCTAssertEqual(parsedBare.sessionName, "")
+        XCTAssertEqual(parsedBare.prNumber, 1245)
+
+        let parsedNone = TspGitPrHelper.parseSessionAndPr(from: "Fix #1245 regression")
+        XCTAssertEqual(parsedNone.sessionName, "Fix #1245 regression")
+        XCTAssertNil(parsedNone.prNumber)
+
+        XCTAssertEqual(
+            TspGitPrHelper.pullRequestURL(prNumber: 1245, remoteURL: "git@github.com:cmlad/cterm.git")?.absoluteString,
+            "https://github.com/cmlad/cterm/pull/1245"
+        )
+        XCTAssertEqual(
+            TspGitPrHelper.pullRequestURL(prNumber: 1245, remoteURL: "https://github.com/cmlad/cterm.git")?.absoluteString,
+            "https://github.com/cmlad/cterm/pull/1245"
+        )
+        XCTAssertEqual(
+            TspGitPrHelper.pullRequestURL(prNumber: 77, remoteURL: "git@gitlab.com:team/sub/repo.git")?.absoluteString,
+            "https://gitlab.com/team/sub/repo/-/merge_requests/77"
+        )
+        XCTAssertEqual(
+            TspGitPrHelper.pullRequestURL(prNumber: 12, remoteURL: "https://bitbucket.org/team/repo.git")?.absoluteString,
+            "https://bitbucket.org/team/repo/pull-requests/12"
+        )
+
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let repoDotGit = tmpRoot.appendingPathComponent("repo/.git", isDirectory: true)
+        let nestedSubdir = tmpRoot.appendingPathComponent("repo/a/b", isDirectory: true)
+        let wtGitDir = repoDotGit.appendingPathComponent("worktrees/wt1", isDirectory: true)
+        let wtDir = tmpRoot.appendingPathComponent("wt1/sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedSubdir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: wtGitDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: wtDir, withIntermediateDirectories: true)
+        try "[remote \"origin\"]\n\turl = git@github.com:cmlad/cterm.git\n".write(
+            to: repoDotGit.appendingPathComponent("config"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "../..\n".write(to: wtGitDir.appendingPathComponent("commondir"), atomically: true, encoding: .utf8)
+        try "gitdir: \(wtGitDir.path)\n".write(
+            to: tmpRoot.appendingPathComponent("wt1/.git"),
+            atomically: true,
+            encoding: .utf8
+        )
+        XCTAssertEqual(
+            TspGitPrHelper.resolvePullRequestURL(prNumber: 1245, workingDirectory: nestedSubdir.path)?.absoluteString,
+            "https://github.com/cmlad/cterm/pull/1245"
+        )
+        XCTAssertEqual(
+            TspGitPrHelper.resolvePullRequestURL(prNumber: 1245, workingDirectory: wtDir.path)?.absoluteString,
+            "https://github.com/cmlad/cterm/pull/1245"
+        )
+
+        let session = TspSession(replyToHelloOnMainActor: false) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col"}],
+          ["add","layer","s:1",null,{"id":"layer","k":"col"}],
+          ["add","line","dock",null,{"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+            {"id":"ed","k":"editor","p":{"text":"","cursor":0}}
+          ]}],
+          ["add","bar","dock",null,{"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+            {"id":"bar/extras","k":"status","p":{"role":"omp.composer.extras"},"c":[
+              {"id":"bar/extras/git","k":"seg","p":{"icon":"branch","spans":[{"t":"feature/pr-link"}]}}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+        let view = TspSurfaceView(session: session)
+        view.workingDirectoryProvider = { "~/src/cterm" }
+        view.rawWorkingDirectoryProvider = { nestedSubdir.path }
+        view.sessionNameProvider = { "Polish PR footer · #1245" }
+        var openedURLs: [URL] = []
+        view.onOpenURL = { openedURLs.append($0) }
+        view.frame = NSRect(x: 0, y: 0, width: 1000, height: 600)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func findLabel(_ text: String, in root: NSView) -> TspSelectableLabel? {
+            if let l = root as? TspSelectableLabel, l.stringValue == text { return l }
+            for sub in root.subviews { if let f = findLabel(text, in: sub) { return f } }
+            return nil
+        }
+        let titleLbl = try XCTUnwrap(findLabel("Polish PR footer", in: view))
+        XCTAssertNil(findLabel("Polish PR footer · #1245", in: view))
+        let prLbl = try XCTUnwrap(findLabel("PR #1245", in: view))
+        XCTAssertEqual(prLbl.toolTip, "https://github.com/cmlad/cterm/pull/1245")
+        XCTAssertEqual(titleLbl.toolTip, "Polish PR footer")
+
+        let prBox = try XCTUnwrap(prLbl.superview)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ))
+        prBox.mouseDown(with: click)
+        XCTAssertEqual(openedURLs.map(\.absoluteString), ["https://github.com/cmlad/cterm/pull/1245"])
     }
 
     @MainActor

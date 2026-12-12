@@ -1314,6 +1314,10 @@ final class PaneTree<Leaf: NSView> {
         leafNode(for: leaf)?.installTspOverlay(overlay)
     }
 
+    func tspOverlay(for leaf: Leaf) -> NSView? {
+        leafNode(for: leaf)?.tspOverlay
+    }
+
     func isSearchVisible(for leaf: Leaf) -> Bool {
         guard let bar = leafNode(for: leaf)?.searchBar else { return false }
         return !bar.isHidden

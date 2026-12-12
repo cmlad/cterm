@@ -7,6 +7,8 @@ import GhosttyKit
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, UNUserNotificationCenterDelegate {
     private var runtime: GhosttyRuntime?
     private var windowControllers: [ObjectIdentifier: TerminalWindowController] = [:]
+    private var ompForkServer: OmpForkServer?
+    var forkSocketPath: String? { ompForkServer?.socketPath }
     private var notificationAuthorized = false
     static func main() {
         let application = NSApplication.shared
@@ -28,6 +30,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         do {
             let runtime = try GhosttyRuntime()
             self.runtime = runtime
+            let forkServer = OmpForkServer { [weak self] request in
+                self?.handleForkRequest(request) ?? .error(kind: "failed", message: "cterm is shutting down")
+            }
+            do {
+                try forkServer.start()
+                self.ompForkServer = forkServer
+            } catch {
+                NSLog("cterm: OmpForkServer failed to start: %@", error.localizedDescription)
+            }
             createTerminalWindow(context: GHOSTTY_SURFACE_CONTEXT_WINDOW)
             NSApp.activate(ignoringOtherApps: true)
         } catch {
@@ -59,6 +70,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let controllers = Array(windowControllers.values)
         controllers.forEach { $0.shutdown() }
         windowControllers.removeAll()
+        ompForkServer?.stop()
+        ompForkServer = nil
         runtime?.shutdown()
         runtime = nil
     }
@@ -289,6 +302,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 return
             }
         }
+    }
+
+    private func handleForkRequest(_ request: OmpForkRequest) -> OmpForkResponse {
+        for controller in windowControllers.values {
+            if let response = controller.forkPane(
+                paneNumber: request.block,
+                openInNewTab: request.openInNewTab,
+                direction: request.direction
+            ) {
+                return response
+            }
+        }
+        return .error(kind: "not_found", message: "Pane \(request.block) was not found")
     }
 
     nonisolated func userNotificationCenter(

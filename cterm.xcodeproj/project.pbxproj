@@ -38,6 +38,9 @@
 		A0000000000000000000011E /* AgentAttentionTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000219 /* AgentAttentionTracker.swift */; };
 		A0000000000000000000011F /* AgentAttentionTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000219 /* AgentAttentionTracker.swift */; };
 		A00000000000000000000120 /* AgentAttentionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021A /* AgentAttentionTests.swift */; };
+		A00000000000000000000121 /* OmpForkServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021B /* OmpForkServer.swift */; };
+		A00000000000000000000122 /* OmpForkServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021B /* OmpForkServer.swift */; };
+		A00000000000000000000123 /* OmpForkServerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000021C /* OmpForkServerTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -67,6 +70,8 @@
 		A00000000000000000000218 /* TspTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspTests.swift; sourceTree = "<group>"; };
 		A00000000000000000000219 /* AgentAttentionTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentAttentionTracker.swift; sourceTree = "<group>"; };
 		A0000000000000000000021A /* AgentAttentionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentAttentionTests.swift; sourceTree = "<group>"; };
+		A0000000000000000000021B /* OmpForkServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmpForkServer.swift; sourceTree = "<group>"; };
+		A0000000000000000000021C /* OmpForkServerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmpForkServerTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -103,6 +108,7 @@
 				A00000000000000000000203 /* TerminalWindowController.swift */,
 				A00000000000000000000212 /* TabBarView.swift */,
 				A00000000000000000000219 /* AgentAttentionTracker.swift */,
+				A0000000000000000000021B /* OmpForkServer.swift */,
 				A00000000000000000000403 /* GhosttyBridge */,
 				A00000000000000000000408 /* Tsp */,
 				A00000000000000000000404 /* Resources */,
@@ -135,7 +141,7 @@
 			sourceTree = "<group>";
 		};
 		A00000000000000000000404 /* Resources */ = {isa = PBXGroup; children = (A00000000000000000000209 /* Ghostty-LICENSE.txt */, A00000000000000000000213 /* AppIcon.icns */,); path = Resources; sourceTree = "<group>"; };
-		A00000000000000000000405 /* ctermTests */ = {isa = PBXGroup; children = (A0000000000000000000020E /* PaneTreeTests.swift */, A00000000000000000000218 /* TspTests.swift */, A0000000000000000000021A /* AgentAttentionTests.swift */,); path = ctermTests; sourceTree = "<group>"; };
+		A00000000000000000000405 /* ctermTests */ = {isa = PBXGroup; children = (A0000000000000000000020E /* PaneTreeTests.swift */, A00000000000000000000218 /* TspTests.swift */, A0000000000000000000021A /* AgentAttentionTests.swift */, A0000000000000000000021C /* OmpForkServerTests.swift */,); path = ctermTests; sourceTree = "<group>"; };
 		A00000000000000000000406 /* Frameworks */ = {isa = PBXGroup; children = (A0000000000000000000020A /* GhosttyKit.xcframework */, A0000000000000000000020B /* AppKit.framework */, A0000000000000000000020C /* UniformTypeIdentifiers.framework */, A0000000000000000000020D /* Carbon.framework */,); name = Frameworks; sourceTree = "<group>"; };
 		A00000000000000000000407 /* Products */ = {isa = PBXGroup; children = (A0000000000000000000020F /* cterm.app */, A00000000000000000000210 /* ctermTests.xctest */,); name = Products; sourceTree = "<group>"; };
 /* End PBXGroup section */
@@ -189,8 +195,8 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		A00000000000000000000601 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000101, A00000000000000000000102, A00000000000000000000103, A00000000000000000000112 /* TabBarView.swift in Sources */, A0000000000000000000011E /* AgentAttentionTracker.swift in Sources */, A00000000000000000000104, A00000000000000000000105, A00000000000000000000106, A00000000000000000000107, A00000000000000000000108, A00000000000000000000110 /* ModifierKeyState.swift in Sources */, A00000000000000000000115 /* TspWire.swift in Sources */, A00000000000000000000116 /* TspDocument.swift in Sources */, A00000000000000000000117 /* TspSession.swift in Sources */, A00000000000000000000118 /* TspSurfaceView.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
-		A00000000000000000000602 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000010E /* PaneTree.swift in Sources */, A0000000000000000000010F /* PaneTreeTests.swift in Sources */, A00000000000000000000111 /* ModifierKeyState.swift in Sources */, A00000000000000000000113 /* TabBarView.swift in Sources */, A0000000000000000000011F /* AgentAttentionTracker.swift in Sources */, A00000000000000000000119 /* TspWire.swift in Sources */, A0000000000000000000011A /* TspDocument.swift in Sources */, A0000000000000000000011B /* TspSession.swift in Sources */, A0000000000000000000011C /* TspSurfaceView.swift in Sources */, A0000000000000000000011D /* TspTests.swift in Sources */, A00000000000000000000120 /* AgentAttentionTests.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000601 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000101, A00000000000000000000102, A00000000000000000000103, A00000000000000000000112 /* TabBarView.swift in Sources */, A0000000000000000000011E /* AgentAttentionTracker.swift in Sources */, A00000000000000000000121 /* OmpForkServer.swift in Sources */, A00000000000000000000104, A00000000000000000000105, A00000000000000000000106, A00000000000000000000107, A00000000000000000000108, A00000000000000000000110 /* ModifierKeyState.swift in Sources */, A00000000000000000000115 /* TspWire.swift in Sources */, A00000000000000000000116 /* TspDocument.swift in Sources */, A00000000000000000000117 /* TspSession.swift in Sources */, A00000000000000000000118 /* TspSurfaceView.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000602 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000010E /* PaneTree.swift in Sources */, A0000000000000000000010F /* PaneTreeTests.swift in Sources */, A00000000000000000000111 /* ModifierKeyState.swift in Sources */, A00000000000000000000113 /* TabBarView.swift in Sources */, A0000000000000000000011F /* AgentAttentionTracker.swift in Sources */, A00000000000000000000122 /* OmpForkServer.swift in Sources */, A00000000000000000000119 /* TspWire.swift in Sources */, A0000000000000000000011A /* TspDocument.swift in Sources */, A0000000000000000000011B /* TspSession.swift in Sources */, A0000000000000000000011C /* TspSurfaceView.swift in Sources */, A0000000000000000000011D /* TspTests.swift in Sources */, A00000000000000000000120 /* AgentAttentionTests.swift in Sources */, A00000000000000000000123 /* OmpForkServerTests.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */

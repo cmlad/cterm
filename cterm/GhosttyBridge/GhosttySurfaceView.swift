@@ -14,6 +14,9 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     private let runtime: GhosttyRuntime
     private var surface: ghostty_surface_t?
     weak var owner: TerminalWindowController?
+    private static var nextPaneNumber = 1
+    let paneNumber: Int
+    private(set) var ompSessionFile: String?
 
     private(set) var terminalTitle = ""
     private var titleOwnerPid: pid_t = 0
@@ -43,7 +46,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     /// Session name derived from OSC 0/2 terminal title when distinct from generic `omp`/shell names.
     var tspSessionName: String {
         var raw = terminalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        for prefix in ["π ", "omp - ", "omp: ", "omp · ", "omp — "] {
+        for prefix in ["π ", "omp - ", "omp: ", "omp — "] {
             if raw.hasPrefix(prefix) {
                 raw = String(raw.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             }
@@ -119,11 +122,16 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     init(
         runtime: GhosttyRuntime,
         workingDirectory: String,
-        context: ghostty_surface_context_e
+        context: ghostty_surface_context_e,
+        forkSocketPath: String? = nil,
+        initialInput: String? = nil
     ) throws {
         self.runtime = runtime
         self.workingDirectory = workingDirectory
         self.executableName = Self.defaultShellName()
+        let assignedPaneNumber = Self.nextPaneNumber
+        Self.nextPaneNumber += 1
+        self.paneNumber = assignedPaneNumber
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         appearance = NSAppearance(named: .darkAqua)
 
@@ -136,18 +144,29 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         config.scale_factor = Double(NSScreen.main?.backingScaleFactor ?? 1)
         config.context = context
 
-        let envPairs: [(String, String)] = [
-            ("TERM_PROGRAM", TspCapabilities.termName),
+        let termProgram = (forkSocketPath?.isEmpty == false) ? "tern" : TspCapabilities.termName
+        var envPairs: [(String, String)] = [
+            ("TERM_PROGRAM", termProgram),
             ("TERM_PROGRAM_VERSION", TspCapabilities.termVersion),
         ]
+        if let forkSocketPath, !forkSocketPath.isEmpty {
+            envPairs.append(("TERN_PANE_SOCKET", forkSocketPath))
+            envPairs.append(("TERN_PANE", String(assignedPaneNumber)))
+            envPairs.append(("PI_BROWSER_TERN", "0"))
+        }
         let cKeys = envPairs.map { strdup($0.0) }
         let cVals = envPairs.map { strdup($0.1) }
+        let cInitialInput = initialInput.flatMap { $0.isEmpty ? nil : strdup($0) }
         defer {
             cKeys.forEach { free($0) }
             cVals.forEach { free($0) }
+            if let cInitialInput { free(cInitialInput) }
         }
         var envVars: [ghostty_env_var_s] = zip(cKeys, cVals).map { k, v in
             ghostty_env_var_s(key: k, value: v)
+        }
+        if let cInitialInput {
+            config.initial_input = UnsafePointer(cInitialInput)
         }
 
         let created: ghostty_surface_t? = workingDirectory.withCString { pointer in
@@ -860,22 +879,32 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         owner?.surfaceDidUpdateProgramStatus(self, data: data)
     }
 
+    func handleUserVar(_ data: Data) {
+        guard let parsed = OmpUserVar.parse(data) else { return }
+        if parsed.key == "omp_session_file" {
+            ompSessionFile = parsed.value.isEmpty ? nil : parsed.value
+        }
+    }
+
     func handleTspApc(_ data: Data) {
         tspSession.handleApcPayload(data)
     }
 
     func handleTspPromptStart() {
         tspSession.handlePromptStart()
+        ompSessionFile = nil
         owner?.surfacePromptDidStart(self)
     }
 
     func handleTspFullReset() {
         tspSession.handleFullReset()
+        ompSessionFile = nil
         owner?.surfaceDidFullReset(self)
     }
 
     func handleTspProcessExit() {
         tspSession.handleProcessExit()
+        ompSessionFile = nil
         owner?.surfaceProcessDidExit(self)
     }
 
@@ -1016,8 +1045,9 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
                     String(cString: $0)
                 }
             }
-            if !path.isEmpty {
+            if !path.isEmpty, path != workingDirectory {
                 workingDirectory = path
+                tspOverlayView?.invalidateDockForChromeUpdate()
             }
         }
 

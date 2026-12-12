@@ -1761,6 +1761,227 @@ final class TspEditorTextView: NSTextView {
     }
 }
 
+/// Parses `omp`'s OSC 0 title (`"<sessionName> · #1245"`) and resolves GitHub/GitLab/Bitbucket PR URLs
+/// from the local `.git/config` without spawning subprocesses.
+enum TspGitPrHelper {
+    /// Splits a raw session title into clean session name + optional PR number when it ends with `· #<digits>`.
+    static func parseSessionAndPr(from raw: String) -> (sessionName: String, prNumber: Int?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", nil) }
+        if let range = trimmed.range(of: #"(?:^|\s)·\s*#([1-9][0-9]*)$"#, options: .regularExpression) {
+            let suffix = trimmed[range]
+            if let hashIdx = suffix.lastIndex(of: "#"),
+               let num = Int(suffix[suffix.index(after: hashIdx)...]) {
+                var name = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if name == "π" || name == "omp" { name = "" }
+                return (name, num)
+            }
+        }
+        if let range = trimmed.range(of: #"^#([1-9][0-9]*)$"#, options: .regularExpression),
+           let num = Int(trimmed[trimmed.index(after: range.lowerBound)...]) {
+            return ("", num)
+        }
+        return (trimmed, nil)
+    }
+
+    /// Reads the git remote URL (`origin` preferred, else first remote) for `workingDirectory`
+    /// (supporting normal repos and linked worktrees where `.git` is a `gitdir:` file).
+    static func gitRemoteURL(for workingDirectory: String) -> String? {
+        guard !workingDirectory.isEmpty else { return nil }
+        let fm = FileManager.default
+        var dir = URL(fileURLWithPath: workingDirectory, isDirectory: true).standardizedFileURL
+        while true {
+            let dotGit = dir.appendingPathComponent(".git")
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: dotGit.path, isDirectory: &isDir) {
+                let configURL: URL?
+                if isDir.boolValue {
+                    configURL = dotGit.appendingPathComponent("config")
+                } else if let text = try? String(contentsOf: dotGit, encoding: .utf8),
+                          let line = text.split(whereSeparator: \.isNewline)
+                              .first(where: { $0.lowercased().hasPrefix("gitdir:") }) {
+                    let rawPath = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let gitDir = rawPath.hasPrefix("/")
+                        ? URL(fileURLWithPath: rawPath, isDirectory: true)
+                        : dir.appendingPathComponent(rawPath, isDirectory: true).standardizedFileURL
+                    let commonDirFile = gitDir.appendingPathComponent("commondir")
+                    if let commonRaw = try? String(contentsOf: commonDirFile, encoding: .utf8)
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                       !commonRaw.isEmpty {
+                        let commonDir = commonRaw.hasPrefix("/")
+                            ? URL(fileURLWithPath: commonRaw, isDirectory: true)
+                            : gitDir.appendingPathComponent(commonRaw, isDirectory: true).standardizedFileURL
+                        configURL = commonDir.appendingPathComponent("config")
+                    } else {
+                        configURL = gitDir.appendingPathComponent("config")
+                    }
+                } else {
+                    configURL = nil
+                }
+                if let configURL, let configText = try? String(contentsOf: configURL, encoding: .utf8) {
+                    return parseRemoteURL(fromGitConfig: configText)
+                }
+                return nil
+            }
+            let parent = dir.deletingLastPathComponent()
+            if parent.path == dir.path { return nil }
+            dir = parent
+        }
+    }
+
+    /// Extracts `remote.origin.url` (or the first `[remote "..."]` url) from a `.git/config` file.
+    static func parseRemoteURL(fromGitConfig content: String) -> String? {
+        var currentRemote: String?
+        var firstRemoteURL: String?
+        for rawLine in content.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") { continue }
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                let header = line.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
+                if header.lowercased().hasPrefix("remote "),
+                   let q1 = header.firstIndex(of: "\""),
+                   let q2 = header.lastIndex(of: "\""), q2 > q1 {
+                    currentRemote = String(header[header.index(after: q1)..<q2])
+                } else {
+                    currentRemote = nil
+                }
+                continue
+            }
+            guard let remote = currentRemote else { continue }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+            guard key == "url" else { continue }
+            let val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            guard !val.isEmpty else { continue }
+            if remote == "origin" { return val }
+            if firstRemoteURL == nil { firstRemoteURL = val }
+        }
+        return firstRemoteURL
+    }
+
+    /// Builds a clickable HTTPS PR/MR URL from a git remote URL and PR number.
+    static func pullRequestURL(prNumber: Int, remoteURL: String) -> URL? {
+        let trimmed = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard prNumber > 0, !trimmed.isEmpty else { return nil }
+        let host: String
+        var repoPath: String
+
+        if trimmed.contains("://") {
+            guard let comps = URLComponents(string: trimmed),
+                  let h = comps.host, !h.isEmpty else { return nil }
+            host = h
+            repoPath = comps.path
+        } else if let colon = trimmed.firstIndex(of: ":") {
+            let hostPart = String(trimmed[..<colon])
+            host = hostPart.split(separator: "@").last.map(String.init) ?? hostPart
+            repoPath = String(trimmed[trimmed.index(after: colon)...])
+        } else {
+            return nil
+        }
+
+        while repoPath.hasPrefix("/") { repoPath.removeFirst() }
+        while repoPath.hasSuffix("/") { repoPath.removeLast() }
+        if repoPath.hasSuffix(".git") { repoPath.removeLast(4) }
+        guard !host.isEmpty, !repoPath.isEmpty else { return nil }
+
+        let lowerHost = host.lowercased()
+        let prPath: String
+        if lowerHost.contains("gitlab") {
+            prPath = "/\(repoPath)/-/merge_requests/\(prNumber)"
+        } else if lowerHost.contains("bitbucket") {
+            prPath = "/\(repoPath)/pull-requests/\(prNumber)"
+        } else {
+            prPath = "/\(repoPath)/pull/\(prNumber)"
+        }
+        return URL(string: "https://\(host)\(prPath)")
+    }
+
+    static func resolvePullRequestURL(prNumber: Int, workingDirectory: String) -> URL? {
+        guard let remote = gitRemoteURL(for: workingDirectory) else { return nil }
+        return pullRequestURL(prNumber: prNumber, remoteURL: remote)
+    }
+}
+
+/// Responsive composer footer bar: keeps model + effort tightly paired (`6pt`), halves inter-item
+/// spacing (`16pt` → `8pt`) when horizontal space gets tight, and completely hides context summary
+/// before dir/branch get crushed.
+final class TspComposerBarRow: NSStackView {
+    var normalSpacing: CGFloat = 16
+    var tightSpacing: CGFloat = 8
+    var modelEffortSpacing: CGFloat = 6
+    weak var modelView: NSView?
+    weak var effortView: NSView?
+    weak var contextView: NSView?
+    weak var flexSpacer: NSView?
+    var shrinkableViews: [NSView] = []
+    private var cachedNaturalWidths: [ObjectIdentifier: CGFloat] = [:]
+
+    private func naturalWidth(of view: NSView) -> CGFloat {
+        let id = ObjectIdentifier(view)
+        if let cached = cachedNaturalWidths[id], cached > 0 {
+            return cached
+        }
+        let intrinsic = view.intrinsicContentSize.width
+        let w = intrinsic > 0 ? intrinsic : view.fittingSize.width
+        if w > 0 { cachedNaturalWidths[id] = w }
+        return max(0, w)
+    }
+
+    private func totalWidth(spacing sp: CGFloat, includeContext: Bool, useShrinkFloor: Bool) -> CGFloat {
+        let shrinkSet = Set(shrinkableViews.map(ObjectIdentifier.init))
+        var items: [NSView] = []
+        for v in arrangedSubviews {
+            if v === flexSpacer { continue }
+            if v === contextView && !includeContext { continue }
+            items.append(v)
+        }
+        guard !items.isEmpty else { return 0 }
+        var sum: CGFloat = edgeInsets.left + edgeInsets.right
+        for (idx, v) in items.enumerated() {
+            if useShrinkFloor && shrinkSet.contains(ObjectIdentifier(v)) {
+                sum += min(naturalWidth(of: v), 72)
+            } else {
+                sum += naturalWidth(of: v)
+            }
+            if idx + 1 < items.count {
+                if v === modelView && items[idx + 1] === effortView {
+                    sum += modelEffortSpacing
+                } else {
+                    sum += sp
+                }
+            }
+        }
+        // Account for flexSpacer's extra gap when present between left and right groups.
+        if flexSpacer != nil, items.count >= 2 {
+            sum += sp
+        }
+        return sum
+    }
+
+    override func layout() {
+        let avail = bounds.width
+        if avail > 1 {
+            let naturalAtNormal = totalWidth(spacing: normalSpacing, includeContext: true, useShrinkFloor: false)
+            let isTight = naturalAtNormal > avail
+            let desiredSpacing = isTight ? tightSpacing : normalSpacing
+            if abs(spacing - desiredSpacing) > 0.5 {
+                spacing = desiredSpacing
+            }
+            if let modelView, effortView != nil {
+                setCustomSpacing(modelEffortSpacing, after: modelView)
+            }
+            if let contextView {
+                let minNeededWithContext = totalWidth(spacing: desiredSpacing, includeContext: true, useShrinkFloor: true)
+                let shouldHideContext = minNeededWithContext > avail
+                if contextView.isHidden != shouldHideContext {
+                    contextView.isHidden = shouldHideContext
+                }
+            }
+        }
+        super.layout()
+    }
+}
+
 // MARK: - Main Pure-AppKit TSP Surface View
 
 final class TspSurfaceView: NSView {
@@ -1804,6 +2025,7 @@ final class TspSurfaceView: NSView {
     private var effortMenuHandlers: [EffortMenuTarget] = []
     private var dockEmptyHeightConstraint: NSLayoutConstraint?
     private var pickerViewCache: [String: TspPickerView] = [:]
+    private var cachedGitRemoteByCwd: [String: String] = [:]
     private let nativeEditorBox = FlippedView()
     private let nativeEditorScroll = NSScrollView()
     private let nativeEditorView = TspEditorTextView()
@@ -1834,6 +2056,12 @@ final class TspSurfaceView: NSView {
     var workingDirectoryProvider: (() -> String)?
     /// Current session title derived from terminal OSC 0/2 title or surface title.
     var sessionNameProvider: (() -> String)?
+    /// Raw unformatted working directory path (e.g. `/Users/chris/src/cterm`) used to resolve git remote for PR links.
+    var rawWorkingDirectoryProvider: (() -> String)?
+    /// Optional override for resolving a PR number to a clickable URL (defaults to reading local `.git/config`).
+    var pullRequestURLProvider: ((Int) -> URL?)?
+    /// Optional URL open hook (defaults to `NSWorkspace.shared.open`).
+    var onOpenURL: ((URL) -> Void)?
     override var intrinsicContentSize: NSSize {
         NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
     }
@@ -2278,6 +2506,13 @@ final class TspSurfaceView: NSView {
         DispatchQueue.main.async { [weak self] in
             self?.renderNow()
         }
+    }
+
+    /// Re-renders composer metadata (session name / PR link) when terminal OSC 0 title updates asynchronously.
+    func refreshComposerMetadata() {
+        guard session.activeSurface != nil else { return }
+        lastDockSubtreeVersion = 0
+        scheduleRender()
     }
 
     func renderNow() {
@@ -2829,6 +3064,8 @@ final class TspSurfaceView: NSView {
             content = buildNotice(node, doc: doc, sans: sans)
         } else if node.role == "omp.recap" {
             content = buildRecap(node, doc: doc, sans: sans)
+        } else if node.role == "omp.composer.line" {
+            content = buildComposerLine(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         } else if node.role == "omp.composer.bar" {
             content = buildComposerBar(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         } else if node.role == "omp.composer.chip" {
@@ -3208,6 +3445,83 @@ final class TspSurfaceView: NSView {
         return wrap
     }
 
+    /// Composer input row (`omp.composer.line`): puts the session name above the box (left-aligned),
+    /// hoists any mode/compaction badge (e.g. `Shake <64k`) to the far right on that same top line,
+    /// and gives the text box 100% full width underneath.
+    private func buildComposerLine(
+        _ node: TspNode,
+        doc: TspDocument,
+        surface: TspSurface,
+        sans: Bool,
+        nowMs: Double
+    ) -> NSView {
+        let visible = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
+        let modeNodes = visible.filter {
+            let r = $0.role ?? ""
+            return r == "omp.composer.mode" || r.hasPrefix("omp.composer.mode-")
+        }
+        let inputNodes = visible.filter {
+            let r = $0.role ?? ""
+            return !(r == "omp.composer.mode" || r.hasPrefix("omp.composer.mode-"))
+        }
+
+        let parsedTitle = resolvedSessionAndPr(surface: surface)
+        let sessionName = parsedTitle.sessionName
+
+        let outer = NSStackView()
+        outer.translatesAutoresizingMaskIntoConstraints = false
+        outer.orientation = .vertical
+        outer.alignment = .leading
+        outer.spacing = 5
+        outer.setClippingResistancePriority(.init(1), for: .horizontal)
+        outer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+        if !sessionName.isEmpty || !modeNodes.isEmpty {
+            let topRow = NSStackView()
+            topRow.translatesAutoresizingMaskIntoConstraints = false
+            topRow.orientation = .horizontal
+            topRow.alignment = .centerY
+            topRow.spacing = 10
+            topRow.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 0, right: 2)
+            topRow.setClippingResistancePriority(.init(240), for: .horizontal)
+            topRow.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+            if !sessionName.isEmpty {
+                let titleLbl = makeLabel(NSAttributedString(string: sessionName, attributes: [
+                    .font: TspPalette.bodyFont(sans: sans, size: 13),
+                    .foregroundColor: TspPalette.footerFg,
+                ]), selectable: true, wraps: false)
+                titleLbl.toolTip = sessionName
+                titleLbl.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+                titleLbl.setContentCompressionResistancePriority(.init(100), for: .horizontal)
+                topRow.addArrangedSubview(titleLbl)
+            }
+
+            let flexSpacer = NSView()
+            flexSpacer.translatesAutoresizingMaskIntoConstraints = false
+            flexSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+            flexSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+            topRow.addArrangedSubview(flexSpacer)
+
+            for modeNode in modeNodes {
+                let mv = buildView(for: modeNode, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+                mv.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+                mv.setContentCompressionResistancePriority(.init(230), for: .horizontal)
+                topRow.addArrangedSubview(mv)
+            }
+
+            outer.addArrangedSubview(topRow)
+            topRow.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
+        }
+
+        for child in inputNodes {
+            let v = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            outer.addArrangedSubview(v)
+            v.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
+        }
+        return outer
+    }
+
     /// Composer metadata bar: model name, effort, cwd before git branch, session name, context % / total, usage.
     /// Suppresses the Enter icon and deduplicates Stop when `omp.working.stop` is shown above the box.
     private func buildComposerBar(
@@ -3246,24 +3560,17 @@ final class TspSurfaceView: NSView {
         }()
 
         let cwdText = workingDirectoryProvider?() ?? ""
-        let sessionName: String = {
-            let fromTerm = sessionNameProvider?() ?? ""
-            if !fromTerm.isEmpty { return fromTerm }
-            let fromSurface = (surface.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return (fromSurface.isEmpty || fromSurface == "omp") ? "" : fromSurface
-        }()
-
         let narrow = isComposerNarrow
         lastComposerNarrow = narrow
 
-        let row = NSStackView()
+        let row = TspComposerBarRow()
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = narrow ? 12 : 16
-        row.edgeInsets = narrow && !sessionName.isEmpty
-            ? NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-            : NSEdgeInsets(top: 3, left: 0, bottom: 0, right: 0)
+        row.normalSpacing = 16
+        row.tightSpacing = 8
+        row.spacing = 16
+        row.edgeInsets = NSEdgeInsets(top: 3, left: 0, bottom: 0, right: 0)
         row.setClippingResistancePriority(.init(240), for: .horizontal)
         row.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
@@ -3273,30 +3580,25 @@ final class TspSurfaceView: NSView {
             row.addArrangedSubview(v)
         }
 
-        func makeSessionLabel() -> NSTextField {
-            let lbl = makeLabel(NSAttributedString(string: sessionName, attributes: [
-                .font: TspPalette.bodyFont(sans: sans, size: 13.5),
-                .foregroundColor: TspPalette.footerFg,
-            ]), selectable: true, wraps: false)
-            lbl.toolTip = sessionName
-            lbl.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-            lbl.setContentCompressionResistancePriority(.init(100), for: .horizontal)
-            return lbl
-        }
-
         // 1. Model (+ inline effort if nested inside `omp.composer.model`)
+        var modelView: NSView?
         if let modelNode {
-            addFixed(buildView(for: modelNode, in: doc, surface: surface, sans: sans, nowMs: nowMs))
+            let mv = buildView(for: modelNode, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            addFixed(mv)
+            modelView = mv
+            row.modelView = mv
         }
-        // 2. Effort (when sibling node)
+        // 2. Effort (when sibling node — sits right after model name with 6pt gap)
         if let effortNode {
-            addFixed(buildView(for: effortNode, in: doc, surface: surface, sans: sans, nowMs: nowMs))
+            let ev = buildView(for: effortNode, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            addFixed(ev)
+            row.effortView = ev
+            if let modelView {
+                row.setCustomSpacing(row.modelEffortSpacing, after: modelView)
+            }
         }
-        // 3. Session name (inline on wide windows; promoted to its own line above on narrow windows)
-        if !narrow && !sessionName.isEmpty {
-            addFixed(makeSessionLabel(), compression: 100)
-        }
-        // 4. Working directory (click to copy; ellipsizes with full path in tooltip)
+        // 3. Working directory (click to copy; ellipsizes with full path in tooltip)
+        var cwdChipView: NSView?
         if !cwdText.isEmpty {
             let cwdChip = buildCopyableFooterChip(
                 display: NSAttributedString(string: cwdText, attributes: [
@@ -3306,24 +3608,56 @@ final class TspSurfaceView: NSView {
                 copyText: cwdText,
                 toolTip: "\(cwdText) (click to copy)",
                 lineBreakMode: .byTruncatingMiddle,
-                compressionPriority: 120
+                compressionPriority: 130
             )
-            addFixed(cwdChip, compression: 120)
+            addFixed(cwdChip, compression: 130)
+            cwdChipView = cwdChip
         }
-        // 5. Git branch / extras (flattened directly into row so branch ellipsizes cleanly with full name in tooltip)
+        // 4. Git branch / extras (flattened directly into row so branch ellipsizes cleanly with full name in tooltip)
+        var hasPrExtra = false
+        var branchChipView: NSView?
         if let extrasNode, hasVisibleContent(extrasNode, in: doc) {
             let extraChildren = extrasNode.children
                 .compactMap { doc.node($0) }
                 .filter { !$0.isHidden }
             if !extraChildren.isEmpty {
                 for extra in extraChildren {
+                    let isPrExtra = extra.id.hasSuffix("/pr")
+                        || extra.props["icon"]?.stringValue == "pr"
+                        || (extra.props["spans"]?.arrayValue?.contains(where: { $0["href"]?.stringValue != nil }) == true)
+                    let isBranchExtra = extra.id.hasSuffix("/git")
+                        || extra.props["icon"]?.stringValue == "branch"
+                        || (extra.props["spans"]?.arrayValue?.contains(where: { ($0["s"]?.stringValue ?? "").contains("Git") }) == true)
+                    if isPrExtra { hasPrExtra = true }
                     let ev = buildView(for: extra, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-                    addFixed(ev, compression: 140)
+                    addFixed(ev, compression: isPrExtra ? 220 : 130)
+                    if isBranchExtra && branchChipView == nil {
+                        branchChipView = ev
+                    }
                 }
             } else {
                 let extrasView = buildView(for: extrasNode, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-                addFixed(extrasView, compression: 140)
+                addFixed(extrasView, compression: 130)
             }
+        }
+        // Shrink directory and git branch together instead of crushing directory to 0 before branch trims.
+        if let cwdChipView { row.shrinkableViews.append(cwdChipView) }
+        if let branchChipView { row.shrinkableViews.append(branchChipView) }
+        if let cwdChipView, let branchChipView {
+            let equalWidth = cwdChipView.widthAnchor.constraint(equalTo: branchChipView.widthAnchor)
+            equalWidth.priority = .init(125)
+            equalWidth.isActive = true
+        }
+        // 4b. Clickable PR link (`PR #1245`) parsed from omp's OSC 0 title (`<session> · #1245`) when not already in extras.
+        if !hasPrExtra, let prNumber = resolvedSessionAndPr(surface: surface).prNumber {
+            let prURL = resolvePullRequestURL(prNumber: prNumber)
+            let prChip = buildLinkFooterChip(
+                text: "PR #\(prNumber)",
+                url: prURL,
+                sans: sans,
+                compressionPriority: 220
+            )
+            addFixed(prChip, compression: 220)
         }
         // Any other status controls (e.g. rate / stop)
         for other in otherNodes {
@@ -3336,12 +3670,14 @@ final class TspSurfaceView: NSView {
         flexSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
         flexSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         row.addArrangedSubview(flexSpacer)
+        row.flexSpacer = flexSpacer
 
-        // 6. Context (% / total)
+        // 5. Context (% / total) — hidden completely when horizontal space is tight
         if let ctx = contextNode, let ctxView = buildContextSummary(ctx, surface: surface, sans: sans) {
             addFixed(ctxView)
+            row.contextView = ctxView
         }
-        // 7. Cost / usage
+        // 6. Cost / usage
         if let usageNode {
             let usageText = plainText(of: usageNode)
             if !usageText.isEmpty {
@@ -3354,24 +3690,6 @@ final class TspSurfaceView: NSView {
                 }
                 addFixed(attachActionsIfNeeded(usageLbl, node: usageNode, surface: surface))
             }
-        }
-
-        if narrow && !sessionName.isEmpty {
-            let outer = NSStackView()
-            outer.translatesAutoresizingMaskIntoConstraints = false
-            outer.orientation = .vertical
-            outer.alignment = .leading
-            outer.spacing = 3
-            outer.edgeInsets = NSEdgeInsets(top: 3, left: 0, bottom: 0, right: 0)
-            outer.setClippingResistancePriority(.init(1), for: .horizontal)
-            outer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-
-            let titleLbl = makeSessionLabel()
-            outer.addArrangedSubview(titleLbl)
-            outer.addArrangedSubview(row)
-            titleLbl.widthAnchor.constraint(lessThanOrEqualTo: outer.widthAnchor).isActive = true
-            row.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
-            return outer
         }
 
         return row
@@ -3423,6 +3741,79 @@ final class TspSurfaceView: NSView {
         return box
     }
 
+    private func resolvedSessionAndPr(surface: TspSurface) -> (sessionName: String, prNumber: Int?) {
+        let fromTerm = sessionNameProvider?() ?? ""
+        if !fromTerm.isEmpty {
+            return TspGitPrHelper.parseSessionAndPr(from: fromTerm)
+        }
+        let fromSurface = (surface.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if fromSurface.isEmpty || fromSurface == "omp" {
+            return ("", nil)
+        }
+        return TspGitPrHelper.parseSessionAndPr(from: fromSurface)
+    }
+
+    private func resolvePullRequestURL(prNumber: Int) -> URL? {
+        if let custom = pullRequestURLProvider {
+            return custom(prNumber)
+        }
+        let rawCwd = rawWorkingDirectoryProvider?() ?? ""
+        guard !rawCwd.isEmpty else { return nil }
+        let remote: String?
+        if let cached = cachedGitRemoteByCwd[rawCwd] {
+            remote = cached.isEmpty ? nil : cached
+        } else {
+            let resolved = TspGitPrHelper.gitRemoteURL(for: rawCwd)
+            cachedGitRemoteByCwd[rawCwd] = resolved ?? ""
+            remote = resolved
+        }
+        guard let remote else { return nil }
+        return TspGitPrHelper.pullRequestURL(prNumber: prNumber, remoteURL: remote)
+    }
+
+    private func buildLinkFooterChip(
+        text: String,
+        url: URL?,
+        sans: Bool,
+        compressionPriority: Float = 220
+    ) -> NSView {
+        let box = TspInteractiveBox()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.toolTip = url?.absoluteString ?? text
+        box.setContentCompressionResistancePriority(.init(compressionPriority), for: .horizontal)
+
+        let label = TspSelectableLabel(labelWithString: text)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.isSelectable = false
+        label.drawsBackground = false
+        label.isBordered = false
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.font = TspPalette.bodyFont(sans: sans, size: 13.5)
+        label.textColor = url != nil ? TspPalette.accent : TspPalette.footerFg
+        label.toolTip = url?.absoluteString ?? text
+        label.setContentCompressionResistancePriority(.init(compressionPriority), for: .horizontal)
+        label.setContentHuggingPriority(.required, for: .vertical)
+        box.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            label.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+            label.topAnchor.constraint(equalTo: box.topAnchor),
+            label.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+        ])
+        box.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+        if let url {
+            box.onClick = { [weak self] _ in
+                if let hook = self?.onOpenURL {
+                    hook(url)
+                } else {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+        return box
+    }
+
     private func buildContextSummary(_ node: TspNode, surface: TspSurface, sans: Bool) -> NSView? {
         let label = node.props["label"]?.stringValue ?? ""
         let total = node.props["total"]?.stringValue
@@ -3452,7 +3843,7 @@ final class TspSurfaceView: NSView {
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 18
+        row.spacing = 6
 
         let children = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
         let textNodes = children.filter { $0.kind == "text" }
@@ -4271,6 +4662,7 @@ final class TspSurfaceView: NSView {
         case "chevron-right": symbolName = "chevron.right"
         case "back": symbolName = "chevron.left"
         case "branch", "git": symbolName = "arrow.triangle.branch"
+        case "pr": symbolName = "arrow.triangle.pull"
         case "copy": symbolName = "doc.on.doc"
         case "edit": symbolName = "pencil"
         case "refresh": symbolName = "arrow.clockwise"
@@ -5021,7 +5413,21 @@ final class TspSurfaceView: NSView {
                     copyText: branchName,
                     toolTip: "\(branchName) (click to copy)",
                     lineBreakMode: .byTruncatingTail,
-                    compressionPriority: 140
+                    compressionPriority: 130
+                )
+            }
+        }
+        if let hrefStr = spans.compactMap({ $0["href"]?.stringValue }).first(where: { !$0.isEmpty })
+            ?? node.props["href"]?.stringValue,
+           !hrefStr.isEmpty,
+           let url = URL(string: hrefStr) {
+            let linkText = displayAttr.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !linkText.isEmpty {
+                return buildLinkFooterChip(
+                    text: linkText,
+                    url: url,
+                    sans: sans,
+                    compressionPriority: 220
                 )
             }
         }

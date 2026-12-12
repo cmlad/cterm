@@ -1,8 +1,8 @@
 diff --git a/include/ghostty.h b/include/ghostty.h
-index 9a12b9cad..4145f49c1 100644
+index 9a12b9cad..3b1104917 100644
 --- a/include/ghostty.h
 +++ b/include/ghostty.h
-@@ -944,6 +944,24 @@ typedef struct {
+@@ -944,6 +944,30 @@ typedef struct {
    uint64_t len;
  } ghostty_action_scrollbar_s;
  
@@ -24,30 +24,38 @@ index 9a12b9cad..4145f49c1 100644
 +  size_t len;
 +} ghostty_action_program_status_s;
 +
++// apprt.action.UserVar.C
++typedef struct {
++  const char* ptr;
++  size_t len;
++} ghostty_action_user_var_s;
++
  // apprt.Action.Key
  typedef enum {
    GHOSTTY_ACTION_QUIT,
-@@ -1016,6 +1034,9 @@ typedef enum {
+@@ -1016,6 +1040,10 @@ typedef enum {
    GHOSTTY_ACTION_COPY_TITLE_TO_CLIPBOARD,
    GHOSTTY_ACTION_MOVE_TAB_TO_NEW_WINDOW,
    GHOSTTY_ACTION_RESIZE_WINDOW,
 +  GHOSTTY_ACTION_TSP_APC,
 +  GHOSTTY_ACTION_TSP_RESET,
 +  GHOSTTY_ACTION_PROGRAM_STATUS,
++  GHOSTTY_ACTION_USER_VAR,
  } ghostty_action_tag_e;
  
  typedef union {
-@@ -1060,6 +1081,9 @@ typedef union {
+@@ -1060,6 +1088,10 @@ typedef union {
    ghostty_action_search_selected_s search_selected;
    ghostty_action_readonly_e readonly;
    ghostty_action_open_config_e open_config;
 +  ghostty_action_tsp_apc_s tsp_apc;
 +  ghostty_action_tsp_reset_e tsp_reset;
 +  ghostty_action_program_status_s program_status;
++  ghostty_action_user_var_s user_var;
  } ghostty_action_u;
  
  typedef struct {
-@@ -1089,6 +1113,14 @@ typedef void (*ghostty_runtime_close_surface_cb)(void*, bool);
+@@ -1089,6 +1121,14 @@ typedef void (*ghostty_runtime_close_surface_cb)(void*, bool);
  typedef bool (*ghostty_runtime_action_cb)(ghostty_app_t,
                                            ghostty_target_s,
                                            ghostty_action_s);
@@ -62,7 +70,7 @@ index 9a12b9cad..4145f49c1 100644
  
  typedef struct {
    void* userdata;
-@@ -1099,6 +1131,7 @@ typedef struct {
+@@ -1099,6 +1139,7 @@ typedef struct {
    ghostty_runtime_confirm_read_clipboard_cb confirm_read_clipboard_cb;
    ghostty_runtime_write_clipboard_cb write_clipboard_cb;
    ghostty_runtime_close_surface_cb close_surface_cb;
@@ -70,7 +78,7 @@ index 9a12b9cad..4145f49c1 100644
  } ghostty_runtime_config_s;
  
  // apprt.ipc.Target.Key
-@@ -1202,6 +1235,7 @@ GHOSTTY_API bool ghostty_surface_key_is_binding(ghostty_surface_t,
+@@ -1202,6 +1243,7 @@ GHOSTTY_API bool ghostty_surface_key_is_binding(ghostty_surface_t,
                                                     ghostty_input_key_s,
                                                     ghostty_binding_flags_e*);
  GHOSTTY_API void ghostty_surface_text(ghostty_surface_t, const char*, uintptr_t);
@@ -79,10 +87,10 @@ index 9a12b9cad..4145f49c1 100644
  GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char*, uintptr_t);
  GHOSTTY_API bool ghostty_surface_mouse_captured(ghostty_surface_t);
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 369bb2399..1e5acb5a3 100644
+index 369bb2399..0902f3b60 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
-@@ -1237,6 +1237,31 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
+@@ -1237,6 +1237,40 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
                  .{ .selected = v },
              );
          },
@@ -111,10 +119,19 @@ index 369bb2399..1e5acb5a3 100644
 +                .{ .data = w.slice() },
 +            );
 +        },
++
++        .user_var => |w| {
++            defer w.deinit();
++            _ = try self.rt_app.performAction(
++                .{ .surface = self },
++                .user_var,
++                .{ .data = w.slice() },
++            );
++        },
      }
  }
  
-@@ -3431,6 +3456,17 @@ pub fn textCallback(self: *Surface, text: []const u8) !void {
+@@ -3431,6 +3465,17 @@ pub fn textCallback(self: *Surface, text: []const u8) !void {
      try self.completeClipboardPaste(text, true);
  }
  
@@ -133,10 +150,10 @@ index 369bb2399..1e5acb5a3 100644
  /// of focus state. This is used to pause rendering when the surface
  /// is not visible, and also re-render when it becomes visible again.
 diff --git a/src/apprt/action.zig b/src/apprt/action.zig
-index 708898e76..a7b5b0e47 100644
+index 708898e76..1c6050dc3 100644
 --- a/src/apprt/action.zig
 +++ b/src/apprt/action.zig
-@@ -363,6 +363,14 @@ pub const Action = union(Key) {
+@@ -363,6 +363,17 @@ pub const Action = union(Key) {
      /// and apprts may ignore it, for example if the surface is in a
      /// split or the window is fullscreen.
      resize_window: ResizeWindow,
@@ -148,20 +165,24 @@ index 708898e76..a7b5b0e47 100644
 +
 +    /// Incoming OSC 7501 program status payload (bytes after `7501;`).
 +    program_status: ProgramStatus,
++
++    /// Incoming OSC 1337 SetUserVar payload (`key=base64value`).
++    user_var: UserVar,
  
      /// Sync with: ghostty_action_tag_e
      pub const Key = enum(c_int) {
-@@ -436,6 +444,9 @@ pub const Action = union(Key) {
+@@ -436,6 +447,10 @@ pub const Action = union(Key) {
          copy_title_to_clipboard,
          move_tab_to_new_window,
          resize_window,
 +        tsp_apc,
 +        tsp_reset,
 +        program_status,
++        user_var,
  
          test "ghostty.h Action.Key" {
              try lib.checkGhosttyHEnum(Key, "GHOSTTY_ACTION_");
-@@ -1083,6 +1094,46 @@ pub const OpenConfig = enum(c_int) {
+@@ -1083,6 +1098,62 @@ pub const OpenConfig = enum(c_int) {
          try lib.checkGhosttyHEnum(OpenConfig, "GHOSTTY_ACTION_OPEN_CONFIG_");
      }
  };
@@ -199,6 +220,22 @@ index 708898e76..a7b5b0e47 100644
 +    };
 +
 +    pub fn cval(self: ProgramStatus) C {
++        return .{
++            .ptr = self.data.ptr,
++            .len = self.data.len,
++        };
++    }
++};
++
++pub const UserVar = struct {
++    data: []const u8,
++
++    pub const C = extern struct {
++        ptr: [*]const u8,
++        len: usize,
++    };
++
++    pub fn cval(self: UserVar) C {
 +        return .{
 +            .ptr = self.data.ptr,
 +            .len = self.data.len,
@@ -251,10 +288,10 @@ index 697f0a786..8d1fa6412 100644
      /// Unlike ghostty_surface_text, this applies paste protection, so
      /// unsafe text (e.g. containing newlines) requests confirmation via
 diff --git a/src/apprt/surface.zig b/src/apprt/surface.zig
-index 3b1a04d8a..3b5a03a6e 100644
+index 3b1a04d8a..f607c4b4a 100644
 --- a/src/apprt/surface.zig
 +++ b/src/apprt/surface.zig
-@@ -159,6 +159,14 @@ pub const Message = union(enum) {
+@@ -159,6 +159,17 @@ pub const Message = union(enum) {
  
      /// Renderer pushed a new frame, redraw this surface.
      redraw,
@@ -266,6 +303,9 @@ index 3b1a04d8a..3b5a03a6e 100644
 +
 +    /// Incoming OSC 7501 program status payload (everything after `7501;`).
 +    program_status: WriteReq,
++
++    /// Incoming OSC 1337 SetUserVar payload (`key=base64value`).
++    user_var: WriteReq,
  
      pub const ReportTitleStyle = enum {
          csi_21_t,
@@ -446,6 +486,74 @@ index 17a8e0fc4..c471a3058 100644
              .unknown => |*v| v.deinit(alloc),
          }
      }
+diff --git a/src/terminal/osc.zig b/src/terminal/osc.zig
+index 1b4b0fee6..c935ab908 100644
+--- a/src/terminal/osc.zig
++++ b/src/terminal/osc.zig
+@@ -178,6 +178,11 @@ pub const Command = union(Key) {
+     /// terminal supports the protocol. See `ProgramStatus`.
+     program_status: ProgramStatus,
+ 
++    /// iTerm2 SetUserVar (OSC 1337;SetUserVar=key=base64value).
++    user_var: struct {
++        data: [:0]const u8,
++    },
++
+     pub const SemanticPrompt = parsers.semantic_prompt.Command;
+     pub const HierarchicalContext = parsers.hierarchical_context.Command;
+ 
+@@ -222,6 +227,7 @@ pub const Command = union(Key) {
+             "kitty_desktop_notification",
+             "unknown",
+             "program_status",
++            "user_var",
+         },
+     );
+ 
+@@ -556,6 +562,7 @@ pub const Parser = struct {
+             .hierarchical_context,
+             .unknown,
+             .program_status,
++            .user_var,
+             => {},
+         }
+ 
+diff --git a/src/terminal/osc/parsers/iterm2.zig b/src/terminal/osc/parsers/iterm2.zig
+index 3de5fb805..9dbdd30d7 100644
+--- a/src/terminal/osc/parsers/iterm2.zig
++++ b/src/terminal/osc/parsers/iterm2.zig
+@@ -155,6 +155,23 @@ pub fn parse(parser: *Parser, _: ?u8) ?*Command {
+             return &parser.command;
+         },
+ 
++        .SetUserVar => {
++            const value = value_ orelse {
++                parser.command = .invalid;
++                return null;
++            };
++            if (value.len == 0) {
++                parser.command = .invalid;
++                return null;
++            }
++            parser.command = .{
++                .user_var = .{
++                    .data = value,
++                },
++            };
++            return &parser.command;
++        },
++
+         .AddAnnotation,
+         .AddHiddenAnnotation,
+         .Block,
+@@ -185,7 +202,6 @@ pub fn parse(parser: *Parser, _: ?u8) ?*Command {
+         .SetKeyLabel,
+         .SetMark,
+         .SetProfile,
+-        .SetUserVar,
+         .ShellIntegrationVersion,
+         .StealFocus,
+         .UnicodeVersion,
 diff --git a/src/terminal/parse_table.zig b/src/terminal/parse_table.zig
 index 98fda9f3a..0e602a14d 100644
 --- a/src/terminal/parse_table.zig
@@ -463,10 +571,43 @@ index 98fda9f3a..0e602a14d 100644
  
      // escape
 diff --git a/src/terminal/stream.zig b/src/terminal/stream.zig
-index 250685b8a..36b710092 100644
+index 250685b8a..28f080de5 100644
 --- a/src/terminal/stream.zig
 +++ b/src/terminal/stream.zig
-@@ -1007,7 +1007,7 @@ pub fn Stream(comptime H: type) type {
+@@ -138,6 +138,7 @@ pub const Action = union(Key) {
+     xt_checksum_extension: XtChecksumExtension,
+     program_status: ProgramStatus,
+     soft_reset,
++    user_var: UserVar,
+ 
+     pub const Key = lib.Enum(
+         lib.target,
+@@ -246,6 +247,7 @@ pub const Action = union(Key) {
+             "xt_checksum_extension",
+             "program_status",
+             "soft_reset",
++            "user_var",
+         },
+     );
+ 
+@@ -432,6 +434,16 @@ pub const Action = union(Key) {
+         }
+     };
+ 
++    pub const UserVar = struct {
++        data: []const u8,
++
++        pub const C = lib.String;
++
++        pub fn cval(self: UserVar) UserVar.C {
++            return .init(self.data);
++        }
++    };
++
+     pub const ShowDesktopNotification = struct {
+         title: []const u8,
+         body: []const u8,
+@@ -1007,7 +1019,7 @@ pub fn Stream(comptime H: type) type {
                                  offset += 1;
                                  continue;
                              },
@@ -475,7 +616,7 @@ index 250685b8a..36b710092 100644
                                  self.parser.state = .ground;
                                  self.handler.vt(.apc_end, .{ .terminated = true });
                                  if (comptime until) {
-@@ -1208,19 +1208,19 @@ pub fn Stream(comptime H: type) type {
+@@ -1208,19 +1220,19 @@ pub fn Stream(comptime H: type) type {
                  const ByteVector = @Vector(vector_len, u8);
                  while (end + vector_len <= input.len) {
                      const bytes: ByteVector = input[end..][0..vector_len].*;
@@ -501,7 +642,7 @@ index 250685b8a..36b710092 100644
                      // Everything else is an apc_put byte.
                      else => end += 1,
                  }
-@@ -1491,7 +1491,7 @@ pub fn Stream(comptime H: type) type {
+@@ -1491,7 +1503,7 @@ pub fn Stream(comptime H: type) type {
                      .apc_start => self.handler.vt(.apc_start, {}),
                      .apc_put => |code| self.handler.vt(.apc_put, code),
                      .apc_end => self.handler.vt(.apc_end, .{
@@ -510,11 +651,30 @@ index 250685b8a..36b710092 100644
                      }),
                  }
              }
+@@ -2949,6 +2961,10 @@ pub fn Stream(comptime H: type) type {
+                     self.handler.vt(.program_status, v);
+                 },
+ 
++                .user_var => |v| {
++                    self.handler.vt(.user_var, .{ .data = v.data });
++                },
++
+                 .unknown => |v| {
+                     @branchHint(.unlikely);
+                     self.handler.vt(.osc_unknown, v);
 diff --git a/src/terminal/stream_terminal.zig b/src/terminal/stream_terminal.zig
-index aa61fb9eb..28cdc4b48 100644
+index aa61fb9eb..3ddb863a1 100644
 --- a/src/terminal/stream_terminal.zig
 +++ b/src/terminal/stream_terminal.zig
-@@ -2330,6 +2330,7 @@ pub const Handler = struct {
+@@ -810,6 +810,7 @@ pub const Handler = struct {
+             // Have no terminal-modifying effect
+             .title_push,
+             .title_pop,
++            .user_var,
+             => {},
+         }
+     }
+@@ -2330,6 +2331,7 @@ pub const Handler = struct {
                      self.writePty(final[0 .. final.len - 1 :0]);
                  }
              },
@@ -523,18 +683,19 @@ index aa61fb9eb..28cdc4b48 100644
      }
  };
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 0f1ee50f7..e366df552 100644
+index 0f1ee50f7..3272de0db 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
-@@ -345,6 +345,7 @@ pub const StreamHandler = struct {
+@@ -345,6 +345,8 @@ pub const StreamHandler = struct {
              .report_pwd => try self.reportPwd(value.url),
              .show_desktop_notification => try self.showDesktopNotification(value.title, value.body),
              .progress_report => self.progressReport(value),
 +            .program_status => try self.programStatus(value),
++            .user_var => try self.userVar(value.data),
              .start_hyperlink => try self.startHyperlink(value.uri, value.id),
              .clipboard_contents => try self.clipboardContents(value.kind, value.data),
              .semantic_prompt => try self.semanticPrompt(value),
-@@ -385,7 +386,6 @@ pub const StreamHandler = struct {
+@@ -385,7 +387,6 @@ pub const StreamHandler = struct {
              .title_pop,
              .kitty_dnd,
              .osc_unknown,
@@ -542,7 +703,7 @@ index 0f1ee50f7..e366df552 100644
              => {},
          }
      }
-@@ -541,6 +541,71 @@ pub const StreamHandler = struct {
+@@ -541,6 +542,81 @@ pub const StreamHandler = struct {
                      self.messageWriter(try termio.Message.writeReq(self.alloc, final));
                  }
              },
@@ -611,10 +772,20 @@ index 0f1ee50f7..e366df552 100644
 +                    self.surfaceMessageWriter(.{ .program_status = .{ .stable = "" } });
 +                }
 +            },
++        }
++    }
++
++    fn userVar(self: *StreamHandler, data: []const u8) !void {
++        if (data.len > 0) {
++            const copy = try self.alloc.dupe(u8, data);
++            self.surfaceMessageWriter(.{ .user_var = .{ .alloc = .{
++                .alloc = self.alloc,
++                .data = copy,
++            } } });
          }
      }
  
-@@ -942,6 +1007,7 @@ pub const StreamHandler = struct {
+@@ -942,6 +1018,7 @@ pub const StreamHandler = struct {
  
          // Clear the progress bar
          self.progressReport(.{ .state = .remove });
@@ -622,7 +793,7 @@ index 0f1ee50f7..e366df552 100644
      }
  
      /// Record a Kitty clipboard protocol session grant so future
-@@ -1499,8 +1565,11 @@ pub const StreamHandler = struct {
+@@ -1499,8 +1576,11 @@ pub const StreamHandler = struct {
              .fresh_line,
              .fresh_line_new_prompt,
              .new_command,

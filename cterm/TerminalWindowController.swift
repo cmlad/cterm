@@ -81,7 +81,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let surface = try GhosttySurfaceView(
             runtime: runtime,
             workingDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
-            context: initialContext
+            context: initialContext,
+            forkSocketPath: appDelegate.forkSocketPath
         )
         self.init(runtime: runtime, appDelegate: appDelegate, existingTab: TerminalTab(surface: surface), windowOrigin: nil)
     }
@@ -231,11 +232,17 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         fatalError("init(coder:) is not supported")
     }
 
-    private func makeSurface(context: ghostty_surface_context_e) throws -> GhosttySurfaceView {
+    private func makeSurface(
+        context: ghostty_surface_context_e,
+        workingDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        initialInput: String? = nil
+    ) throws -> GhosttySurfaceView {
         let surface = try GhosttySurfaceView(
             runtime: runtime,
-            workingDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
-            context: context
+            workingDirectory: workingDirectory,
+            context: context,
+            forkSocketPath: appDelegate.forkSocketPath,
+            initialInput: initialInput
         )
         surface.owner = self
         return surface
@@ -414,6 +421,83 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             }
         } catch {
             presentSurfaceError(error)
+        }
+    }
+
+    /// Handles an `omp` `/fork` request for `paneNumber`, opening a split pane (or a new tab
+    /// right after the source tab when `openInNewTab` is true) running `omp --fork <sessionFile>`.
+    func forkPane(paneNumber: Int, openInNewTab: Bool, direction: String?) -> OmpForkResponse? {
+        guard let tabIdx = tabs.firstIndex(where: { tab in
+            tab.paneTree.leaves.contains(where: { $0.paneNumber == paneNumber })
+        }),
+              let source = tabs[tabIdx].paneTree.leaves.first(where: { $0.paneNumber == paneNumber }) else {
+            return nil
+        }
+        guard let sessionFile = source.ompSessionFile, !sessionFile.isEmpty else {
+            return .error(kind: "not_agent", message: "Pane \(paneNumber) has no active omp session")
+        }
+        guard FileManager.default.fileExists(atPath: sessionFile) else {
+            return .error(kind: "not_agent", message: "Session file does not exist on disk")
+        }
+        let cwd = source.workingDirectory.isEmpty
+            ? FileManager.default.homeDirectoryForCurrentUser.path
+            : source.workingDirectory
+        let initialInput = OmpForkCommand.shellCommand(sessionFile: sessionFile)
+
+        if openInNewTab {
+            do {
+                let newSurface = try makeSurface(
+                    context: GHOSTTY_SURFACE_CONTEXT_TAB,
+                    workingDirectory: cwd,
+                    initialInput: initialInput
+                )
+                let newTab = TerminalTab(surface: newSurface)
+                attachTspOverlay(to: newSurface, in: newTab.paneTree)
+                let insertAt = tabIdx + 1
+                tabs.insert(newTab, at: insertAt)
+                selectTab(at: insertAt)
+                window?.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+                return .ok(block: newSurface.paneNumber, tab: insertAt + 1)
+            } catch {
+                return .error(kind: "failed", message: error.localizedDescription)
+            }
+        }
+
+        let tab = tabs[tabIdx]
+        if tabIdx != selectedTabIndex {
+            selectTab(at: tabIdx)
+        }
+        if tab.paneTree.zoomedLeaf != nil { restoreZoom() }
+        let axis: PaneTree<GhosttySurfaceView>.Axis = direction == "down" ? .stacked : .sideBySide
+        do {
+            let newSurface = try makeSurface(
+                context: GHOSTTY_SURFACE_CONTEXT_SPLIT,
+                workingDirectory: cwd,
+                initialInput: initialInput
+            )
+            switch tab.paneTree.split(source, with: newSurface, axis: axis) {
+            case .notFound:
+                newSurface.owner = nil
+                newSurface.shutdown()
+                return .error(kind: "not_found", message: "Source pane disappeared before split")
+            case .updated:
+                attachTspOverlay(to: newSurface, in: tab.paneTree)
+                installPaneRoot()
+                tab.focusedSurface = newSurface
+                tab.autoTitle = newSurface.displayTitle
+                window?.contentView?.layoutSubtreeIfNeeded()
+                window?.makeFirstResponder(newSurface)
+                synchronizeSurfaceState()
+                tab.paneTree.updateDimming(activeLeaf: newSurface, enabled: true)
+                window?.title = tab.title
+                refreshTabBar()
+                window?.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+                return .ok(block: newSurface.paneNumber, tab: nil)
+            }
+        } catch {
+            return .error(kind: "failed", message: error.localizedDescription)
         }
     }
 
@@ -602,6 +686,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     func surfaceTitleDidChange(_ surface: GhosttySurfaceView) {
         guard let tabIdx = tabIndex(containing: surface) else { return }
         let tab = tabs[tabIdx]
+        (tab.paneTree.tspOverlay(for: surface) as? TspSurfaceView)?.refreshComposerMetadata()
         guard tab.focusedSurface === surface else { return }
         tab.autoTitle = surface.displayTitle
         if tabIdx == selectedTabIndex {
@@ -894,6 +979,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
         overlay.workingDirectoryProvider = { [weak surface] in
             surface?.formattedWorkingDirectory ?? ""
+        }
+        overlay.rawWorkingDirectoryProvider = { [weak surface] in
+            surface?.workingDirectory ?? ""
         }
         overlay.sessionNameProvider = { [weak surface] in
             surface?.tspSessionName ?? ""

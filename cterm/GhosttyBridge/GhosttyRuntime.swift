@@ -498,6 +498,14 @@ final class GhosttyRuntime {
                 : Data()
             surfaceView.handleProgramStatus(data)
             return true
+        case GHOSTTY_ACTION_USER_VAR:
+            guard let surfaceView else { return false }
+            let uv = action.action.user_var
+            let data = (uv.ptr != nil && uv.len > 0)
+                ? Data(bytes: uv.ptr!, count: uv.len)
+                : Data()
+            surfaceView.handleUserVar(data)
+            return true
         case GHOSTTY_ACTION_SHOW_CHILD_EXITED:
             guard let surfaceView else { return false }
             surfaceView.handleTspProcessExit()
