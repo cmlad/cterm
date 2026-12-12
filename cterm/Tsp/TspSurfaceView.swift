@@ -1297,21 +1297,63 @@ final class TspSvgContainerView: NSView {
 
     override var isFlipped: Bool { true }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0 else { return nil }
+        let local = superview.map { convert(point, from: $0) } ?? point
+        return bounds.contains(local) ? self : nil
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         makeCopySvgMenu()
     }
 
     func makeCopySvgMenu() -> NSMenu {
         let menu = NSMenu()
-        let item = NSMenuItem(title: "Copy SVG", action: #selector(copySvg(_:)), keyEquivalent: "")
-        item.target = self
-        menu.addItem(item)
+        let copyImg = NSMenuItem(title: "Copy", action: #selector(copyImage(_:)), keyEquivalent: "")
+        copyImg.target = self
+        menu.addItem(copyImg)
+        let copySrc = NSMenuItem(title: "Copy SVG", action: #selector(copySvg(_:)), keyEquivalent: "")
+        copySrc.target = self
+        menu.addItem(copySrc)
         return menu
+    }
+
+    @objc func copyImage(_ sender: Any?) {
+        if copyImage(to: .general) {
+            flashCopyFeedback()
+        }
+    }
+
+    @discardableResult
+    func copyImage(to pasteboard: NSPasteboard) -> Bool {
+        guard let image = imageView.image else { return false }
+        let scale = max(window?.backingScaleFactor ?? 2.0, 2.0)
+        guard let (pngData, tiffData) = TspSvgRenderer.rasterizeImage(
+            image: image,
+            size: intrinsicSvgSize,
+            scale: scale,
+            backgroundColor: TspPalette.cardBg
+        ) else {
+            return false
+        }
+        pasteboard.clearContents()
+        var types: [NSPasteboard.PasteboardType] = [.png]
+        if tiffData != nil { types.append(.tiff) }
+        pasteboard.declareTypes(types, owner: nil)
+        pasteboard.setData(pngData, forType: .png)
+        if let tiffData {
+            pasteboard.setData(tiffData, forType: .tiff)
+        }
+        return true
     }
 
     @objc func copySvg(_ sender: Any?) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(svgSource, forType: .string)
+        flashCopyFeedback()
+    }
+
+    private func flashCopyFeedback() {
         layer?.borderWidth = 1
         layer?.borderColor = TspPalette.success.cgColor
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
@@ -1410,6 +1452,57 @@ enum TspSvgRenderer {
         let imgSize = parsed ?? (image.size.width > 0 && image.size.height > 0 ? image.size : NSSize(width: 600, height: 240))
         image.size = imgSize
         return (image, imgSize)
+    }
+
+    static func rasterizeImage(
+        image: NSImage,
+        size: NSSize,
+        scale: CGFloat = 2.0,
+        padding: CGFloat = 12,
+        backgroundColor: NSColor
+    ) -> (png: Data, tiff: Data?)? {
+        let baseW = max(1, size.width)
+        let baseH = max(1, size.height)
+        let totalW = baseW + padding * 2
+        let totalH = baseH + padding * 2
+        let maxDim: CGFloat = 4096
+        let effScale = min(max(1.0, scale), maxDim / max(totalW, totalH))
+        let pxW = max(1, Int(round(totalW * effScale)))
+        let pxH = max(1, Int(round(totalH * effScale)))
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pxW,
+            pixelsHigh: pxH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return nil
+        }
+        rep.size = NSSize(width: totalW, height: totalH)
+
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .high
+
+        backgroundColor.setFill()
+        NSRect(x: 0, y: 0, width: totalW, height: totalH).fill()
+        image.draw(
+            in: NSRect(x: padding, y: padding, width: baseW, height: baseH),
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1.0
+        )
+
+        guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
+        return (png, rep.tiffRepresentation)
     }
 }
 
@@ -1575,6 +1668,7 @@ final class TspEditorTextView: NSTextView {
     var allowBareExitCommand: Bool = false
     var hasCaretAnchoredOverlay: (() -> Bool)?
     var onAcceptSelectedSkill: (() -> Bool)?
+    var onSendOverlayArrow: ((_ isUp: Bool) -> Void)?
     var onEdit: ((_ sf: String, _ id: String, _ from: Int, _ to: Int, _ text: String, _ cursor: Int, _ len: Int) -> Void)?
     var onUndo: ((_ sf: String, _ id: String) -> Void)?
     var onForwardKey: ((NSEvent) -> Void)?
@@ -1642,10 +1736,11 @@ final class TspEditorTextView: NSTextView {
         if nodeChanged {
             pendingLocalExpectedTexts.removeAll()
         }
+        let previousProgramText = lastSyncedProgramText
         let decorChanged = (decor != lastSyncedProgramDecor)
         let ghostChanged = (ghost != lastSyncedProgramGhost)
         let programChanged = nodeChanged
-            || (text != lastSyncedProgramText)
+            || (text != previousProgramText)
             || (clampedCursor != lastSyncedProgramCursor)
             || decorChanged
             || ghostChanged
@@ -1657,10 +1752,15 @@ final class TspEditorTextView: NSTextView {
         guard programChanged else { return }
         guard !hasMarkedText() else { return }
 
-        // Never clobber newer local keystrokes with an intermediate in-flight echo from omp.
-        if let matchIdx = pendingLocalExpectedTexts.firstIndex(of: text) {
-            pendingLocalExpectedTexts.removeFirst(matchIdx + 1)
-            if !pendingLocalExpectedTexts.isEmpty {
+        // Never clobber newer local keystrokes with an intermediate in-flight echo (or a
+        // follow-up ghost/decor frame for an already-acked older text) from omp.
+        if !pendingLocalExpectedTexts.isEmpty {
+            if let matchIdx = pendingLocalExpectedTexts.firstIndex(of: text) {
+                pendingLocalExpectedTexts.removeFirst(matchIdx + 1)
+                if !pendingLocalExpectedTexts.isEmpty {
+                    return
+                }
+            } else if !nodeChanged && text == previousProgramText {
                 return
             }
         }
@@ -1912,6 +2012,66 @@ final class TspEditorTextView: NSTextView {
         return true
     }
 
+    override func deleteBackward(_ sender: Any?) {
+        let sel = selectedRange()
+        if sel.length == 0, sel.location > 0, !hasMarkedText() {
+            let loc = sel.location
+            let len = (string as NSString).length
+            if let atom = activeDecor.first(where: { $0.isAtom && $0.from < loc && loc <= $0.to }) {
+                let start = max(0, min(len, atom.from))
+                let end = max(start, min(len, atom.to))
+                if end > start {
+                    let atomRange = NSRange(location: start, length: end - start)
+                    if shouldChangeText(in: atomRange, replacementString: "") {
+                        textStorage?.replaceCharacters(in: atomRange, with: "")
+                        setSelectedRange(NSRange(location: start, length: 0))
+                        didChangeText()
+                    }
+                    return
+                }
+            }
+        }
+        super.deleteBackward(sender)
+    }
+
+    override func deleteForward(_ sender: Any?) {
+        let sel = selectedRange()
+        let len = (string as NSString).length
+        if sel.length == 0, sel.location < len, !hasMarkedText() {
+            let loc = sel.location
+            if let atom = activeDecor.first(where: { $0.isAtom && $0.from <= loc && loc < $0.to }) {
+                let start = max(0, min(len, atom.from))
+                let end = max(start, min(len, atom.to))
+                if end > start {
+                    let atomRange = NSRange(location: start, length: end - start)
+                    if shouldChangeText(in: atomRange, replacementString: "") {
+                        textStorage?.replaceCharacters(in: atomRange, with: "")
+                        setSelectedRange(NSRange(location: start, length: 0))
+                        didChangeText()
+                    }
+                    return
+                }
+            }
+        }
+        super.deleteForward(sender)
+    }
+
+    override func moveUp(_ sender: Any?) {
+        if hasCaretAnchoredOverlay?() == true {
+            onSendOverlayArrow?(true)
+            return
+        }
+        super.moveUp(sender)
+    }
+
+    override func moveDown(_ sender: Any?) {
+        if hasCaretAnchoredOverlay?() == true {
+            onSendOverlayArrow?(false)
+            return
+        }
+        super.moveDown(sender)
+    }
+
     override func didChangeText() {
         super.didChangeText()
         isApplyingLocalEdit = false
@@ -2158,18 +2318,25 @@ final class TspEditorTextView: NSTextView {
         }
         if mods == .control, let ch = event.charactersIgnoringModifiers?.lowercased() {
             let overlayOpen = hasCaretAnchoredOverlay?() == true
+            if overlayOpen && (ch == "n" || ch == "p") {
+                onSendOverlayArrow?(ch == "p")
+                return
+            }
             if ch == "c" || ch == "o" || ch == "l" || ch == "r"
                 || (ch == "d" && string.isEmpty)
-                || (ch == "f" && !ghostText.isEmpty && isCaretAtEndOfLine)
-                || (overlayOpen && (ch == "n" || ch == "p")) {
+                || (ch == "f" && !ghostText.isEmpty && isCaretAtEndOfLine) {
                 onForwardKey?(event)
                 return
             }
         }
         if mods.isEmpty && (event.keyCode == 0x7E || event.keyCode == 0x7D) {
-            let overlayOpen = hasCaretAnchoredOverlay?() == true
-            let atEdge = event.keyCode == 0x7E ? isOnFirstVisualLine() : isOnLastVisualLine()
-            if overlayOpen || atEdge {
+            let isUp = (event.keyCode == 0x7E)
+            if hasCaretAnchoredOverlay?() == true {
+                onSendOverlayArrow?(isUp)
+                return
+            }
+            let atEdge = isUp ? isOnFirstVisualLine() : isOnLastVisualLine()
+            if atEdge {
                 onForwardKey?(event)
                 return
             }
@@ -2440,7 +2607,9 @@ final class TspSurfaceView: NSView {
     private var lastCopiedSelection: String = ""
     private var copiedIconNodeIds: Set<String> = []
     private var selectionFlashWorkItem: DispatchWorkItem?
-    private var effortMenuHandlers: [EffortMenuTarget] = []
+    private var activeOptionMenu: TspOptionMenuPopover?
+    private var optionMenuBackdrop: TspInteractiveBox?
+    private var optionMenuKeyMonitor: Any?
     private var dockEmptyHeightConstraint: NSLayoutConstraint?
     private var pickerViewCache: [String: TspPickerView] = [:]
     private var cachedGitRemoteByCwd: [String: String] = [:]
@@ -2511,6 +2680,9 @@ final class TspSurfaceView: NSView {
         }
         if let selectionKeyMonitor {
             NSEvent.removeMonitor(selectionKeyMonitor)
+        }
+        if let optionMenuKeyMonitor {
+            NSEvent.removeMonitor(optionMenuKeyMonitor)
         }
     }
 
@@ -2675,6 +2847,9 @@ final class TspSurfaceView: NSView {
         }
         nativeEditorView.onAcceptSelectedSkill = { [weak self] in
             self?.session.activateSelectedSkillAutocomplete() ?? false
+        }
+        nativeEditorView.onSendOverlayArrow = { [weak self] isUp in
+            self?.session.sendRawPty(Data([0x1B, 0x5B, isUp ? 0x41 : 0x42]))
         }
         nativeEditorView.onEdit = { [weak self] sf, id, from, to, text, cursor, len in
             self?.session.sendEdit(surfaceId: sf, nodeId: id, from: from, to: to, text: text, cursor: cursor, len: len)
@@ -4425,13 +4600,14 @@ final class TspSurfaceView: NSView {
 
         let isAutocompleteOverlay = isOverlay && (node.role == "omp.autocomplete" || node.props["anchor"]?["caret"] != nil)
         if isAutocompleteOverlay {
+            TspOptionMenuStyle.applyContainerChrome(to: container)
             container.layer?.masksToBounds = true
         }
-        let hPad: CGFloat = isAutocompleteOverlay ? 6 : (isUserPrompt ? 10 : 11)
-        let topPad: CGFloat = isAutocompleteOverlay ? 6 : (isUserPrompt ? 9 : 8)
+        let hPad: CGFloat = isAutocompleteOverlay ? TspOptionMenuStyle.containerPad : (isUserPrompt ? 10 : 11)
+        let topPad: CGFloat = isAutocompleteOverlay ? TspOptionMenuStyle.containerPad : (isUserPrompt ? 9 : 8)
         // Text labels include bottom glyph/line-spacing buffer (and attachment height when paired with an image);
         // non-text tails (e.g. reaction chips) keep full 10pt.
-        let bottomPad: CGFloat = isAutocompleteOverlay ? 6 : (isUserPrompt ? (lastBodyIsText ? (hasInlineImage ? 5 : 7) : 10) : 8)
+        let bottomPad: CGFloat = isAutocompleteOverlay ? TspOptionMenuStyle.containerPad : (isUserPrompt ? (lastBodyIsText ? (hasInlineImage ? 5 : 7) : 10) : 8)
         let stack = NSStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
@@ -5391,7 +5567,11 @@ final class TspSurfaceView: NSView {
                 self?.session.sendSelect(surfaceId: surface.id, nodeId: node.id, item: itemVal)
             }
             listView.onActivate = { [weak self] itemVal in
-                self?.session.sendActivate(surfaceId: surface.id, nodeId: node.id, item: itemVal)
+                if let idStr = itemVal.stringValue, idStr.hasSuffix("/skill:") {
+                    self?.session.sendRawPty(Data([0x09]))
+                } else {
+                    self?.session.sendActivate(surfaceId: surface.id, nodeId: node.id, item: itemVal)
+                }
             }
             listView.update(node: node, doc: doc, sans: sans)
             return listView
@@ -6250,16 +6430,22 @@ final class TspSurfaceView: NSView {
         return wrapper
     }
 
-    private final class EffortMenuTarget: NSObject {
-        let onSelect: (String) -> Void
-        init(onSelect: @escaping (String) -> Void) { self.onSelect = onSelect }
-        @objc func pick(_ sender: NSMenuItem) {
-            guard let level = sender.representedObject as? String else { return }
-            onSelect(level)
+    func dismissActiveOptionMenu() {
+        if let monitor = optionMenuKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            optionMenuKeyMonitor = nil
         }
+        activeOptionMenu?.removeFromSuperview()
+        activeOptionMenu = nil
+        optionMenuBackdrop?.removeFromSuperview()
+        optionMenuBackdrop = nil
     }
 
-    private func showEffortDropdown(for node: TspNode, surface: TspSurface, anchor: NSView) {
+    func showEffortDropdown(for node: TspNode, surface: TspSurface, anchor: NSView) {
+        if activeOptionMenu != nil {
+            dismissActiveOptionMenu()
+            return
+        }
         let doc = surface.document
         let currentLevel: String = {
             if let direct = node.props["level"]?.stringValue { return direct }
@@ -6275,19 +6461,69 @@ final class TspSurfaceView: NSView {
         }()
 
         let levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-        let menu = NSMenu()
-        let target = EffortMenuTarget { [weak self] chosen in
+        let items = levels.map { level in
+            TspOptionMenuPopover.Option(
+                id: level,
+                label: level,
+                detail: nil,
+                isCurrent: level == currentLevel
+            )
+        }
+        let sans = surface.font != "mono"
+        let popover = TspOptionMenuPopover(options: items, sans: sans)
+        popover.onSelect = { [weak self] chosen in
+            self?.dismissActiveOptionMenu()
             self?.session.sendAction(surfaceId: surface.id, nodeId: node.id, rawAction: "thinking.set=\(chosen)")
+            self?.restoreAppropriateFirstResponder()
         }
-        effortMenuHandlers = [target]
-        for level in levels {
-            let item = NSMenuItem(title: level, action: #selector(EffortMenuTarget.pick(_:)), keyEquivalent: "")
-            item.target = target
-            item.representedObject = level
-            item.state = (level == currentLevel) ? .on : .off
-            menu.addItem(item)
+
+        let backdrop = TspInteractiveBox()
+        backdrop.translatesAutoresizingMaskIntoConstraints = false
+        backdrop.onClick = { [weak self] _ in
+            self?.dismissActiveOptionMenu()
+            self?.restoreAppropriateFirstResponder()
         }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 4), in: anchor)
+        addSubview(backdrop)
+        addSubview(popover)
+
+        let anchorRect = convert(anchor.bounds, from: anchor)
+        let menuW: CGFloat = 152
+        let clampedX = max(8, min(anchorRect.minX, max(8, bounds.width - menuW - 8)))
+        let bottomOffset = max(8, bounds.height - anchorRect.minY + 6)
+
+        NSLayoutConstraint.activate([
+            backdrop.leadingAnchor.constraint(equalTo: leadingAnchor),
+            backdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
+            backdrop.topAnchor.constraint(equalTo: topAnchor),
+            backdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
+            popover.leadingAnchor.constraint(equalTo: leadingAnchor, constant: clampedX),
+            popover.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -bottomOffset),
+            popover.widthAnchor.constraint(equalToConstant: menuW),
+        ])
+
+        optionMenuBackdrop = backdrop
+        activeOptionMenu = popover
+        optionMenuKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak popover] event in
+            guard let self, let popover, self.activeOptionMenu === popover else { return event }
+            guard event.window === self.window else { return event }
+            switch event.keyCode {
+            case 0x35: // Esc
+                self.dismissActiveOptionMenu()
+                self.restoreAppropriateFirstResponder()
+                return nil
+            case 0x7E: // Up
+                popover.moveSelection(delta: -1)
+                return nil
+            case 0x7D: // Down
+                popover.moveSelection(delta: 1)
+                return nil
+            case 0x24, 0x4C: // Return / Enter
+                popover.confirmSelection()
+                return nil
+            default:
+                return event
+            }
+        }
     }
 
     private func markCopyIconChecked(nodeId: String, inside sourceView: NSView?) {
@@ -6645,22 +6881,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         bodyView.setContentHuggingPriority(.init(1), for: .vertical)
         bodyView.setContentCompressionResistancePriority(.init(1), for: .vertical)
 
-        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
-        col.resizingMask = .autoresizingMask
-        tableView.addTableColumn(col)
-        tableView.headerView = nil
-        tableView.backgroundColor = .clear
-        tableView.selectionHighlightStyle = .none
-        tableView.intercellSpacing = .zero
-        tableView.usesAutomaticRowHeights = false
-        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        tableView.focusRingType = .none
-        tableView.allowsEmptySelection = true
-        tableView.allowsMultipleSelection = false
-        tableView.refusesFirstResponder = true
-        tableView.dataSource = self
-        tableView.delegate = self
-        tableView.target = self
+        TspOptionMenuStyle.configureTableView(tableView, dataSource: self, delegate: self, target: self)
         tableView.action = #selector(handleTableSingleClick)
         tableView.doubleAction = #selector(handleTableDoubleClick)
 
@@ -7259,13 +7480,19 @@ private final class TspPickerGroupCell: NSView {
 
     override func layout() {
         super.layout()
-        label.frame = NSRect(x: 16, y: 7, width: max(0, bounds.width - 32), height: 16)
+        label.frame = NSRect(
+            x: TspOptionMenuStyle.contentLeftPadding,
+            y: 7,
+            width: max(0, bounds.width - TspOptionMenuStyle.contentLeftPadding * 2),
+            height: 16
+        )
     }
 }
 
 @MainActor
 private final class TspPickerRowCell: NSView {
     private let highlightBox = NSView()
+    private let selectionBar = NSView()
     private let iconView = NSImageView()
     private let dotView = NSView()
     private let titleLabel = NSTextField(labelWithString: "")
@@ -7285,8 +7512,14 @@ private final class TspPickerRowCell: NSView {
         self.identifier = identifier
 
         highlightBox.wantsLayer = true
-        highlightBox.layer?.cornerRadius = 6
+        highlightBox.layer?.cornerRadius = TspOptionMenuStyle.highlightCornerRadius
         addSubview(highlightBox)
+
+        selectionBar.wantsLayer = true
+        selectionBar.layer?.cornerRadius = 1
+        selectionBar.layer?.backgroundColor = TspPalette.accent.cgColor
+        selectionBar.isHidden = true
+        addSubview(selectionBar)
 
         iconView.imageScaling = .scaleProportionallyDown
         iconView.imageAlignment = .alignCenter
@@ -7317,8 +7550,12 @@ private final class TspPickerRowCell: NSView {
 
     func setSelected(_ selected: Bool) {
         highlightBox.layer?.backgroundColor = (selected ? TspPalette.selectedBg : .clear).cgColor
+        selectionBar.isHidden = !selected
         if let iconName = currentIconName {
             iconView.contentTintColor = TspPalette.iconTint(forIcon: iconName, isSelected: selected)
+            selectionBar.layer?.backgroundColor = (iconName == "skill" ? TspPalette.skill : TspPalette.accent).cgColor
+        } else {
+            selectionBar.layer?.backgroundColor = TspPalette.accent.cgColor
         }
     }
 
@@ -7421,16 +7658,17 @@ private final class TspPickerRowCell: NSView {
         super.layout()
         let w = bounds.width
         let h = bounds.height
-        let insetX: CGFloat = isSnug ? 6 : 10
+        let insetX: CGFloat = isSnug ? TspOptionMenuStyle.rowInsetX : 8
         highlightBox.frame = NSRect(x: insetX, y: 1, width: max(0, w - insetX * 2), height: max(0, h - 2))
+        selectionBar.frame = NSRect(x: insetX, y: 6, width: TspOptionMenuStyle.selectionBarWidth, height: max(0, h - 12))
 
-        var leftX: CGFloat = insetX + 10
-        let rightLimit: CGFloat = max(leftX, w - insetX - 10)
+        var leftX: CGFloat = insetX + 8
+        let rightLimit: CGFloat = max(leftX, w - insetX - 8)
         let topY: CGFloat = hasDetail ? 6 : floor((h - 18) / 2)
 
         if hasIcon {
-            iconView.frame = NSRect(x: leftX, y: topY + 1, width: 15, height: 15)
-            leftX += 21
+            iconView.frame = NSRect(x: leftX, y: topY + 1, width: TspOptionMenuStyle.iconSize, height: TspOptionMenuStyle.iconSize)
+            leftX += TspOptionMenuStyle.iconSlotWidth
         }
         if hasDot {
             dotView.frame = NSRect(x: leftX, y: topY + 6, width: 6, height: 6)
@@ -7512,22 +7750,7 @@ final class TspListView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     private func setupViews() {
-        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
-        col.resizingMask = .autoresizingMask
-        tableView.addTableColumn(col)
-        tableView.headerView = nil
-        tableView.backgroundColor = .clear
-        tableView.selectionHighlightStyle = .none
-        tableView.intercellSpacing = .zero
-        tableView.usesAutomaticRowHeights = false
-        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        tableView.focusRingType = .none
-        tableView.allowsEmptySelection = true
-        tableView.allowsMultipleSelection = false
-        tableView.refusesFirstResponder = true
-        tableView.dataSource = self
-        tableView.delegate = self
-        tableView.target = self
+        TspOptionMenuStyle.configureTableView(tableView, dataSource: self, delegate: self, target: self)
         tableView.action = #selector(handleSingleClick)
         tableView.doubleAction = #selector(handleDoubleClick)
 
@@ -7647,17 +7870,19 @@ final class TspListView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             preferredHeightConstraint?.constant = targetH
             invalidateIntrinsicContentSize()
         } else if oldSelected != newSelected {
-            if let oldSelected, let oldRow = rowByKey[oldSelected],
-               let oldCell = tableView.view(atColumn: 0, row: oldRow, makeIfNecessary: false) as? TspListRowCell {
-                oldCell.setSelected(false)
+            var rowsToReload = IndexSet()
+            if let oldSelected, let oldRow = rowByKey[oldSelected] {
+                rowsToReload.insert(oldRow)
             }
             if let newSelected, let newRow = rowByKey[newSelected] {
-                if let newCell = tableView.view(atColumn: 0, row: newRow, makeIfNecessary: false) as? TspListRowCell {
-                    newCell.setSelected(true)
-                }
+                rowsToReload.insert(newRow)
                 tableView.scrollRowToVisible(newRow)
             }
+            if !rowsToReload.isEmpty {
+                tableView.reloadData(forRowIndexes: rowsToReload, columnIndexes: IndexSet(integer: 0))
+            }
         }
+
     }
 
     private func isRowSelected(_ entry: RowEntry) -> Bool {
@@ -7694,11 +7919,7 @@ final class TspListView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         guard rows.indices.contains(row) else { return }
         let entry = rows[row]
         let payload = entry.nodeId.map(TspValue.string) ?? entry.itemId
-        if isRowSelected(entry) {
-            onActivate?(payload)
-        } else {
-            onSelect?(payload)
-        }
+        onActivate?(payload)
     }
 
     @objc private func handleDoubleClick() {
@@ -7833,16 +8054,22 @@ private final class TspListRowCell: NSView {
         super.layout()
         let w = bounds.width
         let h = bounds.height
-        highlightBox.frame = NSRect(x: 2, y: 1, width: max(0, w - 4), height: max(0, h - 2))
-        selectionBar.frame = NSRect(x: 2, y: 6, width: 2, height: max(0, h - 12))
+        let insetX = TspOptionMenuStyle.rowInsetX
+        highlightBox.frame = NSRect(x: insetX, y: 1, width: max(0, w - insetX * 2), height: max(0, h - 2))
+        selectionBar.frame = NSRect(x: insetX, y: 6, width: TspOptionMenuStyle.selectionBarWidth, height: max(0, h - 12))
 
-        var leftX: CGFloat = 10
-        let rightLimit: CGFloat = max(leftX, w - 10)
+        var leftX: CGFloat = TspOptionMenuStyle.contentLeftPadding
+        let rightLimit: CGFloat = max(leftX, w - TspOptionMenuStyle.contentRightPadding)
         let textY: CGFloat = floor((h - 18) / 2)
 
         if hasIcon {
-            iconView.frame = NSRect(x: leftX, y: floor((h - 15) / 2), width: 15, height: 15)
-            leftX += 22
+            iconView.frame = NSRect(
+                x: leftX,
+                y: floor((h - TspOptionMenuStyle.iconSize) / 2),
+                width: TspOptionMenuStyle.iconSize,
+                height: TspOptionMenuStyle.iconSize
+            )
+            leftX += TspOptionMenuStyle.iconSlotWidth
         }
 
         var valueWidth: CGFloat = 0
@@ -7862,6 +8089,267 @@ private final class TspListRowCell: NSView {
             detailField.frame = NSRect(x: detailX, y: textY + 1, width: max(0, contentRight - detailX), height: 17)
         } else {
             labelField.frame = NSRect(x: leftX, y: textY, width: max(0, contentRight - leftX), height: 19)
+        }
+    }
+}
+
+// MARK: - Unified Option Selection Styling & Effort Popover
+
+@MainActor
+enum TspOptionMenuStyle {
+    static let cornerRadius: CGFloat = 10
+    static let containerPad: CGFloat = 4
+    static let rowHeight: CGFloat = 30
+    static let rowInsetX: CGFloat = 4
+    static let highlightCornerRadius: CGFloat = 6
+    static let selectionBarWidth: CGFloat = 2
+    static let contentLeftPadding: CGFloat = rowInsetX + 8
+    static let contentRightPadding: CGFloat = rowInsetX + 8
+    static let iconSize: CGFloat = 14
+    static let iconSlotWidth: CGFloat = iconSize + 7
+
+    static func configureTableView(
+        _ tableView: NSTableView,
+        dataSource: NSTableViewDataSource,
+        delegate: NSTableViewDelegate,
+        target: AnyObject
+    ) {
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
+        col.resizingMask = .autoresizingMask
+        tableView.addTableColumn(col)
+        tableView.style = .plain
+        tableView.headerView = nil
+        tableView.backgroundColor = .clear
+        tableView.selectionHighlightStyle = .none
+        tableView.intercellSpacing = .zero
+        tableView.usesAutomaticRowHeights = false
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.focusRingType = .none
+        tableView.allowsEmptySelection = true
+        tableView.allowsMultipleSelection = false
+        tableView.refusesFirstResponder = true
+        tableView.dataSource = dataSource
+        tableView.delegate = delegate
+        tableView.target = target
+    }
+
+    static func applyContainerChrome(to view: NSView) {
+        view.wantsLayer = true
+        view.layer?.backgroundColor = TspPalette.overlayBg.cgColor
+        view.layer?.cornerRadius = cornerRadius
+        view.layer?.borderWidth = 1
+        view.layer?.borderColor = TspPalette.border.cgColor
+    }
+}
+
+@MainActor
+final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDelegate {
+    struct Option: Equatable {
+        let id: String
+        let label: String
+        let detail: String?
+        let isCurrent: Bool
+    }
+
+    var onSelect: ((String) -> Void)?
+    let options: [Option]
+    let tableView = NSTableView()
+    private let tableScroll = NSScrollView()
+    private let sans: Bool
+    private(set) var highlightedIndex: Int
+    private var hoverTrackingArea: NSTrackingArea?
+
+    private static let rowCellId = NSUserInterfaceItemIdentifier("TspOptionMenuRowCell")
+
+    override var isFlipped: Bool { true }
+
+    override var intrinsicContentSize: NSSize {
+        let h = CGFloat(max(1, options.count)) * TspOptionMenuStyle.rowHeight + TspOptionMenuStyle.containerPad * 2 + 2
+        return NSSize(width: NSView.noIntrinsicMetric, height: h)
+    }
+
+    init(options: [Option], sans: Bool) {
+        self.options = options
+        self.sans = sans
+        self.highlightedIndex = options.firstIndex(where: \.isCurrent) ?? 0
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        TspOptionMenuStyle.applyContainerChrome(to: self)
+        layer?.masksToBounds = true
+        setupViews()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    private func setupViews() {
+        TspOptionMenuStyle.configureTableView(tableView, dataSource: self, delegate: self, target: self)
+        tableView.action = #selector(handleClick)
+
+        tableScroll.translatesAutoresizingMaskIntoConstraints = false
+        tableScroll.drawsBackground = false
+        tableScroll.hasVerticalScroller = false
+        tableScroll.hasHorizontalScroller = false
+        tableScroll.borderType = .noBorder
+        tableScroll.documentView = tableView
+
+        addSubview(tableScroll)
+        let pad = TspOptionMenuStyle.containerPad
+        NSLayoutConstraint.activate([
+            tableScroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+            tableScroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            tableScroll.topAnchor.constraint(equalTo: topAnchor, constant: pad),
+            tableScroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -pad),
+        ])
+        tableView.reloadData()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let pt = tableView.convert(event.locationInWindow, from: nil)
+        let row = tableView.row(at: pt)
+        if options.indices.contains(row), row != highlightedIndex {
+            setHighlightedIndex(row)
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        let targetW = max(1, tableScroll.contentView.bounds.width)
+        if let col = tableView.tableColumns.first, abs(col.width - targetW) > 0.5 {
+            col.width = targetW
+        }
+    }
+
+    func moveSelection(delta: Int) {
+        guard !options.isEmpty else { return }
+        let next = (highlightedIndex + delta + options.count) % options.count
+        setHighlightedIndex(next)
+    }
+
+    func confirmSelection() {
+        guard options.indices.contains(highlightedIndex) else { return }
+        onSelect?(options[highlightedIndex].id)
+    }
+
+    private func setHighlightedIndex(_ idx: Int) {
+        let old = highlightedIndex
+        highlightedIndex = idx
+        var rows = IndexSet()
+        if options.indices.contains(old) { rows.insert(old) }
+        if options.indices.contains(idx) { rows.insert(idx) }
+        tableView.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: 0))
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        options.count
+    }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        TspOptionMenuStyle.rowHeight
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard options.indices.contains(row) else { return nil }
+        let cell = (tableView.makeView(withIdentifier: Self.rowCellId, owner: self) as? TspOptionMenuRowCell)
+            ?? TspOptionMenuRowCell(identifier: Self.rowCellId)
+        cell.configure(option: options[row], sans: sans, isHighlighted: row == highlightedIndex)
+        return cell
+    }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        false
+    }
+
+    @objc private func handleClick() {
+        let row = tableView.clickedRow
+        guard options.indices.contains(row) else { return }
+        onSelect?(options[row].id)
+    }
+}
+
+@MainActor
+private final class TspOptionMenuRowCell: NSView {
+    private let highlightBox = NSView()
+    private let selectionBar = NSView()
+    private let labelField = NSTextField(labelWithString: "")
+    private let currentDot = NSView()
+    private var isCurrent = false
+
+    override var isFlipped: Bool { true }
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        highlightBox.wantsLayer = true
+        highlightBox.layer?.cornerRadius = TspOptionMenuStyle.highlightCornerRadius
+        addSubview(highlightBox)
+
+        selectionBar.wantsLayer = true
+        selectionBar.layer?.cornerRadius = 1
+        selectionBar.layer?.backgroundColor = TspPalette.accent.cgColor
+        selectionBar.isHidden = true
+        addSubview(selectionBar)
+
+        labelField.isEditable = false
+        labelField.isSelectable = false
+        labelField.drawsBackground = false
+        labelField.isBordered = false
+        labelField.lineBreakMode = .byTruncatingTail
+        labelField.maximumNumberOfLines = 1
+        addSubview(labelField)
+
+        currentDot.wantsLayer = true
+        currentDot.layer?.cornerRadius = 3
+        currentDot.layer?.backgroundColor = TspPalette.accent.cgColor
+        currentDot.isHidden = true
+        addSubview(currentDot)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func configure(option: TspOptionMenuPopover.Option, sans: Bool, isHighlighted: Bool) {
+        isCurrent = option.isCurrent
+        highlightBox.layer?.backgroundColor = (isHighlighted ? TspPalette.selectedBg : .clear).cgColor
+        selectionBar.isHidden = !isHighlighted
+        currentDot.isHidden = !option.isCurrent
+        labelField.font = TspPalette.bodyFont(sans: sans, size: 13, weight: (isHighlighted || option.isCurrent) ? .medium : .regular)
+        labelField.textColor = (isHighlighted || option.isCurrent) ? TspPalette.fg : TspPalette.muted
+        labelField.stringValue = option.label
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = bounds.height
+        let insetX = TspOptionMenuStyle.rowInsetX
+        highlightBox.frame = NSRect(x: insetX, y: 1, width: max(0, w - insetX * 2), height: max(0, h - 2))
+        selectionBar.frame = NSRect(x: insetX, y: 6, width: TspOptionMenuStyle.selectionBarWidth, height: max(0, h - 12))
+        let leftX = TspOptionMenuStyle.contentLeftPadding
+        let rightLimit = max(leftX, w - TspOptionMenuStyle.contentRightPadding)
+        let dotSpace: CGFloat = isCurrent ? 14 : 0
+        labelField.frame = NSRect(x: leftX, y: floor((h - 18) / 2), width: max(0, rightLimit - leftX - dotSpace), height: 19)
+        if isCurrent {
+            currentDot.frame = NSRect(x: rightLimit - 6, y: floor((h - 6) / 2), width: 6, height: 6)
         }
     }
 }

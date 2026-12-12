@@ -422,9 +422,9 @@ final class TspSession {
         return false
     }
 
-    /// If a caret-anchored `omp.autocomplete` dropdown currently highlights a concrete skill item
-    /// (e.g. `skill:feature`, not the `skill:` prefix stub), activates it via `ev:activate` so `omp`
-    /// inserts the skill token inline with its lightbulb icon instead of submitting immediately.
+    /// If a caret-anchored `omp.autocomplete` dropdown currently highlights any skill item
+    /// (`skill:` or `skill:<name>`), sends Tab (`0x09`) to autocomplete it inline (expanding `/skill:`
+    /// or splicing the `💡 <skill> ` token) without submitting the prompt.
     @discardableResult
     func activateSelectedSkillAutocomplete() -> Bool {
         guard let surface = activeSurface else { return false }
@@ -440,15 +440,33 @@ final class TspSession {
             return nil
         }
 
+        func resolveSelectedItem(in listNode: TspNode) -> TspNode? {
+            if let selectedId = listNode.props["selected"]?.stringValue {
+                if let direct = doc.node(selectedId), !direct.isHidden {
+                    return direct
+                }
+                for cid in listNode.children {
+                    guard let child = doc.node(cid), !child.isHidden else { continue }
+                    if child.props["value"]?.stringValue == selectedId {
+                        return child
+                    }
+                }
+            }
+            for cid in listNode.children {
+                if let first = doc.node(cid), !first.isHidden {
+                    return first
+                }
+            }
+            return nil
+        }
+
         for childId in layer.children {
             guard let overlay = doc.node(childId),
                   !overlay.isHidden,
                   overlay.kind == "overlay",
                   overlay.props["anchor"]?["caret"] != nil,
                   let listNode = findList(under: overlay),
-                  let selectedId = listNode.props["selected"]?.stringValue,
-                  let selectedItem = doc.node(selectedId),
-                  selectedItem.props["icon"]?.stringValue == "skill" else {
+                  let selectedItem = resolveSelectedItem(in: listNode) else {
                 continue
             }
             let labelPlain: String = {
@@ -457,11 +475,13 @@ final class TspSession {
                 }
                 return selectedItem.props["label"]?.stringValue ?? ""
             }()
-            if selectedId.hasSuffix("/skill:") || labelPlain == "skill:" {
-                return false
+            let isSkillItem = selectedItem.props["icon"]?.stringValue == "skill"
+                || selectedItem.id.contains("/skill:")
+                || labelPlain.hasPrefix("skill:")
+            if isSkillItem {
+                sendRawPty(Data([0x09]))
+                return true
             }
-            sendActivate(surfaceId: surface.id, nodeId: listNode.id, item: .string(selectedId))
-            return true
         }
         return false
     }
@@ -589,6 +609,13 @@ final class TspSession {
         onUserInteraction?()
         emitEvent(sf: surfaceId, ev: "undo", fields: ["id": .string(nodeId)])
     }
+
+    func sendRawPty(_ data: Data) {
+        guard !data.isEmpty, canSendDirectReply else { return }
+        onUserInteraction?()
+        writePty(data)
+    }
+
 
     // MARK: - Private Message Dispatch
 

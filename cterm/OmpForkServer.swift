@@ -75,8 +75,10 @@ nonisolated enum OmpForkWire {
     }
 
     enum ParsedMessage: Equatable {
+        case hello
         case fork(OmpForkRequest)
         case error(id: Int, kind: String, message: String)
+        case ignore
         case drop
     }
 
@@ -85,10 +87,17 @@ nonisolated enum OmpForkWire {
               let dict = raw as? [String: Any] else {
             return .drop
         }
+        if dict["hello"] != nil {
+            return .hello
+        }
         guard let idNum = dict["id"] as? NSNumber,
               CFGetTypeID(idNum) != CFBooleanGetTypeID(),
               floor(idNum.doubleValue) == idNum.doubleValue else {
-            return .drop
+            // Known ops without an id are malformed; unknown message shapes are skipped per Tern spec.
+            if dict["fork"] != nil || dict["browser"] != nil || dict["stencil"] != nil {
+                return .drop
+            }
+            return .ignore
         }
         let id = idNum.intValue
         guard let forkObj = dict["fork"] else {
@@ -273,9 +282,6 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
                 close(clientFD)
             }
             source.resume()
-
-            // Immediately send Tern greeting advertising only the `fork` op.
-            writeAll(OmpForkWire.welcomeFrame(), to: clientFD)
         }
     }
 
@@ -328,6 +334,10 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
 
     private func handleFrame(_ payload: Data, clientFD: Int32) {
         switch OmpForkWire.parseClientFrame(payload) {
+        case .hello:
+            writeAll(OmpForkWire.welcomeFrame(), to: clientFD)
+        case .ignore:
+            break
         case .drop:
             closeClient(fd: clientFD)
         case .error(let id, let kind, let message):

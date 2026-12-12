@@ -50,7 +50,8 @@ final class OmpForkServerTests: XCTestCase {
             let clientFD = try Self.connectUnixSocket(path: sockPath)
             defer { close(clientFD) }
 
-            // 1. Server sends welcome frame advertising only `fork`.
+            // 1. Client sends `{"hello":{}}`; server responds with welcome advertising `fork`.
+            try Self.writeJSONFrame(["hello": [:]], to: clientFD)
             let welcomeObj = try Self.readJSONFrame(from: clientFD)
             let welcome = try XCTUnwrap(welcomeObj["welcome"] as? [String: Any])
             XCTAssertEqual(welcome["ops"] as? [String], ["fork"])

@@ -846,7 +846,25 @@ final class TspTests: XCTestCase {
         let svgView = try XCTUnwrap(findSvg(view), "```svg block must render natively as TspSvgContainerView")
         XCTAssertEqual(svgView.intrinsicSvgSize.width, 720, accuracy: 0.5)
         XCTAssertEqual(svgView.intrinsicSvgSize.height, 164, accuracy: 0.5)
-        XCTAssertEqual(svgView.makeCopySvgMenu().items.first?.title, "Copy SVG")
+        let menuTitles = svgView.makeCopySvgMenu().items.map(\.title)
+        XCTAssertEqual(menuTitles, ["Copy", "Copy SVG"])
+
+        // Right-clicking directly over the child imageView must hit TspSvgContainerView so menu(for:) triggers.
+        view.layoutSubtreeIfNeeded()
+        let hitTarget = svgView.hitTest(NSPoint(x: svgView.frame.midX, y: svgView.frame.midY))
+        XCTAssertTrue(hitTarget === svgView, "Hit test over SVG image must return TspSvgContainerView")
+
+        // Copying to pasteboard must produce valid PNG and TIFF image data pasteable into other apps.
+        let testPb = NSPasteboard.withUniqueName()
+        defer { testPb.releaseGlobally() }
+        XCTAssertTrue(svgView.copyImage(to: testPb))
+        let pngData = try XCTUnwrap(testPb.data(forType: .png))
+        XCTAssertEqual(Array(pngData.prefix(4)), [0x89, 0x50, 0x4E, 0x47], "Copied image must be valid PNG")
+        let tiffData = try XCTUnwrap(testPb.data(forType: .tiff))
+        let decoded = try XCTUnwrap(NSImage(data: tiffData))
+        XCTAssertTrue(decoded.isValid)
+        XCTAssertGreaterThan(decoded.size.width, 720)
+        XCTAssertGreaterThan(decoded.size.height, 164)
     }
 
     @MainActor
@@ -1127,6 +1145,7 @@ final class TspTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(picker.bounds.width, 280, "Caret-anchored @ mention picker must not collapse horizontally")
         XCTAssertGreaterThan(picker.bounds.height, 40)
         XCTAssertEqual(picker.entries.count, 2)
+        XCTAssertEqual(picker.tableView.style, .plain, "TspPickerView must use .plain style to avoid macOS 16pt .inset left padding")
 
         // Typing `~` (`@~`) updates items in-place to home directory entries without tearing down picker.
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["text","ed","append","~"],["set","ed",{"cursor":2}],["set","complete",{"query":"~","items":[{"id":"file:~/.config/","label":".config/","detail":"~","icon":"folder","mono":true,"facts":{"right":"dir"}},{"id":"file:~/src/","label":"src/","detail":"~","icon":"folder","mono":true,"facts":{"right":"dir"}},{"id":"file:~/.zshrc","label":".zshrc","detail":"~","icon":"file","mono":true}],"order":["file:~/.config/","file:~/src/","file:~/.zshrc"],"selected":"file:~/.config/"}]]}"#.utf8))
@@ -1175,6 +1194,7 @@ final class TspTests: XCTestCase {
 
         let listView = try XCTUnwrap(findList(in: surfaceView))
         XCTAssertEqual(listView.rows.count, 15)
+        XCTAssertEqual(listView.tableView.style, .plain, "TspListView must use .plain style to avoid macOS 16pt .inset left padding")
         XCTAssertEqual(listView.rows[0].icon, "skill")
         XCTAssertGreaterThanOrEqual(listView.bounds.width, 260, "Slash skills dropdown must have concrete width")
         XCTAssertGreaterThanOrEqual(listView.bounds.height, 260, "Slash skills dropdown must size cleanly to visible rows without vertical clipping")
@@ -1212,19 +1232,34 @@ final class TspTests: XCTestCase {
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","layer","s:1",null,{"id":"layer","k":"col"}],["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"/feat","cursor":5}}],["focus","ed"],["add","complete","layer",null,{"id":"complete","k":"overlay","p":{"role":"omp.autocomplete","anchor":{"caret":"ed"}},"c":[{"id":"sel","k":"col","p":{"role":"omp.select"},"c":[{"id":"list","k":"list","p":{"selected":"list/skill:feature"},"c":[{"id":"list/skill:","k":"item","p":{"icon":"skill","label":[{"t":"skill:"}]}},{"id":"list/skill:feature","k":"item","p":{"icon":"skill","label":[{"t":"skill:feature"}]}},{"id":"list/model","k":"item","p":{"icon":"model","label":[{"t":"model"}]}}]}]}]}]]}"#.utf8))
 
         sentPayloads.removeAll()
-        XCTAssertTrue(session.activateSelectedSkillAutocomplete(), "Concrete skill selection must activate inline on Enter")
-        XCTAssertTrue(sentPayloads.contains { $0.contains(#""ev":"activate""#) && $0.contains(#"list/skill:feature"#) })
+        XCTAssertTrue(session.activateSelectedSkillAutocomplete(), "Concrete skill selection must autocomplete via Tab on Enter")
+        XCTAssertEqual(sentPayloads, ["\t"])
 
-        // `skill:` stub must NOT intercept Enter (Enter expands /skill:).
+        // `skill:` stub must ALSO send Tab on Enter (expands `/skill:` instead of submitting `/`).
         sentPayloads.removeAll()
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["set","list",{"selected":"list/skill:"}]]}"#.utf8))
-        XCTAssertFalse(session.activateSelectedSkillAutocomplete())
-        XCTAssertTrue(sentPayloads.isEmpty)
+        XCTAssertTrue(session.activateSelectedSkillAutocomplete(), "`skill:` stub must expand via Tab on Enter instead of submitting")
+        XCTAssertEqual(sentPayloads, ["\t"])
 
         // Regular slash command (`model`) must NOT intercept Enter.
+        sentPayloads.removeAll()
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":3,"ops":[["set","list",{"selected":"list/model"}]]}"#.utf8))
         XCTAssertFalse(session.activateSelectedSkillAutocomplete())
         XCTAssertTrue(sentPayloads.isEmpty)
+
+        // Unified option popover (effort dropdown) uses plain NSTableView style and keyboard navigation.
+        let effortMenu = TspOptionMenuPopover(options: [
+            .init(id: "low", label: "low", detail: nil, isCurrent: false),
+            .init(id: "high", label: "high", detail: nil, isCurrent: true),
+        ], sans: true)
+        XCTAssertEqual(effortMenu.tableView.style, .plain)
+        XCTAssertEqual(effortMenu.highlightedIndex, 1)
+        effortMenu.moveSelection(delta: -1)
+        XCTAssertEqual(effortMenu.highlightedIndex, 0)
+        var pickedEffort: String?
+        effortMenu.onSelect = { pickedEffort = $0 }
+        effortMenu.confirmSelection()
+        XCTAssertEqual(pickedEffort, "low")
     }
 
     @MainActor
@@ -1346,5 +1381,115 @@ final class TspTests: XCTestCase {
         editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "exit", cursorUtf16: 4, decor: [], ghost: "")
         editor.keyDown(with: returnEvent)
         XCTAssertEqual(events, ["key:36"])
+    }
+
+    @MainActor
+    func testRapidBackspaceIgnoresStaleGhostUpdateAndAtomDeletesInOnePressAndOverlayArrowsWriteAnsi() throws {
+        var sentRaw: [Data] = []
+        let session = TspSession(replyToHelloOnMainActor: true, writePty: { data in
+            sentRaw.append(data)
+        })
+        let hello = #"q;{"q":"hello","v":[1],"app":"omp","ver":"19.5.1","features":["edit","undo","send"]}"#
+        session.handleApcPayload(Data(hello.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","layer","s:1",null,{"id":"layer","k":"col"}],["add","dock/composer","dock",null,{"id":"dock/composer","k":"col","c":[{"id":"dock/composer/0/line/input","k":"editor","p":{"text":"hello","cursor":5}}]}],["focus","dock/composer/0/line/input"]]}"#.utf8))
+
+        let surfaceView = TspSurfaceView(session: session)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 640),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = surfaceView
+        surfaceView.frame = NSRect(x: 0, y: 0, width: 960, height: 640)
+        surfaceView.renderNow()
+
+        func findEditor(in view: NSView) -> TspEditorTextView? {
+            if let ed = view as? TspEditorTextView { return ed }
+            for sub in view.subviews {
+                if let hit = findEditor(in: sub) { return hit }
+            }
+            return nil
+        }
+        func findListView(in view: NSView) -> TspListView? {
+            if let lv = view as? TspListView { return lv }
+            for sub in view.subviews {
+                if let hit = findListView(in: sub) { return hit }
+            }
+            return nil
+        }
+
+        let editor = try XCTUnwrap(findEditor(in: surfaceView))
+        XCTAssertEqual(editor.string, "hello")
+
+        // Rapidly delete 3 characters locally: "hello" -> "hell" -> "hel" -> "he".
+        for _ in 0..<3 {
+            editor.deleteBackward(nil)
+        }
+        XCTAssertEqual(editor.string, "he")
+
+        // Server echoes first delete ("hell"), then immediately sends an async ghost frame for "hell".
+        // Neither must revert the user's newer local edits ("he").
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "dock/composer/0/line/input", text: "hell", cursorUtf16: 4, decor: [], ghost: "")
+        XCTAssertEqual(editor.string, "he")
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "dock/composer/0/line/input", text: "hell", cursorUtf16: 4, decor: [], ghost: "o")
+        XCTAssertEqual(editor.string, "he")
+
+        // Skill atom deletion: one deleteBackward at end of `💡 feature` deletes the entire atom (0..<9).
+        let skillDecor = TspEditorDecor.parse(.array([
+            .object([
+                "from": .number(0),
+                "to": .number(9),
+                "s": .string("customMessageLabel strong"),
+                "atom": .bool(true),
+                "richAtom": .object(["type": .string("skill"), "name": .string("feature")]),
+            ]),
+        ]))
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "dock/composer/0/line/input", text: "\u{F0EB} feature", cursorUtf16: 9, decor: skillDecor, ghost: "")
+        XCTAssertEqual(editor.string, "\u{F0EB} feature")
+        editor.deleteBackward(nil)
+        XCTAssertEqual(editor.string, "", "Single Backspace at end of skill atom must remove entire atom")
+
+        // Up/Down arrow keys while `/` autocomplete overlay is open write raw \x1b[B / \x1b[A directly to PTY.
+        let completeFrame = #"f;{"sf":"s:1","s":2,"ops":[["add","dock/composer/0/^complete","layer",null,{"id":"dock/composer/0/^complete","k":"overlay","p":{"role":"omp.autocomplete","anchor":{"caret":"dock/composer/0/line/input"}},"c":[{"id":"dock/composer/0/^complete/0","k":"col","c":[{"id":"dock/composer/0/^complete/0/list","k":"list","p":{"selected":"dock/composer/0/^complete/0/list/skill:"},"c":[{"id":"dock/composer/0/^complete/0/list/skill:","k":"item","p":{"icon":"skill","label":[{"t":"skill:"}]}},{"id":"dock/composer/0/^complete/0/list/model","k":"item","p":{"icon":"model","label":[{"t":"model"}]}}]}]}]}]]}"#
+        session.handleApcPayload(Data(completeFrame.utf8))
+        surfaceView.renderNow()
+
+        sentRaw.removeAll()
+        let downEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.numericPad, .function],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "\u{F701}",
+            charactersIgnoringModifiers: "\u{F701}",
+            isARepeat: false,
+            keyCode: 0x7D
+        ))
+        let upEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.numericPad, .function],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "\u{F700}",
+            charactersIgnoringModifiers: "\u{F700}",
+            isARepeat: false,
+            keyCode: 0x7E
+        ))
+        editor.keyDown(with: downEvent)
+        editor.keyDown(with: upEvent)
+        XCTAssertTrue(sentRaw.contains(Data([0x1B, 0x5B, 0x42])), "Down arrow with / overlay must write ESC[B to PTY")
+        XCTAssertTrue(sentRaw.contains(Data([0x1B, 0x5B, 0x41])), "Up arrow with / overlay must write ESC[A to PTY")
+
+        // Server moves selected row to `model`; TspListView reloads both rows cleanly.
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":3,"ops":[["set","dock/composer/0/^complete/0/list",{"selected":"dock/composer/0/^complete/0/list/model"}]]}"#.utf8))
+        surfaceView.renderNow()
+        let listView = try XCTUnwrap(findListView(in: surfaceView))
+        XCTAssertEqual(listView.rows.count, 2)
     }
 }
