@@ -824,12 +824,12 @@ final class MuxTests: XCTestCase {
     }
 
     func testLinuxSystemdUserServiceAndProxyCommands() throws {
-        let unit = MuxSshBootstrap.linuxSystemdUserServiceUnit
+        let unit = MuxSshRemoteScripts.linuxSystemdUserServiceUnit
         XCTAssertTrue(unit.contains("ExecStart=%h/.local/bin/cterm-mux serve"))
         XCTAssertTrue(unit.contains("KillMode=process"))
         XCTAssertTrue(unit.contains("WantedBy=default.target"))
 
-        let install = MuxSshBootstrap.linuxUserServiceInstallCommand()
+        let install = MuxSshRemoteScripts.linuxUserServiceInstallCommand()
         XCTAssertTrue(install.contains("/run/systemd/system"))
         XCTAssertTrue(install.contains("loginctl enable-linger"))
         XCTAssertTrue(install.contains("systemctl --user enable cterm-mux.service"))
@@ -851,12 +851,12 @@ final class MuxTests: XCTestCase {
             XCTAssertEqual(sh.terminationStatus, 0, "sh \(args) failed")
         }
 
-        let linuxProxy = MuxSshBootstrap.proxyCommand(remoteOS: "Linux")
+        let linuxProxy = MuxSshRemoteScripts.proxyCommand(remoteOS: "Linux")
         XCTAssertTrue(linuxProxy.hasPrefix("/bin/sh -c '"))
         XCTAssertTrue(linuxProxy.contains("XDG_RUNTIME_DIR"))
         XCTAssertTrue(linuxProxy.contains(#"exec "$HOME/.local/bin/cterm-mux" proxy"#))
 
-        let macProxy = MuxSshBootstrap.proxyCommand(remoteOS: "Darwin")
+        let macProxy = MuxSshRemoteScripts.proxyCommand(remoteOS: "Darwin")
         XCTAssertEqual(macProxy, #"/bin/sh -c 'exec "$HOME/.local/bin/cterm-mux" proxy'"#)
     }
 }

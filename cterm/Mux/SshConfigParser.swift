@@ -192,3 +192,85 @@ nonisolated enum SshConfigParser {
         return pi == p.count
     }
 }
+
+nonisolated enum MuxSshRemoteScripts {
+    static let linuxSystemdUserServiceUnit = """
+    [Unit]
+    Description=cterm background terminal multiplexer
+    StartLimitIntervalSec=60
+    StartLimitBurst=5
+
+    [Service]
+    Type=simple
+    ExecStart=%h/.local/bin/cterm-mux serve
+    Restart=on-failure
+    RestartSec=2
+    KillMode=process
+    TimeoutStopSec=10
+
+    [Install]
+    WantedBy=default.target
+    """
+
+    static func linuxUserServiceInstallCommand() -> String {
+        """
+        if [ ! -d /run/systemd/system ] || ! command -v systemctl >/dev/null 2>&1; then exit 0; fi
+        uid=$(id -u)
+        user=$(id -un)
+        if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$uid" ] && [ -w "/run/user/$uid" ]; then
+            export XDG_RUNTIME_DIR="/run/user/$uid"
+        fi
+        if ! systemctl --user show-environment >/dev/null 2>&1; then
+            if command -v loginctl >/dev/null 2>&1; then
+                loginctl enable-linger "$user" >/dev/null 2>&1 || true
+            fi
+            if [ -d "/run/user/$uid" ] && [ -w "/run/user/$uid" ]; then
+                export XDG_RUNTIME_DIR="/run/user/$uid"
+            fi
+            n=0
+            while [ "$n" -lt 10 ] && ! systemctl --user show-environment >/dev/null 2>&1; do
+                sleep 1
+                n=$((n + 1))
+            done
+        fi
+        if ! systemctl --user show-environment >/dev/null 2>&1; then exit 0; fi
+        unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+        unit_path="$unit_dir/cterm-mux.service"
+        mkdir -p "$unit_dir"
+        tmp_unit="$unit_path.$$"
+        cat <<'CTERM_MUX_UNIT_EOF' > "$tmp_unit"
+        \(linuxSystemdUserServiceUnit)
+        CTERM_MUX_UNIT_EOF
+        changed=0
+        if [ ! -f "$unit_path" ] || ! cmp -s "$tmp_unit" "$unit_path" 2>/dev/null; then
+            mv -f "$tmp_unit" "$unit_path"
+            changed=1
+        else
+            rm -f "$tmp_unit"
+        fi
+        if [ "$changed" -eq 1 ]; then
+            systemctl --user daemon-reload >/dev/null 2>&1 || true
+        fi
+        systemctl --user enable cterm-mux.service >/dev/null 2>&1 || true
+        sock="${XDG_RUNTIME_DIR:-/tmp/cterm-$uid}/cterm/mux-v1.sock"
+        if ! systemctl --user is-active --quiet cterm-mux.service; then
+            if ! (command -v flock >/dev/null 2>&1 && [ -e "${sock}.lock" ] && ! flock -n "${sock}.lock" true); then
+                systemctl --user start cterm-mux.service >/dev/null 2>&1 || true
+            fi
+        fi
+        if command -v loginctl >/dev/null 2>&1; then
+            linger=$(loginctl show-user "$user" -p Linger --value 2>/dev/null || true)
+            if [ "$linger" != "yes" ]; then
+                loginctl enable-linger "$user" >/dev/null 2>&1 || true
+            fi
+        fi
+        """
+    }
+
+    static func proxyCommand(remoteOS: String) -> String {
+        if remoteOS == "Linux" {
+            return #"/bin/sh -c 'uid=$(id -u); if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$uid" ] && [ -w "/run/user/$uid" ]; then export XDG_RUNTIME_DIR="/run/user/$uid"; fi; exec "$HOME/.local/bin/cterm-mux" proxy'"#
+        }
+        return #"/bin/sh -c 'exec "$HOME/.local/bin/cterm-mux" proxy'"#
+    }
+}
