@@ -1812,4 +1812,458 @@ final class TspTests: XCTestCase {
         XCTAssertEqual(mirror.programState, .none)
     }
 
+    @MainActor
+    func testTypingSpaceInLongConversationUpdatesEditorInPlaceWithoutScrollJump() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+
+        var ops: [TspValue] = [
+            .array([.string("add"), .string("main"), .string("s:1"), .null, .object(["id": .string("main"), "k": .string("col")])]),
+            .array([.string("add"), .string("dock"), .string("s:1"), .null, .object(["id": .string("dock"), "k": .string("col")])]),
+            .array([.string("add"), .string("ed"), .string("dock"), .null, .object([
+                "id": .string("ed"), "k": .string("col"), "p": .object(["role": .string("omp.editor")]),
+                "c": .array([
+                    .object([
+                        "id": .string("line"), "k": .string("row"), "p": .object(["role": .string("omp.composer.line")]),
+                        "c": .array([
+                            .object(["id": .string("input"), "k": .string("editor"), "p": .object(["text": .string("hello"), "cursor": .number(5)])]),
+                        ]),
+                    ]),
+                ]),
+            ])]),
+            .array([.string("focus"), .string("input")]),
+        ]
+        for i in 0..<35 {
+            let id = "turn/\(i)"
+            let body = "Turn \(i): " + String(repeating: "Long conversation text for scrolling stability test. ", count: 6)
+            ops.append(.array([.string("add"), .string(id), .string("main"), .null, .object([
+                "id": .string(id), "k": .string("md"), "p": .object(["text": .string(body)]),
+            ])]))
+        }
+        let f1 = try String(decoding: TspValue.object(["sf": .string("s:1"), "s": .number(1), "ops": .array(ops)]).toJSONData(), as: UTF8.self)
+        session.handleApcPayload(Data("f;\(f1)".utf8))
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 900, height: 500)
+        view.isActivePaneProvider = { true }
+        window.contentView = view
+        view.renderNow()
+
+        func findScrollView(_ root: NSView) -> NSScrollView? {
+            if let sv = root as? NSScrollView { return sv }
+            for sub in root.subviews { if let f = findScrollView(sub) { return f } }
+            return nil
+        }
+        func findEditor(_ root: NSView) -> TspEditorTextView? {
+            if let ed = root as? TspEditorTextView { return ed }
+            for sub in root.subviews { if let f = findEditor(sub) { return f } }
+            return nil
+        }
+
+        let scrollView = try XCTUnwrap(findScrollView(view))
+        let editor = try XCTUnwrap(findEditor(view))
+        let dockStackBefore = try XCTUnwrap(editor.enclosingScrollView?.superview?.superview?.superview)
+        XCTAssertTrue(window.firstResponder === editor)
+
+        // Scroll to mid-conversation so any spurious scroll reset/jump is immediately observable.
+        let clip = scrollView.contentView
+        let docH = scrollView.documentView?.frame.height ?? 0
+        XCTAssertGreaterThan(docH, clip.bounds.height + 300, "Long conversation must overflow scroll view")
+        let targetY: CGFloat = 420
+        clip.scroll(to: NSPoint(x: 0, y: targetY))
+        scrollView.reflectScrolledClipView(clip)
+
+        // Simulate typing a space + omp echoing back updated text, cursor, typo decor, and ghost text.
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 5, length: 0), replacementString: " "))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 5, length: 0), with: " ")
+        editor.setSelectedRange(NSRange(location: 6, length: 0))
+        editor.didChangeText()
+
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["set","input",{"text":"hello ","cursor":6,"decor":[{"from":0,"to":5,"s":"typo"}],"ghost":"world"}]]}"#.utf8))
+        view.renderNow()
+
+        let dockStackAfter = try XCTUnwrap(editor.enclosingScrollView?.superview?.superview?.superview)
+        XCTAssertTrue(dockStackAfter === dockStackBefore, "Editor text/space/decor/ghost updates must update dock in-place without rebuilding dockContainer")
+        XCTAssertTrue(window.firstResponder === editor, "Native editor must retain first responder across in-place updates")
+        XCTAssertEqual(clip.bounds.origin.y, targetY, accuracy: 0.5, "Long conversation scroll position must not jump when entering space")
+    }
+
+    @MainActor
+    func testWorkingTimerRowHasCompactHeightWithoutVerticalBloat() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","m1","main",null,{"id":"m1","k":"md","p":{"text":"Working on task..."}}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col"}],
+          ["add","working","dock",null,{"id":"working","k":"row","p":{"role":"omp.working","align":"center","gap":"sm"},"c":[
+            {"id":"w/spin","k":"spinner","p":{"style":"starburst","tone":"accent"}},
+            {"id":"w/elapsed","k":"elapsed","p":{"age":178000,"format":"short"}},
+            {"id":"w/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+            {"id":"w/label","k":"shimmer","p":{"spans":[],"role":"omp.working.label"}},
+            {"id":"w/fill","k":"row","p":{"grow":1}},
+            {"id":"w/stop","k":"row","p":{"role":"omp.working.stop","gap":"xs","align":"center"},"c":[
+              {"id":"w/stop/k","k":"kbd","p":{"keys":["esc"]}},
+              {"id":"w/stop/t","k":"text","p":{"text":"Stop"}}
+            ]}
+          ]}],
+          ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+            {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+              {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 1000, height: 900)
+        view.renderNow()
+
+        func allLabels(in root: NSView) -> [NSTextField] {
+            var out: [NSTextField] = []
+            if let tf = root as? NSTextField { out.append(tf) }
+            for sub in root.subviews { out.append(contentsOf: allLabels(in: sub)) }
+            return out
+        }
+
+        let labels = allLabels(in: view)
+        let stopLabel = try XCTUnwrap(labels.first { $0.stringValue == "Stop" })
+        // Walk up to the horizontal omp.working stack (parent of omp.working.stop row).
+        let workingRow = try XCTUnwrap(stopLabel.superview?.superview)
+        XCTAssertLessThanOrEqual(workingRow.frame.height, 32, "omp.working timer row must be compact single-line, got \(workingRow.frame.height)pt")
+        // Orphaned `·` separator must be suppressed when omp.working.label is empty.
+        XCTAssertFalse(labels.contains { $0.stringValue == "·" }, "Orphaned working separator must be hidden when label is empty")
+        // Dock container (working row + composer box) must stay compact, not expand into 48% of window height.
+        let dockStack = try XCTUnwrap(workingRow.superview)
+        XCTAssertLessThanOrEqual(dockStack.frame.height, 160, "Dock with working row and empty composer must stay compact, got \(dockStack.frame.height)pt")
+    }
+
+    @MainActor
+    func testMarkdownHeadingsHaveBalancedTopAndBottomMargins() throws {
+        _ = NSApplication.shared
+        let md = "Intro paragraph.\n\n## Phase 1: Port `cterm-mux`\n\nAn audit of `ctermMux/` shows zero AppKit dependencies."
+        let attr = TspTextFormatter.attributedString(forMarkdown: md, sans: true)
+        XCTAssertFalse(attr.string.contains("\n\n"), "Blank lines directly before/after headings must collapse into deterministic paragraph spacing")
+
+        let ns = attr.string as NSString
+        let headingRange = ns.range(of: "Phase 1:")
+        XCTAssertNotEqual(headingRange.location, NSNotFound)
+        let style = try XCTUnwrap(attr.attribute(.paragraphStyle, at: headingRange.location, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertGreaterThanOrEqual(style.paragraphSpacingBefore, 14, "Heading must have clear top margin above it")
+        XCTAssertLessThanOrEqual(style.paragraphSpacing, 6, "Heading must have tight bottom margin to its body")
+        XCTAssertGreaterThan(style.paragraphSpacingBefore, style.paragraphSpacing * 2)
+
+        // Rule followed by heading in separate markdown blocks must give heading top spacing above it.
+        let ruleMd = "```swift\nlet x = 1\n```\n\n---\n\n## Phase 1: Port `cterm-mux`\n\nAn audit of `ctermMux/`."
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        let payload = try String(decoding: TspValue.object([
+            "sf": .string("s:1"),
+            "s": .number(1),
+            "ops": .array([
+                .array([.string("add"), .string("main"), .string("s:1"), .null, .object(["id": .string("main"), "k": .string("col")])]),
+                .array([.string("add"), .string("m1"), .string("main"), .null, .object(["id": .string("m1"), "k": .string("md"), "p": .object(["text": .string(ruleMd)])])]),
+            ]),
+        ]).toJSONData(), as: UTF8.self)
+        session.handleApcPayload(Data("f;\(payload)".utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        view.renderNow()
+
+        func findMdStack(_ root: NSView) -> NSStackView? {
+            if let sv = root as? NSStackView, sv.arrangedSubviews.count == 3 {
+                return sv
+            }
+            for sub in root.subviews {
+                if let f = findMdStack(sub) { return f }
+            }
+            return nil
+        }
+        let mdStack = try XCTUnwrap(findMdStack(view))
+        let ruleView = mdStack.arrangedSubviews[1]
+        let headingView = mdStack.arrangedSubviews[2]
+        // Rule wrapper has 13pt height (6pt top + 1pt line + 6pt bottom) plus custom spacing >= 14pt before heading.
+        XCTAssertGreaterThanOrEqual(ruleView.frame.height, 12)
+        // NSStackView uses bottom-up coordinates when non-flipped; measure visual vertical gap cleanly either way.
+        let ruleCenterY = ruleView.frame.midY
+        let visualGap = mdStack.isFlipped
+            ? (headingView.frame.minY - ruleCenterY)
+            : (ruleCenterY - headingView.frame.maxY)
+        XCTAssertGreaterThanOrEqual(visualGap, 20, "Heading after horizontal rule must have generous clearance from rule line")
+    }
+
+    @MainActor
+    func testImageDragAndDropOnTspBodyAndEditorForwardsEscapedPathToTerminal() throws {
+        final class MockDraggingInfo: NSObject, NSDraggingInfo {
+            let pb: NSPasteboard
+            init(pasteboard: NSPasteboard) { self.pb = pasteboard }
+            var draggingDestinationWindow: NSWindow? { nil }
+            var draggingSourceOperationMask: NSDragOperation { .copy }
+            var draggingLocation: NSPoint { .zero }
+            var draggedImageLocation: NSPoint { .zero }
+            var draggedImage: NSImage? { nil }
+            var draggingPasteboard: NSPasteboard { pb }
+            var draggingSource: Any? { nil }
+            var draggingSequenceNumber: Int { 0 }
+            func slideDraggedImage(to screenPoint: NSPoint) {}
+            var draggingFormation: NSDraggingFormation { get { .default } set {} }
+            var animatesToDestination: Bool { get { false } set {} }
+            var numberOfValidItemsForDrop: Int { get { 1 } set {} }
+            func enumerateDraggingItems(
+                options enumOpts: NSDraggingItemEnumerationOptions,
+                for view: NSView?,
+                classes classArray: [AnyClass],
+                searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+                using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
+            ) {}
+            var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+            func resetSpringLoading() {}
+        }
+
+        _ = NSApplication.shared
+        var emittedEdits: [String] = []
+        let session = TspSession(role: .authoritative) { data in
+            emittedEdits.append(String(decoding: data, as: UTF8.self))
+        }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","input","dock",null,{"id":"input","k":"editor","p":{"text":"","cursor":0}}],["focus","input"]]}"#.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 500)
+        var pastedToTerminal: [String] = []
+        view.onPasteTextToTerminal = { pastedToTerminal.append($0) }
+        view.renderNow()
+
+        func findEditor(_ root: NSView) -> TspEditorTextView? {
+            if let ed = root as? TspEditorTextView { return ed }
+            for sub in root.subviews { if let f = findEditor(sub) { return f } }
+            return nil
+        }
+        let editor = try XCTUnwrap(findEditor(view))
+        emittedEdits.removeAll()
+
+        let imgURL = URL(fileURLWithPath: "/Users/chris/Desktop/Screenshot 2026-12-12 at 15.32.25.png")
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        pb.clearContents()
+        pb.writeObjects([imgURL as NSURL])
+        let dragInfo = MockDraggingInfo(pasteboard: pb)
+
+        // 1. Dropping onto the omp UI body (TspSurfaceView) must accept and forward shell-escaped path to terminal paste.
+        XCTAssertEqual(view.draggingEntered(dragInfo), .copy)
+        XCTAssertTrue(view.prepareForDragOperation(dragInfo))
+        XCTAssertTrue(view.performDragOperation(dragInfo))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(pastedToTerminal, [ShellEscape.escape(imgURL.path)])
+
+        // 2. Dropping onto the text box (TspEditorTextView) must NOT paste raw path text into editor;
+        //    it must forward to terminal bracketed paste so omp attaches the image.
+        pastedToTerminal.removeAll()
+        XCTAssertEqual(editor.draggingEntered(dragInfo), .copy)
+        XCTAssertTrue(editor.prepareForDragOperation(dragInfo))
+        XCTAssertTrue(editor.performDragOperation(dragInfo))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(pastedToTerminal, [ShellEscape.escape(imgURL.path)])
+        XCTAssertEqual(editor.string, "", "Dropping image file onto editor must not insert raw path text")
+        XCTAssertFalse(emittedEdits.contains { $0.contains("\"ev\":\"edit\"") }, "Dropping image file onto editor must not emit TSP edit event")
+    }
+
+    @MainActor
+    func testMermaidCodeBlockRendersDiagramAndSupportsCopy() throws {
+        _ = NSApplication.shared
+        let mermaid = #"""
+        flowchart LR
+            GUI["macOS cterm.app\n(GhosttyKit + AppKit + MuxClient)"]
+            SSH["OpenSSH / Tailscale SSH\n(-L unix forward OR stdio proxy)"]
+            MUX["Linux cterm-mux\n(Swift 6 + static libghostty-vt.a\n+ POSIX/procfs shim)"]
+            SH["Linux PTYs / shells / omp\n(survives GUI quit & SSH drop)"]
+
+            GUI <--> SSH <--> MUX <--> SH
+        """#
+        let md = "### Architecture\n\n```mermaid\n\(mermaid)\n```"
+
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        let payload = try String(decoding: TspValue.object([
+            "sf": .string("s:1"),
+            "s": .number(1),
+            "ops": .array([
+                .array([.string("add"), .string("main"), .string("s:1"), .null, .object(["id": .string("main"), "k": .string("col")])]),
+                .array([.string("add"), .string("m1"), .string("main"), .null, .object(["id": .string("m1"), "k": .string("md"), "p": .object(["text": .string(md)])])]),
+            ]),
+        ]).toJSONData(), as: UTF8.self)
+        session.handleApcPayload(Data("f;\(payload)".utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        view.renderNow()
+
+        func findMermaid(_ root: NSView) -> TspMermaidContainerView? {
+            if let m = root as? TspMermaidContainerView { return m }
+            for sub in root.subviews { if let f = findMermaid(sub) { return f } }
+            return nil
+        }
+        let mermaidView = try XCTUnwrap(findMermaid(view), "```mermaid block must mount TspMermaidContainerView")
+
+        let deadline = Date().addingTimeInterval(15.0)
+        while !mermaidView.isRendered && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        XCTAssertTrue(mermaidView.isRendered, "Mermaid chart must finish rendering to an image (err=\(TspMermaidRenderer.shared.lastRenderError ?? "none"))")
+        let svg = try XCTUnwrap(mermaidView.renderedSvg)
+        XCTAssertTrue(svg.contains("<svg"))
+        XCTAssertTrue(svg.contains("macOS cterm.app"))
+        XCTAssertFalse(svg.contains(#"\n"#), "Escaped \\n in Mermaid labels must render as line breaks, not literal \\n")
+        let size = try XCTUnwrap(mermaidView.intrinsicDiagramSize)
+        XCTAssertGreaterThan(size.width, 200)
+        XCTAssertGreaterThan(size.height, 40)
+        XCTAssertEqual(mermaidView.makeCopyMermaidMenu().items.map(\.title), ["Copy", "Copy SVG", "Copy Mermaid"])
+
+        let testPb = NSPasteboard.withUniqueName()
+        defer { testPb.releaseGlobally() }
+        XCTAssertTrue(mermaidView.copyImage(to: testPb))
+        let pngData = try XCTUnwrap(testPb.data(forType: .png))
+        XCTAssertEqual(Array(pngData.prefix(4)), [0x89, 0x50, 0x4E, 0x47], "Copied Mermaid diagram must be valid PNG")
+
+        // Invalid / partial streaming mermaid syntax must keep the readable code fallback cleanly.
+        let badFallback = NSView()
+        let badView = TspMermaidContainerView(mermaidSource: "flowchart LR\n  A -->", fallbackView: badFallback)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        XCTAssertFalse(badView.isRendered, "Invalid mermaid syntax must remain on fallback code block")
+        XCTAssertEqual(badView.makeCopyMermaidMenu().items.map(\.title), ["Copy Mermaid"])
+    }
+
+    @MainActor
+    func testComposerBarAndWorkingDockHaveUnambiguousStableHeightAcrossRebuilds() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+
+        let lines = (0..<40).map { "Line \($0) of conversation history" }.joined(separator: "\n\n")
+        func makeFrame(seq: Int, usageText: String) -> String {
+            #"""
+            f;{"sf":"s:1","s":\#(seq),"ops":[
+              ["add","main","s:1",null,{"id":"main","k":"col","c":[
+                {"id":"m1","k":"md","p":{"text":"\#(lines.replacingOccurrences(of: "\n", with: "\\n"))"}}
+              ]}],
+              ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+                {"id":"working","k":"row","p":{"role":"omp.working","align":"center","gap":"sm"},"c":[
+                  {"id":"working/spin","k":"spinner","p":{"style":"starburst","tone":"accent"}},
+                  {"id":"working/age","k":"elapsed","p":{"age":30300,"format":"short"}},
+                  {"id":"working/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+                  {"id":"working/label","k":"shimmer","p":{"spans":[],"role":"omp.working.label"}},
+                  {"id":"working/fill","k":"row","p":{"grow":1}},
+                  {"id":"working/stop","k":"row","p":{"role":"omp.working.stop","gap":"xs","align":"center"},"c":[
+                    {"id":"working/stop/k","k":"kbd","p":{"keys":["esc"]}},
+                    {"id":"working/stop/t","k":"text","p":{"text":"Stop"}}
+                  ]}
+                ]},
+                {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+                  {"id":"ctx","k":"meter","p":{"role":"omp.composer.context","label":"13%","total":"1M","value":0.13}},
+                  {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                    {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+                  ]},
+                  {"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+                    {"id":"bar/model","k":"row","p":{"role":"omp.composer.model"},"c":[
+                      {"id":"bar/model/name","k":"text","p":{"spans":[{"t":"Gemini 4 Neon"}]}}
+                    ]},
+                    {"id":"bar/effort","k":"row","p":{"role":"omp.composer.effort"},"c":[
+                      {"id":"bar/effort/level","k":"text","p":{"text":"high"}}
+                    ]},
+                    {"id":"bar/extras","k":"status","p":{"role":"omp.composer.extras"},"c":[
+                      {"id":"bar/extras/git","k":"seg","p":{"icon":"branch","spans":[{"t":"feature/background-multiplexer"}]}}
+                    ]},
+                    {"id":"bar/usage","k":"text","p":{"role":"omp.composer.usage","text":"\#(usageText)"}},
+                    {"id":"bar/stop","k":"text","p":{"role":"omp.composer.stop","text":"Stop"}}
+                  ]}
+                ]}
+              ]}],
+              ["add","layer","s:1",null,{"id":"layer","k":"col"}],
+              ["focus","input"]
+            ]}
+            """#
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 860, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TspSurfaceView(session: session)
+        view.workingDirectoryProvider = { "~/src/cterm" }
+        view.sessionNameProvider = { "MUX: Add background multiplexer to cterm · #1" }
+        view.frame = window.contentView!.bounds
+        view.autoresizingMask = [.width, .height]
+        window.contentView?.addSubview(view)
+
+        func findBarRow(_ root: NSView) -> TspComposerBarRow? {
+            if let r = root as? TspComposerBarRow { return r }
+            for sub in root.subviews { if let f = findBarRow(sub) { return f } }
+            return nil
+        }
+        func findLabel(_ text: String, in root: NSView) -> NSTextField? {
+            if let l = root as? NSTextField, l.stringValue == text { return l }
+            for sub in root.subviews { if let f = findLabel(text, in: sub) { return f } }
+            return nil
+        }
+        func findScrollView(_ root: NSView) -> NSScrollView? {
+            if let s = root as? NSScrollView { return s }
+            for sub in root.subviews { if let f = findScrollView(sub) { return f } }
+            return nil
+        }
+        func firstAmbiguousView(in root: NSView) -> NSView? {
+            if root.hasAmbiguousLayout { return root }
+            for sub in root.subviews {
+                if let found = firstAmbiguousView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        session.handleApcPayload(Data(makeFrame(seq: 1, usageText: "$0.44").utf8))
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        let bar0 = try XCTUnwrap(findBarRow(view))
+        XCTAssertFalse(bar0.hasAmbiguousLayout, "Composer bar must not have ambiguous vertical layout")
+        XCTAssertFalse(bar0.flexSpacer?.hasAmbiguousLayout ?? true, "Composer bar flexSpacer must not have ambiguous vertical layout")
+        if let dockRoot = bar0.superview?.superview?.superview {
+            XCTAssertNil(firstAmbiguousView(in: dockRoot), "No view inside dock should have ambiguous layout")
+        }
+
+        let baselineBarHeight = bar0.frame.height
+        let stop0 = try XCTUnwrap(findLabel("Stop", in: view))
+        let baselineStopY = view.convert(stop0.bounds, from: stop0).minY
+        let scrollView = try XCTUnwrap(findScrollView(view))
+        let baselineScrollY = scrollView.contentView.bounds.origin.y
+
+        // Exercise ambiguity and trigger repeated dock rebuilds (e.g. cost/usage updates while thinking).
+        for step in 2...12 {
+            let usage = String(format: "$0.%02d", 44 + step)
+            session.handleApcPayload(Data(makeFrame(seq: step, usageText: usage).utf8))
+            view.renderNow()
+            view.layoutSubtreeIfNeeded()
+            let bar = try XCTUnwrap(findBarRow(view))
+            XCTAssertFalse(bar.hasAmbiguousLayout, "Composer bar became ambiguous on rebuild \(step)")
+            bar.exerciseAmbiguityInLayout()
+            view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(bar.frame.height, baselineBarHeight, accuracy: 0.1, "Composer bar height jumped on rebuild \(step)")
+            let stopLbl = try XCTUnwrap(findLabel("Stop", in: view))
+            let stopY = view.convert(stopLbl.bounds, from: stopLbl).minY
+            XCTAssertEqual(stopY, baselineStopY, accuracy: 0.1, "Working row jumped vertically on rebuild \(step)")
+            XCTAssertEqual(scrollView.contentView.bounds.origin.y, baselineScrollY, accuracy: 0.5, "Transcript scroll jumped on rebuild \(step)")
+        }
+    }
+
 }

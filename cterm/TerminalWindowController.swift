@@ -1185,6 +1185,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         overlay.onForwardKeyToTerminal = { [weak surface] event in
             surface?.keyDown(with: event)
         }
+        overlay.onPasteTextToTerminal = { [weak surface] text in
+            surface?.pasteText(text)
+        }
         overlay.onForwardTerminalAction = { [weak surface] action in
             guard let surface else { return }
             switch action {
