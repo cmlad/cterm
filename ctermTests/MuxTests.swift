@@ -822,4 +822,41 @@ final class MuxTests: XCTestCase {
         let hosts = SshConfigParser.hostAliases(fromConfigAt: mainPath)
         XCTAssertEqual(hosts, ["gpu-01", "gpu-02", "dev-box", "bastion"])
     }
+
+    func testLinuxSystemdUserServiceAndProxyCommands() throws {
+        let unit = MuxSshBootstrap.linuxSystemdUserServiceUnit
+        XCTAssertTrue(unit.contains("ExecStart=%h/.local/bin/cterm-mux serve"))
+        XCTAssertTrue(unit.contains("KillMode=process"))
+        XCTAssertTrue(unit.contains("WantedBy=default.target"))
+
+        let install = MuxSshBootstrap.linuxUserServiceInstallCommand()
+        XCTAssertTrue(install.contains("/run/systemd/system"))
+        XCTAssertTrue(install.contains("loginctl enable-linger"))
+        XCTAssertTrue(install.contains("systemctl --user enable cterm-mux.service"))
+        XCTAssertTrue(install.contains("flock -n"))
+
+        // Verify valid POSIX sh syntax and clean no-op exit on non-systemd hosts.
+        for args in [["-n"], ["-s"]] {
+            let sh = Process()
+            sh.executableURL = URL(fileURLWithPath: "/bin/sh")
+            sh.arguments = args
+            let inPipe = Pipe()
+            sh.standardInput = inPipe
+            sh.standardOutput = FileHandle.nullDevice
+            sh.standardError = FileHandle.nullDevice
+            try sh.run()
+            inPipe.fileHandleForWriting.write(Data(install.utf8))
+            try inPipe.fileHandleForWriting.close()
+            sh.waitUntilExit()
+            XCTAssertEqual(sh.terminationStatus, 0, "sh \(args) failed")
+        }
+
+        let linuxProxy = MuxSshBootstrap.proxyCommand(remoteOS: "Linux")
+        XCTAssertTrue(linuxProxy.hasPrefix("/bin/sh -c '"))
+        XCTAssertTrue(linuxProxy.contains("XDG_RUNTIME_DIR"))
+        XCTAssertTrue(linuxProxy.contains(#"exec "$HOME/.local/bin/cterm-mux" proxy"#))
+
+        let macProxy = MuxSshBootstrap.proxyCommand(remoteOS: "Darwin")
+        XCTAssertEqual(macProxy, #"/bin/sh -c 'exec "$HOME/.local/bin/cterm-mux" proxy'"#)
+    }
 }
