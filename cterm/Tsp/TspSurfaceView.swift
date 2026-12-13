@@ -148,7 +148,7 @@ private enum TspPalette {
         case "folder", "files", "folderMove", "folder-go", "folderPlus", "folderMinus": return "folder"
         case "download": return "arrow.down.circle"
         case "lightbulb", "skill": return "lightbulb"
-        case "warning": return "exclamationmark.triangle"
+        case "warning", "warn": return "exclamationmark.triangle"
         case "info": return "info.circle"
         case "gear", "settings": return "gearshape"
         case "time", "clock": return "clock"
@@ -1727,6 +1727,7 @@ final class TspEditorTextView: NSTextView {
     var onForwardKey: ((NSEvent) -> Void)?
     var onForwardTerminalAction: ((TspTerminalMenuAction) -> Void)?
     var onPasteTextToTerminal: ((String) -> Void)?
+    var onLocalTypingActivity: (() -> Void)?
     var onPageScroll: ((Bool) -> Void)?
     var onContentHeightChanged: (() -> Void)?
     var onDidBecomeFirstResponder: (() -> Void)?
@@ -2072,6 +2073,7 @@ final class TspEditorTextView: NSTextView {
         }
         isApplyingLocalEdit = true
         lastEmittedCursor = newCursor
+        onLocalTypingActivity?()
         onEdit?(sf, id, from, to, replacement, newCursor, beforeLen)
         return true
     }
@@ -2723,12 +2725,17 @@ final class TspSurfaceView: NSView {
     private var lastFocusedId: String?
     private var lastPreeditText: String = ""
     private var renderScheduled = false
+    private var pendingRenderWorkItem: DispatchWorkItem?
+    private var lastMainRenderUptime: TimeInterval = 0
+    private var lastUserTypingUptime: TimeInterval = 0
     private var clockTimer: Timer?
     private var hasLiveClockNodes = false
     private var mainHasLiveClockNodes = false
     private var dockHasLiveClockNodes = false
     private var isBuildingDock = false
+    private var currentMainRootChildId: String?
     private var dockLiveClockUpdaters: [(Int, Double) -> Void] = []
+    private var mainLiveClockUpdaters: [String: [(Int, Double) -> Void]] = [:]
     private var lastMountedDockEditorId: String?
     private var lastDockStructuralSignature: String = ""
     private var clockPhase: Int = 0
@@ -2851,6 +2858,7 @@ final class TspSurfaceView: NSView {
 
     isolated deinit {
         clockTimer?.invalidate()
+        pendingRenderWorkItem?.cancel()
         if let selectionObserver {
             NotificationCenter.default.removeObserver(selectionObserver)
         }
@@ -3046,6 +3054,9 @@ final class TspSurfaceView: NSView {
         }
         nativeEditorView.onPasteTextToTerminal = { [weak self] text in
             self?.onPasteTextToTerminal?(text)
+        }
+        nativeEditorView.onLocalTypingActivity = { [weak self] in
+            self?.lastUserTypingUptime = ProcessInfo.processInfo.systemUptime
         }
         nativeEditorView.onPageScroll = { [weak self] up in
             self?.scrollMainPage(up: up)
@@ -3311,12 +3322,65 @@ final class TspSurfaceView: NSView {
         mainScrollView.reflectScrolledClipView(clip)
     }
 
-    /// Coalesce document mutations to at most one render + one `ack` per runloop tick (§6.1).
+    /// Coalesce document mutations to at most one render + one `ack` per runloop tick (§6.1),
+    /// pacing rapid `main`-only streaming frames so typing in `nativeEditorView` stays responsive.
     func scheduleRender() {
-        guard !renderScheduled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let delay: TimeInterval = {
+            guard let surface = session.activeSurface,
+                  !isHidden,
+                  lastRenderedSurfaceId == surface.id else {
+                return 0
+            }
+            let doc = surface.document
+            let interactiveChange = (lastFocusedId != doc.focusedId)
+                || (lastPreeditText != preeditText)
+                || (session.localFoldVersion != lastRenderedFoldVersion)
+                || (doc.layerNode?.subtreeVersion ?? 0) != lastLayerSubtreeVersion
+                || doc.pendingScroll != nil
+                || doc.pendingReveal != nil
+                || dockContainer.subviews.isEmpty
+            if interactiveChange { return 0 }
+            let dockDirty = (doc.dockNode?.subtreeVersion ?? 0) != lastDockSubtreeVersion
+                || session.blobVersion != lastDockBlobVersion
+            if dockDirty {
+                // Allow structural dock changes immediately; editor-only echoes don't need to starve typing.
+                if let dock = doc.dockNode,
+                   let editorId = lastMountedDockEditorId,
+                   dockStructuralSignature(dock: dock, in: doc, editorNodeId: editorId) != lastDockStructuralSignature {
+                    return 0
+                }
+            }
+            let isActivelyTyping = (now - lastUserTypingUptime) < 0.16
+            let minInterval: TimeInterval = isActivelyTyping ? 0.10 : 0.045
+            let elapsed = now - lastMainRenderUptime
+            return elapsed < minInterval ? (minInterval - elapsed) : 0
+        }()
+
+        if renderScheduled {
+            if delay == 0, let pending = pendingRenderWorkItem {
+                pending.cancel()
+                pendingRenderWorkItem = nil
+                let work = DispatchWorkItem { [weak self] in
+                    self?.pendingRenderWorkItem = nil
+                    self?.renderNow()
+                }
+                pendingRenderWorkItem = work
+                DispatchQueue.main.async(execute: work)
+            }
+            return
+        }
+
         renderScheduled = true
-        DispatchQueue.main.async { [weak self] in
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingRenderWorkItem = nil
             self?.renderNow()
+        }
+        pendingRenderWorkItem = work
+        if delay > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        } else {
+            DispatchQueue.main.async(execute: work)
         }
     }
 
@@ -3417,6 +3481,8 @@ final class TspSurfaceView: NSView {
 
     func renderNow() {
         renderScheduled = false
+        pendingRenderWorkItem?.cancel()
+        pendingRenderWorkItem = nil
         let preFirstResponder = window?.firstResponder
         let paneOwnedFocus = (preFirstResponder === nativeEditorView)
             || (preFirstResponder === superview?.subviews.first)
@@ -3460,6 +3526,7 @@ final class TspSurfaceView: NSView {
             lastDockStructuralSignature = ""
             lastMountedDockEditorId = nil
             dockLiveClockUpdaters.removeAll()
+            mainLiveClockUpdaters.removeAll()
             lastLayerSubtreeVersion = 0
             if surface.mode == .screen {
                 isUsingNativeEditor = false
@@ -3512,6 +3579,9 @@ final class TspSurfaceView: NSView {
 
         // 1. Reconcile `main` region incrementally by top-level child `subtreeVersion`.
         let mainChanged = reconcileMain(surface: surface, doc: doc, sans: sans, isFullScreenPicker: isFullScreenPicker)
+        if mainChanged {
+            lastMainRenderUptime = ProcessInfo.processInfo.systemUptime
+        }
 
         // 2. Rebuild `dock` only when structural/non-editor nodes changed, focus/preedit changed, or blobs updated.
         if willRebuildDock {
@@ -3534,11 +3604,14 @@ final class TspSurfaceView: NSView {
 
         if needsLayoutPass {
             layoutSubtreeIfNeeded()
+            var editorHeightChanged = false
             if nativeEditorBox.superview != nil {
-                updateNativeEditorHeightAndPlaceholder()
+                editorHeightChanged = updateNativeEditorHeightAndPlaceholder()
             }
-            // Second pass settles multi-line NSTextField & editor intrinsic heights once final widths are known.
-            layoutSubtreeIfNeeded()
+            // Second pass only when layout still needs settling (e.g. newly wrapped NSTextField or editor height change).
+            if editorHeightChanged || surfaceChanged || dockChanged || layerChanged || mainContentView.needsLayout || mainStack.needsLayout {
+                layoutSubtreeIfNeeded()
+            }
         }
 
         // 4. Honor `reveal`, `scroll`, or sticky-bottom scrolling (inline chat only; screen surfaces start at top).
@@ -3638,8 +3711,8 @@ final class TspSurfaceView: NSView {
                         self.caretVisible.toggle()
                         self.focusedCaretUpdater?(self.caretVisible)
                     }
+                    let nowMs = ProcessInfo.processInfo.systemUptime * 1000
                     if self.dockHasLiveClockNodes && !self.dockLiveClockUpdaters.isEmpty {
-                        let nowMs = ProcessInfo.processInfo.systemUptime * 1000
                         for updater in self.dockLiveClockUpdaters {
                             updater(self.clockPhase, nowMs)
                         }
@@ -3649,7 +3722,16 @@ final class TspSurfaceView: NSView {
                         self.scheduleRender()
                     }
                     if self.mainHasLiveClockNodes {
-                        self.scheduleRender()
+                        let hasMainUpdaters = self.mainLiveClockUpdaters.values.contains { !$0.isEmpty }
+                        if hasMainUpdaters {
+                            for updaters in self.mainLiveClockUpdaters.values {
+                                for updater in updaters {
+                                    updater(self.clockPhase, nowMs)
+                                }
+                            }
+                        } else {
+                            self.scheduleRender()
+                        }
                     }
                 }
             }
@@ -3702,6 +3784,7 @@ final class TspSurfaceView: NSView {
         var didMutate = false
         // Evict removed items from cache.
         for existingId in Array(mainItemCache.keys) where !desiredSet.contains(existingId) {
+            mainLiveClockUpdaters.removeValue(forKey: existingId)
             if let removed = mainItemCache.removeValue(forKey: existingId) {
                 mainStack.removeArrangedSubview(removed.view)
                 removed.view.removeFromSuperview()
@@ -3726,11 +3809,16 @@ final class TspSurfaceView: NSView {
             if let cached = mainItemCache[childId],
                cached.subtreeVersion == node.subtreeVersion,
                cached.foldVersion == session.localFoldVersion,
-               cached.blobVersion == session.blobVersion,
-               !containsClock {
+               cached.blobVersion == session.blobVersion {
                 view = cached.view
             } else {
+                mainLiveClockUpdaters[childId] = []
+                currentMainRootChildId = childId
                 view = buildView(for: node, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+                currentMainRootChildId = nil
+                if mainLiveClockUpdaters[childId]?.isEmpty == true {
+                    mainLiveClockUpdaters.removeValue(forKey: childId)
+                }
                 mainItemCache[childId] = (
                     view: view,
                     subtreeVersion: node.subtreeVersion,
@@ -3742,31 +3830,15 @@ final class TspSurfaceView: NSView {
             resolvedEntries.append((node: node, view: view))
         }
 
-        // Skip tearing down and re-adding `mainStack` when `main` views are identical (e.g. while typing in dock).
-        let existingArranged = mainStack.arrangedSubviews
-        if resolvedEntries.count == existingArranged.count,
-           zip(resolvedEntries, existingArranged).allSatisfy({ $0.view === $1 }) {
-            return didMutate
-        }
-
-        for v in existingArranged {
-            mainStack.removeArrangedSubview(v)
-            v.removeFromSuperview()
-        }
-
-        var lastIntroView: NSView?
-        var lastIntroWasWelcome = false
-        var sawConversation = false
         let widthDelta: CGFloat = isFullScreenPicker ? 0 : -24
-        for entry in resolvedEntries {
-            let node = entry.node
-            let view = entry.view
-            mainStack.addArrangedSubview(view)
-            view.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: widthDelta).isActive = true
-            if isFullScreenPicker {
-                view.heightAnchor.constraint(equalTo: mainScrollView.contentView.heightAnchor).isActive = true
-            } else {
-                let role = node.role ?? ""
+        func configureSpacing() {
+            guard !isFullScreenPicker else { return }
+            var lastIntroView: NSView?
+            var lastIntroWasWelcome = false
+            var sawConversation = false
+            for entry in resolvedEntries {
+                let role = entry.node.role ?? ""
+                let view = entry.view
                 let isWelcome = role == "omp.welcome" || role == "omp.welcome.block"
                 let isNotice = role.hasPrefix("omp.notice.")
                 let isTurn = role == "omp.user" || role == "omp.assistant"
@@ -3787,6 +3859,54 @@ final class TspSurfaceView: NSView {
                 }
             }
         }
+
+        // Skip tearing down and re-adding `mainStack` when `main` views are identical (e.g. while typing in dock).
+        let existingArranged = mainStack.arrangedSubviews
+        if resolvedEntries.count == existingArranged.count,
+           zip(resolvedEntries, existingArranged).allSatisfy({ $0.view === $1 }) {
+            return didMutate
+        }
+
+        // Fast path A: same count — swap only the mutated slot(s) in-place (typical during streaming turns).
+        if !isFullScreenPicker && resolvedEntries.count == existingArranged.count {
+            for idx in 0..<resolvedEntries.count where existingArranged[idx] !== resolvedEntries[idx].view {
+                let oldView = existingArranged[idx]
+                let newView = resolvedEntries[idx].view
+                mainStack.removeArrangedSubview(oldView)
+                oldView.removeFromSuperview()
+                mainStack.insertArrangedSubview(newView, at: idx)
+                newView.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: widthDelta).isActive = true
+            }
+            configureSpacing()
+            return true
+        }
+
+        // Fast path B: pure append at the end — keep all existing turns untouched.
+        if !isFullScreenPicker && resolvedEntries.count > existingArranged.count,
+           zip(existingArranged, resolvedEntries).allSatisfy({ $0 === $1.view }) {
+            for idx in existingArranged.count..<resolvedEntries.count {
+                let newView = resolvedEntries[idx].view
+                mainStack.addArrangedSubview(newView)
+                newView.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: widthDelta).isActive = true
+            }
+            configureSpacing()
+            return true
+        }
+
+        for v in existingArranged {
+            mainStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+
+        for entry in resolvedEntries {
+            let view = entry.view
+            mainStack.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: widthDelta).isActive = true
+            if isFullScreenPicker {
+                view.heightAnchor.constraint(equalTo: mainScrollView.contentView.heightAnchor).isActive = true
+            }
+        }
+        configureSpacing()
         return true
     }
 
@@ -4044,9 +4164,36 @@ final class TspSurfaceView: NSView {
             let t = (node.props["text"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let hasSpans = !(node.props["spans"]?.arrayValue ?? []).isEmpty
             return !t.isEmpty || hasSpans
+        case "section":
+            if sectionHasVisibleHeader(node, in: doc) {
+                return true
+            }
+            let headNodeId = node.props["head"]?.stringValue
+            return node.children.contains { cid in
+                guard cid != headNodeId, let child = doc.node(cid) else { return false }
+                return hasVisibleContent(child, in: doc)
+            }
         default:
             return true
         }
+    }
+
+    private func sectionHasVisibleHeader(_ node: TspNode, in doc: TspDocument) -> Bool {
+        if let headSpans = node.props["head"]?.arrayValue,
+           headSpans.contains(where: { !($0["t"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            return true
+        }
+        if let headId = node.props["head"]?.stringValue, !headId.isEmpty {
+            if let headNode = doc.node(headId) {
+                return hasVisibleContent(headNode, in: doc)
+            }
+            return !headId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if let title = node.props["title"]?.stringValue,
+           !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
     }
 
     // MARK: - Kind Renderers
@@ -4065,6 +4212,10 @@ final class TspSurfaceView: NSView {
             content = buildNotice(node, doc: doc, sans: sans)
         } else if node.role == "omp.recap" {
             content = buildRecap(node, doc: doc, sans: sans)
+        } else if node.role == "omp.compaction" {
+            content = buildCompaction(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        } else if node.role == "omp.marker.request" {
+            content = buildRequestMarker(node, doc: doc, sans: sans)
         } else if node.role == "omp.composer.line" {
             content = buildComposerLine(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         } else if node.role == "omp.composer.bar" {
@@ -4473,6 +4624,167 @@ final class TspSurfaceView: NSView {
             lbl.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -hPad),
             lbl.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 4),
             lbl.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -4),
+        ])
+        return wrap
+    }
+
+    private func strippedDecorativeSymbols(_ raw: String) -> String {
+        let filteredScalars = raw.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            // Strip Nerd Font PUA glyphs and dingbat/snowflake/asterisk markers that wrap compaction labels.
+            if v >= 0xE000 && v <= 0xF8FF { return false }
+            if v >= 0x2720 && v <= 0x274F { return false }
+            if v == 0x2299 || v == 0x25C6 || v == 0x25C7 || v == 0x273B || v == 0x273D { return false }
+            return true
+        }
+        let str = String(String.UnicodeScalarView(filteredScalars))
+        return str.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    private func collectTextFragments(of node: TspNode, in doc: TspDocument) -> [String] {
+        var out: [String] = []
+        if let label = node.props["label"]?.stringValue, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            out.append(label.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        let own = plainText(of: node).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !own.isEmpty && !out.contains(own) {
+            out.append(own)
+        }
+        if out.isEmpty {
+            for cid in node.children {
+                guard let child = doc.node(cid), !child.isHidden else { continue }
+                out.append(contentsOf: collectTextFragments(of: child, in: doc))
+            }
+        }
+        return out
+    }
+
+    /// Understated compaction/shake line (`omp.compaction`), styled identically to `omp.recap`
+    /// without a bordered card box or stray decorative glyphs.
+    private func buildCompaction(
+        _ node: TspNode,
+        doc: TspDocument,
+        surface: TspSurface,
+        sans: Bool,
+        nowMs: Double
+    ) -> NSView {
+        let headNodeId = node.props["head"]?.stringValue
+        let rawLabel: String = {
+            if let headSpans = node.props["head"]?.arrayValue, !headSpans.isEmpty {
+                return headSpans.compactMap { $0["t"]?.stringValue }.joined()
+            }
+            if let headNodeId, let headNode = doc.node(headNodeId) {
+                return collectTextFragments(of: headNode, in: doc).joined(separator: " ")
+            }
+            if let title = node.props["title"]?.stringValue, !title.isEmpty {
+                return title
+            }
+            if let headNodeId, !headNodeId.isEmpty {
+                return headNodeId
+            }
+            return collectTextFragments(of: node, in: doc).joined(separator: " ")
+        }()
+        let cleanLabel = strippedDecorativeSymbols(rawLabel)
+        let bodyChildren = node.children.filter { $0 != headNodeId }
+            .compactMap { doc.node($0) }
+            .filter { hasVisibleContent($0, in: doc) }
+
+        let insideAssistant = node.parentId.flatMap { doc.node($0)?.role } == "omp.assistant"
+        let hPad: CGFloat = insideAssistant ? 0 : 10
+        let attr = NSAttributedString(string: cleanLabel, attributes: [
+            .font: TspPalette.bodyFont(sans: sans, size: 13, weight: .regular),
+            .foregroundColor: TspPalette.dim,
+            .paragraphStyle: TspPalette.bodyParagraphStyle(lineSpacing: 3.5),
+        ])
+
+        guard !bodyChildren.isEmpty else {
+            let wrap = FlippedView()
+            wrap.translatesAutoresizingMaskIntoConstraints = false
+            let lbl = makeLabel(attr, selectable: true, wraps: true)
+            wrap.addSubview(lbl)
+            NSLayoutConstraint.activate([
+                lbl.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: hPad),
+                lbl.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -hPad),
+                lbl.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 4),
+                lbl.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -4),
+            ])
+            return wrap
+        }
+
+        let collapsed = session.effectiveCollapsed(node: node, defaultValue: node.props["collapsed"]?.boolValue ?? true)
+        let stack = NSStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        stack.edgeInsets = NSEdgeInsets(top: 4, left: hPad, bottom: 4, right: hPad)
+        stack.setHuggingPriority(.required, for: .vertical)
+
+        let headerTap = TspInteractiveBox()
+        headerTap.translatesAutoresizingMaskIntoConstraints = false
+        headerTap.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+        headerTap.onClick = { [weak self] _ in
+            self?.session.toggleFold(
+                surfaceId: surface.id,
+                nodeId: node.id,
+                key: node.siblingKey,
+                currentlyCollapsed: collapsed
+            )
+        }
+        let lbl = makeLabel(attr, selectable: false, wraps: true)
+        headerTap.addSubview(lbl)
+        NSLayoutConstraint.activate([
+            lbl.leadingAnchor.constraint(equalTo: headerTap.leadingAnchor),
+            lbl.trailingAnchor.constraint(equalTo: headerTap.trailingAnchor),
+            lbl.topAnchor.constraint(equalTo: headerTap.topAnchor),
+            lbl.bottomAnchor.constraint(equalTo: headerTap.bottomAnchor),
+        ])
+        stack.addArrangedSubview(headerTap)
+        headerTap.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -(hPad * 2)).isActive = true
+
+        if !collapsed {
+            for child in bodyChildren {
+                let cv = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+                stack.addArrangedSubview(cv)
+                cv.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -(hPad * 2)).isActive = true
+            }
+        }
+        return stack
+    }
+
+    /// Left-aligned request diagnostic marker (`omp.marker.request`, e.g. `! stream silent 1m1s`).
+    private func buildRequestMarker(_ node: TspNode, doc: TspDocument, sans: Bool) -> NSView {
+        let raw = collectTextFragments(of: node, in: doc).joined(separator: " · ")
+        var clean = strippedDecorativeSymbols(raw)
+        if clean.hasPrefix("! ") {
+            clean = String(clean.dropFirst(2))
+        } else if clean.hasPrefix("!") {
+            clean = String(clean.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+
+        let insideAssistant = node.parentId.flatMap { doc.node($0)?.role } == "omp.assistant"
+        let hPad: CGFloat = insideAssistant ? 0 : 10
+        let attr = NSMutableAttributedString()
+        attr.append(NSAttributedString(string: "! ", attributes: [
+            .font: TspPalette.bodyFont(sans: sans, size: 13, weight: .medium),
+            .foregroundColor: TspPalette.warning,
+            .paragraphStyle: TspPalette.bodyParagraphStyle(lineSpacing: 3.5),
+        ]))
+        attr.append(NSAttributedString(string: clean, attributes: [
+            .font: TspPalette.bodyFont(sans: sans, size: 13, weight: .regular),
+            .foregroundColor: TspPalette.dim,
+            .paragraphStyle: TspPalette.bodyParagraphStyle(lineSpacing: 3.5),
+        ]))
+
+        let wrap = FlippedView()
+        wrap.translatesAutoresizingMaskIntoConstraints = false
+        let lbl = makeLabel(attr, selectable: true, wraps: true)
+        wrap.addSubview(lbl)
+        NSLayoutConstraint.activate([
+            lbl.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: hPad),
+            lbl.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -hPad),
+            lbl.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 3),
+            lbl.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -3),
         ])
         return wrap
     }
@@ -5089,75 +5401,89 @@ final class TspSurfaceView: NSView {
         sans: Bool,
         nowMs: Double
     ) -> NSView {
-        let collapsible = node.props["collapsible"]?.boolValue ?? true
-        let collapsed = collapsible ? session.effectiveCollapsed(node: node, defaultValue: false) : false
         let headNodeId = node.props["head"]?.stringValue
+        let headSpans = node.props["head"]?.arrayValue
+        let bodyChildren = node.children.filter { $0 != headNodeId }
+            .compactMap { doc.node($0) }
+            .filter { hasVisibleContent($0, in: doc) }
+        let hasHeader = sectionHasVisibleHeader(node, in: doc)
+        let canToggle = (node.props["collapsible"]?.boolValue ?? true) && !bodyChildren.isEmpty && hasHeader
+        let collapsed = canToggle
+            ? session.effectiveCollapsed(node: node, defaultValue: node.props["collapsed"]?.boolValue ?? false)
+            : false
 
         let stack = NSStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 4
+        stack.setHuggingPriority(.required, for: .vertical)
 
-        let headerBox = TspInteractiveBox()
-        headerBox.translatesAutoresizingMaskIntoConstraints = false
-        headerBox.onFocusTerminal = { [weak self] in self?.onRequestTerminalFirstResponder?() }
-        if collapsible {
-            headerBox.onClick = { [weak self] _ in
-                self?.session.toggleFold(
-                    surfaceId: surface.id,
-                    nodeId: node.id,
-                    key: node.siblingKey,
-                    currentlyCollapsed: collapsed
-                )
+        if hasHeader {
+            let headerBox = TspInteractiveBox()
+            headerBox.translatesAutoresizingMaskIntoConstraints = false
+            headerBox.onFocusTerminal = { [weak self] in self?.onRequestTerminalFirstResponder?() }
+            if canToggle {
+                headerBox.onClick = { [weak self] _ in
+                    self?.session.toggleFold(
+                        surfaceId: surface.id,
+                        nodeId: node.id,
+                        key: node.siblingKey,
+                        currentlyCollapsed: collapsed
+                    )
+                }
             }
+
+            let headerRow = NSStackView()
+            headerRow.translatesAutoresizingMaskIntoConstraints = false
+            headerRow.orientation = .horizontal
+            headerRow.alignment = .centerY
+            headerRow.spacing = 5
+
+            if canToggle {
+                let chevron = makeLabel(NSAttributedString(string: collapsed ? "▸" : "▾", attributes: [
+                    .font: TspPalette.monoFont(size: 11),
+                    .foregroundColor: TspPalette.dim,
+                ]), selectable: false, wraps: false)
+                headerRow.addArrangedSubview(chevron)
+            }
+
+            if let headSpans, !headSpans.isEmpty {
+                let attr = TspTextFormatter.attributedString(forSpans: headSpans, sans: sans, baseSize: 12.5, baseColor: TspPalette.muted)
+                headerRow.addArrangedSubview(makeLabel(attr, selectable: !canToggle))
+            } else if let headNodeId, let headNode = doc.node(headNodeId) {
+                headerRow.addArrangedSubview(buildView(for: headNode, in: doc, surface: surface, sans: sans, nowMs: nowMs))
+            } else if let title = node.props["title"]?.stringValue ?? headNodeId, !title.isEmpty {
+                headerRow.addArrangedSubview(makeLabel(NSAttributedString(string: title, attributes: [
+                    .font: TspPalette.bodyFont(sans: sans, size: 12.5, weight: .medium),
+                    .foregroundColor: TspPalette.muted,
+                ]), selectable: !canToggle))
+            }
+
+            headerBox.addSubview(headerRow)
+            NSLayoutConstraint.activate([
+                headerRow.leadingAnchor.constraint(equalTo: headerBox.leadingAnchor),
+                headerRow.trailingAnchor.constraint(lessThanOrEqualTo: headerBox.trailingAnchor),
+                headerRow.topAnchor.constraint(equalTo: headerBox.topAnchor, constant: 2),
+                headerRow.bottomAnchor.constraint(equalTo: headerBox.bottomAnchor, constant: -2),
+            ])
+            stack.addArrangedSubview(headerBox)
+            headerBox.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
 
-        let headerRow = NSStackView()
-        headerRow.translatesAutoresizingMaskIntoConstraints = false
-        headerRow.orientation = .horizontal
-        headerRow.alignment = .centerY
-        headerRow.spacing = 5
-
-        if collapsible {
-            let chevron = makeLabel(NSAttributedString(string: collapsed ? "▸" : "▾", attributes: [
-                .font: TspPalette.monoFont(size: 11),
-                .foregroundColor: TspPalette.dim,
-            ]), selectable: false)
-            headerRow.addArrangedSubview(chevron)
-        }
-
-        if let headNodeId, let headNode = doc.node(headNodeId) {
-            headerRow.addArrangedSubview(buildView(for: headNode, in: doc, surface: surface, sans: sans, nowMs: nowMs))
-        } else if let title = node.props["title"]?.stringValue ?? headNodeId, !title.isEmpty {
-            headerRow.addArrangedSubview(makeLabel(NSAttributedString(string: title, attributes: [
-                .font: TspPalette.bodyFont(sans: sans, size: 12.5, weight: .medium),
-                .foregroundColor: TspPalette.muted,
-            ]), selectable: false))
-        }
-
-        headerBox.addSubview(headerRow)
-        NSLayoutConstraint.activate([
-            headerRow.leadingAnchor.constraint(equalTo: headerBox.leadingAnchor),
-            headerRow.trailingAnchor.constraint(lessThanOrEqualTo: headerBox.trailingAnchor),
-            headerRow.topAnchor.constraint(equalTo: headerBox.topAnchor, constant: 2),
-            headerRow.bottomAnchor.constraint(equalTo: headerBox.bottomAnchor, constant: -2),
-        ])
-        stack.addArrangedSubview(headerBox)
-        headerBox.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-        if !collapsed {
+        if !collapsed && !bodyChildren.isEmpty {
+            let leftIndent: CGFloat = hasHeader ? 14 : 0
             let bodyStack = NSStackView()
             bodyStack.translatesAutoresizingMaskIntoConstraints = false
             bodyStack.orientation = .vertical
             bodyStack.alignment = .leading
             bodyStack.spacing = 4
-            bodyStack.edgeInsets = NSEdgeInsets(top: 2, left: 14, bottom: 2, right: 0)
-            for cid in node.children where cid != headNodeId {
-                guard let child = doc.node(cid), !child.isHidden else { continue }
+            bodyStack.edgeInsets = NSEdgeInsets(top: hasHeader ? 2 : 0, left: leftIndent, bottom: 2, right: 0)
+            bodyStack.setHuggingPriority(.required, for: .vertical)
+            for child in bodyChildren {
                 let cv = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
                 bodyStack.addArrangedSubview(cv)
-                cv.widthAnchor.constraint(equalTo: bodyStack.widthAnchor, constant: -14).isActive = true
+                cv.widthAnchor.constraint(equalTo: bodyStack.widthAnchor, constant: -leftIndent).isActive = true
             }
             stack.addArrangedSubview(bodyStack)
             bodyStack.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -6290,15 +6616,18 @@ final class TspSurfaceView: NSView {
             .font: font,
             .foregroundColor: color,
         ]), selectable: false, wraps: false)
+        let updater: (Int, Double) -> Void = { [weak label] phase, _ in
+            guard let label else { return }
+            let nextGlyph = frames[phase % frames.count]
+            label.attributedStringValue = NSAttributedString(string: nextGlyph, attributes: [
+                .font: font,
+                .foregroundColor: color,
+            ])
+        }
         if isBuildingDock {
-            dockLiveClockUpdaters.append { [weak label] phase, _ in
-                guard let label else { return }
-                let nextGlyph = frames[phase % frames.count]
-                label.attributedStringValue = NSAttributedString(string: nextGlyph, attributes: [
-                    .font: font,
-                    .foregroundColor: color,
-                ])
-            }
+            dockLiveClockUpdaters.append(updater)
+        } else if let rootId = currentMainRootChildId {
+            mainLiveClockUpdaters[rootId, default: []].append(updater)
         }
         return label
     }
@@ -6322,15 +6651,18 @@ final class TspSurfaceView: NSView {
             .font: font,
             .foregroundColor: color,
         ]), selectable: false, wraps: false)
+        let updater: (Int, Double) -> Void = { [weak label, weak node] _, tickNowMs in
+            guard let label, let node else { return }
+            let updatedMs = node.displayedAgeMs(nowMs: tickNowMs) ?? node.props["age"]?.numberValue ?? 0
+            label.attributedStringValue = NSAttributedString(string: TspTextFormatter.formatDuration(updatedMs), attributes: [
+                .font: font,
+                .foregroundColor: color,
+            ])
+        }
         if isBuildingDock {
-            dockLiveClockUpdaters.append { [weak label, weak node] _, tickNowMs in
-                guard let label, let node else { return }
-                let updatedMs = node.displayedAgeMs(nowMs: tickNowMs) ?? node.props["age"]?.numberValue ?? 0
-                label.attributedStringValue = NSAttributedString(string: TspTextFormatter.formatDuration(updatedMs), attributes: [
-                    .font: font,
-                    .foregroundColor: color,
-                ])
-            }
+            dockLiveClockUpdaters.append(updater)
+        } else if let rootId = currentMainRootChildId {
+            mainLiveClockUpdaters[rootId, default: []].append(updater)
         }
         return label
     }
@@ -6718,55 +7050,74 @@ final class TspSurfaceView: NSView {
             )
         }
 
-        let header = NSMutableAttributedString()
-        let statusGlyph: String
-        let statusColor: NSColor
-        switch status {
-        case "running", "pending":
+        let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        let isLiveTool = (status == "running" || status == "pending")
+        if isLiveTool {
             hasLiveClockNodes = true
-            let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-            statusGlyph = frames[clockPhase % frames.count]
-            statusColor = TspPalette.accent
-        case "error", "failed":
-            statusGlyph = "✗"
-            statusColor = TspPalette.error
-        default:
-            statusGlyph = "✓"
-            statusColor = TspPalette.success
         }
-        header.append(NSAttributedString(string: "\(statusGlyph) ", attributes: [
-            .font: TspPalette.bodyFont(size: 12),
-            .foregroundColor: statusColor,
-        ]))
-        header.append(NSAttributedString(string: title, attributes: [
-            .font: TspPalette.bodyFont(sans: sans, size: 12),
-            .foregroundColor: TspPalette.fg,
-        ]))
-        if !target.isEmpty {
-            header.append(NSAttributedString(string: "  \(target)", attributes: [
-                .font: TspPalette.monoFont(size: 11.5),
-                .foregroundColor: TspPalette.path,
+        let metaList = node.props["meta"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        let tookVal = node.props["took"]?.numberValue
+
+        func makeToolHeader(phase: Int, tickNowMs: Double) -> NSAttributedString {
+            let out = NSMutableAttributedString()
+            let statusGlyph: String
+            let statusColor: NSColor
+            switch status {
+            case "running", "pending":
+                statusGlyph = frames[phase % frames.count]
+                statusColor = TspPalette.accent
+            case "error", "failed":
+                statusGlyph = "✗"
+                statusColor = TspPalette.error
+            default:
+                statusGlyph = "✓"
+                statusColor = TspPalette.success
+            }
+            out.append(NSAttributedString(string: "\(statusGlyph) ", attributes: [
+                .font: TspPalette.bodyFont(size: 12),
+                .foregroundColor: statusColor,
             ]))
-        }
-        if let took = node.props["took"]?.numberValue {
-            header.append(NSAttributedString(string: "  \(TspTextFormatter.formatDuration(took))", attributes: [
-                .font: TspPalette.monoFont(size: 11),
-                .foregroundColor: TspPalette.dim,
+            out.append(NSAttributedString(string: title, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 12),
+                .foregroundColor: TspPalette.fg,
             ]))
-        } else if let liveAge = node.displayedAgeMs(nowMs: nowMs), status == "running" {
-            header.append(NSAttributedString(string: "  \(TspTextFormatter.formatDuration(liveAge))", attributes: [
-                .font: TspPalette.monoFont(size: 11),
-                .foregroundColor: TspPalette.dim,
-            ]))
-        }
-        if let meta = node.props["meta"]?.arrayValue?.compactMap(\.stringValue), !meta.isEmpty {
-            header.append(NSAttributedString(string: "  ·  " + meta.joined(separator: " · "), attributes: [
-                .font: TspPalette.bodyFont(sans: sans, size: 11),
-                .foregroundColor: TspPalette.muted,
-            ]))
+            if !target.isEmpty {
+                out.append(NSAttributedString(string: "  \(target)", attributes: [
+                    .font: TspPalette.monoFont(size: 11.5),
+                    .foregroundColor: TspPalette.path,
+                ]))
+            }
+            if let tookVal {
+                out.append(NSAttributedString(string: "  \(TspTextFormatter.formatDuration(tookVal))", attributes: [
+                    .font: TspPalette.monoFont(size: 11),
+                    .foregroundColor: TspPalette.dim,
+                ]))
+            } else if let liveAge = node.displayedAgeMs(nowMs: tickNowMs), status == "running" {
+                out.append(NSAttributedString(string: "  \(TspTextFormatter.formatDuration(liveAge))", attributes: [
+                    .font: TspPalette.monoFont(size: 11),
+                    .foregroundColor: TspPalette.dim,
+                ]))
+            }
+            if !metaList.isEmpty {
+                out.append(NSAttributedString(string: "  ·  " + metaList.joined(separator: " · "), attributes: [
+                    .font: TspPalette.bodyFont(sans: sans, size: 11),
+                    .foregroundColor: TspPalette.muted,
+                ]))
+            }
+            return out
         }
 
-        let headerLabel = makeLabel(header, selectable: true)
+        let headerLabel = makeLabel(makeToolHeader(phase: clockPhase, tickNowMs: nowMs), selectable: true)
+        if isLiveTool {
+            let updater: (Int, Double) -> Void = { [weak headerLabel] phase, tickNowMs in
+                headerLabel?.attributedStringValue = makeToolHeader(phase: phase, tickNowMs: tickNowMs)
+            }
+            if isBuildingDock {
+                dockLiveClockUpdaters.append(updater)
+            } else if let rootId = currentMainRootChildId {
+                mainLiveClockUpdaters[rootId, default: []].append(updater)
+            }
+        }
         headerTap.addSubview(headerLabel)
         NSLayoutConstraint.activate([
             headerLabel.leadingAnchor.constraint(equalTo: headerTap.leadingAnchor),

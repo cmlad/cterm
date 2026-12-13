@@ -2266,4 +2266,125 @@ final class TspTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testEmptySectionHiddenCompactionUsesRecapStyleAndRequestMarkerLeftAlignedWithBang() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col","c":[
+            {"id":"emptySec","k":"section","p":{"collapsible":true,"collapsed":false}},
+            {"id":"headOnlySec","k":"section","p":{"collapsible":true,"head":[{"t":"Thought for 2s","s":"muted"}]}},
+            {"id":"shake","k":"card","p":{"role":"omp.compaction","head":[{"t":"\uF0F3 Shaken \u2744","s":"muted"}]}},
+            {"id":"req","k":"row","p":{"role":"omp.marker.request"},"c":[
+              {"id":"req/icon","k":"icon","p":{"name":"warn"}},
+              {"id":"req/text","k":"text","p":{"text":"stream silent 1m1s"}}
+            ]},
+            {"id":"recap","k":"row","p":{"role":"omp.recap"},"c":[
+              {"id":"recap/text","k":"text","p":{"text":"Done"}}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func allLabels(in root: NSView) -> [NSTextField] {
+            var out: [NSTextField] = []
+            if let tf = root as? NSTextField { out.append(tf) }
+            for sub in root.subviews { out.append(contentsOf: allLabels(in: sub)) }
+            return out
+        }
+
+        let labels = allLabels(in: view)
+        // 1. Empty section and bodyless section must never display an empty toggle chevron.
+        XCTAssertFalse(labels.contains { $0.stringValue == "▾" || $0.stringValue == "▸" }, "Empty/bodyless sections must not show toggle chevrons")
+        XCTAssertTrue(labels.contains { $0.stringValue.contains("Thought for 2s") }, "Section with span-array head must display its header text")
+
+        // 2. omp.compaction (Shaken) must render borderless like Recap with decorative glyphs stripped.
+        let shakenLabel = try XCTUnwrap(labels.first { $0.stringValue == "Shaken" }, "Expected cleaned 'Shaken' label without PUA/snowflake glyphs, got \(labels.map(\.stringValue))")
+        let recapLabel = try XCTUnwrap(labels.first { $0.stringValue == "Recap: Done" })
+        XCTAssertEqual(shakenLabel.superview?.layer?.borderWidth ?? 0, 0, "Shaken compaction must not render inside a bordered card")
+        XCTAssertEqual(
+            view.convert(shakenLabel.bounds, from: shakenLabel).minX,
+            view.convert(recapLabel.bounds, from: recapLabel).minX,
+            accuracy: 0.5,
+            "Shaken compaction must align identically to Recap"
+        )
+
+        // 3. omp.marker.request must be left-aligned identically to Recap and prefixed with `! `.
+        let silentLabel = try XCTUnwrap(labels.first { $0.stringValue == "! stream silent 1m1s" }, "Expected '! stream silent 1m1s', got \(labels.map(\.stringValue))")
+        XCTAssertEqual(
+            view.convert(silentLabel.bounds, from: silentLabel).minX,
+            view.convert(recapLabel.bounds, from: recapLabel).minX,
+            accuracy: 0.5,
+            "Request marker must be left-aligned identically to Recap"
+        )
+    }
+
+    @MainActor
+    func testThinkingStreamReplacesOnlyActiveTurnAndUpdatesLiveClocksInPlace() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        let f1 = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col","c":[
+            {"id":"u1","k":"card","p":{"role":"omp.user","tone":"user"},"c":[{"id":"u1/t","k":"text","p":{"text":"Turn 1"}}]},
+            {"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[{"id":"a1/m","k":"md","p":{"text":"Reply 1"}}]},
+            {"id":"a2","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"a2/think","k":"section","p":{"role":"omp.thinking.live","collapsible":true,"collapsed":false,"head":[{"t":"Thinking","s":"muted"}]},"c":[
+                {"id":"a2/think/row","k":"row","c":[
+                  {"id":"a2/spin","k":"spinner","p":{"tone":"accent"}},
+                  {"id":"a2/age","k":"elapsed","p":{"age":1200}}
+                ]},
+                {"id":"a2/think/txt","k":"md","p":{"text":"Step 1"}}
+              ]}
+            ]}
+          ]}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"editor","p":{"text":"","cursor":0}}
+          ]}],
+          ["focus","ed"]
+        ]}
+        """#
+        session.handleApcPayload(Data(f1.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        view.renderNow()
+
+        func findMainStack(_ root: NSView) -> NSStackView? {
+            if let sv = root as? NSStackView, sv.orientation == .vertical, sv.arrangedSubviews.count == 3 {
+                return sv
+            }
+            for sub in root.subviews { if let f = findMainStack(sub) { return f } }
+            return nil
+        }
+
+        let mainStack = try XCTUnwrap(findMainStack(view))
+        let u1Before = mainStack.arrangedSubviews[0]
+        let a1Before = mainStack.arrangedSubviews[1]
+        let a2Before = mainStack.arrangedSubviews[2]
+
+        // Streaming update to a2 only must keep u1 and a1 view instances untouched (no full mainStack teardown).
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["set","a2/think/txt",{"text":"Step 1\nStep 2"}]]}"#.utf8))
+        view.renderNow()
+
+        XCTAssertTrue(mainStack.arrangedSubviews[0] === u1Before, "Unchanged turn u1 must not be torn down during thinking stream")
+        XCTAssertTrue(mainStack.arrangedSubviews[1] === a1Before, "Unchanged turn a1 must not be torn down during thinking stream")
+        XCTAssertFalse(mainStack.arrangedSubviews[2] === a2Before, "Mutated active thinking turn a2 must update")
+        let a2AfterStream = mainStack.arrangedSubviews[2]
+
+        // A render with no main subtreeVersion change (e.g. live clock present in a2) must NOT rebuild a2.
+        view.renderNow()
+        XCTAssertTrue(mainStack.arrangedSubviews[2] === a2AfterStream, "Live clock nodes inside main must update in-place without rebuilding turn views")
+    }
+
 }
