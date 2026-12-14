@@ -589,7 +589,7 @@ final class TspSurfaceView: NSView {
             self?.session.acceptSelectedAutocomplete() ?? false
         }
         nativeEditorView.onSendOverlayArrow = { [weak self] isUp in
-            self?.session.sendRawPty(Data([0x1B, 0x5B, isUp ? 0x41 : 0x42]))
+            self?.session.sendOverlayArrow(up: isUp)
         }
         nativeEditorView.onEdit = { [weak self] sf, id, from, to, text, cursor, len in
             self?.session.sendEdit(surfaceId: sf, nodeId: id, from: from, to: to, text: text, cursor: cursor, len: len)

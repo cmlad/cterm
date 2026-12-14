@@ -902,6 +902,9 @@ final class TspEditorTextView: NSTextView {
         }
         if event.keyCode == 0x30 || event.keyCode == 0x35 {
             pendingLocalExpectedTexts.removeAll()
+            if mods.isEmpty && event.keyCode == 0x30 && onAcceptAutocomplete?() == true {
+                return
+            }
             onForwardKey?(event)
             return
         }

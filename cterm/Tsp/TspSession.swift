@@ -787,18 +787,49 @@ final class TspSession {
         return false
     }
 
-    /// If a caret-anchored `omp.autocomplete` overlay (`kind == "overlay"`, e.g. `/` commands,
-    /// `skill:` prefix/dir, concrete skills) currently has a selectable item, sends Tab (`0x09`)
-    /// so `omp` completes the highlighted item inline (expanding `/skill:` to dive deeper,
-    /// replacing `/mo` with `/model `, or splicing `💡 <skill> `) without ever auto-submitting.
+    /// Visible caret-anchored `picker` in `layer` (`omp.mention-picker` for `@`), if any.
+    private func caretAnchoredPicker(in doc: TspDocument) -> TspNode? {
+        guard let layer = doc.layerNode else { return nil }
+        for childId in layer.children {
+            guard let child = doc.node(childId), !child.isHidden,
+                  child.kind == "picker",
+                  child.props["anchor"]?["caret"] != nil else { continue }
+            return child
+        }
+        return nil
+    }
+
+    /// Moves the caret-anchored popup selection. `omp` flips arrow keys for `flow: "up"` pickers
+    /// (drawn bottom-up in its TUI); cterm draws them top-down, so flip back to keep Down = next row.
+    func sendOverlayArrow(up: Bool) {
+        var isUp = up
+        if let doc = activeSurface?.document,
+           caretAnchoredPicker(in: doc)?.props["flow"]?.stringValue == "up" {
+            isUp.toggle()
+        }
+        sendRawPty(Data([0x1B, 0x5B, isUp ? 0x41 : 0x42]))
+    }
+
+    /// Completes the highlighted entry of an open caret-anchored popup inline, never submitting.
     ///
-    /// Caret-anchored `picker` overlays (`omp.mention-picker` for `@`) are intentionally excluded:
-    /// `omp` binds Tab to scope cycling on mention pickers while Enter completes inline.
+    /// - `picker` (`omp.mention-picker` for `@`): emits `activate` for the `selected` item, which
+    ///   `omp` handles as an inline completion. Forwarding raw Enter/Tab instead lets `omp` submit
+    ///   (stale picker revision, description-only matches) or cycle scopes on an unchosen Tab.
+    /// - `overlay` (`omp.autocomplete`: `/` commands, `skill:` prefix/dir, concrete skills) with a
+    ///   selectable item: sends Tab (`0x09`) so `omp` completes it (expanding `/skill:` to dive
+    ///   deeper, replacing `/mo` with `/model `, or splicing `💡 <skill> `).
     @discardableResult
     func acceptSelectedAutocomplete() -> Bool {
         guard let surface = activeSurface else { return false }
         let doc = surface.document
         guard let layer = doc.layerNode else { return false }
+
+        if let picker = caretAnchoredPicker(in: doc),
+           let selected = picker.props["selected"], selected.stringValue != nil,
+           surface.listen, canSendDirectReply {
+            sendActivate(surfaceId: surface.id, nodeId: picker.id, item: selected)
+            return true
+        }
 
         func findList(under node: TspNode) -> TspNode? {
             if node.kind == "list" { return node }
