@@ -734,6 +734,69 @@ final class TspTests: XCTestCase {
     }
 
     @MainActor
+    func testGitStatusCountsRenderAsInertIconsBesideBranchChip() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col"}],
+          ["add","line","dock",null,{"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+            {"id":"line/input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+          ]}],
+          ["add","bar","dock",null,{"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+            {"id":"bar/extras","k":"status","p":{"role":"omp.composer.extras"},"c":[
+              {"id":"bar/extras/git","k":"seg","p":{"icon":"branch","actions":{"click":"status.git"},"spans":[
+                {"s":"statusLineGitDirty","t":"main"},{"s":"statusLineDirty","t":" *2"},{"s":"statusLineUntracked","t":" ?12"}
+              ]}}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.workingDirectoryProvider = { "~/src/cterm" }
+        view.frame = NSRect(x: 0, y: 0, width: 1000, height: 600)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func labels(in root: NSView) -> [TspSelectableLabel] {
+            if let label = root as? TspSelectableLabel { return [label] }
+            return root.subviews.flatMap(labels(in:))
+        }
+        func enclosingBox(_ v: NSView) -> TspInteractiveBox? {
+            var cur: NSView? = v
+            while let c = cur, c !== view {
+                if let box = c as? TspInteractiveBox { return box }
+                cur = c.superview
+            }
+            return nil
+        }
+        func hit(_ v: NSView) -> NSView? {
+            view.hitTest(view.convert(NSPoint(x: v.bounds.midX, y: v.bounds.midY), from: v))
+        }
+
+        let all = labels(in: view)
+        XCTAssertFalse(all.contains { $0.stringValue.contains("*") || $0.stringValue.contains("?") })
+        let branch = try XCTUnwrap(all.first { $0.stringValue == "main" })
+        XCTAssertEqual(branch.toolTip, "main (click to copy)")
+        let branchHit = try XCTUnwrap(hit(branch))
+        XCTAssertNotNil(enclosingBox(branchHit)?.onClick, "Branch name must be the copy target")
+
+        let modified = try XCTUnwrap(all.first { $0.stringValue == "2" })
+        let untracked = try XCTUnwrap(all.first { $0.stringValue == "12" })
+        XCTAssertEqual(modified.superview?.superview?.toolTip, "2 modified, 12 untracked")
+        for count in [modified, untracked] {
+            XCTAssertGreaterThan(view.convert(count.bounds, from: count).minX, view.convert(branch.bounds, from: branch).maxX)
+            let countHit = try XCTUnwrap(hit(count))
+            XCTAssertNil(enclosingBox(countHit), "Git counts must not be clickable (no copy, no status.git action)")
+        }
+    }
+
+    @MainActor
     func testPullRequestLinkParsingResolutionAndClickableFooterChip() throws {
         _ = NSApplication.shared
 

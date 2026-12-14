@@ -601,7 +601,7 @@ final class UiSnapshotTests: XCTestCase {
               ]},
               {"id":"ex","k":"row","p":{"role":"omp.composer.extras"},"c":[
                 {"id":"ex/dir","k":"seg","p":{"icon":"folder","text":"~/src/cterm"}},
-                {"id":"ex/git","k":"seg","p":{"icon":"branch","text":"feature/background-multiplexer"}}
+                {"id":"ex/git","k":"seg","p":{"icon":"branch","spans":[{"s":"statusLineGitDirty","t":"feature/background-multiplexer"},{"s":"statusLineDirty","t":" *2"},{"s":"statusLineStaged","t":" +1"},{"s":"statusLineUntracked","t":" ?12"}]}}
               ]},
               {"id":"ctx","k":"row","p":{"role":"omp.composer.context"},"c":[
                 {"id":"ctx/t","k":"text","p":{"text":"24% · 48k"}}

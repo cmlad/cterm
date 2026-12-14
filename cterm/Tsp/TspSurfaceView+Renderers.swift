@@ -146,8 +146,9 @@ extension TspSurfaceView {
         }
 
         // A tab click selects its tab (the strip's `actions.click` names that event); a disabled
-        // control takes no clicks.
-        if node.role == "omp.composer.context" || node.kind == "tabs" || node.props["disabled"]?.boolValue == true {
+        // control takes no clicks. The git seg's own chip copies the branch; its counts stay inert.
+        if node.role == "omp.composer.context" || node.kind == "tabs" || node.props["disabled"]?.boolValue == true
+            || (node.kind == "seg" && Self.isGitBranchSeg(node)) {
             if content.identifier == nil {
                 content.identifier = NSUserInterfaceItemIdentifier("tsp:\(node.id)")
             }
@@ -1072,11 +1073,20 @@ extension TspSurfaceView {
                     let isPrExtra = extra.id.hasSuffix("/pr")
                         || extra.props["icon"]?.stringValue == "pr"
                         || (extra.props["spans"]?.arrayValue?.contains(where: { $0["href"]?.stringValue != nil }) == true)
-                    let isBranchExtra = extra.id.hasSuffix("/git")
-                        || extra.props["icon"]?.stringValue == "branch"
-                        || (extra.props["spans"]?.arrayValue?.contains(where: { ($0["s"]?.stringValue ?? "").contains("Git") }) == true)
+                    let isBranchExtra = Self.isGitBranchSeg(extra)
                     if isPrExtra { hasPrExtra = true }
                     let ev = buildView(for: extra, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+                    // Branch chip + git counts: only the chip shrinks; the counts keep their width.
+                    if isBranchExtra, let pair = ev as? NSStackView, pair.arrangedSubviews.count == 2,
+                       let chip = pair.arrangedSubviews[0] as? TspInteractiveBox {
+                        let status = pair.arrangedSubviews[1]
+                        pair.arrangedSubviews.forEach { $0.removeFromSuperview() }
+                        addFixed(chip, compression: 130)
+                        addFixed(status, compression: 230)
+                        row.setCustomSpacing(8, after: chip)
+                        if branchChipView == nil { branchChipView = chip }
+                        continue
+                    }
                     addFixed(ev, compression: isPrExtra ? 220 : 130)
                     if isBranchExtra && branchChipView == nil {
                         branchChipView = ev
@@ -3462,9 +3472,7 @@ extension TspSurfaceView {
         let isFooterFact = node.role == "omp.composer.fact"
         let fontSize: CGFloat = isFooterFact ? 13 : 12
         let spans = node.props["spans"]?.arrayValue ?? []
-        let isGitBranch = node.id.hasSuffix("/git")
-            || node.props["icon"]?.stringValue == "branch"
-            || spans.contains(where: { ($0["s"]?.stringValue ?? "").contains("Git") })
+        let isGitBranch = Self.isGitBranchSeg(node)
 
         let displayAttr: NSAttributedString
         if !spans.isEmpty {
@@ -3488,26 +3496,26 @@ extension TspSurfaceView {
                     .map(String.init) ?? ""
             }
             if !branchName.isEmpty {
-                let branchAttr = NSMutableAttributedString(string: branchName, attributes: [
-                    .font: TspPalette.bodyFont(sans: sans, size: 13.5),
-                    .foregroundColor: TspPalette.footerFg,
-                ])
-                // Working-tree counts (`*13 ?19`) follow the branch; the chip still copies just the branch.
-                let status = spans.dropFirst().compactMap { $0["t"]?.stringValue }.joined()
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !status.isEmpty {
-                    branchAttr.append(NSAttributedString(string: " \(status)", attributes: [
-                        .font: TspPalette.bodyFont(sans: sans, size: 12.5),
-                        .foregroundColor: TspPalette.dim,
-                    ]))
-                }
-                return buildCopyableFooterChip(
-                    display: branchAttr,
+                let chip = buildCopyableFooterChip(
+                    display: NSAttributedString(string: branchName, attributes: [
+                        .font: TspPalette.bodyFont(sans: sans, size: 13.5),
+                        .foregroundColor: TspPalette.footerFg,
+                    ]),
                     copyText: branchName,
                     toolTip: "\(branchName) (click to copy)",
                     lineBreakMode: .byTruncatingTail,
                     compressionPriority: 130
                 )
+                // Working-tree counts (`*13 +2 ?19`) sit beside the chip as icons: visible, not part of the copy target.
+                let status = spans.dropFirst().compactMap { $0["t"]?.stringValue }.joined()
+                guard let statusView = buildGitStatus(status, sans: sans) else { return chip }
+                let row = NSStackView(views: [chip, statusView])
+                row.translatesAutoresizingMaskIntoConstraints = false
+                row.orientation = .horizontal
+                row.alignment = .centerY
+                row.spacing = 8
+                row.setClippingResistancePriority(.init(240), for: .horizontal)
+                return row
             }
         }
         if let hrefStr = spans.compactMap({ $0["href"]?.stringValue }).first(where: { !$0.isEmpty })
@@ -3541,6 +3549,68 @@ extension TspSurfaceView {
     }
 
     // MARK: - Actions & Labels
+
+    static func isGitBranchSeg(_ node: TspNode) -> Bool {
+        node.id.hasSuffix("/git")
+            || node.props["icon"]?.stringValue == "branch"
+            || (node.props["spans"]?.arrayValue?.contains(where: { ($0["s"]?.stringValue ?? "").contains("Git") }) == true)
+    }
+
+    /// omp's git counts (`*N` unstaged, `+N` staged, `?N` untracked) as icon + count pairs; tooltip spells them out.
+    /// Unrecognized text stays plain. Not clickable: clicks fall through to the footer.
+    func buildGitStatus(_ text: String, sans: Bool) -> NSView? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        let row = NSStackView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 7
+        var descriptions: [String] = []
+        var unknown: [Substring] = []
+        for token in trimmed.split(whereSeparator: \.isWhitespace) {
+            let kind: (symbol: String, color: NSColor, label: String)
+            switch token.first {
+            case "*": kind = ("pencil", TspPalette.warning, "modified")
+            case "+": kind = ("checkmark", TspPalette.success, "staged")
+            case "?": kind = ("plus", TspPalette.muted, "untracked")
+            default: unknown.append(token); continue
+            }
+            let count = token.dropFirst()
+            guard !count.isEmpty, count.allSatisfy(\.isNumber),
+                  let icon = agentSymbol(kind.symbol, size: 10, color: kind.color, weight: .semibold) else {
+                unknown.append(token)
+                continue
+            }
+            let countLabel = makeLabel(
+                NSAttributedString(string: String(count), attributes: [.font: font, .foregroundColor: kind.color]),
+                selectable: false,
+                wraps: false
+            )
+            countLabel.setContentCompressionResistancePriority(.init(230), for: .horizontal)
+            let pair = NSStackView(views: [icon, countLabel])
+            pair.orientation = .horizontal
+            pair.alignment = .centerY
+            pair.spacing = 2
+            row.addArrangedSubview(pair)
+            descriptions.append("\(count) \(kind.label)")
+        }
+        if !unknown.isEmpty {
+            let label = makeLabel(
+                NSAttributedString(string: unknown.joined(separator: " "), attributes: [
+                    .font: TspPalette.bodyFont(sans: sans, size: 12.5),
+                    .foregroundColor: TspPalette.dim,
+                ]),
+                selectable: false,
+                wraps: false
+            )
+            label.setContentCompressionResistancePriority(.init(230), for: .horizontal)
+            row.addArrangedSubview(label)
+        }
+        row.toolTip = descriptions.isEmpty ? nil : descriptions.joined(separator: ", ")
+        return row
+    }
 
     func attachActionsIfNeeded(_ view: NSView, node: TspNode, surface: TspSurface) -> NSView {
         guard let actions = node.props["actions"]?.objectValue, !actions.isEmpty else {
