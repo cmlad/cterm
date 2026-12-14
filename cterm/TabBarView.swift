@@ -467,7 +467,7 @@ private final class TabItemView: NSView {
             titleField.stringValue = item.title
         }
         if prev?.isSelected != item.isSelected {
-            titleField.font = NSFont.systemFont(ofSize: 12, weight: item.isSelected ? .medium : .regular)
+            titleField.font = TspPalette.withNerdFallback(NSFont.systemFont(ofSize: 12, weight: item.isSelected ? .medium : .regular))
             titleField.textColor = item.isSelected ? Self.activeTextColor : Self.inactiveTextColor
             let iconTint = item.isSelected ? Self.activeTextColor.withAlphaComponent(0.7) : Self.inactiveTextColor
             maximizeIndicator.contentTintColor = iconTint

@@ -734,6 +734,25 @@ final class TspTests: XCTestCase {
     }
 
     @MainActor
+    func testBmpPrivateUseIconsFallBackToInstalledNerdFont() throws {
+        func resolved(_ s: String, _ font: NSFont) -> String {
+            CTFontCopyPostScriptName(CTFontCreateForString(font as CTFont, s as CFString, CFRange(location: 0, length: (s as NSString).length))) as String
+        }
+        // A Plane-15 icon finds the Nerd Font on its own; skip machines without one.
+        let nerd = resolved("\u{F062C}", NSFont.systemFont(ofSize: 13))
+        try XCTSkipIf(nerd == "LastResort", "no Nerd Font installed")
+        XCTAssertEqual(resolved("\u{F418}", NSFont.systemFont(ofSize: 13)), "LastResort", "premise: BMP PUA skips user fonts")
+        let medium = TspPalette.bodyFont(size: 12, weight: .medium)
+        XCTAssertEqual(resolved("\u{F418}", medium), nerd, "omp's U+F418 branch glyph must not draw tofu")
+        XCTAssertEqual(resolved("\u{F418}", TspPalette.withNerdFallback(NSFont.systemFont(ofSize: 12, weight: .medium))), nerd)
+        XCTAssertNotEqual(
+            TspPalette.withNerdFallback(NSFont.systemFont(ofSize: 12, weight: .regular)).fontDescriptor,
+            TspPalette.withNerdFallback(NSFont.systemFont(ofSize: 12, weight: .medium)).fontDescriptor,
+            "cache must keep weights apart"
+        )
+    }
+
+    @MainActor
     func testGitStatusCountsRenderAsInertIconsBesideBranchChip() throws {
         _ = NSApplication.shared
         let session = TspSession(role: .authoritative) { _ in }

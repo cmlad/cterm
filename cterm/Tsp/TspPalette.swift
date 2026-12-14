@@ -126,10 +126,32 @@ enum TspPalette {
         }
         for name in preferredNames {
             if let font = NSFont(name: name, size: size) {
-                return font
+                return withNerdFallback(font)
             }
         }
-        return NSFont.systemFont(ofSize: size, weight: weight)
+        return withNerdFallback(NSFont.systemFont(ofSize: size, weight: weight))
+    }
+
+    /// The installed Nerd Font, found the way CoreText's own fallback finds it for Plane-15 icons
+    /// (`U+F0001`); nil when none is installed.
+    private nonisolated(unsafe) static let nerdFallbackDescriptor: NSFontDescriptor? = {
+        let probe = CTFontCreateForString(NSFont.systemFont(ofSize: 13) as CTFont, "\u{F0001}" as CFString, CFRange(location: 0, length: 2))
+        let name = CTFontCopyPostScriptName(probe) as String
+        return name == "LastResort" ? nil : NSFontDescriptor(name: name, size: 0)
+    }()
+
+    private nonisolated(unsafe) static let nerdFallbackFonts = NSCache<NSFontDescriptor, NSFont>()
+
+    /// `font` cascading to the installed Nerd Font. CoreText's automatic fallback never searches user
+    /// fonts for BMP private-use icons (`U+E000`–`U+F8FF`, e.g. omp's `U+F418` branch glyph) and draws a
+    /// tofu box; an explicit cascade list does.
+    static func withNerdFallback(_ font: NSFont) -> NSFont {
+        guard let nerd = nerdFallbackDescriptor else { return font }
+        let key = font.fontDescriptor
+        if let cached = nerdFallbackFonts.object(forKey: key) { return cached }
+        let cascaded = NSFont(descriptor: font.fontDescriptor.addingAttributes([.cascadeList: [nerd]]), size: font.pointSize) ?? font
+        nerdFallbackFonts.setObject(cascaded, forKey: key)
+        return cascaded
     }
 
     /// Icon key for a TSP icon name: dotted names (`icon.pin`, `cmd.gear`, `tool.bash`,
