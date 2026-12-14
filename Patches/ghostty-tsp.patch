@@ -263,7 +263,7 @@ index b5865565971796090e412ad8d02e838b672f08f9..f90c4dda24ffb1245c8ba92970b4d36f
   * Write VT-encoded data to the terminal for processing.
   *
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 369bb2399ec84118545bbd043beac36a039b3417..60ebc5ee9fee5fff9569f4a292626ac469c3535a 100644
+index 369bb2399ec84118545bbd043beac36a039b3417..17455ad56d09a666429862e8631c7a2460aa60cb 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -78,6 +78,9 @@ app: *App,
@@ -553,7 +553,7 @@ index 369bb2399ec84118545bbd043beac36a039b3417..60ebc5ee9fee5fff9569f4a292626ac4
 +pub fn writePtyRaw(self: *Surface, data: []const u8) !void {
 +    if (data.len == 0) return;
 +    const copy = try self.alloc.dupe(u8, data);
-+    self.queueIo(.{ .write_alloc = .{
++    self.queueIo(.{ .user_write_alloc = .{
 +        .alloc = self.alloc,
 +        .data = copy,
 +    } }, .unlocked);
@@ -623,6 +623,24 @@ index 369bb2399ec84118545bbd043beac36a039b3417..60ebc5ee9fee5fff9569f4a292626ac4
                      .locked,
                  );
              }
+@@ -4983,7 +5075,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+                 .esc => try std.mem.print(&buf, "\x1b{s}", .{data}),
+                 else => unreachable,
+             };
+-            self.queueIo(try termio.Message.writeReq(
++            self.queueIo(try termio.Message.userWriteReq(
+                 self.alloc,
+                 full_data,
+             ), .unlocked);
+@@ -5011,7 +5103,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+                 );
+                 return true;
+             };
+-            self.queueIo(try termio.Message.writeReq(
++            self.queueIo(try termio.Message.userWriteReq(
+                 self.alloc,
+                 text,
+             ), .unlocked);
 @@ -5044,9 +5136,9 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
              };
  
@@ -635,6 +653,24 @@ index 369bb2399ec84118545bbd043beac36a039b3417..60ebc5ee9fee5fff9569f4a292626ac4
              }
          },
  
+@@ -5965,7 +6057,7 @@ fn writeScreenFile(
+             },
+             .url = path,
+         }),
+-        .paste => self.queueIo(try termio.Message.writeReq(
++        .paste => self.queueIo(try termio.Message.userWriteReq(
+             self.alloc,
+             path,
+         ), .unlocked),
+@@ -6333,7 +6425,7 @@ fn completeClipboardPaste(
+     };
+ 
+     for (vecs) |vec| if (vec.len > 0) {
+-        self.queueIo(try termio.Message.writeReq(
++        self.queueIo(try termio.Message.userWriteReq(
+             self.alloc,
+             vec,
+         ), .unlocked);
 @@ -6390,7 +6482,7 @@ fn completeClipboardPasteEvent(
      });
      if (!pasted) return false;
@@ -644,6 +680,33 @@ index 369bb2399ec84118545bbd043beac36a039b3417..60ebc5ee9fee5fff9569f4a292626ac4
          .alloc = self.alloc,
          .data = try aw.toOwnedSlice(),
      } }, .locked);
+@@ -6436,7 +6528,7 @@ fn completeClipboardReadOSC52(
+     const encoded = enc.encode(buf[prefix.len..], data);
+     assert(encoded.len == size);
+ 
+-    self.queueIo(.{ .write_alloc = .{
++    self.queueIo(.{ .user_write_alloc = .{
+         .alloc = self.alloc,
+         .data = buf,
+     } }, .unlocked);
+@@ -6547,7 +6639,7 @@ fn kittyClipboardStatus(
+         .terminator = terminator,
+     }).encode(&aw.writer);
+ 
+-    self.queueIo(.{ .write_alloc = .{
++    self.queueIo(.{ .user_write_alloc = .{
+         .alloc = self.alloc,
+         .data = try aw.toOwnedSlice(),
+     } }, .unlocked);
+@@ -6603,7 +6695,7 @@ fn completeKittyClipboardRead(
+         .terminator = req.terminator,
+     }).encode(&aw.writer);
+ 
+-    self.queueIo(.{ .write_alloc = .{
++    self.queueIo(.{ .user_write_alloc = .{
+         .alloc = self.alloc,
+         .data = try aw.toOwnedSlice(),
+     } }, .unlocked);
 diff --git a/src/apprt/action.zig b/src/apprt/action.zig
 index 708898e768cc080539ee21cac0afcdf5869b105a..24fcb5c9dc3cd033fde4f5a1937103b7edf58fd6 100644
 --- a/src/apprt/action.zig
@@ -652,7 +715,7 @@ index 708898e768cc080539ee21cac0afcdf5869b105a..24fcb5c9dc3cd033fde4f5a1937103b7
      /// and apprts may ignore it, for example if the surface is in a
      /// split or the window is fullscreen.
      resize_window: ResizeWindow,
-+    /// Incoming Tern Surface Protocol APC payload (bytes after `tsp;`).
++    /// Incoming TSP APC payload (bytes after `tsp;`).
 +    tsp_apc: TspApc,
 +
 +    /// TSP lifecycle reset (OSC 133;A prompt return or RIS full reset).
@@ -927,7 +990,7 @@ index 3b1a04d8a3c693dfcabd672e7639e2198ec662c9..512b057d80874531f0ad44dcda752c72
  
      /// Renderer pushed a new frame, redraw this surface.
      redraw,
-+    /// Incoming Tern Surface Protocol APC payload (everything after `tsp;`).
++    /// Incoming TSP APC payload (everything after `tsp;`).
 +    tsp_apc: WriteReq,
 +
 +    /// Lifecycle reset relevant to TSP surfaces (OSC 133;A or RIS).
@@ -1054,7 +1117,7 @@ index 17a8e0fc48b3811744d170c22b3a8e6697c9d40a..c471a305803513e180d1beef303b314d
          glyph.CommandParser
      else
          void,
-+    /// Tern Surface Protocol (TSP)
++    /// TSP: the terminal surface protocol carried in `tsp;` APC sequences
 +    tsp: TspBuilder,
  
      /// An unsupported APC retained for the optional unknown callback.

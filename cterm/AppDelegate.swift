@@ -6,9 +6,12 @@ import GhosttyKit
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, UNUserNotificationCenterDelegate {
     private var runtime: GhosttyRuntime?
-    private var localSession: MuxWorkspaceSession?
+    var localSession: MuxWorkspaceSession?
     private var remoteSessions: [String: MuxWorkspaceSession] = [:]
     private var ompForkServer: OmpForkServer?
+    private var controlServer: ControlServer?
+    let launchConfig: ControlLaunchConfig
+    var noActivate: Bool { launchConfig.noActivate }
     var forkSocketPath: String? { ompForkServer?.socketPath }
     private var notificationAuthorized = false
 
@@ -19,22 +22,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var connectingLabel: NSTextField?
     private var connectingHost: String?
 
-    private var allSessions: [MuxWorkspaceSession] {
+    var allSessions: [MuxWorkspaceSession] {
         var result: [MuxWorkspaceSession] = []
         if let localSession { result.append(localSession) }
         result.append(contentsOf: remoteSessions.values)
         return result
     }
 
-    private var allWindowControllers: [TerminalWindowController] {
+    var allWindowControllers: [TerminalWindowController] {
         allSessions.flatMap { $0.windowControllers.values }
     }
 
+    init(launchConfig: ControlLaunchConfig = ControlLaunchConfig.parse()) {
+        self.launchConfig = launchConfig
+        super.init()
+    }
+
     static func main() {
+        let config = ControlLaunchConfig.parse()
         let application = NSApplication.shared
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(launchConfig: config)
         application.delegate = delegate
-        application.setActivationPolicy(.regular)
+        application.setActivationPolicy(config.noActivate ? .accessory : .regular)
         application.run()
         withExtendedLifetime(delegate) {}
     }
@@ -46,7 +55,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        configureNotifications()
+        if !noActivate {
+            configureNotifications()
+        }
         do {
             let runtime = try GhosttyRuntime()
             self.runtime = runtime
@@ -61,17 +72,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 NSLog("cterm: OmpForkServer failed to start: %@", error.localizedDescription)
             }
 
+            if let controlSocketPath = launchConfig.controlSocketPath {
+                let server = ControlServer(socketPath: controlSocketPath) { [weak self] command in
+                    guard let self else {
+                        return ["ok": false, "error": "cterm is shutting down"]
+                    }
+                    return await self.handleControlCommand(command)
+                }
+                do {
+                    try server.start()
+                    self.controlServer = server
+                } catch {
+                    NSLog("cterm: ControlServer failed to start: %@", error.localizedDescription)
+                }
+            }
+
             if let initialSshHost = Self.parseSshArgument(CommandLine.arguments) {
                 connectToRemoteServer(host: initialSshHost)
             } else {
                 try startLocalSession(runtime: runtime)
             }
-            NSApp.activate(ignoringOtherApps: true)
+            if !noActivate {
+                NSApp.activate(ignoringOtherApps: true)
+            }
         } catch {
-            let alert = NSAlert(error: error)
-            alert.alertStyle = .critical
-            alert.messageText = "cterm Could Not Start"
-            alert.runModal()
+            if noActivate {
+                NSLog("cterm(no-activate): startup error: %@", error.localizedDescription)
+            } else {
+                let alert = NSAlert(error: error)
+                alert.alertStyle = .critical
+                alert.messageText = "cterm Could Not Start"
+                alert.runModal()
+            }
             NSApp.terminate(nil)
         }
     }
@@ -142,6 +174,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         remoteSessions.removeAll()
         localSession = nil
+        controlServer?.stop()
+        controlServer = nil
         ompForkServer?.stop()
         ompForkServer = nil
         runtime?.shutdown()
@@ -182,6 +216,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @IBAction func connectToServer(_ sender: Any?) {
+        if noActivate {
+            NSLog("cterm(no-activate): ignoring modal connectToServer dialog")
+            return
+        }
         let hosts = SshConfigParser.hostAliases()
         let alert = NSAlert()
         alert.messageText = "Connect to Remote Server"
@@ -221,6 +259,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         do {
             host = try MuxSshBootstrap.validateHost(rawHost)
         } catch {
+            if noActivate {
+                NSLog("cterm(no-activate): invalid hostname '%@': %@", rawHost, error.localizedDescription)
+                return
+            }
             let alert = NSAlert(error: error)
             alert.messageText = "Invalid Hostname"
             alert.runModal()
@@ -362,8 +404,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if let controller = NSApp.keyWindow?.windowController as? TerminalWindowController {
             return controller
         }
-        return NSApp.mainWindow?.windowController as? TerminalWindowController
+        if let controller = NSApp.mainWindow?.windowController as? TerminalWindowController {
+            return controller
+        }
+        return noActivate ? allWindowControllers.first : nil
     }
+
 
     // MARK: - Notifications & Fork
 
@@ -599,6 +645,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     ) {
         let equivalent = String(UnicodeScalar(key)!)
         let item = menu.addItem(withTitle: title, action: action, keyEquivalent: equivalent)
-        item.keyEquivalentModifierMask = [.command, .shift]
+        item.keyEquivalentModifierMask = [.command, .option]
+
+        let ctrlAlternate = menu.addItem(withTitle: title, action: action, keyEquivalent: equivalent)
+        ctrlAlternate.keyEquivalentModifierMask = [.command, .control]
+        ctrlAlternate.isAlternate = true
     }
 }

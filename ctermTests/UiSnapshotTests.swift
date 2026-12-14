@@ -1,0 +1,847 @@
+import AppKit
+import Foundation
+import XCTest
+
+/// Offscreen AppKit UI snapshot & layout-invariant test suite for `TspSurfaceView` and `TabBarView`.
+///
+/// Renders realistic recorded TSP / tab bar fixtures into `.build/snapshots/*.png` (or `CTERM_SNAPSHOT_DIR`)
+/// without stealing window focus, and asserts layout invariants (zero invalid frames, zero collapsed text,
+/// zero horizontal overflow, proper scroll/focus retention).
+@MainActor
+final class UiSnapshotTests: XCTestCase {
+    private static var snapshotDirectory: URL {
+        if let envDir = ProcessInfo.processInfo.environment["CTERM_SNAPSHOT_DIR"], !envDir.isEmpty {
+            return URL(fileURLWithPath: envDir, isDirectory: true)
+        }
+        // Resolve repo root from this test source file path (`<repo>/ctermTests/UiSnapshotTests.swift`).
+        let sourceURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = sourceURL.deletingLastPathComponent().deletingLastPathComponent()
+        return repoRoot.appendingPathComponent(".build/snapshots", isDirectory: true)
+    }
+
+    private func makeOffscreenWindow(width: CGFloat, height: CGFloat, contentView: NSView) -> NSWindow {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = .black
+        contentView.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        window.contentView = contentView
+        contentView.layoutSubtreeIfNeeded()
+        return window
+    }
+
+    private func renderAndAudit(
+        name: String,
+        view: NSView,
+        window: NSWindow,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        _ = window
+        view.layoutSubtreeIfNeeded()
+        let audit = ViewLayoutAudit.audit(view)
+        XCTAssertTrue(
+            audit.invalidFrames.isEmpty,
+            "[\(name)] invalid frames: \(audit.invalidFrames)",
+            file: file,
+            line: line
+        )
+        XCTAssertTrue(
+            audit.zeroSizeVisibleTexts.isEmpty,
+            "[\(name)] zero-sized visible texts: \(audit.zeroSizeVisibleTexts)",
+            file: file,
+            line: line
+        )
+        XCTAssertTrue(
+            audit.zeroSizeVisibleControls.isEmpty,
+            "[\(name)] zero-sized visible controls: \(audit.zeroSizeVisibleControls)",
+            file: file,
+            line: line
+        )
+        XCTAssertTrue(
+            audit.clippedVisibleTexts.isEmpty,
+            "[\(name)] clipped visible texts: \(audit.clippedVisibleTexts)",
+            file: file,
+            line: line
+        )
+        XCTAssertTrue(
+            audit.horizontalOverflows.isEmpty,
+            "[\(name)] horizontal overflows: \(audit.horizontalOverflows)",
+            file: file,
+            line: line
+        )
+
+        let outURL = Self.snapshotDirectory.appendingPathComponent("\(name).png")
+        let dims = try ViewSnapshotter.renderView(view, to: outURL, scale: 2.0)
+        XCTAssertGreaterThan(dims.width, 0, file: file, line: line)
+        XCTAssertGreaterThan(dims.height, 0, file: file, line: line)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outURL.path), file: file, line: line)
+    }
+
+    // MARK: - Fixture 1: Full Conversation (Markdown, Code, Diff, Tool Card, Composer Dock)
+
+    func testSnapshotTspConversationCodeDiffAndComposer() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:conv","mode":"inline","title":"cterm — Autonomous Harness"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:conv","s":1,"ops":[
+          ["add","main","s:conv",null,{"id":"main","k":"col"}],
+          ["add","u1","main",null,{"id":"u1","k":"card","p":{"tone":"user","title":"You"},"c":[
+            {"id":"u1/md","k":"md","p":{"text":"Add `--control-socket` and an offscreen snapshot harness so UI regressions are caught automatically."}}
+          ]}],
+          ["add","t1","main",null,{"id":"t1","k":"tool","p":{"title":"edit cterm/AppDelegate.swift","status":"done","tone":"success","summary":"+42 -6 lines"},"c":[
+            {"id":"t1/diff","k":"diff","p":{"text":"@@ -40,6 +40,10 @@\n static func main() {\n-    application.setActivationPolicy(.regular)\n+    let config = ControlLaunchConfig.parse()\n+    application.setActivationPolicy(config.noActivate ? .accessory : .regular)\n     application.run()\n }"}}
+          ]}],
+          ["add","a1","main",null,{"id":"a1","k":"card","p":{"title":"Assistant"},"c":[
+            {"id":"a1/md","k":"md","p":{"text":"### Implemented Control Socket + Snapshot Tests\n\n- `--control-socket <path>` speaks NDJSON over a user-only Unix socket.\n- `--no-activate` launches as an accessory app so your desktop focus stays untouched.\n- Deterministic 2x Retina snapshots render directly into `.build/snapshots/`."}},
+            {"id":"a1/code","k":"code","p":{"lang":"bash","text":"Scripts/cterm-e2e.sh --config Debug\nScripts/cterm-ctl.sh /tmp/ctrl.sock screenshot /tmp/out.png tsp"}}
+          ]}],
+          ["add","dock","s:conv",null,{"id":"dock","k":"col"}],
+          ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+            {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+              {"id":"input","k":"editor","p":{"text":"Run snapshot suite and inspect diff","cursor":35,"placeholder":"Ask"}}
+            ]},
+            {"id":"bar","k":"status","p":{"role":"omp.status"},"c":[
+              {"id":"seg1","k":"seg","p":{"text":"main","icon":"branch","tone":"success"}},
+              {"id":"seg2","k":"seg","p":{"text":"gemini-4-neon","icon":"model","tone":"info"}},
+              {"id":"seg3","k":"seg","p":{"text":"18% ctx","tone":"muted"}}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        view.workingDirectoryProvider = { "~/src/cterm" }
+        view.sessionNameProvider = { "Autonomous Harness" }
+        let window = makeOffscreenWindow(width: 1040, height: 780, contentView: view)
+        view.renderNow()
+
+        let state = view.debugInspectionState
+        XCTAssertEqual(state["active"] as? Bool, true)
+        XCTAssertEqual(state["using_native_editor"] as? Bool, true)
+        XCTAssertEqual(state["native_editor_text"] as? String, "Run snapshot suite and inspect diff")
+        XCTAssertTrue(window.firstResponder is TspEditorTextView, "Native editor should hold focus")
+
+        try renderAndAudit(name: "tsp_conversation_code_diff", view: view, window: window)
+    }
+
+    // MARK: - Fixture 2: Narrow Pane (Working Timer, Table, Checklist, Stats, Toast)
+
+    func testSnapshotTspNarrowWorkingTableChecklistToast() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:narrow","mode":"inline","title":"Narrow Pane"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:narrow","s":1,"ops":[
+          ["add","main","s:narrow",null,{"id":"main","k":"col"}],
+          ["add","stats","main",null,{"id":"stats","k":"stats","p":{"items":[
+            {"label":"Tests","value":"42/42","tone":"success"},
+            {"label":"Latency","value":"1.4s","tone":"info"},
+            {"label":"Overflows","value":"0","tone":"muted"}
+          ]}}],
+          ["add","tbl","main",null,{"id":"tbl","k":"table","p":{"headers":["Target","Time","Status"],"rows":[
+            ["PaneTreeTests","0.4s","PASS"],
+            ["TspTests","1.9s","PASS"],
+            ["UiSnapshotTests","1.1s","PASS"]
+          ]}}],
+          ["add","chk","main",null,{"id":"chk","k":"checklist","p":{"items":[
+            {"label":"Build Debug app","status":"done"},
+            {"label":"Run offscreen snapshots","status":"done"},
+            {"label":"Verify live E2E socket","status":"active"},
+            {"label":"Visual inspection","status":"pending"}
+          ]}}],
+          ["add","toast","main",null,{"id":"toast","k":"toast","p":{"text":"Snapshots saved to .build/snapshots/","tone":"info"}}],
+          ["add","dock","s:narrow",null,{"id":"dock","k":"col"}],
+          ["add","working","dock",null,{"id":"working","k":"row","p":{"role":"omp.working","align":"center","gap":"sm"},"c":[
+            {"id":"w/spin","k":"spinner","p":{"style":"starburst","tone":"accent"}},
+            {"id":"w/elapsed","k":"elapsed","p":{"age":14200,"format":"short"}},
+            {"id":"w/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+            {"id":"w/label","k":"shimmer","p":{"spans":[{"t":"Running E2E smoke check..."}],"role":"omp.working.label"}},
+            {"id":"w/fill","k":"row","p":{"grow":1}},
+            {"id":"w/stop","k":"row","p":{"role":"omp.working.stop","gap":"xs","align":"center"},"c":[
+              {"id":"w/stop/k","k":"kbd","p":{"keys":["esc"]}},
+              {"id":"w/stop/t","k":"text","p":{"text":"Stop"}}
+            ]}
+          ]}],
+          ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+            {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+              {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask anything"}}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 580, height: 740, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_working_table_checklist_narrow", view: view, window: window)
+    }
+
+    // MARK: - Fixture 3: Overlay / Picker Screen
+
+    func testSnapshotTspPickerOverlay() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:pick","mode":"screen","title":"Command Picker"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:pick","s":1,"ops":[
+          ["add","main","s:pick",null,{"id":"main","k":"col"}],
+          ["add","p1","main",null,{"id":"p1","k":"picker","p":{"title":"Switch Session","placeholder":"Filter sessions...","query":"cterm","selected":"i1","items":[
+            {"id":"i0","label":"isolate-cloud — node-tracker","detail":"~/src/isolate-cloud"},
+            {"id":"i1","label":"cterm — autonomous e2e harness","detail":"~/src/cterm"},
+            {"id":"i2","label":"ghostty — tsp patch rebase","detail":"~/src/cterm/Vendor/ghostty"}
+          ]}}],
+          ["add","dock","s:pick",null,{"id":"dock","k":"col"}],
+          ["add","hints","dock",null,{"id":"hints","k":"row","p":{"gap":"md","align":"center"},"c":[
+            {"id":"h1","k":"kbd","p":{"keys":["↑","↓"]}},
+            {"id":"h1t","k":"text","p":{"text":"Navigate","tone":"muted"}},
+            {"id":"h2","k":"kbd","p":{"keys":["↵"]}},
+            {"id":"h2t","k":"text","p":{"text":"Open","tone":"muted"}},
+            {"id":"h3","k":"kbd","p":{"keys":["esc"]}},
+            {"id":"h3t","k":"text","p":{"text":"Cancel","tone":"muted"}}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 860, height: 560, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_picker_overlay", view: view, window: window)
+    }
+
+    /// omp's docked ask in a short pane: question tabs that outgrow the line (a sideways strip), radio
+    /// and check rows with a tag and details, the countdown ring, and the footer kept in the pane while
+    /// the options scroll.
+    func testSnapshotTspDockedAskInShortPane() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:ask","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        var options: [String] = []
+        for i in 0..<9 {
+            let tag = i == 1 ? #","value":[{"t":"Recommended"}]"# : ""
+            let tone = i < 2 ? #","tone":"accent""# : ""
+            options.append(#"{"id":"8.q1/option:\#(i)","k":"item","p":{"role":"omp.ask.check","label":[{"t":"Option \#(i) with "},{"t":"code::path","s":"code"}],"detail":[{"t":"Why option \#(i) might be the one to land with the fix."}]\#(tag)\#(tone)}}"#)
+        }
+        options.append(#"{"id":"8.q1/other","k":"item","p":{"role":"omp.ask.other.check","label":[{"t":"Other…"}],"detail":[{"t":"Type your own answer"}]}}"#)
+        let frame = #"""
+        f;{"sf":"s:ask","s":1,"ops":[
+          ["add","main","s:ask",null,{"id":"main","k":"col","c":[{"id":"u","k":"card","p":{"role":"omp.user","tone":"user"},"c":[{"id":"u/0","k":"md","p":{"text":"wire credit-based flow control into the session"}}]}]}],
+          ["add","dock","s:ask",null,{"id":"dock","k":"col"}],
+          ["add","8","dock",null,{"id":"8","k":"col","p":{"role":"omp.editor.ask","gap":"md"},"c":[
+            {"id":"8.head","k":"row","p":{"role":"omp.ask.head","align":"center"},"c":[{"id":"8.head/tabs","k":"tabs","p":{"role":"omp.ask.questions","active":"1","actions":{"click":"select"},"items":[
+              {"id":"0","label":[{"t":"✓ ","s":"success"},{"t":"Replay buffer: what should it hold?"}]},
+              {"id":"1","label":[{"t":"Tests: which should land with the fix?"}]},
+              {"id":"2","label":[{"t":"Rollout: when does it turn on?"}]},
+              {"id":"3","label":[{"t":"Anything I should watch for in review?"}]},
+              {"id":"submit","label":[{"t":"Review"}]}]}}]},
+            {"id":"8.question","k":"md","p":{"role":"omp.ask.question","text":"Which tests should land with the fix?"}},
+            {"id":"8.q1","k":"list","p":{"role":"omp.ask.options","selected":"8.q1/option:6"},"c":[\#(options.joined(separator: ","))]},
+            {"id":"8.actions","k":"row","p":{"role":"omp.actions","gap":"sm","align":"center"},"c":[
+              {"id":"8.actions/timer","k":"meter","p":{"value":0.6,"style":"ring","size":"sm","label":"28s"}},
+              {"id":"8.actions/hide","k":"button","p":{"role":"omp.btn","text":"Hide","actions":{"click":"hide"},"keys":["alt","h"]}},
+              {"id":"8.actions/1","k":"spacer","p":{"grow":1}},
+              {"id":"8.actions/note","k":"row","p":{"role":"omp.btn","gap":"xs","align":"center","actions":{"click":"note"}},"c":[{"id":"8.actions/note/0","k":"text","p":{"text":"Note"}},{"id":"8.actions/note/1","k":"kbd","p":{"keys":["n"]}}]},
+              {"id":"8.actions/cancel","k":"button","p":{"role":"omp.btn","text":"Skip","actions":{"click":"cancel"}}},
+              {"id":"8.actions/next","k":"button","p":{"role":"omp.btn","text":"Next","tone":"accent","actions":{"click":"next"}}}]}]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        // A pane holds the surface at its frame (the window's content view would grow to fit it).
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let pane = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 520))
+        view.translatesAutoresizingMaskIntoConstraints = true
+        view.autoresizingMask = [.width, .height]
+        view.frame = pane.bounds
+        pane.addSubview(view)
+        let window = makeOffscreenWindow(width: 640, height: 520, contentView: pane)
+        NSLayoutConstraint.activate([
+            pane.widthAnchor.constraint(equalToConstant: 640),
+            pane.heightAnchor.constraint(equalToConstant: 520),
+        ])
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_docked_ask_short_pane", view: view, window: window)
+        XCTAssertEqual(view.frame.height, 520)
+        XCTAssertLessThanOrEqual(view.dockContainer.frame.height, 520 * 0.6 + 1, "a tall ask stays inside the dock's cap")
+        XCTAssertGreaterThan(view.dockContainer.frame.height, 520 * 0.48, "the ask may take more of the pane than the composer")
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        let footer = try XCTUnwrap(find("tsp:8.actions", in: view))
+        let footerFrame = footer.convert(footer.bounds, to: view)
+        XCTAssertTrue(view.bounds.contains(footerFrame), "the ask's actions stay in the pane: \(footerFrame)")
+    }
+
+    // MARK: - Fixture 4: TabBarView States
+
+    func testSnapshotTabBarAllStates() throws {
+        let tabBar = TabBarView(frame: NSRect(x: 0, y: 0, width: 760, height: 28))
+        let items: [TabBarView.Item] = [
+            .init(title: "zsh ~/src/cterm", isSelected: true, isMaximized: false, attention: nil),
+            .init(title: "omp — Building E2E", isSelected: false, isMaximized: true, attention: .working),
+            .init(title: "claude — Needs Approval", isSelected: false, isMaximized: false, attention: .waiting),
+            .init(title: "build — Failed", isSelected: false, isMaximized: false, attention: .failed),
+            .init(title: "ssh gpu-node-04-very-long-hostname", isSelected: false, isMaximized: false, attention: .finished),
+        ]
+        let window = makeOffscreenWindow(width: 760, height: 28, contentView: tabBar)
+        tabBar.update(items: items, availableWidth: 760)
+
+        try renderAndAudit(name: "tabbar_states", view: tabBar, window: window)
+    }
+
+    // MARK: - Fixture 5: Blockquote After Table + Subtle Typo Underline in Editor
+
+    func testSnapshotTspBlockquoteAndSubtleTypo() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:quote","mode":"inline","title":"Blockquote & Spellcheck","font":"sans"}"#.utf8))
+
+        let md = """
+        | Node | IP | Status | Updated | Owner |
+        | --- | --- | --- | --- | --- |
+        | `node16` / `b200-node-16` | `198.13.252.65` | `working` | 2026-12-01 18:07 | `faissal` |
+
+        `198.13.252.83` (`node15` / `b200-node-15`) comment (updated `2026-12-12 04:04Z`):
+        > Dead B200 GPU `0000:aa:00.0` (serial `1653425088170`) since 2026-11-25 (L2 DBE, Xid 48/79/119; falls back to `10de:2900`, Gen1). BoostRun ticket `BR-261126-9275`; drained/released by Particle (`fal-09`) 2026-12-01. 2026-12-09: BoostRun replacing two GPUs in slots 22 & 23 (VM `207.241.191.110`), waiting on vendor tracking/ETA (`PLAT-8421`).
+
+        Follow-up paragraph below the quote with normal spacing.
+        """
+        let mdJson = try String(data: JSONSerialization.data(withJSONObject: md, options: [.fragmentsAllowed]), encoding: .utf8)!
+        let frame = #"""
+        f;{"sf":"s:quote","s":1,"ops":[
+          ["add","main","s:quote",null,{"id":"main","k":"col"}],
+          ["add","m1","main",null,{"id":"m1","k":"md","p":{"text":\#(mdJson)}}],
+          ["add","dock","s:quote",null,{"id":"dock","k":"col"}],
+          ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+            {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+              {"id":"input","k":"editor","p":{"text":"Check misspeled word in composer","cursor":32,"decor":[{"from":6,"to":15,"s":"typo"}]}}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 820, height: 420, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_blockquote_and_typo", view: view, window: window)
+    }
+
+    // MARK: - Fixture 6: Response Alignment + Deduplicated Compaction + Multi-Paragraph Quote + Working Spinner + Image Chip Dock
+
+    func testSnapshotTspResponseAlignmentAndDockWithImageChipAndSpinner() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:full","mode":"inline","title":"Full Layout Pass","font":"sans"}"#.utf8))
+
+        let quoteMd = """
+        > Hey team, could you check the leaf switch side for Rail 0 on `br-chl1-b200-tlv1-20` (`198.13.252.61`)?
+        >
+        > - Port: `0000:19:00.0` | MAC `c4:70:bd:50:82:5e` | Optic `MMA1Z00-NS400`
+        > - Host `mlxlink` shows it admin UP, stuck in `Polling` / `ETH_AN_FSM_ENABLE`.
+        >
+        > This node is actively in use, so please don't reboot/take it down directly.
+        """
+        let quoteJson = try String(data: JSONSerialization.data(withJSONObject: quoteMd, options: [.fragmentsAllowed]), encoding: .utf8)!
+
+        let frame = #"""
+        f;{"sf":"s:full","s":1,"ops":[
+          ["add","main","s:full",null,{"id":"main","k":"col","c":[
+            {"id":"u1","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"u1/m","k":"md","p":{"text":"compose me a short non-slop slack message to send to boostrun"}}
+            ]},
+            {"id":"c1","k":"section","p":{"role":"omp.compaction","head":[{"t":"\uF0F3 Shaken \u2744 \u00B7 445K \u2192 183K tokens \u00B7 fallback from Spotlight","s":"muted"}]}},
+            {"id":"c2","k":"card","p":{"role":"omp.compaction","head":[{"t":"\uF0F3 Shaken \u2744","s":"muted"}]}},
+            {"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"a1/think","k":"section","p":{"role":"omp.thinking.live","collapsible":true,"collapsed":true},"c":[
+                {"id":"a1/think/head","k":"row","p":{"key":"head","gap":"sm"},"c":[
+                  {"id":"a1/think/spin","k":"spinner","p":{"style":"starburst","role":"omp.thinking.spin"}},
+                  {"id":"a1/think/lbl","k":"text","p":{"spans":[{"t":"Thinking\u2026","s":"muted"}]}},
+                  {"id":"a1/think/el","k":"elapsed","p":{"age":12400,"format":"short"}},
+                  {"id":"a1/think/rate","k":"rate","p":{"value":42.5,"unit":"tok/s"}}
+                ]},
+                {"id":"a1/think/body","k":"md","p":{"key":"body","text":"Reasoning..."}}
+              ]},
+              {"id":"t1","k":"tool","p":{"name":"read","title":"Read","status":"done","frame":"inline","target":"customers/kling/vp/gpu-network-setup.sh.j2","meta":["43 lines"]}},
+              {"id":"m1","k":"md","p":{"text":"Yes — this is the `mlx5_8` port down on `fal-13` complaint, separate from `#BR-261126-9275`."}},
+              {"id":"q1","k":"md","p":{"text":\#(quoteJson)}}
+            ]},
+            {"id":"recap","k":"row","p":{"role":"omp.recap"},"c":[{"id":"recap/t","k":"text","p":{"text":"Checked Particle's 16 Node Tracker nodes and drafted a Slack message."}}]}
+          ]}],
+          ["add","dock","s:full",null,{"id":"dock","k":"col","c":[
+            {"id":"status","k":"col","c":[
+              {"id":"w","k":"row","p":{"role":"omp.working","align":"center","gap":"sm"},"c":[
+                {"id":"w/spin","k":"spinner","p":{"style":"starburst","tone":"accent"}},
+                {"id":"w/age","k":"elapsed","p":{"age":114000,"format":"short"}},
+                {"id":"w/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+                {"id":"w/lbl","k":"shimmer","p":{"spans":[{"t":"Reading omp #we() editor clear logic"}],"role":"omp.working.label"}},
+                {"id":"w/fill","k":"row","p":{"grow":1}},
+                {"id":"w/stop","k":"row","p":{"role":"omp.working.stop","gap":"xs","align":"center"},"c":[
+                  {"id":"w/stop/k","k":"kbd","p":{"keys":["esc"]}},
+                  {"id":"w/stop/t","k":"text","p":{"text":"Stop"}}
+                ]}
+              ]}
+            ]},
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"chips","k":"row","p":{"role":"omp.composer.chips","gap":"sm"},"c":[
+                {"id":"chip1","k":"card","p":{"role":"omp.composer.chip","head":[{"t":"#1","s":"strong"}]},"c":[
+                  {"id":"chip1/img","k":"image","p":{"alt":"#1"}},
+                  {"id":"chip1/dim","k":"text","p":{"text":"1568x293"}}
+                ]}
+              ]},
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"Check this layout and spacing","cursor":29}}
+              ]},
+              {"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+                {"id":"bar/m","k":"row","p":{"role":"omp.composer.model"},"c":[{"id":"bar/m/n","k":"text","p":{"spans":[{"t":"Gemini 4 Neon"}]}}]},
+                {"id":"bar/e","k":"row","p":{"role":"omp.composer.effort"},"c":[{"id":"bar/e/l","k":"text","p":{"text":"high"}}]},
+                {"id":"bar/u","k":"text","p":{"role":"omp.composer.usage","text":"$1.20"}}
+              ]}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        view.sessionNameProvider = { "SLASH: Fix cterm slash command handling" }
+        view.workingDirectoryProvider = { "~/src/cterm" }
+        let window = makeOffscreenWindow(width: 820, height: 660, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_full_alignment_and_dock_chip", view: view, window: window)
+    }
+
+    // MARK: - Fixture 7: Autocomplete Dropdown (`TspListView`) + Option Menu Popover
+
+    func testSnapshotTspAutocompleteAndOptionMenuPopover() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:auto","mode":"inline","title":"Autocomplete"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:auto","s":1,"ops":[
+          ["add","main","s:auto",null,{"id":"main","k":"col"}],
+          ["add","u1","main",null,{"id":"u1","k":"card","p":{"tone":"user","title":"You"},"c":[
+            {"id":"u1/md","k":"md","p":{"text":"Show slash command autocomplete and effort menu."}}
+          ]}],
+          ["add","dock","s:auto",null,{"id":"dock","k":"col"}],
+          ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+            {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+              {"id":"input","k":"editor","p":{"text":"/sk","cursor":3,"placeholder":"Ask"}}
+            ]}
+          ]}],
+          ["add","layer","s:auto",null,{"id":"layer","k":"col"}],
+          ["add","complete","layer",null,{"id":"complete","k":"overlay","p":{"role":"omp.autocomplete","anchor":{"caret":"input"}},"c":[
+            {"id":"sel","k":"col","p":{"role":"omp.select"},"c":[
+              {"id":"list","k":"list","p":{"selected":"list/skill:review"},"c":[
+                {"id":"list/skill:","k":"item","p":{"icon":"skill","label":[{"t":"skill:"}],"detail":[{"t":"Invoke a skill"}]}},
+                {"id":"list/skill:review","k":"item","p":{"icon":"skill","label":[{"t":"skill:review"}],"detail":[{"t":"Iterative code review"}]}},
+                {"id":"list/skill:pr-green","k":"item","p":{"icon":"skill","label":[{"t":"skill:pr-green"}],"detail":[{"t":"Drive PR checks to green"}]}},
+                {"id":"list/model","k":"item","p":{"icon":"model","label":[{"t":"model"}],"detail":[{"t":"Switch active model"}]}}
+              ]}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 820, height: 520, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_autocomplete_dropdown", view: view, window: window)
+
+        // Standalone TspOptionMenuPopover snapshot (effort / model selector).
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 220))
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.black.cgColor
+        let popover = TspOptionMenuPopover(
+            options: [
+                .init(id: "low", label: "Low", detail: "Fast, minimal reasoning", isCurrent: false),
+                .init(id: "medium", label: "Medium", detail: "Balanced depth", isCurrent: false),
+                .init(id: "high", label: "High", detail: "Deep analysis", isCurrent: true),
+                .init(id: "max", label: "Max", detail: "Unbounded effort", isCurrent: false),
+            ],
+            sans: true
+        )
+        host.addSubview(popover)
+        NSLayoutConstraint.activate([
+            popover.centerXAnchor.constraint(equalTo: host.centerXAnchor),
+            popover.centerYAnchor.constraint(equalTo: host.centerYAnchor),
+            popover.widthAnchor.constraint(equalToConstant: 260),
+        ])
+        let popWin = makeOffscreenWindow(width: 320, height: 220, contentView: host)
+        try renderAndAudit(name: "tsp_option_menu_popover", view: host, window: popWin)
+    }
+
+    // MARK: - Fixture 8: Welcome, Compaction, Recap, Request Marker, Responsive Composer Bar
+
+    func testSnapshotTspWelcomeCompactionRecapAndComposerBar() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:roles","mode":"inline","title":"cterm · #42","font":"sans"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:roles","s":1,"ops":[
+          ["add","main","s:roles",null,{"id":"main","k":"col"}],
+          ["add","w","main",null,{"id":"w","k":"col","p":{"role":"omp.welcome"},"c":[
+            {"id":"w/t","k":"text","p":{"text":"cterm + omp","tone":"accent"}},
+            {"id":"w/s","k":"text","p":{"text":"Native AppKit TSP surface ready","tone":"muted"}}
+          ]}],
+          ["add","mk","main",null,{"id":"mk","k":"row","p":{"role":"omp.marker.request"},"c":[
+            {"id":"mk/t","k":"text","p":{"text":"Session resumed from checkpoint"}}
+          ]}],
+          ["add","cmp","main",null,{"id":"cmp","k":"card","p":{"role":"omp.compaction","title":"Compacted 18 earlier turns"},"c":[
+            {"id":"cmp/m","k":"md","p":{"text":"Preserved ControlServer protocol, snapshot tests, and mux socket invariants."}}
+          ]}],
+          ["add","rcp","main",null,{"id":"rcp","k":"card","p":{"role":"omp.recap","title":"Recap"},"c":[
+            {"id":"rcp/m","k":"md","p":{"text":"- Added `read_terminal` and `view_tree`\n- Audited vertical scroll containers"}}
+          ]}],
+          ["add","dock","s:roles",null,{"id":"dock","k":"col"}],
+          ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+            {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+              {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask anything"}}
+            ]},
+            {"id":"cbar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+              {"id":"m","k":"row","p":{"role":"omp.composer.model"},"c":[
+                {"id":"m/t","k":"text","p":{"text":"gemini-4-neon"}}
+              ]},
+              {"id":"ef","k":"row","p":{"role":"omp.composer.effort"},"c":[
+                {"id":"ef/t","k":"text","p":{"text":"high"}}
+              ]},
+              {"id":"ex","k":"row","p":{"role":"omp.composer.extras"},"c":[
+                {"id":"ex/dir","k":"seg","p":{"icon":"folder","text":"~/src/cterm"}},
+                {"id":"ex/git","k":"seg","p":{"icon":"branch","text":"feature/background-multiplexer"}}
+              ]},
+              {"id":"ctx","k":"row","p":{"role":"omp.composer.context"},"c":[
+                {"id":"ctx/t","k":"text","p":{"text":"24% · 48k"}}
+              ]},
+              {"id":"use","k":"text","p":{"role":"omp.composer.usage","text":"$0.14"}}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        view.workingDirectoryProvider = { "~/src/cterm" }
+        view.sessionNameProvider = { "Harness Overhaul · #42" }
+
+        let wideWin = makeOffscreenWindow(width: 960, height: 640, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_roles_composer_wide", view: view, window: wideWin)
+
+        wideWin.setContentSize(NSSize(width: 540, height: 640))
+        view.frame = NSRect(x: 0, y: 0, width: 540, height: 640)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_roles_composer_narrow", view: view, window: wideWin)
+    }
+
+    // MARK: - Fixture 9: Inline SVG + Async Mermaid Diagram
+
+    func testSnapshotTspSvgAndMermaidDiagram() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:gfx","mode":"inline","title":"SVG & Mermaid"}"#.utf8))
+
+        let svgCode = """
+        <svg viewBox="0 0 320 80" xmlns="http://www.w3.org/2000/svg">
+          <rect x="8" y="12" width="110" height="56" rx="8" fill="#1e293b" stroke="#60a5fa" stroke-width="2"/>
+          <text x="63" y="45" fill="#e2e8f0" font-size="13" text-anchor="middle">cterm.app</text>
+          <line x1="118" y1="40" x2="196" y2="40" stroke="#94a3b8" stroke-width="2"/>
+          <rect x="196" y="12" width="116" height="56" rx="8" fill="#1e293b" stroke="#34d399" stroke-width="2"/>
+          <text x="254" y="45" fill="#e2e8f0" font-size="13" text-anchor="middle">cterm-mux</text>
+        </svg>
+        """
+        let mermaidMd = """
+        Architecture flow:
+
+        ```mermaid
+        flowchart LR
+          Agent[Agent] --> Ctrl[ControlServer]
+          Ctrl --> App[cterm.app]
+          App --> Mux[cterm-mux]
+        ```
+        """
+        let svgJson = try String(data: JSONSerialization.data(withJSONObject: svgCode, options: [.fragmentsAllowed]), encoding: .utf8)!
+        let mdJson = try String(data: JSONSerialization.data(withJSONObject: mermaidMd, options: [.fragmentsAllowed]), encoding: .utf8)!
+        let frame = #"""
+        f;{"sf":"s:gfx","s":1,"ops":[
+          ["add","main","s:gfx",null,{"id":"main","k":"col"}],
+          ["add","c1","main",null,{"id":"c1","k":"card","p":{"title":"Diagrams"},"c":[
+            {"id":"c1/svg","k":"code","p":{"lang":"svg","text":\#(svgJson)}},
+            {"id":"c1/md","k":"md","p":{"text":\#(mdJson)}}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 820, height: 620, contentView: view)
+        view.renderNow()
+
+        let mermaidSource = "flowchart LR\n  Agent[Agent] --> Ctrl[ControlServer]\n  Ctrl --> App[cterm.app]\n  App --> Mux[cterm-mux]"
+        let deadline = Date().addingTimeInterval(4.0)
+        while Date() < deadline && TspMermaidRenderer.shared.cachedResult(for: mermaidSource) == nil {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        view.layoutSubtreeIfNeeded()
+
+        try renderAndAudit(name: "tsp_svg_and_mermaid", view: view, window: window)
+    }
+
+    // MARK: - Fixture 10: Scrolled Long Conversation
+
+    func testSnapshotTspScrolledConversation() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:scroll","mode":"inline","title":"Scrolled"}"#.utf8))
+
+        var ops: [[Any]] = [
+            ["add", "main", "s:scroll", NSNull(), ["id": "main", "k": "col"]],
+        ]
+        for i in 1...12 {
+            ops.append([
+                "add", "turn-\(i)", "main", NSNull(),
+                [
+                    "id": "turn-\(i)",
+                    "k": "card",
+                    "p": ["title": "Turn \(i)"],
+                    "c": [
+                        ["id": "turn-\(i)/m", "k": "md", "p": ["text": "Message \(i): Verifying vertical scroll viewport, audit clipping, and sticky scroll restoration."]]
+                    ],
+                ],
+            ])
+        }
+        let frameObj: [String: Any] = ["sf": "s:scroll", "s": 1, "ops": ops]
+        let frameData = try JSONSerialization.data(withJSONObject: frameObj, options: [])
+        let frameStr = "f;" + String(decoding: frameData, as: UTF8.self)
+        session.handleApcPayload(Data(frameStr.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 760, height: 420, contentView: view)
+        view.renderNow()
+
+        let bottomY = (view.debugInspectionState["scroll_y"] as? Double) ?? 0
+        XCTAssertGreaterThan(bottomY, 20, "Long conversation should start scrolled near bottom")
+
+        view.scrollMain(toTop: true)
+        XCTAssertEqual((view.debugInspectionState["scroll_y"] as? Double) ?? -1, 0, accuracy: 1.0)
+        try renderAndAudit(name: "tsp_scrolled_top", view: view, window: window)
+    }
+
+    // MARK: - Recorded Dumps (`dump_tsp` control command)
+
+    /// Renders real documents captured with the `dump_tsp` control command, page by page, into
+    /// `<snapshots>/dump-<name>/NNN.png`. Opt-in: set `CTERM_TSP_DUMPS` (colon-separated JSON paths;
+    /// pass as `TEST_RUNNER_CTERM_TSP_DUMPS` through `xcodebuild`). Optional `CTERM_TSP_DUMP_WIDTH`.
+    func testRenderRecordedTspDumps() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let list = env["CTERM_TSP_DUMPS"], !list.isEmpty else {
+            throw XCTSkip("CTERM_TSP_DUMPS not set")
+        }
+        let width = CGFloat(Double(env["CTERM_TSP_DUMP_WIDTH"] ?? "") ?? 1000)
+        let height: CGFloat = 900
+        for path in list.split(separator: ":").map(String.init) {
+            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            let payloads = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String])
+            let session = TspSession(role: .authoritative) { _ in }
+            session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+            for payload in payloads { session.handleApcPayload(Data(payload.utf8)) }
+
+            let view = TspSurfaceView(session: session)
+            view.isActivePaneProvider = { true }
+            view.workingDirectoryProvider = { "~/src/cterm" }
+            let window = makeOffscreenWindow(width: width, height: height, contentView: view)
+            _ = window
+            view.renderNow()
+
+            let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            let dir = Self.snapshotDirectory.appendingPathComponent("dump-\(name)", isDirectory: true)
+            try? FileManager.default.removeItem(at: dir)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            view.scrollMain(toTop: true)
+            var page = 0
+            while page < 400 {
+                view.layoutSubtreeIfNeeded()
+                let state = view.debugInspectionState
+                let y = (state["scroll_y"] as? Double) ?? 0
+                let docHeight = (state["document_height"] as? Double) ?? 0
+                let viewport = (state["viewport_height"] as? Double) ?? Double(height)
+                let audit = ViewLayoutAudit.audit(view)
+                if !audit.clippedVisibleTexts.isEmpty || !audit.horizontalOverflows.isEmpty {
+                    print("[dump \(name) page \(page)] clipped=\(audit.clippedVisibleTexts) overflow=\(audit.horizontalOverflows)")
+                }
+                let url = dir.appendingPathComponent(String(format: "%03d.png", page))
+                _ = try ViewSnapshotter.renderView(view, to: url, scale: 2.0)
+                page += 1
+                if y + viewport >= docHeight - 1 { break }
+                view.scrollMain(toY: CGFloat(y + viewport - 60))
+            }
+        }
+    }
+
+    // MARK: - Fixture 10b: Snapcompacted Session + Working Timer + Compact Dock Margins
+
+    func testSnapshotTspSnapcompactedCompactDock() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:snap","mode":"inline","title":"omp · #1","font":"sans"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:snap","s":1,"ops":[
+          ["add","main","s:snap",null,{"id":"main","k":"col","c":[
+            {"id":"w","k":"col","p":{"role":"omp.welcome"},"c":[
+              {"id":"w/m","k":"text","p":{"role":"omp.welcome.wordmark","text":"omp"}},
+              {"id":"w/v","k":"text","p":{"role":"omp.welcome.version","text":"v19.5.1"}},
+              {"id":"w/t","k":"text","p":{"role":"omp.welcome.tip-text","text":"Type `/` at the start of your prompt to browse every command"}}
+            ]},
+            {"id":"c1","k":"section","p":{"role":"omp.compaction","head":[{"t":"Snapcompacted \u00B7 705K \u2192 83K tokens","s":"muted"}]}},
+            {"id":"c2","k":"card","p":{"head":[{"t":"\uDB80\uDD26 Snapcompacted"}]}},
+            {"id":"req","k":"row","p":{"role":"omp.marker.request"},"c":[
+              {"id":"req/t","k":"text","p":{"text":"stream silent 1m55s"}}
+            ]}
+          ]}],
+          ["add","dock","s:snap",null,{"id":"dock","k":"col","c":[
+            {"id":"status","k":"col","c":[
+              {"id":"wk","k":"row","p":{"role":"omp.working","align":"center","gap":"sm"},"c":[
+                {"id":"wk/spin","k":"spinner","p":{"style":"starburst","tone":"accent"}},
+                {"id":"wk/age","k":"elapsed","p":{"age":1526000,"format":"short"}},
+                {"id":"wk/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+                {"id":"wk/lbl","k":"shimmer","p":{"spans":[{"t":"Reading TspTests line 950-970 for composer chip width assertion"}],"role":"omp.working.label"}},
+                {"id":"wk/fill","k":"row","p":{"grow":1}},
+                {"id":"wk/stop","k":"row","p":{"role":"omp.working.stop","gap":"xs","align":"center"},"c":[
+                  {"id":"wk/stop/k","k":"kbd","p":{"keys":["esc"]}},
+                  {"id":"wk/stop/t","k":"text","p":{"text":"Stop"}}
+                ]}
+              ]}
+            ]},
+            {"id":"spWrap","k":"col","c":[{"id":"spWrap/sp","k":"spacer","p":{"size":"lg"}}]},
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+              ]},
+              {"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+                {"id":"bar/m","k":"row","p":{"role":"omp.composer.model"},"c":[{"id":"bar/m/t","k":"text","p":{"spans":[{"t":"Gemini 4 Neon"}]}}]},
+                {"id":"bar/e","k":"row","p":{"role":"omp.composer.effort"},"c":[{"id":"bar/e/t","k":"text","p":{"text":"high"}}]},
+                {"id":"bar/ex","k":"row","p":{"role":"omp.composer.extras"},"c":[{"id":"bar/ex/g","k":"seg","p":{"icon":"branch","text":"feature/background-multiplexer"}}]},
+                {"id":"bar/u","k":"text","p":{"role":"omp.composer.usage","text":"$13.31"}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        view.workingDirectoryProvider = { "~/src/cterm" }
+        view.sessionNameProvider = { "SLASH: Fix UI layout and alignment · #1" }
+        let window = makeOffscreenWindow(width: 1040, height: 760, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_snapcompacted_working_dock", view: view, window: window)
+    }
+
+    // MARK: - Fixture 11: Non-TSP PaneTree Chrome (Splits, Dimming, SearchBar, ProgressBar, LinkPreview, MaximizedBadge)
+
+    func testSnapshotPaneTreeChromeOverlays() throws {
+        func makeFakeTerminalLeaf(label: String, tint: NSColor) -> NSView {
+            let v = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+            v.wantsLayer = true
+            v.layer?.backgroundColor = tint.cgColor
+            let tf = NSTextField(labelWithString: label)
+            tf.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+            tf.textColor = NSColor(white: 0.85, alpha: 1)
+            tf.translatesAutoresizingMaskIntoConstraints = false
+            v.addSubview(tf)
+            NSLayoutConstraint.activate([
+                tf.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 12),
+                tf.topAnchor.constraint(equalTo: v.topAnchor, constant: 16),
+            ])
+            return v
+        }
+
+        let leaf1 = makeFakeTerminalLeaf(label: "pane 1 $ xcodebuild test", tint: NSColor(srgbRed: 0.04, green: 0.05, blue: 0.06, alpha: 1))
+        let leaf2 = makeFakeTerminalLeaf(label: "pane 2 $ git status", tint: NSColor(srgbRed: 0.05, green: 0.04, blue: 0.06, alpha: 1))
+        let leaf3 = makeFakeTerminalLeaf(label: "pane 3 $ tail -f mux.log", tint: NSColor(srgbRed: 0.04, green: 0.06, blue: 0.05, alpha: 1))
+
+        let tree = PaneTree(root: leaf1)
+        _ = tree.split(leaf1, with: leaf2, axis: .sideBySide)
+        _ = tree.split(leaf2, with: leaf3, axis: .stacked)
+
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 600))
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.black.cgColor
+        let window = makeOffscreenWindow(width: 960, height: 600, contentView: host)
+
+        func mountRoot() throws {
+            host.subviews.forEach { $0.removeFromSuperview() }
+            let rv = try XCTUnwrap(tree.rootViewController?.view)
+            rv.translatesAutoresizingMaskIntoConstraints = false
+            host.addSubview(rv)
+            NSLayoutConstraint.activate([
+                rv.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+                rv.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+                rv.topAnchor.constraint(equalTo: host.topAnchor),
+                rv.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            ])
+            host.layoutSubtreeIfNeeded()
+        }
+
+        try mountRoot()
+        tree.equalizeAllPanes()
+        tree.updateDimming(activeLeaf: leaf1, enabled: true)
+        tree.setProgress(.set(68), for: leaf1)
+        tree.setProgress(.error(42), for: leaf2)
+        tree.setLinkPreview("https://github.com/cmlad/cterm/pull/42", for: leaf1)
+        if let searchBar = tree.searchBar(for: leaf1) {
+            searchBar.setQuery("CTERM")
+            searchBar.setTotal(12)
+            searchBar.setSelected(3)
+            searchBar.isHidden = false
+        }
+        tree.scroller(for: leaf1)?.update(total: 400, offset: 120, len: 40)
+
+        try renderAndAudit(name: "panetree_chrome_splits", view: host, window: window)
+
+        _ = tree.setZoomed(leaf1)
+        try mountRoot()
+        try renderAndAudit(name: "panetree_chrome_zoomed", view: host, window: window)
+    }
+}

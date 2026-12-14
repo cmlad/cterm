@@ -31,6 +31,21 @@ final class TerminalWindow: NSWindow {
     }
 }
 
+/// Hosts mounted tab root views inside `TabHostView`s using manual frame sizing for
+/// the active tab only, so switching tabs is an O(1) `CALayer.isHidden` flip and
+/// resizing the window never lays out inactive tabs.
+@MainActor
+private final class TabContainerView: NSView {
+    weak var activeHostView: TabHostView?
+
+    override func layout() {
+        super.layout()
+        if let activeHostView, activeHostView.frame != bounds {
+            activeHostView.frame = bounds
+        }
+    }
+}
+
 @MainActor
 final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
     @MainActor
@@ -66,8 +81,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     private let rootViewController: NSViewController
     private let paneContainerController: NSViewController
+    private let tabContainerView: TabContainerView
     private let tabBarView: TabBarView
     private let tabBarAccessory: TabBarAccessoryViewController
+
+    var controlTabBarView: TabBarView { tabBarView }
+    var controlPaneContainerView: NSView { paneContainerController.view }
+
 
     private var focusDwellTimer: Timer?
     private var focusDwellSurfaceID: UUID?
@@ -75,7 +95,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     private var baseTrafficLightOrigin: [NSWindow.ButtonType: NSPoint] = [:]
     private var trafficLightObservers: [NSObjectProtocol] = []
     private var adjustingTrafficLights = false
+    private var isMountingTab = false
     private var preMaximizeWindowFrame: NSRect?
+    private var tabHostViews: [ObjectIdentifier: TabHostView] = [:]
+    private weak var lastActiveTab: TerminalTab?
+
 
     var selectedTab: TerminalTab { tabs[selectedTabIndex] }
 
@@ -122,8 +146,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         self.rootViewController = rootViewController
 
         let paneContainerController = NSViewController()
-        paneContainerController.view = NSView(frame: NSRect(origin: .zero, size: initialSize))
+        let tabContainerView = TabContainerView(frame: NSRect(origin: .zero, size: initialSize))
+        paneContainerController.view = tabContainerView
         self.paneContainerController = paneContainerController
+        self.tabContainerView = tabContainerView
 
         let tabBarView = TabBarView(frame: NSRect(x: 0, y: 0, width: TabBarView.maxTabWidth, height: 28))
         self.tabBarView = tabBarView
@@ -345,6 +371,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     func selectTab(at index: Int) {
         guard tabs.indices.contains(index) else { return }
+        if index == selectedTabIndex,
+           let root = tabs[index].paneTree.rootViewController,
+           let host = tabHostViews[ObjectIdentifier(root)],
+           tabContainerView.activeHostView === host,
+           host.isTabActive {
+            return
+        }
         selectedTabIndex = index
         mountSelectedTab()
         publishLayout()
@@ -370,6 +403,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     private func applyCloseTab(id: MuxTabID) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
         let tab = tabs[index]
+        unmountPaneRoot(tab.paneTree.rootViewController)
+        if lastActiveTab === tab { lastActiveTab = nil }
         for surface in tab.paneTree.leaves {
             session.withdrawNotification(surfaceID: surface.id)
             surface.cancelPendingClipboardRequest()
@@ -379,6 +414,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         tab.focusedSurface = nil
         let wasSelected = index == selectedTabIndex
         tabs.remove(at: index)
+
         if tabs.isEmpty {
             window?.close()
             return
@@ -410,10 +446,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return nil }
         let wasSelected = index == selectedTabIndex
         let tab = tabs.remove(at: index)
-        if wasSelected, let root = tab.paneTree.rootViewController {
-            root.view.removeFromSuperview()
-            root.removeFromParent()
-        }
+        unmountPaneRoot(tab.paneTree.rootViewController)
+        if lastActiveTab === tab { lastActiveTab = nil }
+
         if !tabs.isEmpty {
             if wasSelected {
                 selectedTabIndex = min(index, tabs.count - 1)
@@ -437,7 +472,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         tabs.insert(tab, at: clamped)
         selectedTabIndex = clamped
         mountSelectedTab()
-        window?.makeKeyAndOrderFront(nil)
+        orderWindowRespectingNoActivate()
         publishLayout()
     }
 
@@ -606,8 +641,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                     self.attachTspOverlay(to: newSurface, in: newTab.paneTree)
                     self.tabs.insert(newTab, at: min(insertAt, self.tabs.count))
                     self.selectTab(at: min(insertAt, self.tabs.count - 1))
-                    self.window?.makeKeyAndOrderFront(nil)
-                    NSApp.activate(ignoringOtherApps: true)
+                    self.orderWindowRespectingNoActivate(activateApp: true)
                 } reject: { [newSurface] in
                     newSurface.owner = nil
                     newSurface.shutdown()
@@ -660,8 +694,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                     tab.paneTree.updateDimming(activeLeaf: newSurface, enabled: true)
                     self.window?.title = self.session.formattedWindowTitle(tab.title)
                     self.refreshTabBar()
-                    self.window?.makeKeyAndOrderFront(nil)
-                    NSApp.activate(ignoringOtherApps: true)
+                    self.orderWindowRespectingNoActivate(activateApp: true)
                 }
             } reject: { [newSurface] in
                 newSurface.owner = nil
@@ -731,6 +764,29 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     @IBAction func focusPaneRight(_ sender: Any?) { focusPane(direction: .right) }
     @IBAction func focusPaneUp(_ sender: Any?) { focusPane(direction: .up) }
     @IBAction func focusPaneDown(_ sender: Any?) { focusPane(direction: .down) }
+
+    func focusNextPane() { cycleFocusedPane(delta: 1) }
+    func focusPreviousPane() { cycleFocusedPane(delta: -1) }
+
+    private func cycleFocusedPane(delta: Int) {
+        guard !tabs.isEmpty else { return }
+        let tab = selectedTab
+        let leaves = tab.paneTree.leaves
+        guard tab.paneTree.zoomedLeaf == nil, leaves.count > 1, let window else { return }
+        let currentIdx = tab.focusedSurface.flatMap { cur in leaves.firstIndex(where: { $0 === cur }) } ?? 0
+        let nextIdx = (currentIdx + delta + leaves.count) % leaves.count
+        window.makeFirstResponder(leaves[nextIdx])
+    }
+
+    func setSelectedTabCustomTitle(_ title: String?) {
+        guard !tabs.isEmpty else { return }
+        let tab = selectedTab
+        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        tab.customTitle = trimmed.isEmpty ? nil : trimmed
+        window?.title = session.formattedWindowTitle(tab.title)
+        refreshTabBar()
+        publishLayout()
+    }
 
     private func focusPane(direction: PaneTree<GhosttySurfaceView>.Direction) {
         guard !tabs.isEmpty else { return }
@@ -835,11 +891,14 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let tab = tabs[tabIdx]
         let wasSelectedTab = tabIdx == selectedTabIndex
         let previouslyFocused = tab.focusedSurface
+        let previousRoot = tab.paneTree.rootViewController
         if tab.paneTree.zoomedLeaf != nil { tab.paneTree.setZoomed(nil) }
         switch tab.paneTree.remove(surface) {
         case .notFound:
             return
         case .emptied:
+            unmountPaneRoot(previousRoot)
+            if lastActiveTab === tab { lastActiveTab = nil }
             surface.owner = nil
             surface.shutdown()
             tab.focusedSurface = nil
@@ -888,6 +947,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let tab = tabs[tabIdx]
         tab.focusedSurface = surface
         tab.autoTitle = surface.displayTitle
+        if isMountingTab { return }
         tab.paneTree.updateDimming(activeLeaf: surface, enabled: true)
         if tabIdx == selectedTabIndex {
             window?.title = session.formattedWindowTitle(tab.title)
@@ -896,6 +956,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         scheduleFocusDwellIfNeeded(for: surface)
         refreshPaneAttentionDots()
     }
+
 
     func surfaceTitleDidChange(_ surface: GhosttySurfaceView) {
         guard let tabIdx = tabIndex(containing: surface) else { return }
@@ -938,6 +999,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                   !saved.isEmpty {
             bar.setQuery(saved)
             surface.scheduleSearch(saved)
+        } else if wasHidden, !bar.query.isEmpty, surface.routesSearchToTsp {
+            // The transcript's find ended with the bar; reopening re-runs the kept query.
+            surface.scheduleSearch(bar.query)
         }
 
         bar.isHidden = false
@@ -952,7 +1016,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         bar.setTotal(nil)
         bar.setSelected(nil)
         if hadFocus, tabIdx == selectedTabIndex {
-            window?.makeFirstResponder(surface)
+            if let tsp = tabs[tabIdx].paneTree.tspOverlay(for: surface) as? TspSurfaceView, !tsp.isHidden {
+                tsp.restoreAppropriateFirstResponder()
+            } else {
+                window?.makeFirstResponder(surface)
+            }
         }
     }
 
@@ -1188,6 +1256,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         overlay.onPasteTextToTerminal = { [weak surface] text in
             surface?.pasteText(text)
         }
+        overlay.onForwardPasteAction = { [weak surface] in
+            surface?.paste(nil)
+        }
         overlay.onForwardTerminalAction = { [weak surface] action in
             guard let surface else { return }
             switch action {
@@ -1208,7 +1279,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         overlay.geometryProvider = { [weak surface] in
             surface?.currentTspGeometry() ?? (80, 8, 16)
         }
+        overlay.onVisibilityChanged = { [weak surface] _ in
+            surface?.updateGhosttyOcclusion()
+        }
         paneTree.installTspOverlay(overlay, for: surface)
+        surface.updateGhosttyOcclusion()
     }
 
     func surfaceDidPostNotification(_ surface: GhosttySurfaceView, title: String, body: String) {
@@ -1221,8 +1296,26 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
     }
 
+    var isNoActivateMode: Bool { session.appDelegate.noActivate }
+
+    var isEffectivelyActiveWindow: Bool {
+        guard let window else { return false }
+        return window.isKeyWindow || isNoActivateMode
+    }
+
+    private func orderWindowRespectingNoActivate(activateApp: Bool = false) {
+        if isNoActivateMode {
+            window?.orderBack(nil)
+            return
+        }
+        window?.makeKeyAndOrderFront(nil)
+        if activateApp {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     func isActivelyFocused(surfaceID: UUID) -> Bool {
-        guard let window, window.isKeyWindow, !tabs.isEmpty else { return false }
+        guard isEffectivelyActiveWindow, !tabs.isEmpty else { return false }
         return selectedTab.focusedSurface?.id == surfaceID
     }
 
@@ -1236,7 +1329,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                     restoreZoom()
                 }
                 tab.focusedSurface = surface
-                window?.makeKeyAndOrderFront(nil)
+                orderWindowRespectingNoActivate()
                 window?.makeFirstResponder(surface)
                 surfaceDidFocus(surface)
                 return true
@@ -1335,22 +1428,76 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     private func mountSelectedTab() {
         guard !tabs.isEmpty else { return }
+        let previousTab = lastActiveTab
         let tab = selectedTab
+        lastActiveTab = tab
+        isMountingTab = true
         installPaneRoot()
-        window?.contentView?.layoutSubtreeIfNeeded()
+        if let root = tab.paneTree.rootViewController,
+           let host = tabHostViews[ObjectIdentifier(root)] {
+            let targetBounds = tabContainerView.bounds
+            if host.frame != targetBounds {
+                host.frame = targetBounds
+            }
+            if root.view.frame != host.bounds {
+                root.view.frame = host.bounds
+            }
+            if root.view.needsLayout {
+                root.view.layoutSubtreeIfNeeded()
+            }
+        }
+        synchronizeSurfaceState()
         if let target = tab.focusedSurface ?? tab.paneTree.leaves.first {
             tab.focusedSurface = target
-            window?.makeFirstResponder(target)
+            if target.tspOverlayView?.focusNativeEditorIfEligible() == true {
+                target.markFocusedForTspEditor()
+            } else {
+                window?.makeFirstResponder(target)
+            }
             tab.paneTree.updateDimming(activeLeaf: target, enabled: true)
         }
+        isMountingTab = false
+        if let window, previousTab !== tab {
+            invalidateCursorRects(for: previousTab, in: window)
+            invalidateCursorRects(for: tab, in: window)
+        }
         window?.title = session.formattedWindowTitle(tab.title)
-        synchronizeSurfaceState()
         refreshTabBar()
         refreshPaneAttentionDots()
         if !tabs.isEmpty, let focused = selectedTab.focusedSurface {
             scheduleFocusDwellIfNeeded(for: focused)
         }
     }
+
+    private func invalidateCursorRects(for tab: TerminalTab?, in window: NSWindow) {
+        guard let tab else { return }
+        for splitView in tab.paneTree.splitViews {
+            window.invalidateCursorRects(for: splitView)
+        }
+        for surface in tab.paneTree.leaves {
+            window.invalidateCursorRects(for: surface)
+            if let editor = surface.tspOverlayView?.nativeEditorView {
+                window.invalidateCursorRects(for: editor)
+            }
+        }
+    }
+
+    private func unmountPaneRoot(_ root: NSViewController?) {
+        guard let root else { return }
+        let key = ObjectIdentifier(root)
+        if let host = tabHostViews.removeValue(forKey: key) {
+            if tabContainerView.activeHostView === host {
+                tabContainerView.activeHostView = nil
+            }
+            host.removeFromSuperview()
+        }
+        if root.parent === paneContainerController {
+            root.view.isHidden = false
+            root.view.removeFromSuperview()
+            root.removeFromParent()
+        }
+    }
+
 
 
     private func installTrafficLightObservers() {
@@ -1437,8 +1584,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 attention: highestUnreadAttention(in: tab)
             )
         }
-        tabBarView.update(items: items, availableWidth: availableTabBarWidth())
-        adjustTrafficLights()
+        let widthChanged = tabBarView.update(items: items, availableWidth: availableTabBarWidth())
+        if widthChanged {
+            adjustTrafficLights()
+        }
     }
 
     private func availableTabBarWidth() -> CGFloat {
@@ -1457,17 +1606,28 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         guard let window else { return }
         let windowOccluded = !window.isVisible || !window.occlusionState.contains(.visible)
         for (index, tab) in tabs.enumerated() {
-            let isSelected = index == selectedTabIndex
+            guard index != selectedTabIndex else { continue }
             for surface in tab.paneTree.leaves {
-                if !isSelected {
-                    surface.setOccluded(true)
-                    surface.synchronizeWindowFocus(false)
-                } else {
-                    let hiddenByZoom = tab.paneTree.zoomedLeaf != nil && tab.paneTree.zoomedLeaf !== surface
-                    surface.setOccluded(windowOccluded || hiddenByZoom)
-                    surface.synchronizeWindowFocus(window.isKeyWindow)
-                }
+                surface.setOccluded(true)
+                surface.synchronizeWindowFocus(false)
             }
+        }
+        guard tabs.indices.contains(selectedTabIndex) else { return }
+        let tab = tabs[selectedTabIndex]
+        let focused = tab.focusedSurface ?? tab.paneTree.leaves.first
+        var stagger = 1
+        // Un-occlude focused pane first (staggerIndex 0) so its catch-up render runs first.
+        if let focused {
+            let hiddenByZoom = tab.paneTree.zoomedLeaf != nil && tab.paneTree.zoomedLeaf !== focused
+            focused.setOccluded(windowOccluded || hiddenByZoom, catchUpStaggerIndex: 0)
+            focused.synchronizeWindowFocus(isEffectivelyActiveWindow)
+        }
+        for surface in tab.paneTree.leaves where surface !== focused {
+            let hiddenByZoom = tab.paneTree.zoomedLeaf != nil && tab.paneTree.zoomedLeaf !== surface
+            let occluded = windowOccluded || hiddenByZoom
+            surface.setOccluded(occluded, catchUpStaggerIndex: occluded ? 0 : stagger)
+            if !occluded { stagger += 1 }
+            surface.synchronizeWindowFocus(isEffectivelyActiveWindow)
         }
     }
 
@@ -1528,26 +1688,69 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     private func installPaneRoot() {
         guard !tabs.isEmpty, let root = selectedTab.paneTree.rootViewController else { return }
-        if paneContainerController.children.count == 1,
-           paneContainerController.children[0] === root {
-            return
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        let validRoots = Set(tabs.compactMap { $0.paneTree.rootViewController.map(ObjectIdentifier.init) })
+        for child in paneContainerController.children where !validRoots.contains(ObjectIdentifier(child)) {
+            unmountPaneRoot(child)
         }
-        for child in paneContainerController.children {
-            child.view.removeFromSuperview()
-            child.removeFromParent()
+        for key in Array(tabHostViews.keys) where !validRoots.contains(key) {
+            if let host = tabHostViews.removeValue(forKey: key) {
+                if tabContainerView.activeHostView === host {
+                    tabContainerView.activeHostView = nil
+                }
+                host.removeFromSuperview()
+            }
         }
-        paneContainerController.addChild(root)
-        root.view.translatesAutoresizingMaskIntoConstraints = false
-        paneContainerController.view.addSubview(root.view)
-        NSLayoutConstraint.activate([
-            root.view.leadingAnchor.constraint(equalTo: paneContainerController.view.leadingAnchor),
-            root.view.trailingAnchor.constraint(equalTo: paneContainerController.view.trailingAnchor),
-            root.view.topAnchor.constraint(equalTo: paneContainerController.view.topAnchor),
-            root.view.bottomAnchor.constraint(equalTo: paneContainerController.view.bottomAnchor),
-        ])
+
+        let key = ObjectIdentifier(root)
+        let host: TabHostView
+        if let existing = tabHostViews[key], root.parent === paneContainerController {
+            host = existing
+            if root.view.superview !== host {
+                host.mount(root.view)
+            }
+        } else {
+            if root.parent !== paneContainerController {
+                paneContainerController.addChild(root)
+            }
+            host = TabHostView(frame: tabContainerView.bounds)
+            host.translatesAutoresizingMaskIntoConstraints = true
+            host.autoresizingMask = []
+            host.mount(root.view)
+            tabContainerView.addSubview(host)
+            tabHostViews[key] = host
+        }
+
+        if host.frame != tabContainerView.bounds {
+            host.frame = tabContainerView.bounds
+        }
+        if root.view.frame != host.bounds {
+            root.view.frame = host.bounds
+        }
+        if root.view.isHidden {
+            root.view.isHidden = false
+        }
+
+        let previousHost = tabContainerView.activeHostView
+        if previousHost !== host {
+            previousHost?.isTabActive = false
+        }
+        host.isTabActive = true
+        tabContainerView.activeHostView = host
+        for (_, other) in tabHostViews where other !== host && other.isTabActive {
+            other.isTabActive = false
+        }
     }
 
+
     private func presentSurfaceError(_ error: Error) {
+        if isNoActivateMode {
+            NSLog("cterm(no-activate): surface error: %@", error.localizedDescription)
+            return
+        }
         let alert = NSAlert(error: error)
         if let window { alert.beginSheetModal(for: window) }
         else { alert.runModal() }

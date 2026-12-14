@@ -1,0 +1,306 @@
+import AppKit
+import XCTest
+
+final class TspAgentTests: XCTestCase {
+    private var events: [String] = []
+
+    @MainActor
+    private func makeView(_ ops: String, width: CGFloat = 900, height: CGFloat = 700) -> (TspSurfaceView, TspSession) {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { [weak self] data in
+            self?.events.append(String(decoding: data, as: UTF8.self))
+        }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let base = #"["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","layer","s:1",null,{"id":"layer","k":"col"}]"#
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[\#(base)\#(ops.isEmpty ? "" : ",")\#(ops)]}"#.utf8))
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+        return (view, session)
+    }
+
+    @MainActor
+    private func send(_ session: TspSession, _ view: TspSurfaceView, seq: Int, _ ops: String) {
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":\#(seq),"ops":[\#(ops)]}"#.utf8))
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+    }
+
+    @MainActor
+    private func labels(in view: NSView) -> [NSTextField] {
+        var out: [NSTextField] = []
+        if let field = view as? NSTextField { out.append(field) }
+        for sub in view.subviews { out.append(contentsOf: labels(in: sub)) }
+        return out
+    }
+
+    @MainActor
+    private func label(_ text: String, in view: NSView) -> NSTextField? {
+        labels(in: view).first { $0.stringValue.contains(text) && !$0.isHiddenOrHasHiddenAncestor }
+    }
+
+    @MainActor
+    private func click(_ text: String, in view: NSView) throws {
+        let field = try XCTUnwrap(label(text, in: view), "no label shows \(text)")
+        var cursor: NSView? = field
+        while let current = cursor {
+            if let box = current as? TspInteractiveBox, let onClick = box.onClick {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(
+                    with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+                    windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+                ))
+                onClick(event)
+                return
+            }
+            cursor = current.superview
+        }
+        XCTFail("\(text) is not clickable")
+    }
+
+    // MARK: - agent
+
+    @MainActor
+    func testAgentStatNumbersReadCompactly() {
+        XCTAssertEqual(TspSurfaceView.compactCount(950), "950")
+        XCTAssertEqual(TspSurfaceView.compactCount(19_400), "19K")
+        XCTAssertEqual(TspSurfaceView.compactCount(1_250_000), "1.2M")
+        XCTAssertEqual(TspSurfaceView.formatAgentCost(0.004), "<$0.01")
+        XCTAssertEqual(TspSurfaceView.formatAgentCost(0.14), "$0.14")
+        XCTAssertEqual(TspSurfaceView.shortModelName("anthropic/claude-opus-4-6"), "claude-opus-4-6")
+        XCTAssertTrue(TspCapabilities.supportedKinds.contains("agent"))
+    }
+
+    @MainActor
+    func testRunningAgentRowShowsTaskStatsAndCurrentTool() throws {
+        let (view, _) = makeView(#"""
+        ["add","k","main",null,{"id":"k","k":"tool","p":{"name":"task","title":"Task","status":"running"},"c":[
+          {"id":"k.a","k":"agent","p":{"name":"ShellAudit","agent":"task","badges":[{"text":"background"}],"task":[{"t":"Audit bash"},{"t":" · views","s":"muted"}],"status":"running","model":"anthropic/claude-sonnet-4.5","thinking":"thinkingLow","tool":{"name":"read","intent":"Reading bash renderer","age":1800},"stats":{"tools":4,"requests":3,"tokens":18400,"cost":0.04,"age":9300}}}
+        ]}]
+        """#)
+        for text in ["ShellAudit", "task", "background", "Audit bash · views", "claude-sonnet-4.5", "3 req", "18K", "$0.04", "Reading bash renderer"] {
+            XCTAssertNotNil(label(text, in: view), "agent row shows \(text)")
+        }
+        XCTAssertNil(label("anthropic/", in: view), "the model reads by its short name")
+        XCTAssertNotNil(label("9.", in: view), "the live age counts from stats.age")
+    }
+
+    @MainActor
+    func testDoneAgentFoldsItsReportAndClickSendsToggle() throws {
+        let (view, _) = makeView(#"""
+        ["add","k.a","main",null,{"id":"k.a","k":"agent","p":{"name":"ShellAudit","status":"done","collapsible":true,"collapsed":true,"tool":{"name":"read","intent":"stale intent"},"stats":{"took":38100}},"c":[
+          {"id":"k.a.o","k":"md","p":{"text":"Report body"}}
+        ]}]
+        """#)
+        XCTAssertNil(label("Report body", in: view), "a collapsed agent hides its report")
+        XCTAssertNil(label("stale intent", in: view), "line 2 shows only while running")
+        XCTAssertNotNil(label("38.1s", in: view), "a settled agent shows what it took")
+        events.removeAll()
+        try click("ShellAudit", in: view)
+        XCTAssertTrue(events.contains { $0.contains(#""ev":"toggle""#) && $0.contains(#""collapsed":false"#) })
+        view.renderNow()
+        XCTAssertNotNil(label("Report body", in: view), "opening the agent shows its report")
+    }
+
+    @MainActor
+    func testRetryCountdownReplacesCurrentTool() throws {
+        let (view, _) = makeView(#"""
+        ["add","a","main",null,{"id":"a","k":"agent","p":{"name":"Fixer","status":"running","tool":{"name":"edit","intent":"Fixing"},"retry":{"attempt":2,"max":5,"delay":4000,"error":"overloaded"}}}]
+        """#)
+        XCTAssertNotNil(label("↻ retry 2/5 in", in: view))
+        XCTAssertNil(label("Fixing", in: view), "the retry countdown takes line 2")
+    }
+
+    // MARK: - checklist
+
+    @MainActor
+    func testHudChecklistIsOnePillInTheActivityRowAndClickActivates() throws {
+        let (view, _) = makeView(#"""
+        ["add","act","dock",null,{"id":"act","k":"row","p":{"role":"omp.hud.activity","align":"center","gap":"sm"},"c":[
+          {"id":"hud.todo","k":"checklist","p":{"mode":"hud","role":"omp.hud.todo","phases":[{"id":"p1","title":"Mail","items":[
+            {"id":"1","text":"Trace the request","status":"done"},
+            {"id":"2","text":"Diagnose the refusal","status":"done"},
+            {"id":"3","text":"Add new-mail notifications","status":"active"},
+            {"id":"4","text":"Goldens","status":"pending"}
+          ]}]}}
+        ]}]
+        """#)
+        XCTAssertNotNil(label("Add new-mail notifications", in: view.dockContainer))
+        XCTAssertNotNil(label("2/4", in: view.dockContainer))
+        XCTAssertNil(label("Goldens", in: view.dockContainer), "the HUD shows only the current item")
+        XCTAssertLessThan(view.dockContainer.frame.height, 80, "the todo pill keeps the dock one line tall")
+        events.removeAll()
+        try click("Add new-mail notifications", in: view.dockContainer)
+        XCTAssertTrue(events.contains { $0.contains(#""ev":"activate""#) && $0.contains(#""item":"hud""#) })
+        view.agentUi.hudPopover?.close()
+    }
+
+    @MainActor
+    func testHudSummaryFallsBackToPendingThenAllDone() {
+        let node = TspNode(id: "c", kind: "checklist", props: ["phases": .array([.object(["id": .string("p"), "items": .array([
+            .object(["id": .string("1"), "text": .string("one"), "status": .string("done")]),
+            .object(["id": .string("2"), "text": .string("two"), "status": .string("pending")]),
+        ])])])], parentId: nil, version: 1, nowMs: 0)
+        XCTAssertEqual(TspSurfaceView.checklistHudSummary(TspSurfaceView.checklistPhases(node)).text, "two")
+        let done = TspNode(id: "d", kind: "checklist", props: ["items": .array([
+            .object(["id": .string("1"), "text": .string("one"), "status": .string("done")]),
+            .object(["id": .string("2"), "text": .string("two"), "status": .string("dropped")]),
+        ])], parentId: nil, version: 1, nowMs: 0)
+        let summary = TspSurfaceView.checklistHudSummary(TspSurfaceView.checklistPhases(done))
+        XCTAssertEqual(summary.text, "All done")
+        XCTAssertEqual(summary.done, 2, "dropped items count as progress")
+    }
+
+    @MainActor
+    func testFullChecklistFoldsCompletedPhaseAndTogglesLocally() throws {
+        let (view, _) = makeView(#"""
+        ["add","t","main",null,{"id":"t","k":"checklist","p":{"mode":"full","phases":[
+          {"id":"p1","title":"Wire kinds","items":[{"id":"i1","text":"Add kinds","status":"done"}]},
+          {"id":"p2","title":"Migrate","items":[
+            {"id":"i5","text":"edit and read","status":"active"},
+            {"id":"i7","text":"Record goldens","status":"blocked","note":"waits on the edit renderer"}
+          ]}
+        ]}}]
+        """#)
+        XCTAssertNil(label("Add kinds", in: view), "a completed phase folds by default")
+        XCTAssertNotNil(label("waits on the edit renderer", in: view), "item notes show under the item")
+        XCTAssertNotNil(label("1/1", in: view))
+        events.removeAll()
+        try click("Wire kinds", in: view)
+        view.renderNow()
+        XCTAssertNotNil(label("Add kinds", in: view))
+        XCTAssertTrue(events.allSatisfy { !$0.contains(#""ev":"toggle""#) }, "phase folds are local")
+    }
+
+    @MainActor
+    func testReminderListsOpenItemsBehindItsNote() throws {
+        let (view, _) = makeView(#"""
+        ["add","rm","main",null,{"id":"rm","k":"checklist","p":{"mode":"reminder","note":"reminder 1/3","phases":[{"id":"p2","title":"Migrate","items":[
+          {"id":"i4","text":"bash","status":"done"},
+          {"id":"i5","text":"edit and read","status":"active"},
+          {"id":"i6","text":"grep","status":"pending"}
+        ]}]}}]
+        """#)
+        XCTAssertNotNil(label("2 todos still open", in: view))
+        XCTAssertNotNil(label("reminder 1/3", in: view))
+        XCTAssertNil(label("grep", in: view))
+        try click("2 todos still open", in: view)
+        view.renderNow()
+        XCTAssertNotNil(label("grep", in: view))
+        XCTAssertNil(label("bash", in: view), "the reminder lists only open items")
+    }
+
+    // MARK: - thinking
+
+    @MainActor
+    func testThinkingRailFoldsRepeatsAndStillRuns() {
+        let text = "Setting up the layout.\n\nStill writing axis module...\n\nStill writing axis module...\n\nWriting axis module.\n\n```rust\nfn a() {}\n```\n\n**Checking**"
+        let rail = TspSurfaceView.thinkingRail(text, streaming: false)
+        XCTAssertEqual(rail.steps.count, 3)
+        XCTAssertEqual(rail.steps[1].n, 3, "said again in a row, with or without Still, counts once")
+        XCTAssertEqual(rail.steps[1].rest, [4], "a code block attaches to the step before it")
+        XCTAssertTrue(rail.steps[2].title)
+        XCTAssertEqual(TspSurfaceView.thinkingShown(rail.chunks[rail.steps[1].head]), "Writing axis module...")
+
+        let typing = TspSurfaceView.thinkingRail("Writing axis.\n\nSti", streaming: true)
+        XCTAssertEqual(typing.steps.count, 1, "a repeat being typed never flashes a phantom step")
+        XCTAssertEqual(typing.hidden, [1])
+    }
+
+    @MainActor
+    func testFinishedThoughtFoldsToItsHeadAndOpensBehindAGuide() throws {
+        let (view, _) = makeView(#"""
+        ["add","a1","main",null,{"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[
+          {"id":"a1.k0","k":"section","p":{"role":"omp.thinking","collapsible":true,"collapsed":true,"head":"a1.k0/head"},"c":[
+            {"id":"a1.k0/head","k":"text","p":{"spans":[{"t":"Thought for 2s","s":"muted"}]}},
+            {"id":"a1.k0/body","k":"md","p":{"text":"Plain reasoning"}}
+          ]},
+          {"id":"a1.t","k":"md","p":{"text":"The answer"}}
+        ]}]
+        """#)
+        let head = try XCTUnwrap(label("Thought for 2s", in: view))
+        XCTAssertNotNil(head.attributedStringValue.attribute(.obliqueness, at: 0, effectiveRange: nil), "the thought head is italic")
+        XCTAssertNil(label("Plain reasoning", in: view))
+        try click("Thought for 2s", in: view)
+        view.renderNow()
+        let body = try XCTUnwrap(label("Plain reasoning", in: view))
+        XCTAssertNotNil(body.attributedStringValue.attribute(.obliqueness, at: 0, effectiveRange: nil), "thought prose is italic")
+    }
+
+    // MARK: - errors
+
+    @MainActor
+    func testErrorCardActionsSendTheirActs() throws {
+        let (view, _) = makeView(#"""
+        ["add","e","main",null,{"id":"e","k":"card","p":{"key":"error","role":"omp.error","tone":"error","head":"e/head"},"c":[
+          {"id":"e/head","k":"row","p":{"gap":"sm"},"c":[{"id":"e/head/0","k":"text","p":{"spans":[{"t":"Request failed","s":"error strong"}]}}]},
+          {"id":"e/1","k":"text","p":{"role":"omp.error.message","spans":[{"t":"upstream overloaded","s":"mono"}],"wrap":"word","lines":8}},
+          {"id":"e/actions","k":"row","p":{"gap":"sm","role":"omp.error.actions"},"c":[
+            {"id":"e/actions/retry","k":"row","p":{"gap":"xs","role":"omp.error.action","actions":{"click":"retry"}},"c":[{"id":"e/actions/retry/0","k":"text","p":{"text":"Retry"}}]},
+            {"id":"e/actions/copy","k":"row","p":{"gap":"xs","role":"omp.error.action","actions":{"click":"copy-error"}},"c":[{"id":"e/actions/copy/0","k":"text","p":{"text":"Copy error"}}]}
+          ]}
+        ]}]
+        """#)
+        XCTAssertNotNil(label("Request failed", in: view))
+        XCTAssertEqual(try XCTUnwrap(label("upstream overloaded", in: view)).maximumNumberOfLines, 8)
+        events.removeAll()
+        try click("Retry", in: view)
+        XCTAssertTrue(events.contains { $0.contains(#""ev":"action""#) && $0.contains(#""act":"retry""#) })
+    }
+
+    // MARK: - toasts
+
+    @MainActor
+    private func floatingToast(in view: NSView) -> TspToastView? {
+        view.subviews.compactMap { $0 as? TspToastView }.first
+    }
+
+    @MainActor
+    func testToastFloatsAboveTheDockInsteadOfTheTranscript() throws {
+        let (view, session) = makeView(#"["add","old","main",null,{"id":"old","k":"toast","p":{"text":"Snapshot notice","ttl":2400}}]"#)
+        XCTAssertNil(floatingToast(in: view), "a toast already present when the surface opens stays quiet")
+
+        send(session, view, seq: 2, #"["add","t1","layer",null,{"id":"t1","k":"toast","p":{"text":"ShellAudit finished","sub":"3 findings · 38.1s","ttl":6000}}]"#)
+        let toast = try XCTUnwrap(floatingToast(in: view))
+        XCTAssertNotNil(label("ShellAudit finished", in: toast))
+        XCTAssertNotNil(label("3 findings", in: toast))
+        XCTAssertNil(label("ShellAudit finished", in: view.mainScrollView), "a toast takes no transcript space")
+        XCTAssertNil(toast.hitTest(NSPoint(x: toast.frame.midX, y: toast.frame.midY)), "clicks pass through the bubble")
+
+        send(session, view, seq: 3, #"["add","c","main",null,{"id":"c","k":"toast","p":{"text":"Copied to clipboard"}}]"#)
+        XCTAssertNotNil(label("ShellAudit finished", in: try XCTUnwrap(floatingToast(in: view))), "copy receipts stay suppressed")
+
+        send(session, view, seq: 4, #"["del","t1"]"#)
+        XCTAssertNil(floatingToast(in: view), "deleting the toast node dismisses it")
+    }
+
+    @MainActor
+    func testToastTtlDismissesAndActionSendsEvent() throws {
+        let (view, session) = makeView("")
+        send(session, view, seq: 2, #"["add","r","main",null,{"id":"r","k":"toast","p":{"text":"Thinking blocks: hidden","ttl":50,"role":"omp.toast.status"}}]"#)
+        XCTAssertNotNil(floatingToast(in: view))
+        let gone = expectation(description: "ttl")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { gone.fulfill() }
+        wait(for: [gone], timeout: 2)
+        XCTAssertNil(floatingToast(in: view), "the toast hides after its ttl")
+
+        send(session, view, seq: 3, #"["add","r1","main",null,{"id":"r1","k":"toast","p":{"text":"Rewound 2 turns","action":"undo"}}]"#)
+        let toast = try XCTUnwrap(floatingToast(in: view))
+        events.removeAll()
+        try click("Undo", in: toast)
+        XCTAssertTrue(events.contains { $0.contains(#""ev":"action""#) && $0.contains(#""act":"undo""#) })
+        XCTAssertNil(floatingToast(in: view), "acting on the toast dismisses it")
+    }
+
+    @MainActor
+    func testToastStayIsCappedByTtl() {
+        func node(_ props: [String: TspValue]) -> TspNode {
+            TspNode(id: "t", kind: "toast", props: props, parentId: nil, version: 1, nowMs: 0)
+        }
+        XCTAssertEqual(TspSurfaceView.toastStayMs(node(["text": .string("a")])), 2200)
+        XCTAssertEqual(TspSurfaceView.toastStayMs(node(["text": .string("a"), "tone": .string("error"), "ttl": .number(9000)])), 5200)
+        XCTAssertEqual(TspSurfaceView.toastStayMs(node(["text": .string("a"), "ttl": .number(1000)])), 1000)
+        XCTAssertEqual(TspSurfaceView.toastStayMs(node(["text": .string("a"), "action": .string("undo")])), 6000)
+    }
+}

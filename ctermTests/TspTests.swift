@@ -151,16 +151,21 @@ final class TspTests: XCTestCase {
 
     // MARK: - Real `omp` Recording Replay (§10)
 
+    /// Recorded omp sessions live outside the repo; point `CTERM_OMP_FIXTURES` at their directory.
+    static func ompFixturePath(_ name: String) throws -> String {
+        guard let dir = ProcessInfo.processInfo.environment["CTERM_OMP_FIXTURES"] else {
+            throw XCTSkip("CTERM_OMP_FIXTURES not set")
+        }
+        let path = (dir as NSString).appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: path) else {
+            throw XCTSkip("omp fixture \(name) not present")
+        }
+        return path
+    }
+
     @MainActor
     func testReplayRealOmpFixturesIntoSessionAndAppKitSurfaceView() throws {
-        let fixturePaths = [
-            "/Users/chris/src/tern/crates/tern/goldens/fixtures/omp-composer-idle.jsonl",
-            "/Users/chris/src/tern/crates/tern/goldens/fixtures/omp-chat.jsonl",
-        ]
-        let existing = fixturePaths.filter { FileManager.default.fileExists(atPath: $0) }
-        guard !existing.isEmpty else {
-            throw XCTSkip("Local Tern golden fixtures not present")
-        }
+        let existing = try ["omp-composer-idle.jsonl", "omp-chat.jsonl"].map(Self.ompFixturePath)
 
         _ = NSApplication.shared
         for path in existing {
@@ -411,6 +416,50 @@ final class TspTests: XCTestCase {
         tv.moveToBeginningOfLineAndModifySelection(nil)
         XCTAssertEqual(tv.selectedRange(), NSRange(location: 0, length: 6))
         tv.moveToEndOfLineAndModifySelection(nil)
+        XCTAssertEqual(tv.selectedRange(), NSRange(location: 6, length: 5))
+
+        // Cmd+Shift+Left/Right key events must select to line start/end in a real window
+        // without being stolen by Pane focus menu items (which use Cmd+Option+Arrow).
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 120),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView?.addSubview(tv)
+        window.makeFirstResponder(tv)
+        tv.setSelectedRange(NSRange(location: 6, length: 0))
+
+        let leftChar = String(UnicodeScalar(NSLeftArrowFunctionKey)!)
+        let rightChar = String(UnicodeScalar(NSRightArrowFunctionKey)!)
+        let cmdShiftLeft = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .shift, .numericPad, .function],
+            timestamp: 100.0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: leftChar,
+            charactersIgnoringModifiers: leftChar,
+            isARepeat: false,
+            keyCode: 0x7B
+        ))
+        tv.keyDown(with: cmdShiftLeft)
+        XCTAssertEqual(tv.selectedRange(), NSRange(location: 0, length: 6))
+
+        let cmdShiftRight = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .shift, .numericPad, .function],
+            timestamp: 101.0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: rightChar,
+            charactersIgnoringModifiers: rightChar,
+            isARepeat: false,
+            keyCode: 0x7C
+        ))
+        tv.keyDown(with: cmdShiftRight)
         XCTAssertEqual(tv.selectedRange(), NSRange(location: 6, length: 5))
     }
 
@@ -853,7 +902,7 @@ final class TspTests: XCTestCase {
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
 
         // Replay real omp-composer-attachments.jsonl fixture (contains verb `b` PNG blob, `omp.composer.chip`, and `omp.user.images`).
-        let fixturePath = "/Users/chris/src/tern/crates/tern/goldens/fixtures/omp-composer-attachments.jsonl"
+        let fixturePath = try Self.ompFixturePath("omp-composer-attachments.jsonl")
         let fixture = try String(contentsOfFile: fixturePath, encoding: .utf8)
         let blobId = "340eed7b8c53cdee8d582a887fab10a8eacbf1f27f892e1392451df99ffd1c65"
         for line in fixture.split(separator: "\n") {
@@ -913,7 +962,7 @@ final class TspTests: XCTestCase {
         }
         view.layoutSubtreeIfNeeded()
         if let dimsLbl = labels.first(where: { $0.stringValue == "400x119" }),
-           let chipCard = dimsLbl.superview?.superview?.superview {
+           let chipCard = dimsLbl.superview?.superview {
             XCTAssertEqual(chipCard.bounds.width, 140, accuracy: 1.0, "Composer image chip must have fixed compact width")
         } else {
             XCTFail("Expected composer chip card around 400x119 label")
@@ -1197,31 +1246,105 @@ final class TspTests: XCTestCase {
         XCTAssertEqual(chunk2?.param("c"), "0")
         XCTAssertEqual(String(data: chunk2?.body ?? Data(), encoding: .utf8), #"sort=desc;rest":"ok"}"#)
 
-        // 2. Enter on a concrete skill item emits ev:activate (inserts inline with lightbulb);
-        //    Enter on the `skill:` prefix stub or a non-skill command returns false so Enter forwards normally.
+        // 2. Enter while caret-anchored `omp.autocomplete` overlay is open sends Tab (\t) for every
+        //    selectable item (skills, `skill:` dir/prefix, and regular slash commands like `/mo` -> `model`)
+        //    so `omp` completes inline or dives deeper without ever auto-submitting halfway text.
         var sentPayloads: [String] = []
-        let session = TspSession(role: .authoritative, writePty: { data in
+        var mirrorInteractions: [Data] = []
+        let session = TspSession(role: .mirror, writePty: { data in
             sentPayloads.append(String(decoding: data, as: UTF8.self))
         })
+        session.onMirrorInteraction = { _, _, payload in
+            mirrorInteractions.append(payload)
+        }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"],"ver":"19.5.1"}"#.utf8))
         session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","layer","s:1",null,{"id":"layer","k":"col"}],["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"/feat","cursor":5}}],["focus","ed"],["add","complete","layer",null,{"id":"complete","k":"overlay","p":{"role":"omp.autocomplete","anchor":{"caret":"ed"}},"c":[{"id":"sel","k":"col","p":{"role":"omp.select"},"c":[{"id":"list","k":"list","p":{"selected":"list/skill:feature"},"c":[{"id":"list/skill:","k":"item","p":{"icon":"skill","label":[{"t":"skill:"}]}},{"id":"list/skill:feature","k":"item","p":{"icon":"skill","label":[{"t":"skill:feature"}]}},{"id":"list/model","k":"item","p":{"icon":"model","label":[{"t":"model"}]}}]}]}]}]]}"#.utf8))
 
-        sentPayloads.removeAll()
-        XCTAssertTrue(session.activateSelectedSkillAutocomplete(), "Concrete skill selection must autocomplete via Tab on Enter")
+        // Mirror session must NEVER write protocol replies (`r;hello`, `e;ack`) via writePty,
+        // while `sendRawPty` (overlay arrows / Tab) MUST write directly to PTY.
+        XCTAssertTrue(sentPayloads.isEmpty, "Mirror session must not write protocol replies to writePty")
+
+        XCTAssertTrue(session.acceptSelectedAutocomplete(), "Concrete skill selection must autocomplete via Tab on Enter")
         XCTAssertEqual(sentPayloads, ["\t"])
 
-        // `skill:` stub must ALSO send Tab on Enter (expands `/skill:` instead of submitting `/`).
+        // `skill:` dir/prefix must send Tab on Enter (expands `/skill:` and dives deeper).
         sentPayloads.removeAll()
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["set","list",{"selected":"list/skill:"}]]}"#.utf8))
-        XCTAssertTrue(session.activateSelectedSkillAutocomplete(), "`skill:` stub must expand via Tab on Enter instead of submitting")
+        XCTAssertTrue(session.acceptSelectedAutocomplete(), "`skill:` dir must expand via Tab on Enter to dive deeper")
         XCTAssertEqual(sentPayloads, ["\t"])
 
-        // Regular slash command (`model`) must NOT intercept Enter.
+        // Regular slash command (`model` while editor has `/mo`) must ALSO send Tab on Enter
+        // so `omp` completes `/model ` inline instead of submitting `/mo` or auto-submitting.
         sentPayloads.removeAll()
-        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":3,"ops":[["set","list",{"selected":"list/model"}]]}"#.utf8))
-        XCTAssertFalse(session.activateSelectedSkillAutocomplete())
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":3,"ops":[["set","ed",{"text":"/mo","cursor":3}],["set","list",{"selected":"list/model"}]]}"#.utf8))
+        XCTAssertTrue(session.acceptSelectedAutocomplete(), "Slash command selection must complete via Tab on Enter without submitting")
+        XCTAssertEqual(sentPayloads, ["\t"])
+
+        // Pressing Return in TspEditorTextView while `/` autocomplete is open must NOT forward Return.
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 500),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let surfaceView = TspSurfaceView(session: session)
+        surfaceView.frame = NSRect(x: 0, y: 0, width: 800, height: 500)
+        window.contentView = surfaceView
+        var forwardedKeys: [UInt16] = []
+        surfaceView.onForwardKeyToTerminal = { event in forwardedKeys.append(event.keyCode) }
+        surfaceView.renderNow()
+        func findEditor(in view: NSView) -> TspEditorTextView? {
+            if let ed = view as? TspEditorTextView { return ed }
+            for sub in view.subviews {
+                if let hit = findEditor(in: sub) { return hit }
+            }
+            return nil
+        }
+        let editor = try XCTUnwrap(findEditor(in: surfaceView))
+        let returnEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+            isARepeat: false, keyCode: 0x24
+        ))
+        sentPayloads.removeAll()
+        editor.keyDown(with: returnEvent)
+        XCTAssertEqual(sentPayloads, ["\t"], "Return on /mo with model highlighted must send Tab to complete inline")
+        XCTAssertTrue(forwardedKeys.isEmpty, "Return while / autocomplete is open must never forward Return to submit")
+
+        // Clicking `list/skill:` in TspListView emits `ev:activate` for `list/skill:` (not raw Tab).
+        func findListView(in view: NSView) -> TspListView? {
+            if let lv = view as? TspListView { return lv }
+            for sub in view.subviews {
+                if let hit = findListView(in: sub) { return hit }
+            }
+            return nil
+        }
+        let listView = try XCTUnwrap(findListView(in: surfaceView))
+        sentPayloads.removeAll()
+        mirrorInteractions.removeAll()
+        listView.onActivate?(.string("list/skill:"))
         XCTAssertTrue(sentPayloads.isEmpty)
+        XCTAssertEqual(mirrorInteractions.count, 1)
+        let activateText = String(decoding: mirrorInteractions[0], as: UTF8.self)
+        XCTAssertTrue(activateText.contains(#""ev":"activate""#) && activateText.contains(#""item":"list/skill:""#))
+
+        // Empty `omp.autocomplete` list must NOT swallow Enter.
+        sentPayloads.removeAll()
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":4,"ops":[["del","list/skill:"],["del","list/skill:feature"],["del","list/model"],["set","list",{"selected":null}]]}"#.utf8))
+        XCTAssertFalse(session.acceptSelectedAutocomplete())
+        XCTAssertTrue(sentPayloads.isEmpty)
+
+        // Caret-anchored `@` mention picker (`kind == "picker"`) must NOT intercept Enter with Tab
+        // (Tab cycles mention scopes in omp; Enter completes inline).
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":5,"ops":[["del","complete"],["add","mention","layer",null,{"id":"mention","k":"picker","p":{"role":"omp.mention-picker","modal":false,"anchor":{"caret":"ed"},"selected":"file:cterm/","items":[{"id":"file:cterm/","label":"cterm/","icon":"folder"}]}}]]}"#.utf8))
+        XCTAssertFalse(session.acceptSelectedAutocomplete())
+        XCTAssertTrue(sentPayloads.isEmpty)
+
+        // Once the overlay closes, Return forwards normally to submit.
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":6,"ops":[["del","mention"]]}"#.utf8))
+        editor.keyDown(with: returnEvent)
+        XCTAssertEqual(forwardedKeys, [0x24], "Return with no overlay open must forward normally to submit")
 
         // Unified option popover (effort dropdown) uses plain NSTableView style and keyboard navigation.
         let effortMenu = TspOptionMenuPopover(options: [
@@ -2387,4 +2510,1115 @@ final class TspTests: XCTestCase {
         XCTAssertTrue(mainStack.arrangedSubviews[2] === a2AfterStream, "Live clock nodes inside main must update in-place without rebuilding turn views")
     }
 
+    @MainActor
+    func testCodeBlockHasTopRightCopyButtonAndFaintBackground() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","m","main",null,{"id":"m","k":"md","p":{"text":"```swift\nlet x = 1\n```\n\n```\nplain block\n```"}}]]}"#.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 700, height: 500)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func findCopyButtons(_ v: NSView) -> [TspCodeCopyButton] {
+            var out: [TspCodeCopyButton] = []
+            if let btn = v as? TspCodeCopyButton { out.append(btn) }
+            for sub in v.subviews { out.append(contentsOf: findCopyButtons(sub)) }
+            return out
+        }
+        let buttons = findCopyButtons(view)
+        XCTAssertEqual(buttons.count, 2, "Both fenced code blocks should expose a copy button")
+        XCTAssertEqual(buttons[0].codeText, "let x = 1")
+        XCTAssertEqual(buttons[1].codeText, "plain block")
+
+        for btn in buttons {
+            let rectInView = btn.convert(btn.bounds, to: view)
+            XCTAssertGreaterThan(rectInView.minX, view.bounds.midX, "Copy button must sit on the right side of the code block")
+        }
+
+        let testPb = NSPasteboard.withUniqueName()
+        defer { testPb.releaseGlobally() }
+        buttons[0].copyCode(to: testPb)
+        XCTAssertEqual(testPb.string(forType: .string), "let x = 1")
+    }
+
+    @MainActor
+    func testModalOverlayAndAgentsPickerDoNotResizeOrLockSplitPane() throws {
+        _ = NSApplication.shared
+        let leftLeaf = NSView()
+        let rightLeaf = NSView()
+        let tree = PaneTree<NSView>(root: leftLeaf)
+        _ = tree.split(leftLeaf, with: rightLeaf, axis: .sideBySide)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 700),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentViewController = tree.rootViewController
+        window.setContentSize(NSSize(width: 1200, height: 700))
+        window.layoutIfNeeded()
+
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","m","main",null,{"id":"m","k":"md","p":{"text":"Hello"}}]]}"#.utf8))
+        let tspView = TspSurfaceView(session: session)
+        tree.installTspOverlay(tspView, for: leftLeaf)
+        tspView.renderNow()
+        window.layoutIfNeeded()
+
+        let initialLeftW = leftLeaf.bounds.width
+        let initialRightW = rightLeaf.bounds.width
+        XCTAssertEqual(initialLeftW, 600, accuracy: 8)
+        XCTAssertEqual(initialRightW, 600, accuracy: 8)
+
+        // Open Agents picker with side preview (exact shape emitted when clicking "No agents running").
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["add","layer","s:1",null,{"id":"layer","k":"col"}],["add","agents","layer",null,{"id":"agents","k":"picker","p":{"title":"Agents","size":"lg","layout":"rows","preview":"side","modal":true,"items":[{"id":"a1","label":"scout","detail":"Fast scout"}],"selected":"a1"}}]]}"#.utf8))
+        tspView.renderNow()
+        window.layoutIfNeeded()
+
+        XCTAssertEqual(leftLeaf.bounds.width, initialLeftW, accuracy: 4, "Opening Agents picker must not shrink or resize the split pane")
+        XCTAssertEqual(rightLeaf.bounds.width, initialRightW, accuracy: 4, "Opening Agents picker must not resize sibling split pane")
+
+        // Verify the split divider can still be resized freely in both directions while the overlay is open.
+        func findSplitView(_ v: NSView) -> NSSplitView? {
+            if let sv = v as? NSSplitView { return sv }
+            for sub in v.subviews { if let f = findSplitView(sub) { return f } }
+            return nil
+        }
+        let rootView = try XCTUnwrap(tree.rootViewController?.view)
+        let splitView = try XCTUnwrap(findSplitView(rootView))
+        splitView.setPosition(850, ofDividerAt: 0)
+        window.layoutIfNeeded()
+        XCTAssertEqual(leftLeaf.bounds.width, 850, accuracy: 8, "Split pane must remain resizable wider while modal picker is open")
+
+        splitView.setPosition(420, ofDividerAt: 0)
+        window.layoutIfNeeded()
+        XCTAssertEqual(leftLeaf.bounds.width, 420, accuracy: 8, "Split pane must remain resizable narrower while modal picker is open")
+
+        // Switch overlay to centered modal card (`omp.hub.agents`) with very wide unbreakable content.
+        let wideLine = String(repeating: "agent-name-", count: 120)
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":3,"ops":[["rm","agents"],["add","hub","layer",null,{"id":"hub","k":"card","p":{"role":"omp.hub.agents","head":"Agents","modal":true},"c":[{"id":"hub/t","k":"text","p":{"text":"\#(wideLine)","wrap":"none"}}]}]]}"#.utf8))
+        tspView.renderNow()
+        window.layoutIfNeeded()
+
+        XCTAssertEqual(leftLeaf.bounds.width, 420, accuracy: 8, "Opening wide centered modal card must not resize the split pane")
+        splitView.setPosition(700, ofDividerAt: 0)
+        window.layoutIfNeeded()
+        XCTAssertEqual(leftLeaf.bounds.width, 700, accuracy: 8, "Split pane must remain resizable while centered modal card is open")
+    }
+
+    @MainActor
+    func testClickingTextAndSwitchingPanesDoesNotJumpScrollOrReflowLabel() throws {
+        _ = NSApplication.shared
+        let leftLeaf = NSView()
+        let rightLeaf = NSView()
+        let tree = PaneTree<NSView>(root: leftLeaf)
+        _ = tree.split(leftLeaf, with: rightLeaf, axis: .sideBySide)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 600),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentViewController = tree.rootViewController
+        window.setContentSize(NSSize(width: 1200, height: 600))
+        window.makeKeyAndOrderFront(nil)
+        window.layoutIfNeeded()
+
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"h;{"v":1,"app":"omp","features":["edit","undo"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        var ops: [Any] = [
+            ["add", "main", "s:1", NSNull(), ["id": "main", "k": "col"]],
+            ["add", "dock", "s:1", NSNull(), ["id": "dock", "k": "col"]],
+            ["add", "ed", "dock", NSNull(), ["id": "ed", "k": "editor", "p": ["role": "omp.editor", "text": "", "cursor": 0]]],
+        ]
+        for i in 0..<24 {
+            let body = "Turn \(i) intro paragraph with `inline_code_symbol` and enough words to wrap cleanly across the pane width.\n\n## Section A\n\n" + String(repeating: "This is a multi-line paragraph with `some_func()` and enough words to wrap cleanly across the pane width. ", count: 3) + "\n\n### Subsection B\n\n- First item with **bold** and `code` text\n- Second item"
+            ops.append(["add", "m\(i)", "main", NSNull(), ["id": "m\(i)", "k": "md", "p": ["text": body]]])
+        }
+        let frame = try JSONSerialization.data(withJSONObject: ["sf": "s:1", "s": 1, "ops": ops])
+        session.handleApcPayload(Data("f;".utf8) + frame)
+
+        let tspView = TspSurfaceView(session: session)
+        tree.installTspOverlay(tspView, for: leftLeaf)
+        tspView.renderNow()
+        window.layoutIfNeeded()
+
+        func findScrollView(_ v: NSView) -> NSScrollView? {
+            if let sv = v as? NSScrollView, (sv.documentView?.bounds.height ?? 0) > 800 { return sv }
+            for sub in v.subviews { if let f = findScrollView(sub) { return f } }
+            return nil
+        }
+        func findLabels(_ v: NSView) -> [TspSelectableLabel] {
+            var out: [TspSelectableLabel] = []
+            if let l = v as? TspSelectableLabel { out.append(l) }
+            for sub in v.subviews { out.append(contentsOf: findLabels(sub)) }
+            return out
+        }
+
+        func labelsOrFirstRect(in doc: NSView, clip: NSClipView) -> Bool {
+            doc.scrollToVisible(NSRect(x: 0, y: 0, width: 100, height: 100))
+        }
+
+        let scrollView = try XCTUnwrap(findScrollView(tspView))
+        let clip = scrollView.contentView
+        let docView = try XCTUnwrap(scrollView.documentView)
+        let maxY = max(0, docView.frame.height - clip.bounds.height)
+        XCTAssertGreaterThan(maxY, 500, "Conversation should be tall enough to scroll")
+
+        // Scroll to the middle of the conversation.
+        let targetY = floor(maxY * 0.5)
+        clip.scroll(to: NSPoint(x: 0, y: targetY))
+        scrollView.reflectScrolledClipView(clip)
+        XCTAssertEqual(clip.bounds.origin.y, targetY, accuracy: 1)
+
+        // 1. Trigger a layout pass + pane dimming (moving to another pane).
+        tree.updateDimming(activeLeaf: rightLeaf, enabled: true)
+        window.makeFirstResponder(rightLeaf)
+        docView.needsLayout = true
+        tspView.needsLayout = true
+        window.layoutIfNeeded()
+        XCTAssertEqual(docView.frame.origin.y, 0, accuracy: 0.5, "documentView.frame.origin.y must stay 0 after switching panes (found \(docView.frame.origin.y))")
+        XCTAssertEqual(clip.bounds.origin.y, targetY, accuracy: 1, "Scroll position must not jump when switching panes (was \(targetY), now \(clip.bounds.origin.y))")
+
+        // Implicit scrollToVisible (as triggered by AppKit on field-editor click/focus) must be ignored.
+        _ = labelsOrFirstRect(in: docView, clip: clip)
+        XCTAssertEqual(clip.bounds.origin.y, targetY, accuracy: 1, "Implicit scrollToVisible must not jump scroll position")
+
+        // 2. Click / activate field editor on a visible label in the middle of the transcript.
+        let labels = findLabels(docView)
+        let midLabel = try XCTUnwrap(labels.first(where: { $0.stringValue.contains("Turn 10") }))
+        let beforeLabelHeight = midLabel.bounds.height
+        let beforeLabelOriginInDoc = midLabel.convert(NSPoint.zero, to: docView).y
+
+        // Measure glyph ink rows (first and last) BEFORE activating field editor vs WHILE field editor is active (empty selection).
+        func inkRowBounds(in view: NSView) -> (first: Int, last: Int, rowCount: Int)? {
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+            view.cacheDisplay(in: view.bounds, to: rep)
+            var first: Int?
+            var last: Int?
+            var nonEmptyRows = 0
+            for y in 0..<rep.pixelsHigh {
+                var rowHasInk = false
+                for x in 0..<rep.pixelsWide {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                       c.alphaComponent > 0.05 && (c.redComponent > 0.05 || c.greenComponent > 0.05 || c.blueComponent > 0.05) {
+                        rowHasInk = true
+                        break
+                    }
+                }
+                if rowHasInk {
+                    if first == nil { first = y }
+                    last = y
+                    nonEmptyRows += 1
+                }
+            }
+            guard let first, let last else { return nil }
+            return (first, last, nonEmptyRows)
+        }
+        let inkBefore = inkRowBounds(in: midLabel)
+        midLabel.selectText(nil)
+        window.layoutIfNeeded()
+        let editor = try XCTUnwrap(midLabel.currentEditor() as? NSTextView, "Field editor must be active after selectText")
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        window.layoutIfNeeded()
+        let inkWhileEditing = inkRowBounds(in: midLabel)
+        if let b = inkBefore, let e = inkWhileEditing {
+            XCTAssertEqual(b.first, e.first, accuracy: 2, "Top glyph row shifted on click: before=\(b.first) editing=\(e.first)")
+            XCTAssertEqual(b.last, e.last, accuracy: 2, "Bottom glyph row shifted on click: before=\(b.last) editing=\(e.last)")
+        }
+        if let lm = editor.layoutManager, let tc = editor.textContainer {
+            lm.ensureLayout(for: tc)
+            let usedH = lm.usedRect(for: tc).height
+            XCTAssertLessThanOrEqual(usedH, midLabel.bounds.height + 1, "Editor usedH (\(usedH)) must fit inside label bounds.height (\(midLabel.bounds.height)) without scrolling")
+        }
+        XCTAssertEqual(editor.textContainer?.lineFragmentPadding ?? -1, 2, accuracy: 0.1, "Field editor lineFragmentPadding must match cell padding (2pt) immediately upon activation")
+        if let editorClip = editor.superview as? NSClipView {
+            XCTAssertEqual(editorClip.bounds.origin.y, 0, accuracy: 0.5, "Field editor clip view must not scroll vertically inside label (found \(editorClip.bounds.origin.y))")
+        }
+        XCTAssertEqual(midLabel.bounds.height, beforeLabelHeight, accuracy: 0.5, "Label height must not change when clicked")
+        XCTAssertEqual(midLabel.convert(NSPoint.zero, to: docView).y, beforeLabelOriginInDoc, accuracy: 0.5, "Label y must not shift when clicked")
+        XCTAssertEqual(clip.bounds.origin.y, targetY, accuracy: 1, "Scroll position must not jump when clicking a label (was \(targetY), now \(clip.bounds.origin.y))")
+
+        // 3. Move to another pane while a label holds the field editor.
+        tree.updateDimming(activeLeaf: rightLeaf, enabled: true)
+        window.makeFirstResponder(rightLeaf)
+        window.layoutIfNeeded()
+        XCTAssertEqual(midLabel.bounds.height, beforeLabelHeight, accuracy: 0.5, "Label height must not change when moving to another pane")
+        XCTAssertEqual(midLabel.convert(NSPoint.zero, to: docView).y, beforeLabelOriginInDoc, accuracy: 0.5, "Label y must not shift when moving to another pane")
+        XCTAssertEqual(clip.bounds.origin.y, targetY, accuracy: 1, "Scroll position must not jump when resigning field editor to another pane (was \(targetY), now \(clip.bounds.origin.y))")
+    }
+
+    @MainActor
+    func testImageInVerticalTurnDoesNotCrushMainTranscriptWidth() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+
+        // Build a valid 400x300 PNG blob so buildImage takes the resolved-image thumbnail branch (maxW = 240).
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 400,
+            pixelsHigh: 300,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let pngData = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        let b64 = pngData.base64EncodedString()
+        let blobId = SHA256.hash(data: pngData).map { String(format: "%02x", $0) }.joined()
+        session.handleApcPayload(Data("b;mime=image/png;\(b64)".utf8))
+
+        session.handleApcPayload(Data(#"""
+f;{"sf":"s:1","s":1,"ops":[
+  ["add","main","s:1",null,{"id":"main","k":"col"}],
+  ["add","t1","main",null,{"id":"t1","k":"col","p":{"role":"omp.assistant"}}],
+  ["add","tool1","t1",null,{"id":"tool1","k":"tool","p":{"title":"read","status":"ok","collapsed":false}}],
+  ["add","img1","tool1",null,{"id":"img1","k":"image","p":{"blob":"\#(blobId)","w":400,"h":300}}],
+  ["add","t2","main",null,{"id":"t2","k":"col","p":{"role":"omp.assistant"}}],
+  ["add","m2","t2",null,{"id":"m2","k":"md","p":{"text":"This assistant response must span the full pane width rather than collapsing to the 240pt image thumbnail width."}}]
+]}
+"""#.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 860, height: 600)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func findLabels(_ v: NSView) -> [TspSelectableLabel] {
+            var out: [TspSelectableLabel] = []
+            if let l = v as? TspSelectableLabel { out.append(l) }
+            for sub in v.subviews { out.append(contentsOf: findLabels(sub)) }
+            return out
+        }
+        func findImageViews(_ v: NSView) -> [NSImageView] {
+            var out: [NSImageView] = []
+            if let iv = v as? NSImageView { out.append(iv) }
+            for sub in v.subviews { out.append(contentsOf: findImageViews(sub)) }
+            return out
+        }
+
+        let responseLabel = try XCTUnwrap(findLabels(view).first { $0.stringValue.contains("full pane width") })
+        XCTAssertGreaterThan(responseLabel.bounds.width, 750, "Assistant output must use full pane width (~816pt), not collapse to thumbnail width (\(responseLabel.bounds.width))")
+
+        let imgView = try XCTUnwrap(findImageViews(view).first { $0.bounds.width >= 100 })
+        XCTAssertEqual(imgView.bounds.width, 240, accuracy: 2, "Image thumbnail should stay at its 240pt display width")
+    }
+
+    @MainActor
+    func testSubmittedPromptClearsEditorEvenWithStalePendingTextsAfterMentionEscapeEnter() throws {
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+        editor.onEdit = { _, _, _, _, _, _, _ in }
+        editor.onForwardKey = { _ in }
+
+        // Start with "a", delete to "" (leaving "" in pendingLocalExpectedTexts), then type "check\n@foo".
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "a", cursorUtf16: 1)
+        editor.deleteBackward(nil)
+        XCTAssertEqual(editor.string, "")
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "check\n@foo"))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: "check\n@foo")
+        editor.didChangeText()
+        XCTAssertEqual(editor.string, "check\n@foo")
+
+        // Even WITHOUT pressing Return/Escape on editor (e.g. Escape+Enter arrived while focus was on terminal),
+        // omp clearing text to "" after submit MUST clear the editor rather than matching the earlier "" in pendingLocalExpectedTexts.
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0)
+        XCTAssertEqual(editor.string, "", "Post-submit empty text from omp must always clear the composer box")
+
+        // Also verify Escape + Return directly on editor clears pendingLocalExpectedTexts before omp's reset frame.
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "line1\n@model"))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: "line1\n@model")
+        editor.didChangeText()
+        let escEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}",
+            isARepeat: false, keyCode: 0x35
+        ))
+        let returnEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+            isARepeat: false, keyCode: 0x24
+        ))
+        editor.keyDown(with: escEvent)
+        editor.keyDown(with: returnEvent)
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0)
+        XCTAssertEqual(editor.string, "", "Escape + Return submit must clear the composer box")
+    }
+
+    @MainActor
+    func testTypoDecorUsesNormalTextColorAndSubtleDashedOrangeUnderline() throws {
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+        let typoDecor = TspEditorDecor.parse(.array([
+            .object([
+                "from": .number(6),
+                "to": .number(13),
+                "s": .string("typo"),
+            ]),
+        ]))
+        XCTAssertEqual(typoDecor.count, 1)
+        XCTAssertTrue(typoDecor[0].isTypo)
+        XCTAssertNil(typoDecor[0].resolvedForegroundColor, "Typo words must keep normal foreground text color instead of bright red")
+
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "hello wroldzz ok", cursorUtf16: 16, decor: typoDecor)
+        let storage = try XCTUnwrap(editor.textStorage)
+        let normalFg = try XCTUnwrap(storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)
+        let typoFg = try XCTUnwrap(storage.attribute(.foregroundColor, at: 7, effectiveRange: nil) as? NSColor)
+        XCTAssertEqual(typoFg, normalFg, "Typo word foreground color must match normal editor text")
+
+        let underlineStyle = storage.attribute(.underlineStyle, at: 7, effectiveRange: nil) as? Int
+        let expectedStyle = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDash.rawValue
+        XCTAssertEqual(underlineStyle, expectedStyle, "Typo must use dashed underline style")
+
+        let underlineColor = try XCTUnwrap((storage.attribute(.underlineColor, at: 7, effectiveRange: nil) as? NSColor)?.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(underlineColor.redComponent, underlineColor.blueComponent, "Typo underline should be warm light orange")
+        XCTAssertGreaterThan(underlineColor.greenComponent, 0.55, "Typo underline should be light orange, not harsh red")
+        XCTAssertLessThan(underlineColor.alphaComponent, 0.75, "Typo underline should be subtle")
+
+        // Editing the misspelled word drops the overlapping typo decor and must immediately clear
+        // the underline from the text storage (no stale orange underline bleeding onto new chars).
+        let editRange = NSRange(location: 12, length: 1)
+        XCTAssertTrue(editor.shouldChangeText(in: editRange, replacementString: ""))
+        storage.replaceCharacters(in: editRange, with: "")
+        editor.didChangeText()
+        XCTAssertNil(storage.attribute(.underlineStyle, at: 7, effectiveRange: nil), "Editing a misspelled word must clear stale typo underline immediately")
+
+        // Ctrl+. must forward to omp so spellcheck replacement suggestions open from the native editor.
+        var forwarded: [NSEvent] = []
+        editor.onForwardKey = { forwarded.append($0) }
+        let ctrlDot = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.control],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: ".",
+            charactersIgnoringModifiers: ".",
+            isARepeat: false,
+            keyCode: 0x2F
+        ))
+        editor.keyDown(with: ctrlDot)
+        XCTAssertEqual(forwarded.count, 1, "Ctrl+. must forward to omp for spelling suggestions")
+    }
+
+    @MainActor
+    func testBlockquoteRendersWithDistinctContainerAndDoesNotShiftVerticallyOnClick() throws {
+        _ = NSApplication.shared
+        let md = """
+        `198.13.252.83` (`node15` / `b200-node-15`) comment (updated `2026-12-12 04:04Z`):
+        > Dead B200 GPU `0000:aa:00.0` (serial `1653425088170`) since 2026-11-25 (L2 DBE, Xid 48/79/119; falls back to `10de:2900`, Gen1). BoostRun ticket `BR-261126-9275`; drained/released by Particle (`fal-09`) 2026-12-01. 2026-12-09: BoostRun replacing two GPUs in slots 22 & 23 (VM `207.241.191.110`), waiting on vendor tracking/ETA (`PLAT-8421`).
+        """
+        let blocks = TspTextFormatter.parseMarkdownBlocks(md)
+        XCTAssertEqual(blocks.count, 2)
+        if case .blockquote(let qText, _) = blocks[1] {
+            XCTAssertTrue(qText.contains("Dead B200 GPU"))
+        } else {
+            XCTFail("Expected second markdown block to be .blockquote")
+        }
+
+        // Verify inlineMarkdown assigns paragraphStyle to leading code spans too (prevents field-editor vertical jump).
+        let captionAttr = TspTextFormatter.attributedString(forMarkdown: "`198.13.252.83` (`node15`):", sans: true)
+        XCTAssertNotNil(captionAttr.attribute(.paragraphStyle, at: 0, effectiveRange: nil), "Leading inline code span must carry paragraphStyle")
+
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        let mdJson = try String(data: JSONSerialization.data(withJSONObject: md, options: [.fragmentsAllowed]), encoding: .utf8)!
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","m1","main",null,{"id":"m1","k":"md","p":{"text":\#(mdJson)}}]]}"#.utf8))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 400),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 760, height: 400)
+        window.contentView = view
+        view.renderNow()
+        window.layoutIfNeeded()
+
+        func findLabels(_ v: NSView) -> [TspSelectableLabel] {
+            var out: [TspSelectableLabel] = []
+            if let l = v as? TspSelectableLabel { out.append(l) }
+            for sub in v.subviews { out.append(contentsOf: findLabels(sub)) }
+            return out
+        }
+        func inkRowBounds(in target: NSView) -> (first: Int, last: Int)? {
+            guard let rep = target.bitmapImageRepForCachingDisplay(in: target.bounds) else { return nil }
+            target.cacheDisplay(in: target.bounds, to: rep)
+            var first: Int?
+            var last: Int?
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<rep.pixelsWide {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                       c.alphaComponent > 0.05 && (c.redComponent > 0.08 || c.greenComponent > 0.08 || c.blueComponent > 0.08) {
+                        if first == nil { first = y }
+                        last = y
+                        break
+                    }
+                }
+            }
+            guard let first, let last else { return nil }
+            return (first, last)
+        }
+
+        let labels = findLabels(view)
+        let quoteLabel = try XCTUnwrap(labels.first { $0.stringValue.contains("Dead B200 GPU") })
+        let quoteContainer = try XCTUnwrap(quoteLabel.superview)
+        XCTAssertGreaterThanOrEqual(quoteLabel.frame.minY, 8, "Blockquote must have generous top padding")
+        XCTAssertGreaterThanOrEqual(quoteLabel.alignmentRect(forFrame: quoteLabel.frame).minX, 14, "Blockquote must have left rail + padding")
+        XCTAssertGreaterThanOrEqual(quoteContainer.bounds.height - quoteLabel.frame.maxY, 8, "Blockquote must have generous bottom padding")
+
+        // Verify clicking BOTH the caption (starting with inline code) and the blockquote label does not shift text vertically.
+        let captionLabel = try XCTUnwrap(labels.first { $0.stringValue.contains("198.13.252.83") })
+        for targetLabel in [captionLabel, quoteLabel] {
+            let before = try XCTUnwrap(inkRowBounds(in: targetLabel))
+            targetLabel.selectText(nil)
+            window.layoutIfNeeded()
+            if let ed = targetLabel.currentEditor() as? NSTextView {
+                ed.setSelectedRange(NSRange(location: 0, length: 0))
+            }
+            window.layoutIfNeeded()
+            let during = try XCTUnwrap(inkRowBounds(in: targetLabel))
+            XCTAssertEqual(before.first, during.first, accuracy: 2, "Top glyph row shifted vertically on click: before=\(before.first), during=\(during.first)")
+            XCTAssertEqual(before.last, during.last, accuracy: 2, "Bottom glyph row shifted vertically on click: before=\(before.last), during=\(during.last)")
+            window.makeFirstResponder(nil)
+        }
+    }
+
+    @MainActor
+    func testComposerPasteRoutesPlainTextViaTerminalPasteNormalizingCrlfAndRejectsNilReplacementDesync() throws {
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+        var pastedToTerminal: [String] = []
+        var edits: [String] = []
+        editor.onPasteTextToTerminal = { text in pastedToTerminal.append(text) }
+        editor.onEdit = { _, _, from, to, text, cursor, len in
+            edits.append("\(from)-\(to):\(text):c\(cursor):l\(len)")
+        }
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0)
+
+        // 1. Pasting plain text with CRLF routes through onPasteTextToTerminal with normalized LF
+        //    so omp stays authoritative and never submits stale older text on Enter.
+        let pb = NSPasteboard.general
+        let savedPb = pb.string(forType: .string)
+        defer {
+            pb.clearContents()
+            if let savedPb { pb.setString(savedPb, forType: .string) }
+        }
+        pb.clearContents()
+        pb.setString("first line\r\nsecond line", forType: .string)
+        editor.paste(nil)
+        XCTAssertEqual(pastedToTerminal, ["first line\nsecond line"])
+        XCTAssertEqual(editor.string, "", "Local editor must wait for omp's authoritative post-paste frame")
+
+        // 2. Attributed-only local mutation (`replacementString == nil`) must be rejected so local text never diverges from omp.
+        XCTAssertFalse(editor.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: nil))
+        XCTAssertTrue(edits.isEmpty)
+    }
+
+    @MainActor
+    func testResponseLeftAlignmentDuplicateCompactionCollapseMultiParagraphQuoteAndActiveInactiveLineStability() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","font":"sans"}"#.utf8))
+
+        let quoteMd = """
+        > Hey team, could you check the leaf switch side for Rail 0 on `br-chl1-b200-tlv1-20` (`198.13.252.61`)?
+        >
+        > - Port: `0000:19:00.0` | MAC `c4:70:bd:50:82:5e`
+        > - Host `mlxlink` shows it admin UP, stuck in `Polling` / `ETH_AN_FSM_ENABLE`
+        >
+        > This node is actively in use, so please don't reboot.
+        """
+        let multiLineMd = """
+        Could you check the leaf switch port side first? This node is actively serving traffic — please do not reboot or take it offline. If physical work (reseat/optic swap) is needed, let us know and we'll schedule a maintenance window with our customer.
+        """
+        let quoteJson = try String(data: JSONSerialization.data(withJSONObject: quoteMd, options: [.fragmentsAllowed]), encoding: .utf8)!
+        let multiJson = try String(data: JSONSerialization.data(withJSONObject: multiLineMd, options: [.fragmentsAllowed]), encoding: .utf8)!
+
+        let frame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col","c":[
+            {"id":"c1","k":"section","p":{"role":"omp.compaction","head":[{"t":"\uF0F3 Shaken \u2744 \u00B7 445K \u2192 183K tokens \u00B7 fallback from Spotlight","s":"muted"}]}},
+            {"id":"c2","k":"card","p":{"role":"omp.compaction","head":[{"t":"\uF0F3 Shaken \u2744","s":"muted"}]}},
+            {"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"t1","k":"tool","p":{"name":"read","title":"Read","status":"done","frame":"inline","target":"customers/kling/vp/gpu-network-setup.sh.j2","meta":["43 lines"]}},
+              {"id":"r1","k":"row","p":{"gap":"sm"},"c":[
+                {"id":"r1/badicon","k":"icon","p":{"name":"unknown-nonexistent-icon"}},
+                {"id":"r1/txt","k":"text","p":{"text":"Aligned row text"}}
+              ]},
+              {"id":"q1","k":"md","p":{"text":\#(quoteJson)}},
+              {"id":"m1","k":"md","p":{"text":\#(multiJson)}}
+            ]},
+            {"id":"recap","k":"row","p":{"role":"omp.recap"},"c":[{"id":"recap/t","k":"text","p":{"text":"Checked nodes"}}]}
+          ]}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"status","k":"col","c":[
+              {"id":"w","k":"row","p":{"role":"omp.working","align":"center","gap":"sm"},"c":[
+                {"id":"w/spin","k":"spinner","p":{"style":"starburst","tone":"accent"}},
+                {"id":"w/age","k":"elapsed","p":{"age":114000,"format":"short"}},
+                {"id":"w/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+                {"id":"w/lbl","k":"shimmer","p":{"spans":[{"t":"Reading omp #we() editor clear logic"}],"role":"omp.working.label"}},
+                {"id":"w/fill","k":"row","p":{"grow":1}},
+                {"id":"w/stop","k":"row","p":{"role":"omp.working.stop","gap":"xs","align":"center"},"c":[
+                  {"id":"w/stop/k","k":"kbd","p":{"keys":["esc"]}},
+                  {"id":"w/stop/t","k":"text","p":{"text":"Stop"}}
+                ]}
+              ]}
+            ]},
+            {"id":"gap","k":"col","p":{"role":"omp.editor-gap"}},
+            {"id":"sp","k":"spacer","p":{"size":"lg"}},
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"chips","k":"row","p":{"role":"omp.composer.chips","gap":"sm"},"c":[
+                {"id":"chip1","k":"card","p":{"role":"omp.composer.chip","head":[{"t":"#1","s":"strong"}]},"c":[
+                  {"id":"chip1/img","k":"image","p":{"alt":"#1"}},
+                  {"id":"chip1/dim","k":"text","p":{"text":"1568x293"}}
+                ]}
+              ]},
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"hello","cursor":5}}
+              ]}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 700),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TspSurfaceView(session: session)
+        view.sessionNameProvider = { "SLASH: Fix cterm" }
+        view.frame = NSRect(x: 0, y: 0, width: 760, height: 700)
+        window.contentView = view
+        view.renderNow()
+        window.layoutIfNeeded()
+
+        func findLabels(_ v: NSView) -> [TspSelectableLabel] {
+            var out: [TspSelectableLabel] = []
+            if let l = v as? TspSelectableLabel { out.append(l) }
+            for sub in v.subviews { out.append(contentsOf: findLabels(sub)) }
+            return out
+        }
+
+        let labels = findLabels(view)
+
+        // 1. Duplicate `Shaken` compaction stub must be collapsed (only 1 Shaken label, with full token info, no snowflake).
+        let shakenLabels = labels.filter { $0.stringValue.contains("Shaken") }
+        XCTAssertEqual(shakenLabels.count, 1, "Back-to-back duplicate Shaken compaction nodes must collapse to one")
+        XCTAssertTrue(shakenLabels[0].stringValue.contains("445K"))
+        XCTAssertFalse(shakenLabels[0].stringValue.contains("\u{2744}"))
+
+        // 2. Multi-paragraph blockquote with bare `>` lines must NOT render literal `>` characters.
+        let quoteLabel = try XCTUnwrap(labels.first { $0.stringValue.contains("Hey team") })
+        XCTAssertFalse(quoteLabel.stringValue.contains("\n>"), "Bare > lines inside blockquote must become paragraph breaks, not literal '>'")
+
+        // 3. Tool (`Read`), unmapped-icon row (`Aligned row text`), prose (`Could you check`), compaction (`Shaken`),
+        //    and recap (`Recap: Checked nodes`) must ALL share the exact same left edge.
+        let readLabel = try XCTUnwrap(labels.first { $0.stringValue == "Read" })
+        XCTAssertTrue(labels.contains { $0.stringValue == "43 lines" })
+        // The tool head leads with its icon; that leading edge lines up with prose.
+        let readLead = try XCTUnwrap((readLabel.superview as? NSStackView)?.arrangedSubviews.first)
+        let rowLabel = try XCTUnwrap(labels.first { $0.stringValue == "Aligned row text" })
+        let proseLabel = try XCTUnwrap(labels.first { $0.stringValue.contains("Could you check the leaf switch") })
+        let recapLabel = try XCTUnwrap(labels.first { $0.stringValue.contains("Recap: Checked nodes") })
+
+        let baseX = proseLabel.convert(NSPoint.zero, to: view).x
+        // Label glyphs start 2pt inside the field; the icon may sit on that glyph edge.
+        XCTAssertEqual(readLead.convert(NSPoint.zero, to: view).x, baseX + 1, accuracy: 1.0, "Inline Read tool must align with prose")
+        XCTAssertEqual(rowLabel.convert(NSPoint.zero, to: view).x, baseX, accuracy: 1.0, "Unmapped icon must not indent row text")
+        XCTAssertEqual(shakenLabels[0].convert(NSPoint.zero, to: view).x, baseX, accuracy: 1.0, "Compaction marker must align with prose")
+        XCTAssertEqual(recapLabel.convert(NSPoint.zero, to: view).x, baseX, accuracy: 1.0, "Recap line must align with prose")
+
+        // 4. Multiline prose label height must comfortably exceed NSLayoutManager usedRect (never clips last line when inactive).
+        let attr = proseLabel.attributedStringValue
+        let storage = NSTextStorage(attributedString: attr)
+        let container = NSTextContainer(containerSize: NSSize(width: proseLabel.bounds.width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 2
+        let lm = NSLayoutManager()
+        lm.addTextContainer(container)
+        storage.addLayoutManager(lm)
+        lm.ensureLayout(for: container)
+        let usedH = lm.usedRect(for: container).height
+        XCTAssertGreaterThanOrEqual(proseLabel.bounds.height, usedH, "Label height (\(proseLabel.bounds.height)) must fit full wrapped text (\(usedH)) so last line never disappears")
+
+        // 5. Dock working spinner + image chip must sit tightly stacked (no huge void between spinner and chip).
+        // `view` (TspSurfaceView) is unflipped (y=0 at bottom), so `stopLabel` sits above `chipCard` (larger y).
+        let stopLabel = try XCTUnwrap(labels.first { $0.stringValue == "Stop" })
+        let chipDimLabel = try XCTUnwrap(labels.first { $0.stringValue == "1568x293" })
+        let chipCard = try XCTUnwrap(chipDimLabel.superview?.superview)
+        let stopBottomY = view.convert(NSPoint(x: 0, y: stopLabel.bounds.maxY), from: stopLabel).y
+        let chipTopY = view.convert(NSPoint(x: 0, y: 0), from: chipCard).y
+        let gap = stopBottomY - chipTopY
+        XCTAssertGreaterThanOrEqual(gap, 2, "Working row and image chip should have small clean spacing")
+        XCTAssertLessThanOrEqual(gap, 16, "Working row must not float far above image chip (got \(gap)pt gap)")
+    }
+
+    @MainActor
+    func testThinkingSectionLiveRendersFullHeaderWithTextElapsedAndRateWithoutClipping() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative, writePty: { _ in })
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"],"ver":"19.5.1"}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col"}],
+          ["add","layer","s:1",null,{"id":"layer","k":"col"}],
+          ["add","a1","main",null,{"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[
+            {"id":"a1/think","k":"section","p":{"role":"omp.thinking.live","collapsible":true,"collapsed":true},"c":[
+              {"id":"a1/think/head","k":"row","p":{"key":"head","gap":"sm"},"c":[
+                {"id":"a1/think/spin","k":"spinner","p":{"style":"starburst","role":"omp.thinking.spin"}},
+                {"id":"a1/think/lbl","k":"text","p":{"spans":[{"t":"Thinking\u2026","s":"muted"}]}},
+                {"id":"a1/think/el","k":"elapsed","p":{"age":12400,"format":"short"}},
+                {"id":"a1/think/rate","k":"rate","p":{"value":42.5,"unit":"tok/s"}}
+              ]},
+              {"id":"a1/think/body","k":"md","p":{"key":"body","text":"Internal reasoning text"}}
+            ]}
+          ]}],
+          ["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask anything..."}}],
+          ["focus","ed"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 820, height: 500),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = view
+        view.frame = NSRect(x: 0, y: 0, width: 820, height: 500)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func allLabels(_ v: NSView) -> [TspSelectableLabel] {
+            var out: [TspSelectableLabel] = []
+            if let l = v as? TspSelectableLabel { out.append(l) }
+            for sub in v.subviews { out.append(contentsOf: allLabels(sub)) }
+            return out
+        }
+        let labels = allLabels(view)
+        let thinkingLbl = try XCTUnwrap(labels.first { $0.stringValue.contains("Thinking") }, "Thinking… text must not be clipped by nested NSStackView")
+        let elapsedLbl = try XCTUnwrap(labels.first { $0.stringValue.contains("12.") }, "Elapsed timer must render beside Thinking…")
+        let rateLbl = try XCTUnwrap(labels.first { $0.stringValue.contains("42.5 tok/s") }, "Rate node must render tok/s")
+        XCTAssertGreaterThan(thinkingLbl.bounds.width, 40)
+        XCTAssertGreaterThan(thinkingLbl.bounds.height, 10)
+        XCTAssertLessThan(thinkingLbl.bounds.height, 26, "Thinking header must stay compact single-line")
+        XCTAssertGreaterThan(elapsedLbl.bounds.width, 20)
+        XCTAssertGreaterThan(rateLbl.bounds.width, 40)
+
+        // Native editor in a `.fullSizeContentView` window must never get automatic titlebar contentInsets (vertical centering bug).
+        func allScrollViews(_ v: NSView) -> [NSScrollView] {
+            var out: [NSScrollView] = []
+            if let sv = v as? NSScrollView { out.append(sv) }
+            for sub in v.subviews { out.append(contentsOf: allScrollViews(sub)) }
+            return out
+        }
+        let editorScroll = try XCTUnwrap(allScrollViews(view).first { $0.documentView is TspEditorTextView })
+        let editorView = try XCTUnwrap(editorScroll.documentView as? TspEditorTextView)
+        XCTAssertFalse(editorScroll.automaticallyAdjustsContentInsets, "Editor scroll view must disable automatic titlebar content insets")
+        XCTAssertEqual(editorScroll.contentInsets.top, 0, accuracy: 0.1)
+        XCTAssertEqual(editorScroll.contentView.bounds.origin.y, 0, accuracy: 0.1)
+        XCTAssertEqual(editorView.frame.origin.y, 0, accuracy: 0.1)
+
+        // Occluding TSP view defers background renders and skips work when re-shown without changes.
+        view.setOccluded(true)
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["set","a1/think/body",{"text":"Updated while occluded"}]]}"#.utf8))
+        XCTAssertFalse(view.isRenderScheduled, "Occluded TSP view must not schedule main-thread renders while hidden")
+        view.setOccluded(false)
+        XCTAssertEqual(view.debugInspectionState["active"] as? Bool, true)
+    }
+
+    @MainActor
+    func testSnapcompactedDedupStripsPlane15PuaAndDockStaysCompactWithSpacerWrappers() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","font":"sans"}"#.utf8))
+
+        // Plane 15 Material Design Nerd Font glyph (\u{F0126}) inside a generic roleless card stub right after omp.compaction.
+        let frame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col","c":[
+            {"id":"c1","k":"section","p":{"role":"omp.compaction","head":[{"t":"Snapcompacted \u00B7 705K \u2192 83K tokens","s":"muted"}]}},
+            {"id":"c2","k":"card","p":{"head":[{"t":"\uD83C\uDD26 Snapcompacted"}]}},
+            {"id":"req","k":"row","p":{"role":"omp.marker.request"},"c":[
+              {"id":"req/t","k":"text","p":{"text":"stream silent 1m55s"}}
+            ]}
+          ]}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"status","k":"col","c":[
+              {"id":"w","k":"row","p":{"role":"omp.working","align":"center","gap":"sm"},"c":[
+                {"id":"w/spin","k":"spinner","p":{"style":"starburst","tone":"accent"}},
+                {"id":"w/age","k":"elapsed","p":{"age":633000,"format":"short"}},
+                {"id":"w/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+                {"id":"w/lbl","k":"shimmer","p":{"spans":[{"t":"Running fast ctermTests scheme (UiSnapshotTests, TspTests, PaneTreeTests)"}],"role":"omp.working.label"}},
+                {"id":"w/fill","k":"row","p":{"grow":1}},
+                {"id":"w/stop","k":"row","p":{"role":"omp.working.stop","gap":"xs","align":"center"},"c":[
+                  {"id":"w/stop/k","k":"kbd","p":{"keys":["esc"]}},
+                  {"id":"w/stop/t","k":"text","p":{"text":"Stop"}}
+                ]}
+              ]}
+            ]},
+            {"id":"spacerWrap","k":"col","c":[{"id":"spacerWrap/sp","k":"spacer","p":{"size":"lg"}}]},
+            {"id":"emptyFlex","k":"col","p":{"grow":1}},
+            {"id":"emptyCard","k":"card"},
+            {"id":"emptyChk","k":"checklist","p":{"items":[]}},
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+              ]}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        // Also test a real Plane 15 PUA scalar (U+F0126 -> UTF-16 surrogate pair \uDB80\uDD26).
+        let frameWithPlane15 = frame.replacingOccurrences(of: #"\uD83C\uDD26"#, with: #"\uDB80\uDD26"#)
+        session.handleApcPayload(Data(frameWithPlane15.utf8))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 900),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        view.sessionNameProvider = { "SLASH: Fix UI layout and alignment" }
+        view.frame = NSRect(x: 0, y: 0, width: 1000, height: 900)
+        window.contentView = view
+        view.renderNow()
+        window.layoutIfNeeded()
+
+        func allLabels(_ root: NSView) -> [NSTextField] {
+            var out: [NSTextField] = []
+            if let tf = root as? NSTextField { out.append(tf) }
+            for sub in root.subviews { out.append(contentsOf: allLabels(sub)) }
+            return out
+        }
+
+        let labels = allLabels(view)
+        // 1. Duplicate Snapcompacted (even with Plane 15 PUA icon and roleless card) must collapse to a single borderless line.
+        let snapLabels = labels.filter { $0.stringValue.contains("Snapcompacted") }
+        XCTAssertEqual(snapLabels.count, 1, "Duplicate Snapcompacted must collapse to one, got \(snapLabels.map(\.stringValue))")
+        XCTAssertTrue(snapLabels[0].stringValue.contains("705K"))
+        XCTAssertEqual(snapLabels[0].superview?.layer?.borderWidth ?? 0, 0)
+
+        // 2. Dock with working row, spacer-only wrapper col, empty grow col, empty card, and composer must stay tight.
+        let stopLabel = try XCTUnwrap(labels.first { $0.stringValue == "Stop" })
+        let titleLabel = try XCTUnwrap(labels.first { $0.stringValue.contains("SLASH: Fix UI layout") })
+        let workingRow = try XCTUnwrap(stopLabel.superview?.superview)
+        XCTAssertLessThanOrEqual(workingRow.frame.height, 32, "omp.working row must not bloat vertically (got \(workingRow.frame.height)pt)")
+        let stopBottomY = view.convert(NSPoint(x: 0, y: stopLabel.bounds.maxY), from: stopLabel).y
+        let titleTopY = view.convert(NSPoint(x: 0, y: 0), from: titleLabel).y
+        let gap = stopBottomY - titleTopY
+        XCTAssertGreaterThanOrEqual(gap, 2)
+        XCTAssertLessThanOrEqual(gap, 16, "Gap between working row and composer title must stay tight (got \(gap)pt)")
+        XCTAssertLessThanOrEqual(view.dockContainer.frame.height, 180, "Dock container must stay compact (got \(view.dockContainer.frame.height)pt)")
+    }
+
+    @MainActor
+    func testCompactionSurfaceReopenResetsScrollPreservesFocusAndSupportsDragAndDrop() throws {
+        _ = NSApplication.shared
+        var outboundPty: [Data] = []
+        let session = TspSession(role: .authoritative) { data in
+            outboundPty.append(data)
+        }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","font":"sans"}"#.utf8))
+
+        // Build a tall initial conversation and scroll up away from bottom.
+        var initialOps: [Any] = [
+            ["add", "main", "s:1", NSNull(), ["id": "main", "k": "col"]],
+            ["add", "dock", "s:1", NSNull(), ["id": "dock", "k": "col", "c": [
+                ["id": "ed", "k": "col", "p": ["role": "omp.editor"], "c": [
+                    ["id": "line", "k": "row", "p": ["role": "omp.composer.line"], "c": [
+                        ["id": "input", "k": "editor", "p": ["text": "", "cursor": 0]]
+                    ]]
+                ]]
+            ]]],
+            ["focus", "input"],
+        ]
+        for i in 0..<25 {
+            initialOps.append(["add", "m\(i)", "main", NSNull(), [
+                "id": "m\(i)", "k": "md",
+                "p": ["text": "Turn \(i): " + String(repeating: "Long transcript line before snapcompaction. ", count: 4)]
+            ]])
+        }
+        let initialFrame = try JSONSerialization.data(withJSONObject: ["sf": "s:1", "s": 1, "ops": initialOps])
+        session.handleApcPayload(Data("f;".utf8) + initialFrame)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 500),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TspSurfaceView(session: session)
+        var terminalFocusRequests = 0
+        var pastedDrops: [String] = []
+        view.isActivePaneProvider = { true }
+        view.onRequestTerminalFirstResponder = { terminalFocusRequests += 1 }
+        view.onPasteTextToTerminal = { text in pastedDrops.append(text) }
+        view.frame = NSRect(x: 0, y: 0, width: 900, height: 500)
+        window.contentView = view
+        window.makeKeyAndOrderFront(nil)
+        view.renderNow()
+        window.layoutIfNeeded()
+
+        // Scroll up to middle of transcript.
+        let clip = view.mainScrollView.contentView
+        let midY = floor(max(0, view.mainContentView.frame.height - clip.bounds.height) * 0.5)
+        XCTAssertGreaterThan(midY, 200)
+        clip.scroll(to: NSPoint(x: 0, y: midY))
+        view.mainScrollView.reflectScrolledClipView(clip)
+
+        // Simulate compaction reopening the SAME surface ID ("s:1", new incarnation), WITHOUT sending ["focus","input"],
+        // plus a non-modal toast in `layer` and a live `omp.working` row in `dock`.
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","font":"sans"}"#.utf8))
+        let compactedFrame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col","c":[
+            {"id":"cmp","k":"section","p":{"role":"omp.compaction","head":[{"t":"Snapcompacted \u00B7 705K \u2192 83K tokens","s":"muted"}]}},
+            {"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"a1/m","k":"md","p":{"text":"Post-compaction visible turn."}}
+            ]}
+          ]}],
+          ["add","layer","s:1",null,{"id":"layer","k":"col","c":[
+            {"id":"t1","k":"toast","p":{"text":"Snapcompacted","tone":"info"}}
+          ]}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"w","k":"row","p":{"role":"omp.working","align":"center","gap":"sm"},"c":[
+              {"id":"w/spin","k":"spinner","p":{"tone":"accent"}},
+              {"id":"w/lbl","k":"shimmer","p":{"spans":[{"t":"Reading TspTests"}],"role":"omp.working.label"}},
+              {"id":"w/fill","k":"row","p":{"grow":1}}
+            ]},
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(compactedFrame.utf8))
+        view.renderNow()
+        window.layoutIfNeeded()
+
+        // 1. Scroll must reset cleanly to 0 (not stay stranded at midY > docHeight showing empty black screen).
+        XCTAssertEqual(clip.bounds.origin.y, 0, accuracy: 1.0, "Compacted surface reopen must not leave scroll stranded past document end")
+
+        // 2. Non-modal toast in layer must NOT be treated as a modal overlay, and editor must keep focus even when doc.focusedId is nil.
+        XCTAssertFalse(session.hasModalLayerOverlay, "Toast in layer must not be treated as modal overlay")
+        XCTAssertTrue(view.isUsingNativeEditor, "Inline dock composer must remain active even when focusedId is nil after compaction")
+        XCTAssertTrue(window.firstResponder === view.nativeEditorView, "Native editor must retain focus after compaction")
+        terminalFocusRequests = 0
+
+        // 3. Updating omp.working.label while typing must update in-place without unmounting nativeEditorBox or stealing focus.
+        let editorSuperviewBefore = view.nativeEditorBox.superview
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["set","w/lbl",{"spans":[{"t":"Editing TspSurfaceView.swift"}]}]]}"#.utf8))
+        view.renderNow()
+        XCTAssertTrue(view.nativeEditorBox.superview === editorSuperviewBefore, "Updating omp.working.label must not tear down dockContainer / unmount nativeEditorBox")
+        XCTAssertTrue(window.firstResponder === view.nativeEditorView, "Native editor must never lose focus during working label updates")
+        XCTAssertEqual(terminalFocusRequests, 0, "renderNow must not kick focus back to terminal while typing in inline dock editor")
+
+        // 4. Drag-and-drop file URLs (including macOS file-reference URLs) must remain registered and resolve cleanly.
+        XCTAssertTrue(view.nativeEditorView.registeredDraggedTypes.contains(.fileURL), "Native editor must explicitly register .fileURL for drag-and-drop")
+        let tmpFile = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cterm drop test \(UUID().uuidString).png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: tmpFile)
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        pb.clearContents()
+        let refURL = (tmpFile as NSURL).fileReferenceURL() ?? tmpFile
+        pb.writeObjects([refURL as NSURL])
+        let resolved = try XCTUnwrap(TspSurfaceView.pasteText(from: pb, fileURLsOnly: true))
+        XCTAssertFalse(resolved.contains("/.file/id="), "File-reference URLs must not leak /.file/id= paths (got \(resolved))")
+        let expectedPath = ((refURL as NSURL).filePathURL ?? tmpFile).path
+        XCTAssertEqual(resolved, ShellEscape.escape(expectedPath), "File-reference URLs must resolve to real escaped POSIX paths")
+        _ = outboundPty
+        _ = pastedDrops
+    }
+
+    // MARK: - Markdown list nesting, emphasis, clicks, compaction toast
+
+    func testMarkdownBlocksNestedInListItemsAlignWithItemText() throws {
+        let md = """
+        1. Ran the command:
+
+           ```sh
+           sleep 45 && echo done
+           ```
+
+           The command exited cleanly.
+        2. Read files.
+           - nested child
+
+        | Step | Result |
+        |---|---|
+        | 1 | ok |
+        """
+        let blocks = TspTextFormatter.parseMarkdownBlocks(md)
+        XCTAssertEqual(blocks.count, 4)
+        guard case let .code(_, codeText, codeIndent) = blocks[1] else { return XCTFail("expected code, got \(blocks[1])") }
+        XCTAssertEqual(codeText, "sleep 45 && echo done", "fence indentation is stripped from code lines")
+        XCTAssertEqual(codeIndent, 26, "code sits under the `1.` item text, not the marker")
+        guard case let .table(_, _, _, tableIndent) = blocks[3] else { return XCTFail("expected table") }
+        XCTAssertEqual(tableIndent, 0, "unindented table after the list is not nested")
+
+        guard case let .prose(prose, list) = blocks[2] else { return XCTFail("expected prose") }
+        let attr = TspTextFormatter.attributedString(forMarkdown: prose, sans: true, list: list)
+        XCTAssertTrue(attr.string.hasPrefix("The command exited cleanly."), "continuation drops its indentation spaces")
+        let continuation = try XCTUnwrap(attr.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertEqual(continuation.firstLineHeadIndent, 26)
+        XCTAssertEqual(continuation.headIndent, 26)
+        let childRange = (attr.string as NSString).range(of: "nested child")
+        let child = try XCTUnwrap(attr.attribute(.paragraphStyle, at: childRange.location, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertGreaterThanOrEqual(child.firstLineHeadIndent, 26, "nested marker never hangs left of the parent item text")
+    }
+
+    func testInlineBoldAndCodeInsideItalicRender() throws {
+        let attr = TspTextFormatter.attributedString(forMarkdown: "a **bold** b *see `code` here*", sans: true)
+        XCTAssertEqual(attr.string, "a bold b see code here")
+        let ns = attr.string as NSString
+        let boldFont = try XCTUnwrap(attr.attribute(.font, at: ns.range(of: "bold").location, effectiveRange: nil) as? NSFont)
+        let plainFont = try XCTUnwrap(attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        XCTAssertGreaterThan(
+            NSFontManager.shared.weight(of: boldFont), NSFontManager.shared.weight(of: plainFont),
+            "**bold** must render heavier than regular body text"
+        )
+        let codeFont = try XCTUnwrap(attr.attribute(.font, at: ns.range(of: "code").location, effectiveRange: nil) as? NSFont)
+        XCTAssertTrue(codeFont.isFixedPitch, "`code` inside *italic* renders as inline code, not literal backticks")
+        let seeFont = try XCTUnwrap(attr.attribute(.font, at: ns.range(of: "see").location, effectiveRange: nil) as? NSFont)
+        XCTAssertTrue(NSFontManager.shared.traits(of: seeFont).contains(.italicFontMask))
+    }
+
+    @MainActor
+    func testClickableBoxOwnsClicksOnSelectableLabels() {
+        _ = NSApplication.shared
+        let box = TspInteractiveBox(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        box.onClick = { _ in }
+        let label = TspSelectableLabel(labelWithString: "No agents running")
+        label.isSelectable = true
+        label.frame = box.bounds
+        box.addSubview(label)
+        let container = NSView(frame: box.frame)
+        container.addSubview(box)
+        XCTAssertTrue(container.hitTest(NSPoint(x: 100, y: 20)) === box, "label text must not swallow the row's click")
+
+        let inner = TspInteractiveBox(frame: NSRect(x: 0, y: 0, width: 40, height: 40))
+        inner.onClick = { _ in }
+        box.addSubview(inner)
+        XCTAssertTrue(container.hitTest(NSPoint(x: 20, y: 20)) === inner, "nested interactive views keep their own clicks")
+    }
+
+    /// An ask option's `value` is its tag ("Recommended"); a click selects the option node itself.
+    @MainActor
+    func testAskOptionClickSelectsTheItemNotItsTag() throws {
+        _ = NSApplication.shared
+        var writes: [String] = []
+        let session = TspSession(role: .authoritative) { writes.append(String(decoding: $0, as: UTF8.self)) }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],
+        ["add","2","dock",null,{"id":"2","k":"col","p":{"role":"omp.editor.ask","gap":"md"},"c":[
+        {"id":"2.question","k":"md","p":{"role":"omp.ask.question","text":"How should starved frames be handled?"}},
+        {"id":"2.q0","k":"list","p":{"role":"omp.ask.options","selected":"2.q0/option:0"},"c":[
+        {"id":"2.q0/option:0","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Drop them"}]}},
+        {"id":"2.q0/option:1","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Park them"}],"value":[{"t":"Recommended"}],"tone":"accent"}}]},
+        {"id":"2.actions","k":"row","p":{"role":"omp.actions"},"c":[{"id":"2.actions/submit","k":"button","p":{"role":"omp.btn","text":"Submit","tone":"accent","actions":{"click":"submit"}}}]}]}]]}
+        """#.utf8))
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        view.renderNow()
+
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == "tsp:\(id)" { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        let option = try XCTUnwrap(find("2.q0/option:1", in: view) as? TspInteractiveBox)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        writes.removeAll()
+        option.onClick?(click)
+        let select = try XCTUnwrap(writes.first { $0.contains(#""ev":"select""#) })
+        XCTAssertTrue(select.contains(#""id":"2.q0""#), select)
+        XCTAssertTrue(select.contains(#""item":"2.q0/option:1""#), select)
+    }
+
+    /// The inline ask's text field (an editor in `main`) holds the one native editor while focused;
+    /// the dock composer yields it instead of taking it back on its rebuild.
+    @MainActor
+    func testFocusedInlineAskFieldKeepsNativeEditorOverDockComposer() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],
+        ["add","t","main",null,{"id":"t","k":"col","p":{"role":"omp.ask.card"},"c":[{"id":"t.field","k":"col","p":{"role":"omp.ask.field"},"c":[
+        {"id":"t.label","k":"text","p":{"role":"omp.ask.label","spans":[{"t":"What should a parked frame keep?"}]}},
+        {"id":"u.input","k":"editor","p":{"text":"","cursor":0}}]}]}],
+        ["add","k.input","dock",null,{"id":"k.input","k":"editor","p":{"text":"","cursor":0}}],
+        ["focus","u.input"]]}
+        """#.utf8))
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        view.renderNow()
+        XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.mainScrollView), "focused inline field shows the native editor")
+
+        // Focus back on the composer: the native editor moves to the dock and the inline field is rebuilt.
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["focus","k.input"]]}"#.utf8))
+        view.renderNow()
+        XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.dockContainer), "composer takes the native editor back")
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == "tsp:\(id)" { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        XCTAssertNotNil(find("u.input", in: view.mainScrollView), "the unfocused inline field keeps its static face")
+    }
+
+    @MainActor
+    func testCompactionStatusToastCollapsesIntoCompactionLine() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],
+        ["add","c1","main",null,{"id":"c1","k":"section","p":{"role":"omp.compaction","collapsible":true,"collapsed":true,"head":[{"t":"\uf083"},{"t":"Snapcompacted · 705K → 83K tokens"}]},"c":[{"id":"c1/0","k":"md","p":{"text":"summary"}}]}],
+        ["add","t1","main",null,{"id":"t1","k":"toast","p":{"role":"omp.toast.status","text":"\uf083 Snapcompacted","ttl":2400}}]]}
+        """#.utf8))
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        view.renderNow()
+        XCTAssertEqual(view.debugInspectionState["main_item_count"] as? Int, 1, "status toast duplicating the compaction line is dropped")
+    }
+
 }
+

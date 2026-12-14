@@ -1,0 +1,495 @@
+import AppKit
+import Darwin
+import Foundation
+import XCTest
+
+final class ControlServerTests: XCTestCase {
+    func testControlLaunchConfigParsesArgsAndEnvWithArgPrecedence() {
+        let fromArgs = ControlLaunchConfig.parse(
+            arguments: ["cterm", "--control-socket", "/tmp/a.sock", "--no-activate"],
+            environment: ["CTERM_CONTROL_SOCKET": "/tmp/env.sock", "CTERM_NO_ACTIVATE": "0"]
+        )
+        XCTAssertEqual(fromArgs.controlSocketPath, "/tmp/a.sock")
+        XCTAssertTrue(fromArgs.noActivate)
+
+        let fromEquals = ControlLaunchConfig.parse(
+            arguments: ["cterm", "--control-socket=/tmp/eq.sock"],
+            environment: ["CTERM_NO_ACTIVATE": "1"]
+        )
+        XCTAssertEqual(fromEquals.controlSocketPath, "/tmp/eq.sock")
+        XCTAssertTrue(fromEquals.noActivate)
+
+        let fromEnv = ControlLaunchConfig.parse(
+            arguments: ["cterm"],
+            environment: ["CTERM_CONTROL_SOCKET": "/tmp/env.sock", "CTERM_NO_ACTIVATE": "true"]
+        )
+        XCTAssertEqual(fromEnv.controlSocketPath, "/tmp/env.sock")
+        XCTAssertTrue(fromEnv.noActivate)
+
+        let defaults = ControlLaunchConfig.parse(arguments: ["cterm"], environment: [:])
+        XCTAssertNil(defaults.controlSocketPath)
+        XCTAssertFalse(defaults.noActivate)
+    }
+
+    @MainActor
+    func testNdjsonRoundTripMultiRequestAndClose() async throws {
+        let sockPath = "/tmp/cterm-ctrl-test-\(getpid())-\(Int.random(in: 1000...9999)).sock"
+        defer { unlink(sockPath) }
+
+        let server = ControlServer(socketPath: sockPath) { req in
+            let cmd = req["cmd"] as? String ?? ""
+            if cmd == "echo" {
+                return ["ok": true, "val": req["val"] ?? NSNull()]
+            }
+            return ["ok": false, "error": "unknown \(cmd)"]
+        }
+        try server.start()
+        defer { server.stop() }
+
+        try await Task.detached {
+            // Persistent multi-request connection + invalid JSON recovery.
+            let fd = try Self.connectUnixSocket(path: sockPath)
+            defer { close(fd) }
+
+            try Self.writeLine(#"{"cmd":"echo","val":42}"#, to: fd)
+            let r1 = try Self.readJSONLine(from: fd)
+            XCTAssertEqual(r1["ok"] as? Bool, true)
+            XCTAssertEqual(r1["val"] as? Int, 42)
+
+            try Self.writeLine("not-json", to: fd)
+            let r2 = try Self.readJSONLine(from: fd)
+            XCTAssertEqual(r2["ok"] as? Bool, false)
+
+            try Self.writeLine(#"{"cmd":"echo","val":"done","close":true}"#, to: fd)
+            let r3 = try Self.readJSONLine(from: fd)
+            XCTAssertEqual(r3["ok"] as? Bool, true)
+            XCTAssertEqual(r3["val"] as? String, "done")
+
+            // Single-shot half-close (matches `printf ... | nc -U`).
+            let fd2 = try Self.connectUnixSocket(path: sockPath)
+            defer { close(fd2) }
+            try Self.writeLine(#"{"cmd":"echo","val":"halfclose"}"#, to: fd2)
+            shutdown(fd2, SHUT_WR)
+            let r4 = try Self.readJSONLine(from: fd2)
+            XCTAssertEqual(r4["ok"] as? Bool, true)
+            XCTAssertEqual(r4["val"] as? String, "halfclose")
+        }.value
+    }
+
+    @MainActor
+    func testViewSnapshotterProducesValidPngAndLayoutAuditCatchesOverflow() throws {
+        _ = NSApplication.shared
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 120))
+        root.wantsLayer = true
+        root.layer?.backgroundColor = NSColor.black.cgColor
+
+        let label = NSTextField(labelWithString: "Snapshot OK")
+        label.textColor = .white
+        label.frame = NSRect(x: 16, y: 40, width: 200, height: 24)
+        root.addSubview(label)
+
+        let cleanAudit = ViewLayoutAudit.audit(root)
+        XCTAssertTrue(cleanAudit.isClean, "Expected clean audit, got: \(cleanAudit)")
+        XCTAssertGreaterThanOrEqual(cleanAudit.visibleViews, 2)
+
+        let tmpPng = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("cterm-snap-test-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: tmpPng) }
+
+        let dims = try ViewSnapshotter.renderView(root, to: tmpPng, scale: 2.0)
+        XCTAssertEqual(dims.width, 640)
+        XCTAssertEqual(dims.height, 240)
+
+        let data = try Data(contentsOf: tmpPng)
+        // PNG magic bytes: 89 50 4E 47 0D 0A 1A 0A
+        XCTAssertGreaterThan(data.count, 100)
+        XCTAssertEqual(Array(data.prefix(8)), [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+        // Overflowing child must be flagged by ViewLayoutAudit.
+        let badChild = NSView(frame: NSRect(x: 300, y: 10, width: 80, height: 20))
+        root.addSubview(badChild)
+        let dirtyAudit = ViewLayoutAudit.audit(root)
+        XCTAssertFalse(dirtyAudit.isClean)
+        XCTAssertFalse(dirtyAudit.horizontalOverflows.isEmpty)
+    }
+
+    @MainActor
+    func testLayoutAuditCatchesVerticalScrollOverflowZeroControlAndClippedText() {
+        _ = NSApplication.shared
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 200))
+
+        // Vertical-only scroll view: horizontal overflow inside documentView MUST be caught.
+        let vScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 320, height: 200))
+        vScroll.hasVerticalScroller = true
+        vScroll.hasHorizontalScroller = false
+        let doc = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 400))
+        let wideChild = NSView(frame: NSRect(x: 20, y: 10, width: 360, height: 24))
+        wideChild.identifier = NSUserInterfaceItemIdentifier("tsp:wide-child")
+        doc.addSubview(wideChild)
+
+        // Zero-sized visible NSTextView with non-empty text.
+        let zeroTV = NSTextView(frame: NSRect(x: 0, y: 40, width: 0, height: 20))
+        zeroTV.string = "hidden text"
+        doc.addSubview(zeroTV)
+
+        // Zero-sized visible NSImageView with an image.
+        let zeroImg = NSImageView(frame: NSRect(x: 0, y: 70, width: 16, height: 0))
+        zeroImg.image = NSImage(size: NSSize(width: 10, height: 10))
+        doc.addSubview(zeroImg)
+
+        // Vertically clipped wrapping label.
+        let clippedLabel = NSTextField(wrappingLabelWithString: String(repeating: "Long wrapping line ", count: 20))
+        clippedLabel.frame = NSRect(x: 10, y: 100, width: 140, height: 14)
+        doc.addSubview(clippedLabel)
+
+        vScroll.documentView = doc
+        root.addSubview(vScroll)
+
+        let audit = ViewLayoutAudit.audit(root)
+        XCTAssertFalse(audit.isClean)
+        XCTAssertFalse(audit.horizontalOverflows.isEmpty, "Should catch overflow inside vertical-only NSScrollView")
+        XCTAssertFalse(audit.zeroSizeVisibleTexts.isEmpty, "Should catch zero-sized NSTextView")
+        XCTAssertFalse(audit.zeroSizeVisibleControls.isEmpty, "Should catch zero-sized NSImageView")
+        XCTAssertFalse(audit.clippedVisibleTexts.isEmpty, "Should catch vertically clipped wrapping NSTextField")
+
+        // ViewTreeDumper finds tsp: identifiers cleanly.
+        let found = ViewTreeDumper.findView(in: root, identifier: "wide-child")
+        XCTAssertTrue(found === wideChild)
+        let dump = ViewTreeDumper.dump(root, maxDepth: 6)
+        XCTAssertEqual(dump["class"] as? String, "NSView")
+
+        // Horizontal-scroller view is exempt from horizontal overflow errors.
+        let hRoot = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        let hScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        hScroll.hasHorizontalScroller = true
+        let hDoc = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 100))
+        let hChild = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 20))
+        hDoc.addSubview(hChild)
+        hScroll.documentView = hDoc
+        hRoot.addSubview(hScroll)
+        XCTAssertTrue(ViewLayoutAudit.audit(hRoot).horizontalOverflows.isEmpty)
+    }
+
+    /// Launches a real isolated `cterm-mux` + `cterm.app --no-activate --control-socket` pair,
+    /// drives PTY input, pane splits, tab creation, TSP injection, layout audit, and PNG capture.
+    func testLiveAppEndToEndControlSocketAndScreenshots() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cterm.app/Contents/MacOS/cterm")
+        let muxBin = productsDir.appendingPathComponent("cterm.app/Contents/MacOS/cterm-mux")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
+        )
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-e2e-mux-\(runID).sock"
+        let ctrlSock = "/tmp/cterm-e2e-ctrl-\(runID).sock"
+        let markerPath = "/tmp/cterm-e2e-marker-\(runID).txt"
+        let keyReadyPath = "/tmp/cterm-e2e-key-ready-\(runID).txt"
+        let keyLogPath = "/tmp/cterm-e2e-keys-\(runID).bin"
+        let sourceURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = sourceURL.deletingLastPathComponent().deletingLastPathComponent()
+        let shotsDir = repoRoot.appendingPathComponent(".build/e2e-shots", isDirectory: true)
+        try FileManager.default.createDirectory(at: shotsDir, withIntermediateDirectories: true)
+
+        let muxErr = Pipe()
+        let muxProc = Process()
+        muxProc.executableURL = muxBin
+        muxProc.arguments = ["serve", "--socket", muxSock]
+        muxProc.standardOutput = FileHandle.nullDevice
+        muxProc.standardError = muxErr
+        try muxProc.run()
+
+        var cleanEnv = ProcessInfo.processInfo.environment
+        cleanEnv.removeValue(forKey: "CTERM_MUX_SOCKET")
+        cleanEnv.removeValue(forKey: "CTERM_CONTROL_SOCKET")
+        cleanEnv.removeValue(forKey: "TERN_PANE_SOCKET")
+        cleanEnv.removeValue(forKey: "TERN_BLOCK_ID")
+
+        let appProc = Process()
+        appProc.executableURL = appBin
+        appProc.environment = cleanEnv
+        appProc.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
+        appProc.standardOutput = FileHandle.nullDevice
+        appProc.standardError = FileHandle.nullDevice
+
+        defer {
+            if FileManager.default.fileExists(atPath: ctrlSock) {
+                _ = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "quit"])
+                usleep(250_000)
+            }
+            if appProc.isRunning { appProc.terminate() }
+            if muxProc.isRunning { muxProc.terminate() }
+            unlink(muxSock)
+            unlink(ctrlSock)
+            unlink(markerPath)
+            unlink(keyReadyPath)
+            unlink(keyLogPath)
+        }
+
+        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
+            let errText = String(data: muxErr.fileHandleForReading.availableData, encoding: .utf8) ?? ""
+            XCTFail("cterm-mux failed to bind \(muxSock): \(errText)")
+            return
+        }
+        try appProc.run()
+        guard Self.waitForFile(ctrlSock, timeoutSeconds: 8.0) else {
+            XCTFail("cterm.app failed to bind \(ctrlSock)")
+            return
+        }
+
+        // 1. Wait until mux attaches and initial pane is ready.
+        let idle = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 6000])
+        guard (idle["ok"] as? Bool) == true else {
+            XCTFail("wait_idle failed: \(idle)")
+            return
+        }
+        XCTAssertEqual(idle["mux_ready"] as? Bool, true)
+        XCTAssertGreaterThanOrEqual(idle["window_count"] as? Int ?? 0, 1)
+
+        // 2. Verify real PTY round-trip through cterm-mux + Ghostty text readback (`read_terminal`).
+        let ptyCmd = "echo CTERM_E2E_OK | tee '\(markerPath)'\n"
+        let ptyReply = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "send_pty", "text": ptyCmd])
+        XCTAssertEqual(ptyReply["ok"] as? Bool, true)
+        let markerWritten = Self.waitForCondition(timeoutSeconds: 5.0) {
+            (try? String(contentsOfFile: markerPath, encoding: .utf8))?.contains("CTERM_E2E_OK") == true
+        }
+        XCTAssertTrue(markerWritten, "Shell did not execute PTY command and write \(markerPath)")
+
+        let terminalReadable = Self.waitForCondition(timeoutSeconds: 4.0) {
+            guard let res = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "read_terminal", "scope": "viewport"]),
+                  (res["ok"] as? Bool) == true,
+                  let text = res["text"] as? String else { return false }
+            return text.contains("CTERM_E2E_OK")
+        }
+        XCTAssertTrue(terminalReadable, "read_terminal should return Ghostty viewport text containing CTERM_E2E_OK")
+        let readRes = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "read_terminal", "scope": "viewport"])
+        let grid = try XCTUnwrap(readRes["grid"] as? [String: Any])
+        XCTAssertGreaterThan(grid["columns"] as? Int ?? 0, 10)
+        XCTAssertGreaterThan(grid["rows"] as? Int ?? 0, 5)
+
+        // 3. Split pane + add second tab and verify state reflects structural mutations.
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "split_right"])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 4000])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "new_tab"])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 4000])["ok"] as? Bool, true)
+
+        let state = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"])
+        XCTAssertEqual(state["ok"] as? Bool, true)
+        let windows = try XCTUnwrap(state["windows"] as? [[String: Any]])
+        guard let firstWindow = windows.first else {
+            XCTFail("Expected at least 1 window in state: \(state)")
+            return
+        }
+        XCTAssertEqual(windows.count, 1)
+        let tabs = try XCTUnwrap(firstWindow["tabs"] as? [[String: Any]])
+        guard tabs.count == 2 else {
+            XCTFail("Expected 2 tabs, got \(tabs.count): \(state)")
+            return
+        }
+        XCTAssertEqual(tabs[0]["pane_count"] as? Int, 2)
+        XCTAssertEqual(tabs[1]["pane_count"] as? Int, 1)
+
+        // 4. Inject rich TSP document into active pane, audit layout, and capture screenshots.
+        let tspPayloads = [
+            #"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#,
+            #"o;{"id":"s:e2e","mode":"inline","title":"cterm Live E2E"}"#,
+            ####"f;{"sf":"s:e2e","s":1,"ops":[["add","main","s:e2e",null,{"id":"main","k":"col"}],["add","u1","main",null,{"id":"u1","k":"card","p":{"tone":"user","title":"You"},"c":[{"id":"u1/m","k":"md","p":{"text":"Verify live isolated cterm.app + cterm-mux E2E harness."}}]}],["add","a1","main",null,{"id":"a1","k":"card","p":{"title":"Assistant"},"c":[{"id":"a1/m","k":"md","p":{"text":"### Live E2E Passed\n\n- Isolated `cterm-mux` attached\n- Real PTY command executed\n- Split pane & tab mutations verified"}},{"id":"a1/c","k":"code","p":{"lang":"swift","text":"let autonomous = true"}}]}],["add","dock","s:e2e",null,{"id":"dock","k":"col"}],["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[{"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[{"id":"input","k":"editor","p":{"text":"Live E2E prompt","cursor":15,"placeholder":"Ask"}}]}]}],["focus","input"]]}"####,
+        ]
+        let inject = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "inject_tsp", "payloads": tspPayloads])
+        XCTAssertEqual(inject["ok"] as? Bool, true)
+        let tspState = try XCTUnwrap(inject["tsp"] as? [String: Any])
+        XCTAssertEqual(tspState["active"] as? Bool, true)
+
+        let audit = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "audit", "target": "tsp"])
+        XCTAssertEqual(audit["ok"] as? Bool, true)
+        XCTAssertEqual(audit["clean"] as? Bool, true, "Live TSP layout audit failed: \(audit)")
+
+        let winAudit = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "audit", "target": "window"])
+        XCTAssertEqual(winAudit["ok"] as? Bool, true)
+        XCTAssertEqual(winAudit["clean"] as? Bool, true, "Live window layout audit failed: \(winAudit)")
+
+        let treeRes = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "view_tree", "target": "tsp", "max_depth": 10])
+        XCTAssertEqual(treeRes["ok"] as? Bool, true)
+        XCTAssertNotNil(treeRes["tree"])
+
+        let scrollRes = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "scroll", "target": "tsp", "to_top": true])
+        XCTAssertEqual(scrollRes["ok"] as? Bool, true)
+
+        let hoverRes = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "hover", "target": "tsp", "node_id": "a1"])
+        XCTAssertEqual(hoverRes["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "hover", "clear": true])["ok"] as? Bool, true)
+
+        // Verify search, rename_tab, and focus_next/focus_prev work without stealing focus (--no-activate).
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "open_search", "query": "CTERM"])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "close_search"])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "rename_tab", "title": "E2E Custom"])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "select_tab", "tab": 0])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "focus_next"])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "focus_prev"])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "select_tab", "tab": 1])["ok"] as? Bool, true)
+        let afterState = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"])
+        let afterWin = try XCTUnwrap((afterState["windows"] as? [[String: Any]])?.first)
+        XCTAssertEqual(afterWin["is_key"] as? Bool, false, "--no-activate window must not steal desktop focus")
+
+        let winPng = shotsDir.appendingPathComponent("e2e-window.png").path
+        let tspPng = shotsDir.appendingPathComponent("e2e-tsp.png").path
+        let tabPng = shotsDir.appendingPathComponent("e2e-tabbar.png").path
+        for (target, path) in [("window", winPng), ("tsp", tspPng), ("tabbar", tabPng)] {
+            let shot = try Self.sendControl(socketPath: ctrlSock, command: [
+                "cmd": "screenshot",
+                "target": target,
+                "mode": "view",
+                "path": path,
+            ])
+            XCTAssertEqual(shot["ok"] as? Bool, true, "screenshot(\(target)) failed: \(shot)")
+            XCTAssertGreaterThan(shot["width"] as? Int ?? 0, 0)
+            XCTAssertGreaterThan(shot["height"] as? Int ?? 0, 0)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        }
+
+        // 5. Verify live mirror-mode `/` autocomplete sends Up/Down ANSI arrows and Tab on Return to PTY.
+        let captureCmd = "stty raw -echo && touch '\(keyReadyPath)' && dd bs=1 count=7 of='\(keyLogPath)' 2>/dev/null; stty sane\n"
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "send_pty", "text": captureCmd])["ok"] as? Bool, true)
+        XCTAssertTrue(Self.waitForFile(keyReadyPath, timeoutSeconds: 5.0), "PTY raw key capture did not start")
+
+        let autocompletePayload = #"f;{"sf":"s:e2e","s":2,"ops":[["add","layer","s:e2e",null,{"id":"layer","k":"col"}],["set","input",{"text":"/mo","cursor":3}],["add","complete","layer",null,{"id":"complete","k":"overlay","p":{"role":"omp.autocomplete","anchor":{"caret":"input"}},"c":[{"id":"sel","k":"col","p":{"role":"omp.select"},"c":[{"id":"list","k":"list","p":{"selected":"list/model"},"c":[{"id":"list/skill:","k":"item","p":{"icon":"skill","label":[{"t":"skill:"}]}},{"id":"list/model","k":"item","p":{"icon":"model","label":[{"t":"model"}]}}]}]}]}]]}"#
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "inject_tsp", "payload": autocompletePayload])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 2000])["ok"] as? Bool, true)
+
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "key", "key_code": 0x7D, "chars": "\u{F701}"])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "key", "key_code": 0x7E, "chars": "\u{F700}"])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "key", "key_code": 0x24, "chars": "\r", "modifiers": [], "send_key_up": true])["ok"] as? Bool, true)
+
+        let expectedBytes = Data([0x1B, 0x5B, 0x42, 0x1B, 0x5B, 0x41, 0x09])
+        let keysCaptured = Self.waitForCondition(timeoutSeconds: 5.0) {
+            (try? Data(contentsOf: URL(fileURLWithPath: keyLogPath))) == expectedBytes
+        }
+        let actualBytes = (try? Data(contentsOf: URL(fileURLWithPath: keyLogPath))) ?? Data()
+        XCTAssertTrue(
+            keysCaptured,
+            "Expected Down/Up/Return on `/` autocomplete to write ESC[B, ESC[A, Tab to live PTY, got \(Array(actualBytes))"
+        )
+
+        // 6. Verify 2-tab x 2-pane native OMP UI tab switching stays fast (no view-hierarchy teardown).
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "split_right"])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 4000])["ok"] as? Bool, true)
+        let richTurns = (0..<20).map { i in
+            #"["add","m\#(i)","main",null,{"id":"m\#(i)","k":"col","p":{"role":"omp.assistant"},"c":[{"id":"m\#(i)/t","k":"md","p":{"text":"Turn \#(i): Verified `cterm` multi-pane TSP rendering with **bold**, `inline_code`, and wrapped prose across two panes."}}]}]"#
+        }.joined(separator: ",")
+        let heavyTspPayloads = [
+            #"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#,
+            #"o;{"id":"s:heavy","mode":"inline","title":"Heavy TSP"}"#,
+            #"f;{"sf":"s:heavy","s":1,"ops":[["add","main","s:heavy",null,{"id":"main","k":"col"}],\#(richTurns),["add","dock","s:heavy",null,{"id":"dock","k":"col"}],["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask anything..."}}],["focus","ed"]]}"#,
+        ]
+        // Inject heavy TSP UI into both panes of Tab 1 and both panes of Tab 0.
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "inject_tsp", "payloads": heavyTspPayloads])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "select_tab", "tab": 0])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "inject_tsp", "payloads": heavyTspPayloads])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "focus_next"])["ok"] as? Bool, true)
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "inject_tsp", "payloads": heavyTspPayloads])["ok"] as? Bool, true)
+        // Warm switch once, then measure 10 switches back and forth between the two 2-pane TSP tabs.
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "select_tab", "tab": 1])["ok"] as? Bool, true)
+        let switchStart = CFAbsoluteTimeGetCurrent()
+        for step in 0..<10 {
+            let targetTab = step % 2
+            XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "select_tab", "tab": targetTab])["ok"] as? Bool, true)
+        }
+        let avgSwitchMs = ((CFAbsoluteTimeGetCurrent() - switchStart) / 10.0) * 1000.0
+        XCTAssertLessThan(avgSwitchMs, 35.0, "2-pane TSP tab switch took \(String(format: "%.2f", avgSwitchMs))ms avg (expected < 35ms)")
+    }
+
+    private nonisolated static func waitForFile(_ path: String, timeoutSeconds: TimeInterval) -> Bool {
+        waitForCondition(timeoutSeconds: timeoutSeconds) {
+            FileManager.default.fileExists(atPath: path)
+        }
+    }
+
+    private nonisolated static func waitForCondition(timeoutSeconds: TimeInterval, predicate: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if predicate() { return true }
+            usleep(50_000)
+        }
+        return predicate()
+    }
+
+    private nonisolated static func sendControl(
+        socketPath: String,
+        command: [String: Any]
+    ) throws -> [String: Any] {
+        var req = command
+        req["close"] = true
+        let jsonData = try JSONSerialization.data(withJSONObject: req, options: [])
+        let line = String(decoding: jsonData, as: UTF8.self)
+        let fd = try connectUnixSocket(path: socketPath)
+        defer { close(fd) }
+        try writeLine(line, to: fd)
+        return try readJSONLine(from: fd)
+    }
+
+    // MARK: - Blocking Unix socket helpers
+
+    private nonisolated static func connectUnixSocket(path: String) throws -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8CString)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: bytes.count) { dst in
+                for (i, b) in bytes.enumerated() { dst[i] = b }
+            }
+        }
+        let len = socklen_t(MemoryLayout<sa_family_t>.size + bytes.count)
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, len)
+            }
+        }
+        if rc != 0 {
+            let err = errno
+            close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        return fd
+    }
+
+    private nonisolated static func writeLine(_ line: String, to fd: Int32) throws {
+        var bytes = Data(line.utf8)
+        bytes.append(0x0A)
+        try bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if n <= 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                offset += n
+            }
+        }
+    }
+
+    private nonisolated static func readJSONLine(from fd: Int32) throws -> [String: Any] {
+        var buf = Data()
+        var ch: UInt8 = 0
+        while true {
+            let n = Darwin.read(fd, &ch, 1)
+            if n == 1 {
+                if ch == 0x0A { break }
+                buf.append(ch)
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+        let obj = try JSONSerialization.jsonObject(with: buf, options: [])
+        return try XCTUnwrap(obj as? [String: Any])
+    }
+}

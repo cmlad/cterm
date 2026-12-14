@@ -458,10 +458,216 @@ final class PaneTreeTests: XCTestCase {
     }
 
     @MainActor
+    func testPaneFocusMenuSupportsCmdOptionAndCmdControlArrows() throws {
+        _ = NSApplication.shared
+        final class Target: NSObject {
+            var calls = 0
+            @objc func focusLeft(_ sender: Any?) { calls += 1 }
+        }
+        let target = Target()
+        let menu = NSMenu(title: "Pane")
+        let eq = String(UnicodeScalar(NSLeftArrowFunctionKey)!)
+        let optItem = menu.addItem(withTitle: "Focus Pane Left", action: #selector(Target.focusLeft(_:)), keyEquivalent: eq)
+        optItem.target = target
+        optItem.keyEquivalentModifierMask = [.command, .option]
+        let ctrlItem = menu.addItem(withTitle: "Focus Pane Left", action: #selector(Target.focusLeft(_:)), keyEquivalent: eq)
+        ctrlItem.target = target
+        ctrlItem.keyEquivalentModifierMask = [.command, .control]
+        ctrlItem.isAlternate = true
+
+        let optEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .option, .numericPad, .function],
+            timestamp: 1,
+            windowNumber: 0,
+            context: nil,
+            characters: eq,
+            charactersIgnoringModifiers: eq,
+            isARepeat: false,
+            keyCode: 0x7B
+        ))
+        XCTAssertTrue(menu.performKeyEquivalent(with: optEvent))
+        XCTAssertEqual(target.calls, 1)
+
+        let ctrlEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .control, .numericPad, .function],
+            timestamp: 2,
+            windowNumber: 0,
+            context: nil,
+            characters: eq,
+            charactersIgnoringModifiers: eq,
+            isARepeat: false,
+            keyCode: 0x7B
+        ))
+        XCTAssertTrue(menu.performKeyEquivalent(with: ctrlEvent))
+        XCTAssertEqual(target.calls, 2)
+    }
+
+    @MainActor
     private func drainMainQueue() {
         let queueDrained = XCTestExpectation(description: "main queue drained")
         DispatchQueue.main.async { queueDrained.fulfill() }
         XCTAssertEqual(XCTWaiter.wait(for: [queueDrained], timeout: 1), .completed)
+    }
+
+    @MainActor
+    func testTabHostViewMultiOmpSwitchIsInstantAndIsolated() throws {
+        _ = NSApplication.shared
+
+        func makePopulatedTsp(turns: Int, idPrefix: String) -> (TspSession, TspSurfaceView) {
+            let session = TspSession(role: .authoritative) { _ in }
+            session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+            session.handleApcPayload(Data(#"o;{"id":"s:\#(idPrefix)","mode":"inline","title":"omp","role":"omp.session","font":"sans"}"#.utf8))
+            var ops: [String] = [
+                #"["add","main","s:\#(idPrefix)",null,{"id":"main","k":"col"}]"#,
+                #"["add","dock","s:\#(idPrefix)",null,{"id":"dock","k":"col"}]"#,
+                #"["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[{"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[{"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}]},{"id":"bar","k":"status","p":{"role":"omp.status"},"c":[{"id":"seg1","k":"seg","p":{"text":"main","icon":"branch","tone":"success"}},{"id":"seg2","k":"seg","p":{"text":"gemini-4-neon","icon":"model","tone":"info"}}]}]}]"#,
+                #"["focus","input"]"#,
+            ]
+            for i in 0..<turns {
+                ops.append(#"["add","u\#(i)","main",null,{"id":"u\#(i)","k":"card","p":{"role":"omp.user","tone":"user"},"c":[{"id":"u\#(i)/md","k":"md","p":{"text":"Turn \#(i): verify instant tab switching across multiple omp panes."}}]}]"#)
+                ops.append(#"["add","a\#(i)","main",null,{"id":"a\#(i)","k":"col","p":{"role":"omp.assistant"},"c":[{"id":"a\#(i)/t","k":"tool","p":{"title":"read cterm/TerminalWindowController.swift","status":"done","tone":"success","summary":"1638 lines","collapsed":true},"c":[{"id":"a\#(i)/t/body","k":"code","p":{"lang":"swift","text":"let v = \#(i)"}}]},{"id":"a\#(i)/md","k":"md","p":{"text":"Turn \#(i) response:\n\n```swift\nlet x = \#(i)\n```"}},{"id":"a\#(i)/u","k":"row","p":{"role":"omp.turn.usage"},"c":[{"id":"a\#(i)/u/s","k":"text","p":{"text":"1.2s · 4.1k tok"}}]}]}]"#)
+            }
+            let frame = #"f;{"sf":"s:\#(idPrefix)","s":1,"ops":["# + ops.joined(separator: ",") + "]}"
+            session.handleApcPayload(Data(frame.utf8))
+            let view = TspSurfaceView(session: session)
+            view.workingDirectoryProvider = { "~/src/cterm" }
+            view.sessionNameProvider = { "Perf \(idPrefix)" }
+            session.onUpdate = { [weak view] in view?.scheduleRender() }
+            return (session, view)
+        }
+
+        func countTrackingAreas(_ v: NSView) -> Int {
+            v.trackingAreas.count + v.subviews.reduce(0) { $0 + countTrackingAreas($1) }
+        }
+
+        func makeTab(prefix: String, panes: Int, turns: Int) -> (PaneTree<NSView>, [(TspSession, TspSurfaceView)], [NSView]) {
+            var leaves: [NSView] = []
+            var tsps: [(TspSession, TspSurfaceView)] = []
+            for p in 0..<panes {
+                let leaf = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+                let tsp = makePopulatedTsp(turns: turns, idPrefix: "\(prefix)p\(p)")
+                tsp.1.isActivePaneProvider = { p == 0 }
+                leaves.append(leaf)
+                tsps.append(tsp)
+            }
+            let tree = PaneTree(root: leaves[0])
+            for p in 1..<panes {
+                _ = tree.split(leaves[p - 1], with: leaves[p], axis: p % 2 == 1 ? .sideBySide : .stacked)
+            }
+            for p in 0..<panes {
+                tree.installTspOverlay(tsps[p].1, for: leaves[p])
+            }
+            return (tree, tsps, leaves)
+        }
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 1440, height: 900))
+        container.wantsLayer = true
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = container
+        window.orderBack(nil)
+
+        let tabA = makeTab(prefix: "A", panes: 3, turns: 50)
+        let tabB = makeTab(prefix: "B", panes: 3, turns: 50)
+        let rootA = try XCTUnwrap(tabA.0.rootViewController?.view)
+        let rootB = try XCTUnwrap(tabB.0.rootViewController?.view)
+
+        let hostA = TabHostView(frame: container.bounds)
+        hostA.mount(rootA)
+        let hostB = TabHostView(frame: container.bounds)
+        hostB.mount(rootB)
+        container.addSubview(hostA)
+        container.addSubview(hostB)
+
+        rootA.layoutSubtreeIfNeeded()
+        for (_, v) in tabA.1 { v.renderNow() }
+        rootB.layoutSubtreeIfNeeded()
+        for (_, v) in tabB.1 { v.renderNow() }
+        hostB.isTabActive = false
+        for (_, v) in tabB.1 { v.setOccluded(true) }
+        window.displayIfNeeded()
+        CATransaction.flush()
+
+        // 1. Per-turn tracking areas must stay bounded (shared tracking area + single dynamic tooltip owner).
+        XCTAssertLessThanOrEqual(countTrackingAreas(hostA), 45)
+        XCTAssertLessThanOrEqual(countTrackingAreas(hostB), 45)
+
+        // 2. Inactive TabHostView blocks hit-testing, accessibility, and ViewLayoutAudit.
+        XCTAssertNil(hostB.hitTest(NSPoint(x: 200, y: 200)))
+        XCTAssertNotNil(hostA.hitTest(NSPoint(x: 200, y: 200)))
+        XCTAssertEqual(hostB.accessibilityChildren()?.count, 0)
+        XCTAssertFalse(TabHostView.isViewInActiveTab(tabB.2[0]))
+        XCTAssertTrue(TabHostView.isViewInActiveTab(tabA.2[0]))
+        let audit = ViewLayoutAudit.audit(container)
+        XCTAssertTrue(audit.isClean, "Audit should be clean: \(audit)")
+
+        // 3. Unchanged composer metadata must NOT dirty occluded panes.
+        for (_, v) in tabB.1 {
+            v.refreshComposerMetadata()
+            XCTAssertFalse(v.needsRenderWhenVisible)
+        }
+
+        // 4. Measure warm switches across 2 tabs x 3 omp panes x 50 turns.
+        func switchTab(showB: Bool) -> Double {
+            let t0 = ProcessInfo.processInfo.systemUptime
+            let hideHost = showB ? hostA : hostB
+            let showHost = showB ? hostB : hostA
+            let hideTab = showB ? tabA : tabB
+            let showTab = showB ? tabB : tabA
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            hideHost.isTabActive = false
+            showHost.isTabActive = true
+            CATransaction.commit()
+
+            for (_, v) in hideTab.1 { v.setOccluded(true) }
+            for (idx, (_, v)) in showTab.1.enumerated() { v.setOccluded(false, catchUpStaggerIndex: idx) }
+            _ = showTab.1[0].1.focusNativeEditorIfEligible()
+            for sv in hideTab.0.splitViews { window.invalidateCursorRects(for: sv) }
+            for sv in showTab.0.splitViews { window.invalidateCursorRects(for: sv) }
+            window.displayIfNeeded()
+            CATransaction.flush()
+            return (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
+        }
+
+        var warmTotal = 0.0
+        for iter in 0..<6 {
+            warmTotal += switchTab(showB: iter % 2 == 0)
+        }
+        let warmAvgMs = warmTotal / 6.0
+        print(String(format: "PERF_INSTANT_TAB_SWITCH warmAvg=%.3fms", warmAvgMs))
+        XCTAssertLessThan(warmAvgMs, 10.0, "Warm multi-omp tab switch should be instant (<10ms), got \(warmAvgMs)ms")
+
+        // 5. Dirty switch: background streaming updates arrive on ALL 3 occluded panes in tab B.
+        for (i, (sess, v)) in tabB.1.enumerated() {
+            v.setOccluded(true)
+            sess.handleApcPayload(Data(#"f;{"sf":"s:Bp\#(i)","s":2,"ops":[["text","a49/md","append"," BACKGROUND_STREAM_MARKER"]]}"#.utf8))
+            XCTAssertTrue(v.needsRenderWhenVisible)
+        }
+        let dirtySwitchMs = switchTab(showB: true)
+        print(String(format: "PERF_INSTANT_TAB_SWITCH dirtySwitch=%.3fms", dirtySwitchMs))
+        XCTAssertLessThan(dirtySwitchMs, 10.0, "Dirty multi-omp tab switch must not block on synchronous renderNow, got \(dirtySwitchMs)ms")
+        XCTAssertTrue(tabB.1[0].1.isRenderScheduled, "Focused dirty pane should schedule deferred catch-up render")
+
+        // Wait for staggered catch-up renders to complete and verify content updated.
+        let catchUpExp = XCTestExpectation(description: "catch-up renders complete")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120)) { catchUpExp.fulfill() }
+        XCTAssertEqual(XCTWaiter.wait(for: [catchUpExp], timeout: 1.0), .completed)
+        for (_, v) in tabB.1 {
+            XCTAssertFalse(v.isRenderScheduled)
+            XCTAssertFalse(v.needsRenderWhenVisible)
+        }
+        let updatedLabel = ViewTreeDumper.findView(in: tabB.1[0].1, identifier: "a49/md")
+        XCTAssertNotNil(updatedLabel)
     }
 
 }

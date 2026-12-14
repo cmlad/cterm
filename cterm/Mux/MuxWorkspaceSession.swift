@@ -95,17 +95,31 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         return "[\(remoteHost)] \(title)"
     }
 
+    var hasPendingStructuralCommit: Bool { pendingStructuralCommit != nil }
+
+    private func presentWindow(_ controller: TerminalWindowController, makeKey: Bool = true) {
+        if appDelegate.noActivate {
+            controller.window?.orderBack(nil)
+            return
+        }
+        controller.showWindow(nil)
+        if makeKey {
+            controller.window?.makeKeyAndOrderFront(nil)
+        }
+    }
+
     func bringToFront() {
         guard let controller = windowControllers.values.first else { return }
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        presentWindow(controller, makeKey: true)
+        if !appDelegate.noActivate {
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     func createTerminalWindow(context: ghostty_surface_context_e) {
         if isSingleWindow, let existing = windowControllers.values.first {
             existing.addNewTab()
-            existing.window?.makeKeyAndOrderFront(nil)
+            presentWindow(existing, makeKey: true)
             return
         }
         do {
@@ -126,14 +140,17 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                 guard let self else { return }
                 self.windowControllers[ObjectIdentifier(controller)] = controller
                 if self.muxAttachReady {
-                    controller.showWindow(nil)
-                    controller.window?.makeKeyAndOrderFront(nil)
+                    self.presentWindow(controller, makeKey: true)
                 }
             } reject: { [controller] in
                 controller.shutdown()
                 controller.close()
             }
         } catch {
+            if appDelegate.noActivate {
+                NSLog("cterm(no-activate): could not create terminal: %@", error.localizedDescription)
+                return
+            }
             let alert = NSAlert(error: error)
             alert.messageText = "Could Not Create Terminal"
             if let window = NSApp.keyWindow { alert.beginSheetModal(for: window) }
@@ -316,8 +333,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             )
             guard let window = controller.window else { return }
             self.windowControllers[ObjectIdentifier(controller)] = controller
-            controller.showWindow(nil)
-            window.makeKeyAndOrderFront(nil)
+            self.presentWindow(controller, makeKey: true)
             controller.selectTab(at: 0)
             self.workspaceDidChange()
         }
@@ -547,15 +563,18 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         muxAttachReady = true
         onAttachReady?()
         for controller in windowControllers.values {
-            controller.showWindow(nil)
+            presentWindow(controller, makeKey: false)
         }
         let preferred = client.manifest.windows.first.flatMap { window in
             windowControllers.values.first { $0.muxWindowID == window.id }
         } ?? windowControllers.values.first
-        preferred?.window?.makeKeyAndOrderFront(nil)
-        preferred?.focusInitialSurface()
+        if let preferred {
+            presentWindow(preferred, makeKey: true)
+            preferred.focusInitialSurface()
+        }
         scheduleExitedPaneCleanup()
     }
+
 
     func muxClient(
         _ client: MuxClient,
@@ -768,6 +787,15 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         invalidateMuxClipboardRequests()
         onAttachReady?()
         guard !isDetaching else { return }
+        if appDelegate.noActivate {
+            NSLog("cterm(no-activate): muxClient failed: %@", error.localizedDescription)
+            if remoteHost != nil {
+                detachAndClose()
+            } else {
+                NSApp.terminate(nil)
+            }
+            return
+        }
         let alert = NSAlert(error: error)
         alert.alertStyle = .warning
         if let remoteHost {

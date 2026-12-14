@@ -1,0 +1,872 @@
+import AppKit
+
+// MARK: - Helper Views
+
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Flipped document view for `mainScrollView` that ignores AppKit's implicit `scrollToVisible`
+/// requests triggered by clicking `NSTextField` labels, activating/resigning field editors, or
+/// switching pane focus, while still permitting explicit TSP `reveal` ops.
+final class TspMainDocumentView: NSView {
+    override var isFlipped: Bool { true }
+    var allowProgrammaticScrollToVisible = false
+
+    override func scrollToVisible(_ rect: NSRect) -> Bool {
+        guard allowProgrammaticScrollToVisible else { return false }
+        return super.scrollToVisible(rect)
+    }
+}
+
+@MainActor
+final class TspHoverRevealContainer: NSView {
+    private static weak var activeHovered: TspHoverRevealContainer?
+    private static weak var pendingHover: TspHoverRevealContainer?
+    private static var pendingTimer: Timer?
+    private static var watchdogTimer: Timer?
+    private static var resignObservers: [NSObjectProtocol] = []
+    private static var scrollSuppressUntil: TimeInterval = 0
+    private static var isSimulatedHoverActive = false
+    private static let hoverDelaySeconds: TimeInterval = 0.5
+
+    weak var revealedView: NSView?
+    private(set) var isHovered = false
+
+    static var currentHovered: TspHoverRevealContainer? { activeHovered }
+
+    /// Triggers hover reveal deterministically for headless/offscreen/`--no-activate` automation.
+    @discardableResult
+    static func simulateHover(on target: TspHoverRevealContainer) -> Bool {
+        cancelPendingHover()
+        isSimulatedHoverActive = true
+        target.setHovered(true)
+        return target.isHovered
+    }
+
+    static func clearSimulatedHover() {
+        isSimulatedHoverActive = false
+        cancelPendingHover()
+        activeHovered?.setHovered(false)
+    }
+
+    static func findContainer(containing view: NSView) -> TspHoverRevealContainer? {
+        var cur: NSView? = view
+        while let v = cur {
+            if let container = v as? TspHoverRevealContainer {
+                return container
+            }
+            cur = v.superview
+        }
+        return nil
+    }
+
+    override var isFlipped: Bool { true }
+
+    static func suppressForScroll() {
+        scrollSuppressUntil = ProcessInfo.processInfo.systemUptime + 0.22
+        cancelPendingHover()
+        activeHovered?.setHovered(false)
+    }
+
+    private static func cancelPendingHover(for target: TspHoverRevealContainer? = nil) {
+        guard target == nil || pendingHover === target else { return }
+        pendingTimer?.invalidate()
+        pendingTimer = nil
+        pendingHover = nil
+    }
+
+    private func scheduleHoverReveal() {
+        guard !isHovered, Self.pendingHover !== self else { return }
+        Self.cancelPendingHover()
+        Self.pendingHover = self
+        Self.pendingTimer = Timer.scheduledTimer(withTimeInterval: Self.hoverDelaySeconds, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                Self.pendingTimer = nil
+                guard let self, Self.pendingHover === self else { return }
+                Self.pendingHover = nil
+                guard ProcessInfo.processInfo.systemUptime >= Self.scrollSuppressUntil,
+                      self.isPointerInsideVisibleRect() else {
+                    return
+                }
+                self.setHovered(true)
+            }
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            Self.cancelPendingHover(for: self)
+            if isHovered {
+                setHovered(false)
+            }
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    /// Centralized hover dispatch driven by `TspSurfaceView`'s single shared tracking area
+    /// (avoids registering hundreds of per-turn WindowServer `NSTrackingArea`s).
+    static func handlePointerHover(container: TspHoverRevealContainer?) {
+        guard !isSimulatedHoverActive else { return }
+        guard ProcessInfo.processInfo.systemUptime >= scrollSuppressUntil else {
+            cancelPendingHover()
+            activeHovered?.setHovered(false)
+            return
+        }
+        if let active = activeHovered, active !== container {
+            active.setHovered(false)
+        }
+        guard let container else {
+            cancelPendingHover()
+            return
+        }
+        if !container.isHovered {
+            container.scheduleHoverReveal()
+        }
+    }
+
+    static func handlePointerExit(from rootView: NSView) {
+        guard !isSimulatedHoverActive else { return }
+        if let pending = pendingHover, pending.isDescendant(of: rootView) {
+            cancelPendingHover(for: pending)
+        }
+        if let active = activeHovered, active.isDescendant(of: rootView) {
+            active.setHovered(false)
+        }
+    }
+
+    private func isPointerInsideVisibleRect() -> Bool {
+        if Self.isSimulatedHoverActive && Self.activeHovered === self {
+            return true
+        }
+        guard let window, window.isKeyWindow, NSApp.isActive else { return false }
+        guard !visibleRect.isEmpty else { return false }
+        let windowPt = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        let localPt = convert(windowPt, from: nil)
+        return visibleRect.contains(localPt)
+    }
+
+    private func setHovered(_ hovered: Bool) {
+        if hovered {
+            if let prev = Self.activeHovered, prev !== self {
+                prev.setHovered(false)
+            }
+            Self.activeHovered = self
+            Self.installWatchdogIfNeeded()
+        } else if Self.activeHovered === self {
+            Self.activeHovered = nil
+            Self.removeWatchdog()
+        }
+
+        guard isHovered != hovered else { return }
+        isHovered = hovered
+        revealedView?.alphaValue = hovered ? 1 : 0
+    }
+
+    private static func installWatchdogIfNeeded() {
+        guard watchdogTimer == nil else { return }
+        // Lightweight global screen-space check active ONLY while one hover bar is visible.
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                guard let active = activeHovered else {
+                    removeWatchdog()
+                    return
+                }
+                if ProcessInfo.processInfo.systemUptime < scrollSuppressUntil
+                    || !active.isPointerInsideVisibleRect() {
+                    active.setHovered(false)
+                }
+            }
+        }
+        let nc = NotificationCenter.default
+        let appObs = nc.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                cancelPendingHover()
+                activeHovered?.setHovered(false)
+            }
+        }
+        let winObs = nc.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                cancelPendingHover()
+                activeHovered?.setHovered(false)
+            }
+        }
+        resignObservers = [appObs, winObs]
+    }
+
+    private static func removeWatchdog() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
+        for obs in resignObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        resignObservers.removeAll()
+    }
+}
+
+final class TspInteractiveBox: NSView {
+    var onClick: ((NSEvent) -> Void)?
+    var onDoubleClick: ((NSEvent) -> Void)?
+    var contextMenuItems: [(id: String, label: String, isSeparator: Bool)] = []
+    var onMenuAction: ((String) -> Void)?
+    var onFocusTerminal: (() -> Void)?
+
+    override var isFlipped: Bool { true }
+
+    /// Clicking a HUD pill / button in a background cterm window acts immediately, like the terminal.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { onClick != nil || onDoubleClick != nil }
+
+    /// A clickable box owns clicks on its passive content (selectable labels, icons, images);
+    /// otherwise the label's field editor swallows `mouseDown` and the action never fires.
+    /// Nested interactive views (inner boxes, buttons, copy buttons) keep their own clicks.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        guard onClick != nil || onDoubleClick != nil else { return hit }
+        var cursor: NSView? = hit
+        while let view = cursor, view !== self {
+            if view is TspInteractiveBox || view is TspCodeCopyButton
+                || (view is NSControl && !(view is NSTextField)) {
+                return hit
+            }
+            cursor = view.superview
+        }
+        return self
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onFocusTerminal?()
+        if event.clickCount >= 2, let onDoubleClick {
+            onDoubleClick(event)
+            return
+        }
+        if let onClick {
+            onClick(event)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard !contextMenuItems.isEmpty else { return super.menu(for: event) }
+        let menu = NSMenu()
+        for entry in contextMenuItems {
+            if entry.isSeparator {
+                menu.addItem(.separator())
+            } else {
+                let item = NSMenuItem(title: entry.label, action: #selector(handleMenuItem(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = entry.id
+                menu.addItem(item)
+            }
+        }
+        return menu
+    }
+
+    @objc private func handleMenuItem(_ sender: NSMenuItem) {
+        guard let actId = sender.representedObject as? String else { return }
+        onMenuAction?(actId)
+    }
+}
+
+final class TspLayerHostView: NSView {
+    var hasInteractiveLayerContent = false
+    var isModal = false
+    var onOutsideClick: (() -> Void)?
+
+    override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard hasInteractiveLayerContent else { return nil }
+        let hit = super.hitTest(point)
+        if !isModal && hit === self {
+            return nil
+        }
+        return hit
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if hasInteractiveLayerContent && isModal {
+            onOutsideClick?()
+        }
+    }
+}
+/// Compact top-right copy button for fenced code blocks with hover tint and checkmark feedback.
+final class TspCodeCopyButton: NSView {
+    let codeText: String
+    var onFocusTerminal: (() -> Void)?
+
+    private let iconView = NSImageView()
+    private var isHovered = false
+    private var isCopied = false
+    private var resetWorkItem: DispatchWorkItem?
+
+    init(codeText: String) {
+        self.codeText = codeText
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 4
+        tspDynamicToolTip = "Copy code"
+        setAccessibilityIdentifier("tsp.code.copy")
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.imageScaling = .scaleProportionallyDown
+        addSubview(iconView)
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 20),
+            heightAnchor.constraint(equalToConstant: 20),
+            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 12),
+            iconView.heightAnchor.constraint(equalToConstant: 12),
+        ])
+        updateAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var isFlipped: Bool { true }
+
+    func setPointerHovered(_ hovered: Bool) {
+        guard isHovered != hovered else { return }
+        isHovered = hovered
+        updateAppearance()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onFocusTerminal?()
+        copyCode(to: .general)
+    }
+
+    func copyCode(to pasteboard: NSPasteboard) {
+        pasteboard.clearContents()
+        pasteboard.setString(codeText, forType: .string)
+        isCopied = true
+        updateAppearance()
+        resetWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.isCopied = false
+            self?.updateAppearance()
+        }
+        resetWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
+
+    private func updateAppearance() {
+        let symbolName = isCopied ? "checkmark" : "doc.on.doc"
+        let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: isCopied ? .semibold : .regular)
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Copy code")?
+            .withSymbolConfiguration(cfg)
+        img?.isTemplate = true
+        iconView.image = img
+        iconView.contentTintColor = isCopied ? TspPalette.success : (isHovered ? TspPalette.fg : TspPalette.dim)
+        layer?.backgroundColor = isHovered ? TspPalette.pillBg.cgColor : NSColor.clear.cgColor
+    }
+}
+
+/// Selectable read-only text field tagged so `TspSurfaceView` can auto-copy its selection
+/// to the clipboard and hand keyboard focus back to the terminal when the user resumes typing.
+final class TspTableContainerView: NSView {
+    let tableMarkdown: String
+    let rowCount: Int
+    let columnCount: Int
+
+    init(tableMarkdown: String, rowCount: Int, columnCount: Int) {
+        self.tableMarkdown = tableMarkdown
+        self.rowCount = rowCount
+        self.columnCount = columnCount
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        makeCopyTableMenu()
+    }
+
+    func makeCopyTableMenu() -> NSMenu {
+        let menu = NSMenu()
+        let item = NSMenuItem(title: "Copy table", action: #selector(copyTable(_:)), keyEquivalent: "")
+        item.target = self
+        menu.addItem(item)
+        return menu
+    }
+
+    @objc func copyTable(_ sender: Any?) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(tableMarkdown, forType: .string)
+        let origBorder = layer?.borderColor
+        layer?.borderColor = TspPalette.success.cgColor
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.layer?.borderColor = origBorder
+        }
+    }
+}
+
+final class TspSvgContainerView: NSView {
+    let svgSource: String
+    let intrinsicSvgSize: NSSize
+    let imageView: NSImageView
+
+    init(svgSource: String, image: NSImage, intrinsicSize: NSSize) {
+        self.svgSource = svgSource
+        self.intrinsicSvgSize = intrinsicSize
+        self.imageView = NSImageView(image: image)
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.cornerRadius = 8
+        layer?.borderWidth = 0
+
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        imageView.imageAlignment = .alignTopLeft
+        imageView.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        imageView.setContentHuggingPriority(.init(1), for: .horizontal)
+        addSubview(imageView)
+
+        let maxWidth = imageView.widthAnchor.constraint(lessThanOrEqualToConstant: max(1, intrinsicSize.width))
+        let preferredWidth = imageView.widthAnchor.constraint(equalTo: widthAnchor)
+        preferredWidth.priority = .defaultHigh
+        let ratio = intrinsicSize.width > 0 ? (intrinsicSize.height / intrinsicSize.width) : 0.5
+        let aspect = imageView.heightAnchor.constraint(equalTo: imageView.widthAnchor, multiplier: ratio)
+
+        NSLayoutConstraint.activate([
+            imageView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            imageView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+            imageView.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            imageView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+            maxWidth,
+            preferredWidth,
+            aspect,
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0 else { return nil }
+        let local = superview.map { convert(point, from: $0) } ?? point
+        return bounds.contains(local) ? self : nil
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        makeCopySvgMenu()
+    }
+
+    func makeCopySvgMenu() -> NSMenu {
+        let menu = NSMenu()
+        let copyImg = NSMenuItem(title: "Copy", action: #selector(copyImage(_:)), keyEquivalent: "")
+        copyImg.target = self
+        menu.addItem(copyImg)
+        let copySrc = NSMenuItem(title: "Copy SVG", action: #selector(copySvg(_:)), keyEquivalent: "")
+        copySrc.target = self
+        menu.addItem(copySrc)
+        return menu
+    }
+
+    @objc func copyImage(_ sender: Any?) {
+        if copyImage(to: .general) {
+            flashCopyFeedback()
+        }
+    }
+
+    @discardableResult
+    func copyImage(to pasteboard: NSPasteboard) -> Bool {
+        guard let image = imageView.image else { return false }
+        let scale = max(window?.backingScaleFactor ?? 2.0, 2.0)
+        guard let (pngData, tiffData) = TspSvgRenderer.rasterizeImage(
+            image: image,
+            size: intrinsicSvgSize,
+            scale: scale,
+            backgroundColor: TspPalette.cardBg
+        ) else {
+            return false
+        }
+        pasteboard.clearContents()
+        var types: [NSPasteboard.PasteboardType] = [.png]
+        if tiffData != nil { types.append(.tiff) }
+        pasteboard.declareTypes(types, owner: nil)
+        pasteboard.setData(pngData, forType: .png)
+        if let tiffData {
+            pasteboard.setData(tiffData, forType: .tiff)
+        }
+        return true
+    }
+
+    @objc func copySvg(_ sender: Any?) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(svgSource, forType: .string)
+        flashCopyFeedback()
+    }
+
+    private func flashCopyFeedback() {
+        layer?.borderWidth = 1
+        layer?.borderColor = TspPalette.success.cgColor
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.layer?.borderWidth = 0
+            self?.layer?.borderColor = nil
+        }
+    }
+}
+
+enum TspSvgRenderer {
+    private static let themeColors: [String: String] = [
+        "fg": "#e0e0e0",
+        "muted": "#8f96a3",
+        "border": "#383d47",
+        "surface": "#1c1e24",
+        "accent": "#7aa2f7",
+        "success": "#4ecb71",
+        "warning": "#e5a93c",
+        "error": "#e05a5a",
+        "c1": "#6b9df2",
+        "c2": "#5ec98f",
+        "c3": "#e5a93c",
+        "c4": "#c084fc",
+        "c5": "#f07178",
+        "c6": "#56d4dd",
+    ]
+
+    static func isSvg(lang: String?, text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains("<svg") && trimmed.contains("</svg>") else { return false }
+        if let lang = lang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           lang == "svg" || lang == "image/svg+xml" {
+            return true
+        }
+        return trimmed.hasPrefix("<svg")
+    }
+
+    static func resolveThemeVariables(in svg: String) -> String {
+        var result = svg.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !result.contains("xmlns=") {
+            result = result.replacingOccurrences(
+                of: "<svg",
+                with: #"<svg xmlns="http://www.w3.org/2000/svg""#,
+                options: [],
+                range: result.range(of: "<svg")
+            )
+        }
+        if let regex = try? NSRegularExpression(pattern: #"var\(\s*--([A-Za-z0-9_-]+)\s*(?:,\s*([^)]+))?\)"#) {
+            let ns = result as NSString
+            let matches = regex.matches(in: result, range: NSRange(location: 0, length: ns.length))
+            for match in matches.reversed() {
+                let name = ns.substring(with: match.range(at: 1))
+                let fallback = match.range(at: 2).location != NSNotFound
+                    ? ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    : nil
+                let replacement = themeColors[name] ?? fallback ?? "#e0e0e0"
+                if let swiftRange = Range(match.range, in: result) {
+                    result.replaceSubrange(swiftRange, with: replacement)
+                }
+            }
+        }
+        result = result.replacingOccurrences(of: "currentColor", with: "#e0e0e0")
+        return result
+    }
+
+    static func parseIntrinsicSize(from svg: String) -> NSSize? {
+        if let vbRegex = try? NSRegularExpression(pattern: #"viewBox\s*=\s*["']([^"']+)["']"#),
+           let m = vbRegex.firstMatch(in: svg, range: NSRange(location: 0, length: (svg as NSString).length)),
+           m.range(at: 1).location != NSNotFound {
+            let raw = (svg as NSString).substring(with: m.range(at: 1))
+            let nums = raw.split(whereSeparator: { $0 == "," || $0.isWhitespace }).compactMap { Double($0) }
+            if nums.count == 4, nums[2] > 0, nums[3] > 0 {
+                return NSSize(width: nums[2], height: nums[3])
+            }
+        }
+        func attrNumber(_ attr: String) -> Double? {
+            guard let rx = try? NSRegularExpression(pattern: #"\b"# + attr + #"\s*=\s*["']([0-9]+(?:\.[0-9]+)?)"#),
+                  let m = rx.firstMatch(in: svg, range: NSRange(location: 0, length: (svg as NSString).length)),
+                  m.range(at: 1).location != NSNotFound else { return nil }
+            return Double((svg as NSString).substring(with: m.range(at: 1)))
+        }
+        if let w = attrNumber("width"), let h = attrNumber("height"), w > 0, h > 0 {
+            return NSSize(width: w, height: h)
+        }
+        return nil
+    }
+
+    static func renderImage(svgSource: String) -> (image: NSImage, size: NSSize)? {
+        let resolved = resolveThemeVariables(in: svgSource)
+        guard let data = resolved.data(using: .utf8),
+              let image = NSImage(data: data),
+              image.isValid else {
+            return nil
+        }
+        let parsed = parseIntrinsicSize(from: resolved)
+        let imgSize = parsed ?? (image.size.width > 0 && image.size.height > 0 ? image.size : NSSize(width: 600, height: 240))
+        image.size = imgSize
+        return (image, imgSize)
+    }
+
+    static func rasterizeImage(
+        image: NSImage,
+        size: NSSize,
+        scale: CGFloat = 2.0,
+        padding: CGFloat = 12,
+        backgroundColor: NSColor
+    ) -> (png: Data, tiff: Data?)? {
+        let baseW = max(1, size.width)
+        let baseH = max(1, size.height)
+        let totalW = baseW + padding * 2
+        let totalH = baseH + padding * 2
+        let maxDim: CGFloat = 4096
+        let effScale = min(max(1.0, scale), maxDim / max(totalW, totalH))
+        let pxW = max(1, Int(round(totalW * effScale)))
+        let pxH = max(1, Int(round(totalH * effScale)))
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pxW,
+            pixelsHigh: pxH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return nil
+        }
+        rep.size = NSSize(width: totalW, height: totalH)
+
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .high
+
+        backgroundColor.setFill()
+        NSRect(x: 0, y: 0, width: totalW, height: totalH).fill()
+        image.draw(
+            in: NSRect(x: padding, y: padding, width: baseW, height: baseH),
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1.0
+        )
+
+        guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
+        return (png, rep.tiffRepresentation)
+    }
+}
+
+private final class TspSelectableLabelCell: NSTextFieldCell {
+    private static func configureFieldEditor(_ textObj: NSText) {
+        guard let editor = textObj as? NSTextView else { return }
+        editor.textContainer?.lineFragmentPadding = 2
+        editor.textContainerInset = .zero
+    }
+
+    private static func resetFieldEditorScroll(_ textObj: NSText) {
+        if let clip = textObj.superview as? NSClipView, abs(clip.bounds.origin.y) > 0.5 {
+            clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: 0))
+        }
+    }
+
+    override func select(
+        withFrame rect: NSRect,
+        in controlView: NSView,
+        editor textObj: NSText,
+        delegate: Any?,
+        start selStart: Int,
+        length selLength: Int
+    ) {
+        Self.configureFieldEditor(textObj)
+        super.select(
+            withFrame: rect,
+            in: controlView,
+            editor: textObj,
+            delegate: delegate,
+            start: selStart,
+            length: selLength
+        )
+        Self.configureFieldEditor(textObj)
+        Self.resetFieldEditorScroll(textObj)
+    }
+
+    override func edit(
+        withFrame rect: NSRect,
+        in controlView: NSView,
+        editor textObj: NSText,
+        delegate: Any?,
+        event: NSEvent?
+    ) {
+        Self.configureFieldEditor(textObj)
+        super.edit(withFrame: rect, in: controlView, editor: textObj, delegate: delegate, event: event)
+        Self.configureFieldEditor(textObj)
+        Self.resetFieldEditorScroll(textObj)
+    }
+}
+
+final class TspSelectableLabel: NSTextField, NSTextViewDelegate {
+    override class var cellClass: AnyClass? {
+        get { TspSelectableLabelCell.self }
+        set { super.cellClass = newValue }
+    }
+
+    override var attributedStringValue: NSAttributedString {
+        didSet {
+            cachedMeasuredHeight = nil
+        }
+    }
+
+    override var stringValue: String {
+        didSet {
+            cachedMeasuredHeight = nil
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard isSelectable else { return nil }
+        return super.hitTest(point)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let scrollView = enclosingScrollView
+        let savedOrigin = scrollView?.contentView.bounds.origin
+        var cursor: NSView? = superview
+        while let v = cursor {
+            if let tsp = v as? TspSurfaceView {
+                tsp.onEditorDidFocus?()
+                break
+            }
+            cursor = v.superview
+        }
+        super.mouseDown(with: event)
+        if let editor = currentEditor() as? NSTextView {
+            editor.textContainer?.lineFragmentPadding = 2
+            editor.textContainerInset = .zero
+            if let clip = editor.superview as? NSClipView, abs(clip.bounds.origin.y) > 0.5 {
+                clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: 0))
+            }
+        }
+        if let scrollView, let savedOrigin,
+           abs(scrollView.contentView.bounds.origin.y - savedOrigin.y) > 0.5 {
+            scrollView.contentView.scroll(to: savedOrigin)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+    }
+
+    override func textDidEndEditing(_ notification: Notification) {
+        let scrollView = enclosingScrollView
+        let savedOrigin = scrollView?.contentView.bounds.origin
+        super.textDidEndEditing(notification)
+        if let scrollView, let savedOrigin,
+           abs(scrollView.contentView.bounds.origin.y - savedOrigin.y) > 0.5 {
+            scrollView.contentView.scroll(to: savedOrigin)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+    }
+
+    private var cachedMeasuredHeight: (width: CGFloat, length: Int, height: CGFloat)?
+
+    override func layout() {
+        super.layout()
+        guard currentEditor() == nil else { return }
+        if maximumNumberOfLines == 0, bounds.width > 0, abs(preferredMaxLayoutWidth - bounds.width) > 0.5 {
+            preferredMaxLayoutWidth = bounds.width
+            cachedMeasuredHeight = nil
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    private static let sharedMeasureStorage = NSTextStorage()
+    private static let sharedMeasureContainer: NSTextContainer = {
+        let tc = NSTextContainer(containerSize: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        tc.lineFragmentPadding = 2
+        return tc
+    }()
+    private static let sharedMeasureLayoutManager: NSLayoutManager = {
+        let lm = NSLayoutManager()
+        lm.addTextContainer(sharedMeasureContainer)
+        sharedMeasureStorage.addLayoutManager(lm)
+        return lm
+    }()
+
+    /// Measures exact multiline height using both `NSTextFieldCell` and `NSLayoutManager`
+    /// (`lineFragmentPadding = 2`, matching `TspSelectableLabelCell` and the field editor) so
+    /// mixed sans/mono lines with `lineSpacing` never undermeasure and drop the last line when inactive.
+    private func measureMultilineHeight(forWidth width: CGFloat) -> CGFloat {
+        let cellH = cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: .greatestFiniteMagnitude)).height ?? 0
+        let attr = attributedStringValue
+        guard attr.length > 0 else { return ceil(cellH) + 4 }
+        let storage = Self.sharedMeasureStorage
+        let container = Self.sharedMeasureContainer
+        let layoutManager = Self.sharedMeasureLayoutManager
+        container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+        storage.setAttributedString(attr)
+        layoutManager.ensureLayout(for: container)
+        let lmH = layoutManager.usedRect(for: container).height
+        return ceil(max(cellH, lmH)) + 4
+    }
+
+
+    override var intrinsicContentSize: NSSize {
+        guard maximumNumberOfLines == 0 else { return super.intrinsicContentSize }
+        let width = preferredMaxLayoutWidth > 0 ? preferredMaxLayoutWidth : bounds.width
+        guard width > 0 else { return super.intrinsicContentSize }
+        let len = attributedStringValue.length
+        if let cached = cachedMeasuredHeight,
+           abs(cached.width - width) < 0.5,
+           cached.length == len {
+            return NSSize(width: NSView.noIntrinsicMetric, height: cached.height)
+        }
+        let height = measureMultilineHeight(forWidth: width)
+        cachedMeasuredHeight = (width: width, length: len, height: height)
+        return NSSize(width: NSView.noIntrinsicMetric, height: height)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        var cursor: NSView? = superview
+        while let v = cursor {
+            if let table = v as? TspTableContainerView {
+                return table.makeCopyTableMenu()
+            }
+            cursor = v.superview
+        }
+        return super.menu(for: event)
+    }
+}
+
+private nonisolated(unsafe) var tspDynamicToolTipKey: UInt8 = 0
+
+extension NSView {
+    /// Lightweight tooltip text served by `TspSurfaceView`'s single `NSViewToolTipOwner`
+    /// rect instead of registering one WindowServer `NSTrackingArea` per conversation node.
+    var tspDynamicToolTip: String? {
+        get { objc_getAssociatedObject(self, &tspDynamicToolTipKey) as? String }
+        set { objc_setAssociatedObject(self, &tspDynamicToolTipKey, newValue, .OBJC_ASSOCIATION_COPY_NONATOMIC) }
+    }
+}
+
+enum TspTerminalMenuAction {
+    case clearTerminal
+    case increaseFontSize
+    case decreaseFontSize
+}
+
+/// Parsed `decor` range on a TSP `editor`/`input` node (UTF-16 offsets).

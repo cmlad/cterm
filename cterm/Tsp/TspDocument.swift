@@ -36,6 +36,8 @@ final class TspNode {
     var subtreeVersion: UInt64
     /// Monotonic local start timestamps (`nowMs - age`) for duration keys (§5.4).
     var ageStarts: [String: Double] = [:]
+    /// The `age` last sent per duration key; a negative one makes that key a countdown.
+    var ageSent: [String: Double] = [:]
     var lastMutationSequence: Int = 0
     var estimatedBytes: Int = 0
 
@@ -71,28 +73,54 @@ final class TspNode {
     }
 
     func updateAgeStarts(from patch: [String: TspValue], nowMs: Double) {
+        // Every arrival of a top-level `age` re-anchors, even an unchanged value (a reset countdown).
         if let age = patch["age"]?.numberValue {
             ageStarts["age"] = nowMs - age
+            ageSent["age"] = age
         } else if patch["age"]?.isNull == true {
-            ageStarts.removeValue(forKey: "age")
+            clearAge("age")
         }
-        // Nested age paths used by `agent` kind (§5.4).
+        // Nested age paths used by `agent` kind (§5.4) re-anchor only when the value changes, so
+        // resending `stats` for another field keeps its clock running smoothly.
         for nestedKey in ["stats", "tool", "retry"] {
+            let key = "\(nestedKey).age"
             if let nested = patch[nestedKey]?.objectValue {
                 if let age = nested["age"]?.numberValue {
-                    ageStarts["\(nestedKey).age"] = nowMs - age
+                    if ageSent[key] != age || ageStarts[key] == nil {
+                        ageStarts[key] = nowMs - age
+                        ageSent[key] = age
+                    }
                 } else if nested["age"]?.isNull == true {
-                    ageStarts.removeValue(forKey: "\(nestedKey).age")
+                    clearAge(key)
                 }
             } else if patch[nestedKey]?.isNull == true {
-                ageStarts.removeValue(forKey: "\(nestedKey).age")
+                clearAge(key)
             }
         }
     }
 
-    func displayedAgeMs(key: String = "age", nowMs: Double) -> Double? {
+    private func clearAge(_ key: String) {
+        ageStarts.removeValue(forKey: key)
+        ageSent.removeValue(forKey: key)
+    }
+
+    /// Whether duration `key` counts down (it arrived negative) rather than up.
+    func isCountdown(key: String = "age") -> Bool {
+        (ageSent[key] ?? 0) < 0
+    }
+
+    /// Signed age at `nowMs`: a count-up grows from its anchor; a countdown is minus the time left
+    /// and stops at 0, never turning into a count-up.
+    func signedAgeMs(key: String = "age", nowMs: Double) -> Double? {
         guard let start = ageStarts[key] else { return nil }
-        return nowMs - start
+        let age = nowMs - start
+        return isCountdown(key: key) ? min(0, age) : age
+    }
+
+    /// Milliseconds to show for duration `key`: time elapsed, or time left on a countdown.
+    func displayedAgeMs(key: String = "age", nowMs: Double) -> Double? {
+        guard let age = signedAgeMs(key: key, nowMs: nowMs) else { return nil }
+        return isCountdown(key: key) ? -age : age
     }
 
     func recomputeEstimatedBytes() {
@@ -239,8 +267,9 @@ final class TspDocument {
 
         func restoredProps(_ node: TspNode) -> [String: TspValue] {
             var props = node.props
-            for (path, start) in node.ageStarts {
-                let elapsed = TspValue.number(max(0, nowMs - start))
+            for path in node.ageStarts.keys {
+                let signed = node.signedAgeMs(key: path, nowMs: nowMs) ?? 0
+                let elapsed = TspValue.number(node.isCountdown(key: path) ? signed : max(0, signed))
                 if path == "age" {
                     props["age"] = elapsed
                 } else {
@@ -421,6 +450,7 @@ final class TspDocument {
             copy.settled = node.settled
             copy.subtreeVersion = node.subtreeVersion
             copy.ageStarts = node.ageStarts
+            copy.ageSent = node.ageSent
             copy.lastMutationSequence = node.lastMutationSequence
             copy.estimatedBytes = node.estimatedBytes
             copies[id] = copy

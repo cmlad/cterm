@@ -1,0 +1,62 @@
+# cterm Agent Instructions
+
+## Session Safety (CRITICAL)
+- Agents often run **inside** a live `cterm` session. NEVER run `pkill`/`killall` on `cterm` or `cterm-mux`, and NEVER touch the default mux socket (`~/Library/Application Support/cterm/mux-v1.sock`).
+- Always isolate test runs with explicit `--socket /tmp/...` (for `cterm-mux`) and `--mux-socket /tmp/... --control-socket /tmp/... --no-activate` (for `cterm.app`), scrubbing inherited `CTERM_MUX_SOCKET`, `CTERM_CONTROL_SOCKET`, `TERN_PANE_SOCKET`, and `TERN_BLOCK_ID` env vars, and terminate only child PIDs you spawned.
+
+## Autonomous Testing & Visual Verification
+
+Prefer running tests via `xcodebuild` (allowlisted in `saferun`) with an isolated `-derivedDataPath` (e.g. `.build/DerivedData-test`) so concurrent builds/agents do not collide on `build.db`.
+
+### 1. Fast UI & Layout Iteration (Offscreen Snapshots — ~1-2s, no app rebuild)
+Use the lightweight `ctermTests` scheme (skips rebuilding `cterm.app` and `cterm-mux`) after editing TSP views, `TabBarView`, `PaneTree` chrome, or AppKit layout/styling:
+```sh
+xcodebuild -project cterm.xcodeproj -scheme ctermTests -configuration Debug \
+  -derivedDataPath .build/DerivedData-test \
+  -only-testing:ctermTests/UiSnapshotTests test
+```
+- Renders offscreen 2x Retina PNGs into `.build/snapshots/` (override dir with `CTERM_SNAPSHOT_DIR`) and asserts `ViewLayoutAudit` invariants (no `NaN`/negative frames, zero-sized text/controls, vertical text clipping, or horizontal overflow—including inside vertical-only scroll views).
+- Inspect the generated PNGs directly with the `read` tool to catch typography, spacing, clipping, contrast, or layout bugs visually, or diff before/after captures with `magick compare -metric AE before.png after.png diff.png`.
+- Add new fixtures in `ctermTests/UiSnapshotTests.swift` whenever fixing a visual regression so it stays covered.
+- Real omp documents: capture a live pane with the `dump_tsp` control command (e.g. resume a session with `omp --resume <copy-of-session.jsonl>` inside an isolated `cterm.app`), then render every page offscreen with `TEST_RUNNER_CTERM_TSP_DUMPS=/path/a.json:/path/b.json` (optional `TEST_RUNNER_CTERM_TSP_DUMP_WIDTH`) and `-only-testing:ctermTests/UiSnapshotTests/testRenderRecordedTspDumps` → `<snapshots>/dump-<name>/NNN.png`.
+
+### 2. Live Isolated E2E (`cterm-mux` + `cterm.app` — ~2s, no focus steal)
+Run `ControlServerTests` to verify full-stack behavior (isolated `cterm-mux` + `cterm.app --no-activate --control-socket`, real PTY execution, pane splits, tabs, TSP injection, layout audit, and live window/pane/tabbar screenshots):
+```sh
+xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Debug \
+  -derivedDataPath .build/DerivedData-test \
+  -only-testing:ctermTests/ControlServerTests test
+```
+- Writes live captures to `.build/e2e-shots/` (`e2e-window.png`, `e2e-tsp.png`, `e2e-tabbar.png`). Inspect with `read`.
+- To add a new end-to-end test scenario that runs without `saferun` prompts, add a test method in `ctermTests/ControlServerTests.swift` using the existing isolated `Process` + `sendControl` pattern.
+
+### 3. Targeted Unit Tests (use `-scheme ctermTests` for fast runs)
+Run only the relevant test class(es) instead of the full suite during iteration:
+- `ctermTests/TspTests` — TSP wire protocol, document model, native editor behavior
+- `ctermTests/PaneTreeTests` — split tree geometry and mutations
+- `ctermTests/MuxTests` — `cterm-mux` protocol, framing, and reconnect behavior
+- `ctermTests/AgentAttentionTests` — tab/pane attention badges
+- `ctermTests/OmpForkServerTests` — fork IPC server
+
+### 4. Interactive Control Socket & Standalone E2E Scripts
+Both `Scripts/cterm-e2e.sh` and `Scripts/cterm-ctl.sh` are allowlisted in `~/config/saferun.yaml`:
+- `Scripts/cterm-e2e.sh [--no-build] [--config Debug|Release] [--shots-dir <dir>] [--derived-data <dir>]`
+- `Scripts/cterm-ctl.sh <control.sock> <ping|state|wait_idle|screenshot|audit|action|send_pty|inject_tsp|dump_tsp|key|click|click-node|hover|hover-node|scroll|drag|read_terminal|view_tree|raw> ...`
+
+Control socket (`--control-socket <path>` / `CTERM_CONTROL_SOCKET`, NDJSON over Unix socket, `0600`) commands:
+- `ping`, `state`, `wait_idle` (`timeout_ms`)
+- `screenshot` (`path`, `target`: `window|content|pane|tsp|tabbar`, `mode`: `view|window|content|screencapture`, `scale`) — note: `view`/`window`/`content` use `cacheDisplay` (pure AppKit/TSP); `screencapture` captures Ghostty Metal surfaces when Screen Recording is granted
+- `read_terminal` (`pane`, `scope`: `viewport|active|screen|selection`) — reads Ghostty terminal text + grid dimensions directly without Metal/Screen Recording capture
+- `view_tree` (`target`: `window|content|pane|tsp|tabbar`, `max_depth`) — dumps AppKit view hierarchy, frames, text, and `tsp:<node-id>` identifiers
+- `audit` (`target`: `window|content|pane|tsp|tabbar`) — runs `ViewLayoutAudit` (invalid frames, zero-size texts/controls, clipped texts, horizontal overflows including inside vertical-only scroll views)
+- `action` (`name`: `new_window`, `new_tab`, `close_pane`, `split_right`, `split_down`, `toggle_maximize`, `equalize`, `focus_left|right|up|down|next|prev`, `next_tab`, `prev_tab`, `select_tab`, `rename_tab` (`title`), `focus_pane`, `open_search` (`query`), `close_search`, `search_query` (`query`), `search_next`, `search_prev`, `resize_window` (`width`, `height`), `clear`, `increase_font`, `decrease_font`, `reset_font`, `quit`)
+- `send_pty` (`text` or `base64`), `inject_tsp` (`payload` or `payloads[]`, `reset`), `dump_tsp` (`path`: writes the pane's TSP surfaces as a JSON array of replayable `inject_tsp` payloads)
+- `key` (`chars`, `key_code`, `modifiers` or `mods`, `chars_ignoring_mods`, `send_key_up`)
+- `click` (`target`, `x`, `y` or `node_id`, `button`: `left|right`, `clicks`, `modifiers`/`mods`, `origin`: `top_left|bottom_left`)
+- `hover` (`target`, `x`, `y` or `node_id`, or `clear: true`)
+- `scroll` (`target`: `tsp|pane`, `dx`, `dy`, `to_y`, `to_top`, `to_bottom`)
+- `drag` (`target`, `from_x`, `from_y`, `to_x`, `to_y`, `steps`, `modifiers`/`mods`)
+
+Launch flags for non-disruptive testing:
+- `cterm-mux serve --socket /tmp/<unique>.sock` (note `--socket`, not `--mux-socket`)
+- `cterm.app/Contents/MacOS/cterm --mux-socket /tmp/<unique>.sock --control-socket /tmp/<unique>.ctrl.sock --no-activate`

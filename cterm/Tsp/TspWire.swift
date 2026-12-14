@@ -14,6 +14,14 @@ nonisolated enum TspValue: Equatable, Hashable, Sendable {
         return nil
     }
 
+    /// Display text of a prop that omp sends either as a string or as a styled span array (`[{t,s}]`).
+    var textValue: String? {
+        if case let .string(s) = self { return s }
+        guard case let .array(spans) = self else { return nil }
+        let joined = spans.compactMap { $0["t"]?.stringValue }.joined()
+        return joined.isEmpty ? nil : joined
+    }
+
     var boolValue: Bool? {
         if case let .bool(b) = self { return b }
         return nil

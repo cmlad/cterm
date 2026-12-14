@@ -1,5 +1,74 @@
 import AppKit
 
+/// Lightweight per-tab container whose visibility toggles via `CALayer.isHidden` in O(1)
+/// instead of `NSView.isHidden`, avoiding multi-thousand-view AppKit tree walks and Core
+/// Animation backing-store evictions on tab switches while blocking hit-testing and
+/// accessibility for inactive tabs.
+@MainActor
+final class TabHostView: NSView {
+    weak var hostedView: NSView?
+
+    var isTabActive: Bool = true {
+        didSet {
+            guard isTabActive != oldValue else { return }
+            layer?.isHidden = !isTabActive
+            layer?.zPosition = isTabActive ? 1 : 0
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.zPosition = 1
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func mount(_ view: NSView) {
+        hostedView = view
+        view.translatesAutoresizingMaskIntoConstraints = true
+        view.autoresizingMask = []
+        view.frame = bounds
+        if view.superview !== self {
+            addSubview(view)
+        }
+    }
+
+    override func layout() {
+        guard isTabActive else { return }
+        super.layout()
+        if let hostedView, hostedView.frame != bounds {
+            hostedView.frame = bounds
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard isTabActive else { return nil }
+        return super.hitTest(point)
+    }
+
+    override func isAccessibilityElement() -> Bool { false }
+
+    override func accessibilityChildren() -> [Any]? {
+        isTabActive ? super.accessibilityChildren() : []
+    }
+
+    static func isViewInActiveTab(_ view: NSView) -> Bool {
+        var cursor: NSView? = view
+        while let current = cursor {
+            if let host = current as? TabHostView {
+                return host.isTabActive
+            }
+            cursor = current.superview
+        }
+        return true
+    }
+}
+
 @MainActor
 private final class TerminalSplitView: NSSplitView {
     private static let lineColor = NSColor(
@@ -12,6 +81,14 @@ private final class TerminalSplitView: NSSplitView {
     override var dividerColor: NSColor { Self.lineColor }
 
     var onDividerTrackingEnded: (() -> Void)?
+
+    override func resetCursorRects() {
+        guard TabHostView.isViewInActiveTab(self) else {
+            discardCursorRects()
+            return
+        }
+        super.resetCursorRects()
+    }
 
     override func mouseDown(with event: NSEvent) {
         let before = arrangedSubviews.map(\.frame)
@@ -596,6 +673,7 @@ final class PaneScrollerView: NSScroller {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard TabHostView.isViewInActiveTab(self) else { return }
         isHovering = true
         if isScrollable {
             hideWorkItem?.cancel()
@@ -605,6 +683,7 @@ final class PaneScrollerView: NSScroller {
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard isHovering else { return }
         isHovering = false
         scheduleHide()
     }
@@ -720,6 +799,7 @@ final class PaneTree<Leaf: NSView> {
         let scroller: PaneScrollerView
         private(set) var tspOverlay: NSView?
         private let searchBarTrailingConstraint: NSLayoutConstraint
+        private var currentAttentionState: AgentAttentionState?
 
         var isMaximizedBadgeVisible: Bool {
             get { !maximizedBadge.isHidden }
@@ -734,6 +814,8 @@ final class PaneTree<Leaf: NSView> {
         }
 
         func setAttention(_ state: AgentAttentionState?) {
+            guard currentAttentionState != state else { return }
+            currentAttentionState = state
             switch state {
             case .waiting:
                 attentionDot.layer?.backgroundColor = NSColor(srgbRed: 0xe5 / 255.0, green: 0xa9 / 255.0, blue: 0x3c / 255.0, alpha: 1.0).cgColor
@@ -1122,6 +1204,20 @@ final class PaneTree<Leaf: NSView> {
         return result
     }
 
+    var splitViews: [NSSplitView] {
+        guard let root else { return [] }
+        var result: [NSSplitView] = []
+        collectSplitViews(root, into: &result)
+        return result
+    }
+
+    private func collectSplitViews(_ node: Node, into result: inout [NSSplitView]) {
+        guard let branch = node as? BranchNode else { return }
+        result.append(branch.splitController.splitView)
+        collectSplitViews(branch.first, into: &result)
+        collectSplitViews(branch.second, into: &result)
+    }
+
     func contains(_ leaf: Leaf) -> Bool {
         leafNode(for: leaf) != nil
     }
@@ -1363,7 +1459,10 @@ final class PaneTree<Leaf: NSView> {
     func updateDimming(activeLeaf: Leaf?, enabled: Bool) {
         let shouldDim = enabled && zoomedLeaf == nil && leaves.count > 1
         for node in leafNodes() {
-            node.dimmingView.isHidden = !(shouldDim && node.leaf !== activeLeaf)
+            let shouldHide = !(shouldDim && node.leaf !== activeLeaf)
+            if node.dimmingView.isHidden != shouldHide {
+                node.dimmingView.isHidden = shouldHide
+            }
         }
     }
 

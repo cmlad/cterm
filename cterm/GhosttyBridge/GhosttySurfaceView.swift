@@ -88,6 +88,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     private var hoveredURL: String?
     private var focused = false
     private var occluded = true
+    private var ghosttyOccluded = true
     private var passwordInput = false
     private var suppressNextLeftMouseUp = false
     private var pressureStage = 0
@@ -99,7 +100,9 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     weak var tspOverlayView: TspSurfaceView?
     private(set) var isApplyingCheckpoint = false
     private(set) lazy var tspSession: TspSession = {
-        let session = TspSession(role: .mirror) { _ in }
+        let session = TspSession(role: .mirror) { [weak self] data in
+            self?.forwardExternalWrite(data)
+        }
         session.onUpdate = { [weak self] in
             self?.tspOverlayView?.scheduleRender()
         }
@@ -230,13 +233,22 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         owner?.surfaceDidRequestClose(self, processAlive: processAlive)
     }
 
-    func setOccluded(_ value: Bool) {
+    func setOccluded(_ value: Bool, catchUpStaggerIndex: Int = 0) {
         guard occluded != value else { return }
         occluded = value
-        if let surface { ghostty_surface_set_occlusion(surface, !value) }
+        updateGhosttyOcclusion()
         tspSession.setVisible(!value)
+        tspOverlayView?.setOccluded(value, catchUpStaggerIndex: catchUpStaggerIndex)
         muxClient.visibility(paneID, visible: !value)
     }
+
+    func updateGhosttyOcclusion() {
+        let effective = occluded || (tspOverlayView?.isHidden == false)
+        guard ghosttyOccluded != effective else { return }
+        ghosttyOccluded = effective
+        if let surface { ghostty_surface_set_occlusion(surface, !effective) }
+    }
+
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
@@ -267,7 +279,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     func markFocusedForTspEditor() {
-        if window?.isKeyWindow == true {
+        if window?.isKeyWindow == true || owner?.isEffectivelyActiveWindow == true {
             applyFocus(true)
             owner?.surfaceDidFocus(self)
         }
@@ -368,16 +380,19 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     override func resetCursorRects() {
         discardCursorRects()
+        guard !occluded else { return }
         addCursorRect(bounds, cursor: mouseVisible ? cursor : .arrow)
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard !occluded else { return }
         mouseIsInside = true
         updateMousePosition(event)
         window?.invalidateCursorRects(for: self)
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard mouseIsInside else { return }
         mouseIsInside = false
         if hoveredURL != nil { setHoveredURL(nil) }
         if NSEvent.pressedMouseButtons == 0, let surface {
@@ -385,7 +400,10 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         }
     }
 
-    override func mouseMoved(with event: NSEvent) { updateMousePosition(event) }
+    override func mouseMoved(with event: NSEvent) {
+        guard !occluded else { return }
+        updateMousePosition(event)
+    }
     override func mouseDragged(with event: NSEvent) { updateMousePosition(event) }
     override func rightMouseDragged(with event: NSEvent) { updateMousePosition(event) }
     override func otherMouseDragged(with event: NSEvent) { updateMousePosition(event) }
@@ -472,11 +490,18 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
             return
         }
         // TSP §7.1 chat paging: plain PgUp/PgDn scrolls inline `main` locally when dock editor is focused.
+        let plainMods = event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty
         if tspOverlayView?.isHidden == false,
-           tspSession.shouldInterceptPageKey(),
-           event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty,
-           (event.keyCode == 0x74 || event.keyCode == 0x79) {
+           plainMods,
+           (event.keyCode == 0x74 || event.keyCode == 0x79),
+           tspSession.shouldInterceptPageKey() {
             tspOverlayView?.scrollMainPage(up: event.keyCode == 0x74)
+            return
+        }
+        if tspOverlayView?.isHidden == false,
+           plainMods,
+           (event.keyCode == 0x24 || event.keyCode == 0x4C),
+           tspSession.acceptSelectedAutocomplete() {
             return
         }
 
@@ -559,6 +584,9 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder !== self {
+            return super.performKeyEquivalent(with: event)
+        }
         guard event.type == .keyDown, focused else { return false }
 
         let equivalent: String
@@ -801,17 +829,95 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     @IBAction override func selectAll(_ sender: Any?) { performBinding("select_all") }
     @IBAction func increaseFontSize(_ sender: Any?) { performBinding("increase_font_size:1") }
     @IBAction func decreaseFontSize(_ sender: Any?) { performBinding("decrease_font_size:1") }
+    @IBAction func resetFontSize(_ sender: Any?) { performBinding("reset_font_size") }
     @IBAction func clearTerminal(_ sender: Any?) { performBinding("clear_screen") }
 
-    func beginSearchAction() { performBinding("start_search") }
+    /// Reads terminal text directly from Ghostty's screen buffer (bypasses Metal GPU capture).
+    /// `scope`: `"viewport"` (default), `"active"`, `"screen"`, or `"selection"`.
+    func readTerminalText(scope: String = "viewport") -> String? {
+        guard let surface else { return nil }
+        var text = ghostty_text_s()
+        if scope == "selection" {
+            guard ghostty_surface_read_selection(surface, &text) else { return "" }
+            defer { ghostty_surface_free_text(surface, &text) }
+            guard let ptr = text.text else { return "" }
+            return String(cString: ptr)
+        }
+        let tag: ghostty_point_tag_e
+        switch scope {
+        case "screen": tag = GHOSTTY_POINT_SCREEN
+        case "active": tag = GHOSTTY_POINT_ACTIVE
+        default: tag = GHOSTTY_POINT_VIEWPORT
+        }
+        let selection = ghostty_selection_s(
+            top_left: ghostty_point_s(tag: tag, coord: GHOSTTY_POINT_COORD_TOP_LEFT, x: 0, y: 0),
+            bottom_right: ghostty_point_s(tag: tag, coord: GHOSTTY_POINT_COORD_BOTTOM_RIGHT, x: 0, y: 0),
+            rectangle: false
+        )
+        guard ghostty_surface_read_text(surface, selection, &text) else { return nil }
+        defer { ghostty_surface_free_text(surface, &text) }
+        guard let ptr = text.text else { return "" }
+        if text.text_len > 0 {
+            let bytes = UnsafeBufferPointer(start: ptr, count: Int(text.text_len))
+            return String(decoding: bytes.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        }
+        return String(cString: ptr)
+    }
+
+    func terminalGridMetrics() -> [String: Any] {
+        guard let surface else { return [:] }
+        let s = ghostty_surface_size(surface)
+        return [
+            "columns": Int(s.columns),
+            "rows": Int(s.rows),
+            "width_px": Int(s.width_px),
+            "height_px": Int(s.height_px),
+            "cell_width_px": Int(s.cell_width_px),
+            "cell_height_px": Int(s.cell_height_px),
+            "focused": focused,
+            "has_selection": hasSelection,
+        ]
+    }
+
+    /// The omp overlay that takes find instead of the grid it covers while its surface is up.
+    private var tspFindTarget: TspSurfaceView? {
+        guard let tsp = tspOverlayView, tspSession.activeSurface != nil else { return nil }
+        if tsp.onFindResultsChanged == nil {
+            tsp.onFindResultsChanged = { [weak self] total, selected in
+                self?.handleSearchTotal(total)
+                self?.handleSearchSelected(selected)
+            }
+        }
+        return tsp
+    }
+
+    /// Whether the search bar searches the omp transcript rather than the terminal grid.
+    var routesSearchToTsp: Bool { tspFindTarget != nil }
+
+    func beginSearchAction() {
+        if tspFindTarget != nil {
+            handleStartSearch(needle: nil)
+            return
+        }
+        performBinding("start_search")
+    }
     func endSearchAction() {
         cancelPendingSearch()
+        if let tsp = tspOverlayView, tsp.isFindActive || tspFindTarget != nil {
+            tsp.endFind()
+            handleEndSearch()
+            return
+        }
         performBinding("end_search")
     }
     func searchSelectionAction() { performBinding("search_selection") }
 
     func scheduleSearch(_ needle: String) {
         cancelPendingSearch()
+        if let tsp = tspFindTarget {
+            tsp.updateFind(query: needle)
+            return
+        }
         if needle.isEmpty || needle.count >= 3 {
             performBinding("search:\(needle)")
             return
@@ -824,12 +930,21 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300), execute: work)
     }
 
+    /// Next match: older, like the grid's `navigate_search:next`.
     func navigateSearchNext() {
+        if let tsp = tspFindTarget {
+            tsp.stepFind(back: true)
+            return
+        }
         flushPendingSearch()
         performBinding("navigate_search:next")
     }
 
     func navigateSearchPrevious() {
+        if let tsp = tspFindTarget {
+            tsp.stepFind(back: false)
+            return
+        }
         flushPendingSearch()
         performBinding("navigate_search:previous")
     }
@@ -1001,11 +1116,20 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     func applyProcessMetadata(_ metadata: MuxProcessMetadata) {
-        if let cwd = metadata.workingDirectory { workingDirectory = cwd }
-        if let executable = metadata.executableBasename { executableName = executable }
+        var displayChanged = false
+        if let cwd = metadata.workingDirectory, cwd != workingDirectory {
+            workingDirectory = cwd
+            displayChanged = true
+        }
+        if let executable = metadata.executableBasename, executable != executableName {
+            executableName = executable
+            displayChanged = true
+        }
         passwordInput = !metadata.echoEnabled
         updateSecureInput()
-        owner?.surfaceTitleDidChange(self)
+        if displayChanged {
+            owner?.surfaceTitleDidChange(self)
+        }
     }
 
     func applyExit(status: Int32) {
@@ -1065,17 +1189,9 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        let pb = sender.draggingPasteboard
-        let parts: [String] = (pb.pasteboardItems ?? []).compactMap { item in
-            if let plist = item.propertyList(forType: .fileURL),
-               let url = NSURL(pasteboardPropertyList: plist, ofType: .fileURL) as URL?,
-               url.isFileURL {
-                return ShellEscape.escape(url.path)
-            }
-            return item.string(forType: .string)
+        guard let joined = TspSurfaceView.pasteText(from: sender.draggingPasteboard), !joined.isEmpty else {
+            return false
         }
-        guard !parts.isEmpty else { return false }
-        let joined = parts.joined(separator: " ")
         DispatchQueue.main.async { [weak self] in
             self?.pasteText(joined)
         }
@@ -1115,16 +1231,23 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     func setTerminalTitle(_ value: String) {
+        guard value != terminalTitle else { return }
         terminalTitle = value
-        owner?.surfaceTitleDidChange(self)
-        tspOverlayView?.invalidateDockForChromeUpdate()
+        if let owner {
+            owner.surfaceTitleDidChange(self)
+        } else {
+            tspOverlayView?.refreshComposerMetadata()
+        }
     }
 
     func setWorkingDirectory(_ value: String) {
         guard !value.isEmpty, value != workingDirectory else { return }
         workingDirectory = value
-        owner?.surfaceTitleDidChange(self)
-        tspOverlayView?.invalidateDockForChromeUpdate()
+        if let owner {
+            owner.surfaceTitleDidChange(self)
+        } else {
+            tspOverlayView?.refreshComposerMetadata()
+        }
     }
 
 

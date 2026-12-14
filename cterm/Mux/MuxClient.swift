@@ -576,7 +576,7 @@ final class MuxClient {
             } catch {
                 // Fall back to a detached responsibility-disclaimed daemon when launchd
                 // cannot spawn the agent (e.g. stale BTM bundle path, launchd throttle,
-                // or disabled Background Items), matching Tern's launch policy.
+                // or disabled Background Items).
                 try spawnDetachedDaemon(helper: helper)
                 return
             }

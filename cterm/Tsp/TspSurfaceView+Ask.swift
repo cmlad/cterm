@@ -1,0 +1,996 @@
+import AppKit
+
+// MARK: - omp ask: docked ask, inline ask card, swipe deck, buttons
+
+/// Neutral fills and lines for the ask surfaces (layer fills and a raised face on a dark canvas).
+enum TspAskStyle {
+    static let fill = NSColor(white: 1, alpha: 0.06)
+    static let fillStrong = NSColor(white: 1, alpha: 0.11)
+    static let hairline = NSColor(white: 1, alpha: 0.08)
+    static let raised = NSColor(srgbRed: 0.10, green: 0.10, blue: 0.105, alpha: 1)
+    static let secondaryText = NSColor(srgbRed: 0.76, green: 0.77, blue: 0.79, alpha: 1)
+    static let ring = NSColor(white: 1, alpha: 0.30)
+    static let chosenFill = TspPalette.fg
+    static let chosenInk = NSColor.black
+    static let primaryFill = NSColor(white: 0.92, alpha: 1)
+    static let primaryInk = NSColor.black
+}
+
+/// The radio (or, for a multi-select question, a rounded check box) leading an ask option row:
+/// a ring until chosen, then filled with a dot (radio) or a check.
+final class TspAskMarkView: NSView {
+    var isCheck = false { didSet { needsDisplay = true } }
+    var isChosen = false { didSet { needsDisplay = true } }
+
+    override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize { NSSize(width: 16, height: 16) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 0.75, dy: 0.75)
+        let shape = isCheck
+            ? NSBezierPath(roundedRect: rect, xRadius: 4.5, yRadius: 4.5)
+            : NSBezierPath(ovalIn: rect)
+        guard isChosen else {
+            TspAskStyle.ring.setStroke()
+            shape.lineWidth = 1.5
+            shape.stroke()
+            return
+        }
+        TspAskStyle.chosenFill.setFill()
+        shape.fill()
+        TspAskStyle.chosenInk.setFill()
+        TspAskStyle.chosenInk.setStroke()
+        if isCheck {
+            let check = NSBezierPath()
+            check.move(to: NSPoint(x: bounds.minX + 4.2, y: bounds.midY + 0.2))
+            check.line(to: NSPoint(x: bounds.minX + 6.9, y: bounds.midY + 2.9))
+            check.line(to: NSPoint(x: bounds.maxX - 3.8, y: bounds.minY + 5.0))
+            check.lineWidth = 1.8
+            check.lineCapStyle = .round
+            check.lineJoinStyle = .round
+            check.stroke()
+        } else {
+            let r: CGFloat = 2.75
+            NSBezierPath(ovalIn: NSRect(x: bounds.midX - r, y: bounds.midY - r, width: r * 2, height: r * 2)).fill()
+        }
+    }
+}
+
+/// A countdown ring (`meter` with `style: "ring"`): the arc runs from twelve o'clock clockwise.
+final class TspRingMeterView: NSView {
+    var value: CGFloat = 0 { didSet { needsDisplay = true } }
+    var diameter: CGFloat = 14 { didSet { invalidateIntrinsicContentSize() } }
+
+    override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize { NSSize(width: diameter, height: diameter) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let lineWidth: CGFloat = 2
+        let rect = NSRect(x: (bounds.width - diameter) / 2, y: (bounds.height - diameter) / 2, width: diameter, height: diameter)
+            .insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+        let track = NSBezierPath(ovalIn: rect)
+        track.lineWidth = lineWidth
+        TspAskStyle.fillStrong.setStroke()
+        track.stroke()
+        let v = max(0, min(1, value))
+        guard v > 0 else { return }
+        let center = NSPoint(x: rect.midX, y: rect.midY)
+        let arc = NSBezierPath()
+        // Flipped view: -90° is twelve o'clock and increasing angles run clockwise.
+        arc.appendArc(withCenter: center, radius: rect.width / 2, startAngle: -90, endAngle: -90 + 360 * v, clockwise: false)
+        arc.lineWidth = lineWidth
+        arc.lineCapStyle = .round
+        (v < 0.2 ? TspPalette.warning : TspPalette.muted).setStroke()
+        arc.stroke()
+    }
+}
+
+extension TspSurfaceView {
+    /// Routes omp's ask roles to their renderers; nil for every other node.
+    func buildAskRole(
+        _ node: TspNode,
+        doc: TspDocument,
+        surface: TspSurface,
+        sans: Bool,
+        nowMs: Double
+    ) -> NSView? {
+        guard let role = node.role else { return nil }
+        switch role {
+        case "omp.editor.ask":
+            return buildAskShell(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        case "omp.ask.options" where node.kind == "list":
+            return buildAskOptions(node, doc: doc, surface: surface, sans: sans)
+        case "omp.ask.option", "omp.ask.check", "omp.ask.other", "omp.ask.other.check":
+            return node.kind == "item" ? buildAskOption(node, doc: doc, surface: surface, sans: sans) : nil
+        case "omp.ask.question" where node.kind == "md":
+            let text = (node.props["text"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = makeLabel(TspTextFormatter.inlineMarkdown(text, sans: sans, size: 15, weight: .semibold, color: TspPalette.fg))
+            return askPadded(label, NSEdgeInsets(top: 2, left: 12, bottom: 2, right: 12))
+        case "omp.ask.preview" where node.kind == "md":
+            let box = askPadded(buildMarkdown(node, sans: sans), NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12))
+            box.wantsLayer = true
+            box.layer?.backgroundColor = TspAskStyle.fill.cgColor
+            box.layer?.cornerRadius = 10
+            return askPadded(box, NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 12))
+        case "omp.ask.answers" where node.kind == "kv":
+            return buildAskAnswers(node, sans: sans)
+        case "omp.ask.form":
+            // In the docked ask the form sits at the question's inset; the inline card pads it already.
+            let inShell = node.parentId.flatMap { doc.node($0) }.flatMap { $0.parentId }.flatMap { doc.node($0) }?.role
+                == "omp.editor.ask"
+            let stack = askChildStack(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: inShell ? 24 : 14)
+            return inShell ? askPadded(stack, NSEdgeInsets(top: 6, left: 12, bottom: 4, right: 12)) : stack
+        case "omp.tool.answer", "omp.tool.answer.off":
+            return node.kind == "row" ? buildToolAnswerRow(node, doc: doc, sans: sans) : nil
+        case "omp.ask.section" where node.kind == "section":
+            return buildAskSection(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        case "omp.ask.card":
+            return buildAskCard(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        case "omp.ask.open":
+            let stack = askChildStack(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 12)
+            let face = askPadded(stack, NSEdgeInsets(top: 14, left: 18, bottom: 14, right: 18))
+            face.wantsLayer = true
+            face.layer?.backgroundColor = TspAskStyle.raised.cgColor
+            face.layer?.cornerRadius = 10
+            face.layer?.borderWidth = 1
+            face.layer?.borderColor = TspAskStyle.hairline.cgColor
+            return face
+        case "omp.ask.fold":
+            return buildAskFold(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        case "omp.ask.pills":
+            return buildAskPills(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        case "omp.ask.fold.well" where node.kind == "text":
+            let label = askLabel(node, doc: doc, sans: sans, size: 13, weight: .regular, color: TspPalette.muted, wraps: false)
+            let well = askPadded(label, NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10))
+            well.wantsLayer = true
+            well.layer?.backgroundColor = TspAskStyle.fill.cgColor
+            well.layer?.cornerRadius = 8
+            return well
+        case "omp.swipe.deck":
+            return buildSwipeDeck(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        case "omp.swipe.pips" where node.kind == "text":
+            let label = askLabel(node, doc: doc, sans: sans, size: 10, weight: .regular, color: TspPalette.dim, wraps: false)
+            return askCentered(label)
+        case "omp.swipe.buttons":
+            let row = buildStack(node, orientation: .horizontal, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+            if let stack = row as? NSStackView { stack.spacing = 14 }
+            return askCentered(row)
+        case "omp.swipe.stamp":
+            return askEmpty()
+        default:
+            guard node.kind == "text", let style = askTextStyle(role) else { return nil }
+            let label = askLabel(node, doc: doc, sans: sans, size: style.size, weight: style.weight, color: style.color, wraps: style.wraps)
+            if role == "omp.ask.notice" {
+                return askPadded(label, NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 12))
+            }
+            if role == "omp.ask.fold.mark" {
+                label.alignment = .center
+                label.widthAnchor.constraint(equalToConstant: 14).isActive = true
+                label.setContentCompressionResistancePriority(.required, for: .horizontal)
+            }
+            return label
+        }
+    }
+
+    private func askTextStyle(_ role: String) -> (size: CGFloat, weight: NSFont.Weight, color: NSColor, wraps: Bool)? {
+        switch role {
+        case "omp.ask.card.tag": return (12, .semibold, TspPalette.fg, false)
+        case "omp.ask.card.progress": return (12, .regular, TspPalette.muted, false)
+        case "omp.ask.legend": return (15, .semibold, TspPalette.fg, true)
+        case "omp.ask.fold.question": return (14, .medium, TspAskStyle.secondaryText, true)
+        case "omp.ask.fold.mark": return (12, .semibold, TspPalette.muted, false)
+        case "omp.ask.fold.answer": return (13, .regular, TspPalette.fg, true)
+        case "omp.ask.fold.note": return (13, .regular, TspPalette.muted, true)
+        case "omp.ask.text": return (14, .regular, TspAskStyle.secondaryText, true)
+        case "omp.ask.heading": return (14, .semibold, TspPalette.fg, true)
+        case "omp.ask.label": return (13, .medium, TspPalette.fg, true)
+        case "omp.ask.error": return (13, .regular, TspPalette.error, true)
+        case "omp.ask.notice": return (13, .regular, TspPalette.muted, true)
+        case "omp.ask.summary": return (13, .regular, TspPalette.fg, false)
+        case "omp.ask.skip": return (13, .medium, TspPalette.fg, true)
+        case "omp.swipe.title": return (16, .semibold, TspPalette.fg, true)
+        default: return nil
+        }
+    }
+
+    // MARK: Text
+
+    /// A text node's spans at the ask's type: `size`/`weight` for plain runs (code and strong runs keep
+    /// their faces). A list item under `omp.ask.bullets` hangs its wrapped lines under its text.
+    func askLabel(
+        _ node: TspNode,
+        doc: TspDocument,
+        sans: Bool,
+        size: CGFloat,
+        weight: NSFont.Weight,
+        color: NSColor,
+        wraps: Bool
+    ) -> NSTextField {
+        let spans = node.props["spans"]?.arrayValue
+            ?? [.object(["t": .string(node.props["text"]?.stringValue ?? "")])]
+        let base = TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: size, baseColor: color)
+        let attr = askReweighted(base, sans: sans, size: size, weight: weight)
+        let parentRole = node.parentId.flatMap { doc.node($0) }?.role
+        if parentRole == "omp.ask.bullets",
+           let marker = spans.first?["t"]?.stringValue, spans.count > 1,
+           marker.trimmingCharacters(in: .whitespaces).count == 1 {
+            let markerLen = (marker as NSString).length
+            let indent = attr.attributedSubstring(from: NSRange(location: 0, length: min(markerLen, attr.length))).size().width
+            let para = NSMutableParagraphStyle()
+            para.headIndent = ceil(indent)
+            para.lineSpacing = 2
+            attr.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: attr.length))
+        }
+        return makeLabel(attr, selectable: wraps, wraps: wraps)
+    }
+
+    private func askReweighted(_ attr: NSAttributedString, sans: Bool, size: CGFloat, weight: NSFont.Weight) -> NSMutableAttributedString {
+        let out = NSMutableAttributedString(attributedString: attr)
+        out.enumerateAttribute(.font, in: NSRange(location: 0, length: out.length)) { value, range, _ in
+            guard let font = value as? NSFont, !font.isFixedPitch else { return }
+            let traits = font.fontDescriptor.object(forKey: .traits) as? [NSFontDescriptor.TraitKey: Any]
+            let fontWeight = (traits?[.weight] as? CGFloat) ?? 0
+            guard fontWeight < NSFont.Weight.semibold.rawValue - 0.01 else { return }
+            var replacement = TspPalette.bodyFont(sans: sans, size: size, weight: weight)
+            if NSFontManager.shared.traits(of: font).contains(.italicFontMask) {
+                replacement = NSFontManager.shared.convert(replacement, toHaveTrait: .italicFontMask)
+            }
+            out.addAttribute(.font, value: replacement, range: range)
+        }
+        return out
+    }
+
+    // MARK: Layout helpers
+
+    func askPadded(_ content: NSView, _ insets: NSEdgeInsets) -> NSView {
+        let box = FlippedView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        content.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: insets.left),
+            content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -insets.right),
+            content.topAnchor.constraint(equalTo: box.topAnchor, constant: insets.top),
+            content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -insets.bottom),
+        ])
+        return box
+    }
+
+    /// Holds `content` at its own width, centered in the row it is given.
+    private func askCentered(_ content: NSView, maxWidth: CGFloat? = nil) -> NSView {
+        let box = FlippedView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        content.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(content)
+        var constraints = [
+            content.centerXAnchor.constraint(equalTo: box.centerXAnchor),
+            content.topAnchor.constraint(equalTo: box.topAnchor),
+            content.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+            content.widthAnchor.constraint(lessThanOrEqualTo: box.widthAnchor),
+        ]
+        if let maxWidth {
+            let preferred = content.widthAnchor.constraint(equalToConstant: maxWidth)
+            preferred.priority = .defaultHigh
+            constraints.append(preferred)
+        }
+        NSLayoutConstraint.activate(constraints)
+        return box
+    }
+
+    /// Holds `content` at its own width on the leading edge.
+    private func askLeading(_ content: NSView) -> NSView {
+        let box = FlippedView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        content.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            content.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor),
+            content.topAnchor.constraint(equalTo: box.topAnchor),
+            content.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+        ])
+        return box
+    }
+
+    private func askEmpty() -> NSView {
+        let v = NSView()
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.heightAnchor.constraint(equalToConstant: 0).isActive = true
+        return v
+    }
+
+    private func askHairline() -> NSView {
+        let line = NSView()
+        line.translatesAutoresizingMaskIntoConstraints = false
+        line.wantsLayer = true
+        line.layer?.backgroundColor = TspAskStyle.hairline.cgColor
+        line.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        return line
+    }
+
+    private func askVerticalStack(spacing: CGFloat) -> NSStackView {
+        let stack = NSStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = spacing
+        stack.setClippingResistancePriority(.init(1), for: .horizontal)
+        stack.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        stack.setHuggingPriority(.required, for: .vertical)
+        return stack
+    }
+
+    private func askAppend(_ view: NSView, node: TspNode, to stack: NSStackView) {
+        stack.addArrangedSubview(view)
+        pinVerticalChildWidth(view, node: node, to: stack)
+    }
+
+    private func askVisibleChildren(_ node: TspNode, doc: TspDocument) -> [TspNode] {
+        node.children.compactMap { doc.node($0) }.filter { hasVisibleContent($0, in: doc) }
+    }
+
+    private func askChildStack(
+        _ node: TspNode,
+        doc: TspDocument,
+        surface: TspSurface,
+        sans: Bool,
+        nowMs: Double,
+        spacing: CGFloat,
+        skip: Set<String> = []
+    ) -> NSStackView {
+        let stack = askVerticalStack(spacing: spacing)
+        for child in askVisibleChildren(node, doc: doc) where !skip.contains(child.id) {
+            askAppend(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs), node: child, to: stack)
+        }
+        return stack
+    }
+
+    // MARK: Docked ask
+
+    /// omp's questions in the composer's place: the question tabs on top, the question, preview,
+    /// options and Review answers in a region that scrolls inside the dock's cap, and the actions
+    /// as a footer under a hairline. The tabs and actions never leave the ask.
+    func buildAskShell(
+        _ node: TspNode,
+        doc: TspDocument,
+        surface: TspSurface,
+        sans: Bool,
+        nowMs: Double
+    ) -> NSView {
+        let children = askVisibleChildren(node, doc: doc)
+        let head = children.first { $0.role == "omp.ask.head" }
+        let footer = children.last.flatMap { $0.role == "omp.actions" ? $0 : nil }
+        let middle = children.filter { $0.id != head?.id && $0.id != footer?.id }
+
+        let shell = askVerticalStack(spacing: 10)
+        shell.edgeInsets = NSEdgeInsets(top: 12, left: 0, bottom: 0, right: 0)
+        if let head {
+            askAppend(buildAskHead(head, doc: doc, surface: surface, sans: sans, nowMs: nowMs), node: head, to: shell)
+        }
+        if !middle.isEmpty {
+            let content = askVerticalStack(spacing: 10)
+            for child in middle {
+                askAppend(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs), node: child, to: content)
+            }
+            let scroll = askScrollRegion(content, nodeId: node.id)
+            shell.addArrangedSubview(scroll)
+            scroll.widthAnchor.constraint(equalTo: shell.widthAnchor).isActive = true
+        }
+        if let footer {
+            let line = askHairline()
+            shell.addArrangedSubview(line)
+            line.widthAnchor.constraint(equalTo: shell.widthAnchor).isActive = true
+            let bar = buildView(for: footer, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            let padded = askPadded(bar, NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4))
+            shell.addArrangedSubview(padded)
+            padded.widthAnchor.constraint(equalTo: shell.widthAnchor).isActive = true
+            if let previous = shell.arrangedSubviews.dropLast(2).last {
+                shell.setCustomSpacing(12, after: previous)
+            }
+            shell.setCustomSpacing(10, after: line)
+        }
+        return shell
+    }
+
+    /// The ask's head line: the question tabs in a strip that scrolls sideways when they outgrow the
+    /// line (the active tab brought into view), anything else omp puts there at its own width.
+    private func buildAskHead(_ head: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        let row = NSStackView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        row.setHuggingPriority(.required, for: .vertical)
+        for child in askVisibleChildren(head, doc: doc) {
+            if child.kind == "tabs" {
+                let strip = askTabStrip(child, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+                row.addArrangedSubview(strip)
+            } else {
+                let view = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+                view.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+                view.setContentCompressionResistancePriority(.required, for: .horizontal)
+                row.addArrangedSubview(view)
+            }
+        }
+        return row
+    }
+
+    private func askTabStrip(_ tabs: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        let tabsView = buildView(for: tabs, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+        tabsView.translatesAutoresizingMaskIntoConstraints = false
+        let scroll = NSScrollView()
+        scroll.identifier = NSUserInterfaceItemIdentifier(ViewLayoutAudit.horizontalScrollExemptIdentifier)
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasHorizontalScroller = false
+        scroll.hasVerticalScroller = false
+        scroll.verticalScrollElasticity = .none
+        scroll.documentView = tabsView
+        let clip = scroll.contentView
+        let hug = scroll.widthAnchor.constraint(equalTo: tabsView.widthAnchor)
+        hug.priority = .init(260)
+        NSLayoutConstraint.activate([
+            tabsView.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            tabsView.topAnchor.constraint(equalTo: clip.topAnchor),
+            tabsView.heightAnchor.constraint(equalTo: clip.heightAnchor),
+            scroll.heightAnchor.constraint(equalToConstant: 26),
+            scroll.widthAnchor.constraint(lessThanOrEqualTo: tabsView.widthAnchor),
+            hug,
+        ])
+        scroll.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        scroll.setContentHuggingPriority(.init(260), for: .horizontal)
+
+        let items = tabs.props["items"]?.arrayValue ?? []
+        let active = tabs.props["active"] ?? tabs.props["selected"]
+        var activeIndex: Int?
+        for (idx, item) in items.enumerated() where (item["id"] ?? item["value"] ?? .number(Double(idx))) == active {
+            activeIndex = idx
+            break
+        }
+        if let activeIndex, let stack = tabsView as? NSStackView ?? tabsView.subviews.first as? NSStackView {
+            DispatchQueue.main.async { [weak stack] in
+                guard let stack, stack.window != nil, stack.arrangedSubviews.indices.contains(activeIndex) else { return }
+                stack.superview?.superview?.layoutSubtreeIfNeeded()
+                let pill = stack.arrangedSubviews[activeIndex]
+                pill.scrollToVisible(pill.bounds.insetBy(dx: -48, dy: 0))
+            }
+        }
+        return scroll
+    }
+
+    /// A vertical scroller that is as tall as `content` until the dock's height cap squeezes it;
+    /// it keeps its offset across dock rebuilds and brings the highlighted option into view when the
+    /// highlight moves.
+    private func askScrollRegion(_ content: NSView, nodeId: String) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        let documentView = FlippedView()
+        documentView.translatesAutoresizingMaskIntoConstraints = false
+        documentView.addSubview(content)
+        scroll.documentView = documentView
+        let clip = scroll.contentView
+        // Below the dock's max-height (750) so the cap squeezes this region first, above the floor.
+        let fitHeight = scroll.heightAnchor.constraint(equalTo: documentView.heightAnchor)
+        fitHeight.priority = .init(740)
+        let minVisible = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 64)
+        minVisible.priority = .init(760)
+        NSLayoutConstraint.activate([
+            documentView.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            documentView.topAnchor.constraint(equalTo: clip.topAnchor),
+            documentView.widthAnchor.constraint(equalTo: clip.widthAnchor),
+            content.leadingAnchor.constraint(equalTo: documentView.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: documentView.trailingAnchor),
+            content.topAnchor.constraint(equalTo: documentView.topAnchor),
+            content.bottomAnchor.constraint(equalTo: documentView.bottomAnchor),
+            scroll.heightAnchor.constraint(lessThanOrEqualTo: documentView.heightAnchor),
+            fitHeight,
+            minVisible,
+        ])
+
+        let restoreY = askScrollNodeId == nodeId ? askScrollOffsetY : 0
+        let highlightMoved = askHighlightId != askLastRevealedHighlightId
+        askScrollView = scroll
+        askScrollNodeId = nodeId
+        DispatchQueue.main.async { [weak self, weak scroll] in
+            guard let self, let scroll, scroll.window != nil else { return }
+            scroll.layoutSubtreeIfNeeded()
+            let clip = scroll.contentView
+            let maxY = max(0, (scroll.documentView?.frame.height ?? 0) - clip.bounds.height)
+            clip.scroll(to: NSPoint(x: 0, y: min(max(0, restoreY), maxY)))
+            scroll.reflectScrolledClipView(clip)
+            if highlightMoved, let highlighted = self.askHighlightView, highlighted.isDescendant(of: scroll) {
+                highlighted.scrollToVisible(highlighted.bounds.insetBy(dx: 0, dy: -8))
+            }
+            self.askLastRevealedHighlightId = self.askHighlightId
+        }
+        return scroll
+    }
+
+    /// Called before the dock is torn down: the next ask shell resumes at this offset.
+    func captureAskScrollOffset() {
+        if let scroll = askScrollView {
+            askScrollOffsetY = scroll.contentView.bounds.origin.y
+        }
+        askScrollView = nil
+        askHighlightView = nil
+        askHighlightId = nil
+    }
+
+    // MARK: Options
+
+    func buildAskOptions(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool) -> NSView {
+        let stack = askVerticalStack(spacing: 2)
+        for child in node.children.compactMap({ doc.node($0) }) where !child.isHidden {
+            let view = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: 0)
+            stack.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        return stack
+    }
+
+    /// One answer: its radio or check (filled once chosen, `tone` accent/success), the label with an
+    /// optional tag (`value`, e.g. "Recommended") and the detail under it. The highlight (the list's
+    /// `selected`) is a neutral fill with an edge, never a choice. Clicks select, double clicks activate.
+    func buildAskOption(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool) -> NSView {
+        let parent = node.parentId.flatMap { doc.node($0) }
+        let role = node.role ?? ""
+        let isCheck = role == "omp.ask.check" || role == "omp.ask.other.check"
+        let isOther = role.hasPrefix("omp.ask.other")
+        let tone = node.props["tone"]?.stringValue
+        let isChosen = tone == "accent" || tone == "success"
+        let isHighlighted = parent?.props["selected"] == .string(node.id) || node.props["selected"]?.boolValue == true
+        let isDisabled = node.props["disabled"]?.boolValue == true
+
+        let box = TspInteractiveBox()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 10
+        box.layer?.backgroundColor = (isHighlighted ? TspAskStyle.fill : .clear).cgColor
+        box.alphaValue = isDisabled ? 0.45 : 1
+        box.onFocusTerminal = { [weak self] in self?.onRequestTerminalFirstResponder?() }
+        let listId = parent?.kind == "list" ? parent!.id : node.id
+        let item = TspValue.string(node.id)
+        if !isDisabled && node.props["actions"]?["click"] == nil {
+            box.onClick = { [weak self] _ in
+                self?.session.sendSelect(surfaceId: surface.id, nodeId: listId, item: item)
+            }
+        }
+        if !isDisabled && node.props["actions"]?["dblclick"] == nil {
+            box.onDoubleClick = { [weak self] _ in
+                self?.session.sendActivate(surfaceId: surface.id, nodeId: listId, item: item)
+            }
+        }
+        if isHighlighted && isBuildingDock {
+            askHighlightView = box
+            askHighlightId = node.id
+        }
+
+        let mark = TspAskMarkView()
+        mark.translatesAutoresizingMaskIntoConstraints = false
+        mark.isCheck = isCheck
+        mark.isChosen = isChosen
+        box.addSubview(mark)
+
+        let labelColor = isOther && !isChosen ? TspAskStyle.secondaryText : TspPalette.fg
+        let labelSpans = node.props["label"]?.arrayValue
+            ?? [.object(["t": .string(node.props["label"]?.stringValue ?? node.props["text"]?.stringValue ?? "")])]
+        let labelAttr = askReweighted(
+            TspTextFormatter.attributedString(forSpans: labelSpans, sans: sans, baseSize: 14, baseColor: labelColor),
+            sans: sans, size: 14, weight: .medium
+        )
+        let label = makeLabel(labelAttr, selectable: false, wraps: true)
+        box.addSubview(label)
+
+        var tagView: NSView?
+        if let tagSpans = node.props["value"]?.arrayValue, !tagSpans.isEmpty {
+            let tagAttr = askReweighted(
+                TspTextFormatter.attributedString(forSpans: tagSpans, sans: sans, baseSize: 12, baseColor: TspPalette.fg),
+                sans: sans, size: 12, weight: .medium
+            )
+            let tagLabel = makeLabel(tagAttr, selectable: false, wraps: false)
+            tagLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let tag = askPadded(tagLabel, NSEdgeInsets(top: 2, left: 8, bottom: 2, right: 8))
+            tag.wantsLayer = true
+            tag.layer?.backgroundColor = TspAskStyle.fillStrong.cgColor
+            tag.layer?.cornerRadius = 9
+            tag.setContentHuggingPriority(.required, for: .horizontal)
+            tag.setContentCompressionResistancePriority(.required, for: .horizontal)
+            box.addSubview(tag)
+            tagView = tag
+        }
+
+        var detailLabel: NSTextField?
+        let detailSpans = node.props["detail"]?.arrayValue
+            ?? node.props["detail"]?.stringValue.map { [.object(["t": .string($0)])] }
+        if let detailSpans, !detailSpans.isEmpty {
+            let detailColor = isOther && isChosen ? TspPalette.fg : TspPalette.muted
+            let attr = askReweighted(
+                TspTextFormatter.attributedString(forSpans: detailSpans, sans: sans, baseSize: 13, baseColor: detailColor),
+                sans: sans, size: 13, weight: .regular
+            )
+            let detail = makeLabel(attr, selectable: false, wraps: true)
+            box.addSubview(detail)
+            detailLabel = detail
+        }
+
+        var constraints: [NSLayoutConstraint] = [
+            mark.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
+            mark.topAnchor.constraint(equalTo: box.topAnchor, constant: 10),
+            mark.widthAnchor.constraint(equalToConstant: 16),
+            mark.heightAnchor.constraint(equalToConstant: 16),
+            label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 38),
+            label.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
+            box.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
+        ]
+        if let tagView {
+            constraints += [
+                tagView.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -12),
+                tagView.centerYAnchor.constraint(equalTo: mark.centerYAnchor),
+                label.trailingAnchor.constraint(lessThanOrEqualTo: tagView.leadingAnchor, constant: -10),
+            ]
+        } else {
+            constraints.append(label.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -12))
+        }
+        if let detailLabel {
+            constraints += [
+                detailLabel.leadingAnchor.constraint(equalTo: label.leadingAnchor),
+                detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -12),
+                detailLabel.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 1),
+                detailLabel.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8),
+            ]
+        } else {
+            constraints.append(label.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8))
+        }
+        if isHighlighted {
+            let edge = NSView()
+            edge.translatesAutoresizingMaskIntoConstraints = false
+            edge.wantsLayer = true
+            edge.layer?.backgroundColor = TspPalette.fg.withAlphaComponent(0.85).cgColor
+            edge.layer?.cornerRadius = 1
+            box.addSubview(edge)
+            constraints += [
+                edge.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+                edge.widthAnchor.constraint(equalToConstant: 2),
+                edge.topAnchor.constraint(equalTo: box.topAnchor, constant: 11),
+                edge.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -11),
+            ]
+        }
+        NSLayoutConstraint.activate(constraints)
+        return box
+    }
+
+    /// An answered ask in the transcript: the chosen option checked in success, the others quiet.
+    private func buildToolAnswerRow(_ node: TspNode, doc: TspDocument, sans: Bool) -> NSView {
+        let chosen = node.role == "omp.tool.answer"
+        let parts = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
+        let row = NSStackView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .firstBaseline
+        row.spacing = 6
+        for (index, part) in parts.enumerated() {
+            let isMark = index == 0 && parts.count > 1
+            let color = isMark ? (chosen ? TspPalette.success : TspPalette.dim) : (chosen ? TspPalette.fg : TspPalette.dim)
+            let label = askLabel(part, doc: doc, sans: sans, size: 13, weight: isMark ? .semibold : .regular, color: color, wraps: false)
+            if isMark {
+                label.alignment = .center
+                label.widthAnchor.constraint(equalToConstant: 14).isActive = true
+                label.setContentCompressionResistancePriority(.required, for: .horizontal)
+            }
+            row.addArrangedSubview(label)
+        }
+        return row
+    }
+
+    // MARK: Review answers, form sections
+
+    /// Review: one hairline-ruled row per question, its answer under its name.
+    func buildAskAnswers(_ node: TspNode, sans: Bool) -> NSView {
+        let stack = askVerticalStack(spacing: 0)
+        let entries = node.props["items"]?.arrayValue ?? node.props["entries"]?.arrayValue ?? []
+        for (index, entry) in entries.enumerated() {
+            func spans(_ keys: [String]) -> [TspValue] {
+                for key in keys {
+                    if let arr = entry[key]?.arrayValue { return arr }
+                    if let s = entry[key]?.stringValue { return [.object(["t": .string(s)])] }
+                }
+                return []
+            }
+            let key = makeLabel(askReweighted(
+                TspTextFormatter.attributedString(forSpans: spans(["k", "key"]), sans: sans, baseSize: 13, baseColor: TspPalette.muted),
+                sans: sans, size: 13, weight: .regular
+            ), selectable: true, wraps: true)
+            let value = makeLabel(askReweighted(
+                TspTextFormatter.attributedString(forSpans: spans(["v", "value"]), sans: sans, baseSize: 14, baseColor: TspPalette.fg),
+                sans: sans, size: 14, weight: .medium
+            ), selectable: true, wraps: true)
+            let pair = askVerticalStack(spacing: 2)
+            pair.addArrangedSubview(key)
+            pair.addArrangedSubview(value)
+            let row = askPadded(pair, NSEdgeInsets(top: 9, left: 12, bottom: 10, right: 12))
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            if index < entries.count - 1 {
+                let line = askHairline()
+                stack.addArrangedSubview(line)
+                line.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
+            }
+        }
+        return askPadded(stack, NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0))
+    }
+
+    /// A form fieldset: its legend as the title (the question's type), no disclosure, its fields under it.
+    func buildAskSection(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        let headNode = sectionHeadNode(node, in: doc)
+        let stack = askVerticalStack(spacing: 14)
+        if let headSpans = node.props["head"]?.arrayValue {
+            let attr = askReweighted(
+                TspTextFormatter.attributedString(forSpans: headSpans, sans: sans, baseSize: 15, baseColor: TspPalette.fg),
+                sans: sans, size: 15, weight: .semibold
+            )
+            stack.addArrangedSubview(makeLabel(attr))
+        } else if let headNode, hasVisibleContent(headNode, in: doc) {
+            askAppend(buildView(for: headNode, in: doc, surface: surface, sans: sans, nowMs: nowMs), node: headNode, to: stack)
+        } else if let title = node.props["title"]?.stringValue ?? node.props["head"]?.stringValue, !title.isEmpty {
+            stack.addArrangedSubview(makeLabel(NSAttributedString(string: title, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 15, weight: .semibold),
+                .foregroundColor: TspPalette.fg,
+            ])))
+        }
+        for child in askVisibleChildren(node, doc: doc) where child.id != headNode?.id {
+            askAppend(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs), node: child, to: stack)
+        }
+        return stack
+    }
+
+    // MARK: Inline ask card
+
+    /// omp's questions at the transcript's end: a washed card, `ask` and the progress heading it, the
+    /// open question on a raised face, the others folded, Cancel/Submit under a full-bleed hairline.
+    func buildAskCard(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        let children = askVisibleChildren(node, doc: doc)
+        let footer = children.last.flatMap { $0.role == "omp.actions" ? $0 : nil }
+        let content = askVerticalStack(spacing: 14)
+        for child in children where child.id != footer?.id {
+            askAppend(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs), node: child, to: content)
+        }
+        let column = askVerticalStack(spacing: 0)
+        let body = askPadded(content, NSEdgeInsets(top: 12, left: 16, bottom: footer == nil ? 14 : 12, right: 16))
+        column.addArrangedSubview(body)
+        body.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        if let footer {
+            let line = askHairline()
+            column.addArrangedSubview(line)
+            line.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+            let bar = askPadded(
+                buildView(for: footer, in: doc, surface: surface, sans: sans, nowMs: nowMs),
+                NSEdgeInsets(top: 10, left: 16, bottom: 12, right: 16)
+            )
+            column.addArrangedSubview(bar)
+            bar.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        }
+        let card = askPadded(column, NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0))
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 12
+        card.layer?.backgroundColor = NSColor(white: 1, alpha: 0.03).cgColor
+        card.layer?.borderWidth = 1
+        card.layer?.borderColor = NSColor(white: 1, alpha: 0.12).cgColor
+        return card
+    }
+
+    /// A folded question: its mark and question on one line, its answer or pills indented under the
+    /// question; the whole row is the click target (`actions.click`, attached by `buildView`).
+    func buildAskFold(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        let stack = askVerticalStack(spacing: 4)
+        for child in askVisibleChildren(node, doc: doc) {
+            let view = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            if child.role == "omp.ask.fold.head" {
+                askAppend(view, node: child, to: stack)
+            } else {
+                let indented = askPadded(view, NSEdgeInsets(top: 0, left: 22, bottom: 0, right: 0))
+                stack.addArrangedSubview(indented)
+                indented.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
+        }
+        return askPadded(stack, NSEdgeInsets(top: 7, left: 0, bottom: 8, right: 0))
+    }
+
+    /// A folded question's answers as a joined track: words on one fill, the chosen one on a plate.
+    func buildAskPills(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        let row = NSStackView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 0
+        row.edgeInsets = NSEdgeInsets(top: 2, left: 2, bottom: 2, right: 2)
+        row.setClippingResistancePriority(.init(1), for: .horizontal)
+        for child in askVisibleChildren(node, doc: doc) {
+            let view = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            view.setContentCompressionResistancePriority(.init(200), for: .horizontal)
+            row.addArrangedSubview(view)
+        }
+        row.wantsLayer = true
+        row.layer?.backgroundColor = TspAskStyle.fill.cgColor
+        row.layer?.cornerRadius = 8
+        return askLeading(row)
+    }
+
+    // MARK: Swipe deck
+
+    /// The `<booldeck>` stack: the top card (`omp.swipe.card`) centered with its media edge to edge
+    /// over its copy; the card under it, leaving cards and the stamps only matter mid-drag, which
+    /// cterm leaves to the buttons and keys.
+    func buildSwipeDeck(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        let shown = askVisibleChildren(node, doc: doc).filter {
+            $0.role == "omp.swipe.card" || $0.role == "omp.swipe.done"
+        }
+        guard !shown.isEmpty else { return askEmpty() }
+        let stack = askVerticalStack(spacing: 12)
+        for card in shown {
+            let face = card.role == "omp.swipe.card"
+                ? buildSwipeCard(card, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+                : buildStack(card, orientation: .vertical, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+            let centered = askCentered(face, maxWidth: 420)
+            stack.addArrangedSubview(centered)
+            centered.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        return askPadded(stack, NSEdgeInsets(top: 4, left: 0, bottom: 8, right: 0))
+    }
+
+    private func buildSwipeCard(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        let column = askVerticalStack(spacing: 0)
+        for child in askVisibleChildren(node, doc: doc) where child.role != "omp.swipe.stamp" {
+            let view: NSView
+            if child.role == "omp.swipe.media" {
+                let media = askPadded(
+                    askChildStack(child, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 8),
+                    NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+                )
+                media.wantsLayer = true
+                media.layer?.backgroundColor = NSColor(srgbRed: 0.086, green: 0.09, blue: 0.106, alpha: 1).cgColor
+                view = media
+            } else if child.role == "omp.swipe.copy" {
+                view = askPadded(
+                    askChildStack(child, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 6),
+                    NSEdgeInsets(top: 16, left: 18, bottom: 18, right: 18)
+                )
+            } else {
+                view = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            }
+            column.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        }
+        let card = askPadded(column, NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0))
+        card.wantsLayer = true
+        card.layer?.masksToBounds = true
+        card.layer?.cornerRadius = 18
+        card.layer?.backgroundColor = NSColor(white: 0.11, alpha: 1).cgColor
+        card.layer?.borderWidth = 1
+        card.layer?.borderColor = TspAskStyle.hairline.cgColor
+        return card
+    }
+
+    // MARK: Buttons
+
+    /// Whether `node` sits in a sheet (overlay panel, the ask docked or inline) where a button says
+    /// what it does and its key lives in its tooltip, not on it.
+    func isInOmpSheet(_ node: TspNode, doc: TspDocument) -> Bool {
+        var cursor = node.parentId.flatMap { doc.node($0) }
+        while let current = cursor {
+            if let role = current.role,
+               role.hasPrefix("omp.overlay.") || role.hasPrefix("omp.editor.ask") || role == "omp.ask.card" {
+                return true
+            }
+            cursor = current.parentId.flatMap { doc.node($0) }
+        }
+        return false
+    }
+
+    /// omp's button plate (`button` nodes and the `omp.btn` rows older omp builds send): a filled
+    /// control, the primary (`tone: accent` / `variant: primary`) inverted, danger tinted, quiet bare,
+    /// `on` lifted, `disabled` dimmed. Option pills sit on their track; the swipe deck's are round.
+    func buildOmpButtonPlate(
+        label: NSAttributedString?,
+        icon: String?,
+        trailing: [NSView],
+        node: TspNode,
+        doc: TspDocument,
+        sans: Bool
+    ) -> NSView {
+        let role = node.role ?? ""
+        let parentRole = node.parentId.flatMap { doc.node($0) }?.role
+        let tone = node.props["tone"]?.stringValue
+        let variant = node.props["variant"]?.stringValue
+        let isPill = role == "omp.ask.pill" || role == "omp.ask.pill.more"
+        let isRound = parentRole == "omp.swipe.buttons"
+        let isPrimary = !isPill && (variant == "primary" || (tone == "accent" && !isRound))
+        let isDanger = variant == "danger" || (tone == "error" && !isRound)
+        // The ask's Hide steps back from the answer actions.
+        let isQuiet = variant == "quiet" || variant == "bare"
+            || (node.id.hasSuffix("/hide") && isInOmpSheet(node, doc: doc))
+        let isOn = node.props["on"]?.boolValue == true
+        let isSmall = node.props["size"]?.stringValue == "sm" || isPill
+
+        let ink: NSColor
+        let fill: NSColor
+        if isPill {
+            ink = isOn ? TspPalette.fg : (role == "omp.ask.pill.more" ? TspPalette.muted : TspAskStyle.secondaryText)
+            fill = isOn ? TspAskStyle.fillStrong : .clear
+        } else if isRound {
+            ink = tone.map { TspPalette.color(forTone: $0) } ?? TspPalette.fg
+            fill = TspAskStyle.fill
+        } else if isPrimary {
+            ink = TspAskStyle.primaryInk
+            fill = TspAskStyle.primaryFill
+        } else if isDanger {
+            ink = TspPalette.error
+            fill = TspPalette.error.withAlphaComponent(0.14)
+        } else if isQuiet {
+            ink = TspPalette.muted
+            fill = .clear
+        } else {
+            ink = TspPalette.fg
+            fill = isOn ? TspAskStyle.fillStrong : TspAskStyle.fill
+        }
+
+        let row = NSStackView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        row.setHuggingPriority(.required, for: .horizontal)
+        let fontSize: CGFloat = isRound ? 17 : (isSmall ? 12.5 : 13)
+        if let icon, !isPill, let symbol = TspPalette.symbolName(forIcon: icon),
+           let image = NSImage(systemSymbolName: symbol, accessibilityDescription: icon) {
+            let view = NSImageView(image: image.withSymbolConfiguration(.init(pointSize: fontSize - 1, weight: .medium)) ?? image)
+            view.translatesAutoresizingMaskIntoConstraints = false
+            view.contentTintColor = ink
+            view.setContentCompressionResistancePriority(.required, for: .horizontal)
+            row.addArrangedSubview(view)
+        }
+        if let label, label.length > 0 {
+            let restyled = askReweighted(label, sans: sans, size: fontSize, weight: .medium)
+            restyled.addAttribute(.foregroundColor, value: ink, range: NSRange(location: 0, length: restyled.length))
+            let field = makeLabel(restyled, selectable: false, wraps: false)
+            field.setContentCompressionResistancePriority(isPill ? .init(200) : .required, for: .horizontal)
+            row.addArrangedSubview(field)
+        }
+        trailing.forEach { row.addArrangedSubview($0) }
+
+        let plate = FlippedView()
+        plate.translatesAutoresizingMaskIntoConstraints = false
+        plate.wantsLayer = true
+        plate.layer?.backgroundColor = fill.cgColor
+        plate.addSubview(row)
+        plate.alphaValue = node.props["disabled"]?.boolValue == true ? 0.4 : 1
+        plate.setContentHuggingPriority(.required, for: .horizontal)
+        if isRound {
+            let side: CGFloat = 44
+            plate.layer?.cornerRadius = side / 2
+            NSLayoutConstraint.activate([
+                plate.widthAnchor.constraint(equalToConstant: side),
+                plate.heightAnchor.constraint(equalToConstant: side),
+                row.centerXAnchor.constraint(equalTo: plate.centerXAnchor),
+                row.centerYAnchor.constraint(equalTo: plate.centerYAnchor),
+            ])
+        } else {
+            let height: CGFloat = isSmall ? 24 : 28
+            let hPad: CGFloat = isSmall ? 9 : 10
+            plate.layer?.cornerRadius = isPill ? 6 : 8
+            NSLayoutConstraint.activate([
+                plate.heightAnchor.constraint(equalToConstant: height),
+                row.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: hPad),
+                row.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -hPad),
+                row.centerYAnchor.constraint(equalTo: plate.centerYAnchor),
+            ])
+        }
+        return plate
+    }
+}

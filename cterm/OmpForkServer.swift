@@ -44,7 +44,7 @@ nonisolated enum OmpForkResponse: Sendable, Equatable {
     case error(kind: String, message: String)
 }
 
-/// 4-byte little-endian length-prefixed JSON wire codec matching Tern's `TERN_PANE_SOCKET` protocol.
+/// 4-byte little-endian length-prefixed JSON wire codec of omp's pane socket (`TERN_PANE_SOCKET`).
 nonisolated enum OmpForkWire {
     static let maxFrameBytes = 1_048_576
 
@@ -93,7 +93,7 @@ nonisolated enum OmpForkWire {
         guard let idNum = dict["id"] as? NSNumber,
               CFGetTypeID(idNum) != CFBooleanGetTypeID(),
               floor(idNum.doubleValue) == idNum.doubleValue else {
-            // Known ops without an id are malformed; unknown message shapes are skipped per Tern spec.
+            // Known ops without an id are malformed; unknown message shapes are skipped.
             if dict["fork"] != nil || dict["browser"] != nil || dict["stencil"] != nil {
                 return .drop
             }
@@ -121,7 +121,7 @@ nonisolated enum OmpForkWire {
     }
 }
 
-/// Lightweight Unix-domain socket server implementing Tern's `TERN_PANE_SOCKET` fork op
+/// Lightweight Unix-domain socket server implementing omp's pane-socket (`TERN_PANE_SOCKET`) fork op
 /// so `omp`'s `/fork`, `/fork pane`, and `/fork window` open new panes/tabs natively in `cterm`.
 nonisolated final class OmpForkServer: @unchecked Sendable {
     enum ServerError: LocalizedError {

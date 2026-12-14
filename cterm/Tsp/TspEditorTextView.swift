@@ -1,0 +1,1165 @@
+import AppKit
+
+struct TspEditorDecor: Equatable {
+    var from: Int
+    var to: Int
+    var styleTokens: [String]
+    var isAtom: Bool
+    var richAtomType: String?
+
+    static func parse(_ value: TspValue?) -> [TspEditorDecor] {
+        guard let arr = value?.arrayValue, !arr.isEmpty else { return [] }
+        var out: [TspEditorDecor] = []
+        out.reserveCapacity(arr.count)
+        for item in arr {
+            guard let from = item["from"]?.intValue,
+                  let to = item["to"]?.intValue,
+                  from >= 0, to > from else { continue }
+            let rawStyle = item["s"]?.stringValue ?? ""
+            let tokens = rawStyle.split(separator: " ").map(String.init)
+            let isAtom = item["atom"]?.boolValue == true
+            let richType = item["richAtom"]?["type"]?.stringValue
+            out.append(TspEditorDecor(
+                from: from,
+                to: to,
+                styleTokens: tokens,
+                isAtom: isAtom,
+                richAtomType: richType
+            ))
+        }
+        return out
+    }
+
+    /// Shifts/prunes decorations optimistically across a local UTF-16 edit so styled tokens
+    /// (e.g. skill chips) never flicker while waiting for `omp`'s echoed frame.
+    static func adjusted(_ decors: [TspEditorDecor], replacingFrom from: Int, to: Int, insertedLen: Int) -> [TspEditorDecor] {
+        guard !decors.isEmpty else { return [] }
+        let delta = insertedLen - (to - from)
+        var out: [TspEditorDecor] = []
+        out.reserveCapacity(decors.count)
+        for d in decors {
+            if d.to <= from {
+                out.append(d)
+            } else if d.from >= to {
+                out.append(TspEditorDecor(
+                    from: d.from + delta,
+                    to: d.to + delta,
+                    styleTokens: d.styleTokens,
+                    isAtom: d.isAtom,
+                    richAtomType: d.richAtomType
+                ))
+            }
+            // Overlapping ranges are dropped locally until the program sends authoritative decor.
+        }
+        return out
+    }
+
+    var resolvedForegroundColor: NSColor? {
+        if richAtomType == "skill" || styleTokens.contains("customMessageLabel") {
+            return TspPalette.skill
+        }
+        if styleTokens.contains("hide") {
+            return NSColor.clear
+        }
+        for tok in styleTokens {
+            if tok == "typo" { continue }
+            if tok == "accent" { return TspPalette.link }
+            if let c = TspPalette.tokenColor(tok) { return c }
+        }
+        return nil
+    }
+
+    var isStrong: Bool {
+        styleTokens.contains("strong") || richAtomType == "skill"
+    }
+
+    var isItalic: Bool {
+        styleTokens.contains("em")
+    }
+
+    var isTypo: Bool {
+        styleTokens.contains("typo")
+    }
+}
+
+/// Native AppKit `NSTextView` backing the TSP composer editor when `omp` advertises `"edit"` (§7.2).
+final class TspEditorTextView: NSTextView {
+    var activeSurfaceId: String?
+    var activeNodeId: String?
+    var canNativeUndo: Bool = false
+    var allowBareExitCommand: Bool = false
+    var hasCaretAnchoredOverlay: (() -> Bool)?
+    var onAcceptAutocomplete: (() -> Bool)?
+    var onSendOverlayArrow: ((_ isUp: Bool) -> Void)?
+    var onEdit: ((_ sf: String, _ id: String, _ from: Int, _ to: Int, _ text: String, _ cursor: Int, _ len: Int) -> Void)?
+    var onUndo: ((_ sf: String, _ id: String) -> Void)?
+    var onForwardKey: ((NSEvent) -> Void)?
+    var onForwardTerminalAction: ((TspTerminalMenuAction) -> Void)?
+    var onPasteTextToTerminal: ((String) -> Void)?
+    var onForwardPasteAction: (() -> Void)?
+    var onLocalTypingActivity: (() -> Void)?
+    var onPageScroll: ((Bool) -> Void)?
+    var onContentHeightChanged: (() -> Void)?
+    var onDidBecomeFirstResponder: (() -> Void)?
+    var onDidDrop: (() -> Void)?
+
+    private var isSyncingFromProgram = false
+    private var isApplyingLocalEdit = false
+    private var lastSyncedProgramText: String = ""
+    private var lastSyncedProgramCursor: Int = 0
+    private var lastSyncedProgramDecor: [TspEditorDecor] = []
+    private var lastSyncedProgramGhost: String = ""
+    private var lastSyncedNodeId: String?
+    private var lastEmittedCursor: Int = 0
+    private var pendingLocalExpectedTexts: [String] = []
+    private(set) var needsProgramResync: Bool = false
+    private var selectionAnchor: Int?
+    private var hasAppliedDecorAttributes = false
+    private(set) var activeDecor: [TspEditorDecor] = []
+    private(set) var ghostText: String = ""
+
+
+    override func resetCursorRects() {
+        guard TabHostView.isViewInActiveTab(self) else {
+            discardCursorRects()
+            return
+        }
+        super.resetCursorRects()
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            onDidBecomeFirstResponder?()
+        }
+        return accepted
+    }
+
+    func resetForNewSurface() {
+        isSyncingFromProgram = true
+        defer { isSyncingFromProgram = false }
+        activeSurfaceId = nil
+        activeNodeId = nil
+        lastSyncedNodeId = nil
+        lastSyncedProgramText = ""
+        lastSyncedProgramCursor = 0
+        lastSyncedProgramDecor = []
+        lastSyncedProgramGhost = ""
+        pendingLocalExpectedTexts.removeAll()
+        needsProgramResync = false
+        activeDecor = []
+        hasAppliedDecorAttributes = false
+        ghostText = ""
+        lastEmittedCursor = 0
+
+        selectionAnchor = nil
+        if !string.isEmpty {
+            string = ""
+        }
+        applyDefaultTypingAttributes()
+        setSelectedRange(NSRange(location: 0, length: 0))
+    }
+
+    func syncFromProgram(
+        surfaceId: String,
+        nodeId: String,
+        text: String,
+        cursorUtf16: Int,
+        decor: [TspEditorDecor] = [],
+        ghost: String = ""
+    ) {
+        activeSurfaceId = surfaceId
+        activeNodeId = nodeId
+        let clampedCursor = max(0, min((text as NSString).length, cursorUtf16))
+
+        let nodeChanged = (nodeId != lastSyncedNodeId)
+        if nodeChanged {
+            pendingLocalExpectedTexts.removeAll()
+        }
+        let previousProgramText = lastSyncedProgramText
+        let decorChanged = (decor != lastSyncedProgramDecor)
+        let ghostChanged = (ghost != lastSyncedProgramGhost)
+        // If omp cleared the editor (e.g. post-submit draft reset) while local text is non-empty,
+        // never let a stale earlier "" in pendingLocalExpectedTexts suppress the clear.
+        let programClearedEditor = text.isEmpty && !string.isEmpty && pendingLocalExpectedTexts.last != ""
+        if programClearedEditor {
+            pendingLocalExpectedTexts.removeAll()
+        }
+        let localTextDiverged = pendingLocalExpectedTexts.isEmpty && (string != text)
+        let programChanged = nodeChanged
+            || (text != previousProgramText)
+            || (clampedCursor != lastSyncedProgramCursor)
+            || decorChanged
+            || ghostChanged
+            || localTextDiverged
+            || needsProgramResync
+        guard programChanged else { return }
+        guard !hasMarkedText() else {
+            needsProgramResync = true
+            return
+        }
+
+        // Never clobber newer local keystrokes with an intermediate in-flight echo (or a
+        // follow-up ghost/decor frame for an already-acked older text) from omp.
+        if !pendingLocalExpectedTexts.isEmpty {
+            if let matchIdx = pendingLocalExpectedTexts.firstIndex(of: text) {
+                pendingLocalExpectedTexts.removeFirst(matchIdx + 1)
+                if !pendingLocalExpectedTexts.isEmpty {
+                    lastSyncedNodeId = nodeId
+                    lastSyncedProgramText = text
+                    lastSyncedProgramCursor = clampedCursor
+                    lastSyncedProgramDecor = decor
+                    lastSyncedProgramGhost = ghost
+                    return
+                }
+            } else if !nodeChanged && text == previousProgramText {
+                return
+            }
+        }
+
+        needsProgramResync = false
+        lastSyncedNodeId = nodeId
+        lastSyncedProgramText = text
+        lastSyncedProgramCursor = clampedCursor
+        lastSyncedProgramDecor = decor
+        lastSyncedProgramGhost = ghost
+
+        let currentText = string
+        let currentSel = selectedRange()
+        let textChanged = (currentText != text)
+        let cursorChanged = !(currentSel.length == 0 && currentSel.location == clampedCursor)
+        let localDecorChanged = (activeDecor != decor)
+        let localGhostChanged = (ghostText != ghost)
+
+        if !textChanged && !cursorChanged && !localDecorChanged && !localGhostChanged {
+            return
+        }
+
+        isSyncingFromProgram = true
+        defer { isSyncingFromProgram = false }
+        activeDecor = decor
+        ghostText = ghost
+        if textChanged {
+            pendingLocalExpectedTexts.removeAll()
+            string = text
+            applyDefaultTypingAttributes()
+            onContentHeightChanged?()
+        } else if localDecorChanged {
+            applyDefaultTypingAttributes()
+        } else if localGhostChanged {
+            needsDisplay = true
+            onContentHeightChanged?()
+        }
+        if textChanged || cursorChanged {
+            setSelectedRange(NSRange(location: clampedCursor, length: 0))
+            lastEmittedCursor = clampedCursor
+        }
+    }
+
+    func applyDefaultTypingAttributes() {
+        let baseFont = TspPalette.bodyFont(size: 14)
+        let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: baseFont,
+            .foregroundColor: TspPalette.fg,
+            .paragraphStyle: para,
+        ]
+        typingAttributes = attrs
+        let savedClipOrigin = enclosingScrollView?.contentView.bounds.origin
+        if let storage = textStorage, storage.length > 0 {
+            let fullRange = NSRange(location: 0, length: storage.length)
+            var appliedAnyDecor = false
+            storage.beginEditing()
+            storage.removeAttribute(.underlineStyle, range: fullRange)
+            storage.removeAttribute(.underlineColor, range: fullRange)
+            storage.addAttributes(attrs, range: fullRange)
+            for d in activeDecor {
+                let start = max(0, min(storage.length, d.from))
+                let end = max(start, min(storage.length, d.to))
+                guard end > start else { continue }
+                let range = NSRange(location: start, length: end - start)
+                var dAttrs: [NSAttributedString.Key: Any] = [:]
+                if let fg = d.resolvedForegroundColor {
+                    dAttrs[.foregroundColor] = fg
+                }
+                if d.isStrong || d.isItalic {
+                    var font = TspPalette.bodyFont(size: 14, weight: d.isStrong ? .semibold : .light)
+                    if d.isItalic {
+                        font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+                    }
+                    dAttrs[.font] = font
+                }
+                if d.isTypo {
+                    dAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDash.rawValue
+                    dAttrs[.underlineColor] = TspPalette.typoUnderline
+                }
+                if !dAttrs.isEmpty {
+                    appliedAnyDecor = true
+                    storage.addAttributes(dAttrs, range: range)
+                }
+            }
+            storage.endEditing()
+            hasAppliedDecorAttributes = appliedAnyDecor
+        } else {
+            hasAppliedDecorAttributes = false
+        }
+
+        refreshAttachmentGlyphStyling()
+        if let scrollView = enclosingScrollView, let savedClipOrigin,
+           abs(scrollView.contentView.bounds.origin.y - savedClipOrigin.y) > 0.5 {
+            let docH = bounds.height
+            let clipH = scrollView.contentView.bounds.height
+            let maxY = max(0, docH - clipH)
+            let clampedY = min(max(0, savedClipOrigin.y), maxY)
+            scrollView.contentView.scroll(to: NSPoint(x: savedClipOrigin.x, y: clampedY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+    }
+
+    private func decorColor(at utf16Index: Int) -> NSColor? {
+        for d in activeDecor where utf16Index >= d.from && utf16Index < d.to {
+            if let c = d.resolvedForegroundColor {
+                return c
+            }
+        }
+        return nil
+    }
+
+    /// Hides Nerd Font PUA icons (`\u{F0EB}` skill lightbulb, `\u{F03E}`, `\u{F15C}`, `\u{F008}`, `\u{F023}`)
+    /// via `NSLayoutManager` temporary attributes and lets `draw(_:)` paint crisp SF Symbols in place.
+    func refreshAttachmentGlyphStyling() {
+        guard let lm = layoutManager else { return }
+        let ns = string as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        guard fullRange.length > 0 else {
+            needsDisplay = true
+            return
+        }
+        lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
+        for idx in 0..<ns.length {
+            let u = ns.character(at: idx)
+            guard TspTextFormatter.inlineSymbolName(forUtf16: u) != nil else { continue }
+            lm.addTemporaryAttributes([.foregroundColor: NSColor.clear], forCharacterRange: NSRange(location: idx, length: 1))
+            if u != 0xF0EB {
+                // Tint immediately following ` #12` attachment token when not already styled by decor.
+                var scan = idx + 1
+                while scan < ns.length && ns.character(at: scan) == 0x20 { scan += 1 }
+                if scan < ns.length && ns.character(at: scan) == 0x23 /* '#' */ {
+                    var numEnd = scan + 1
+                    while numEnd < ns.length {
+                        let d = ns.character(at: numEnd)
+                        if d >= 0x30 && d <= 0x39 { numEnd += 1 } else { break }
+                    }
+                    if numEnd > scan + 1 {
+                        let refTint = decorColor(at: scan) ?? TspPalette.accent
+                        lm.addTemporaryAttributes(
+                            [.foregroundColor: refTint],
+                            forCharacterRange: NSRange(location: scan, length: numEnd - scan)
+                        )
+                    }
+                }
+            }
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let lm = layoutManager, let tc = textContainer else { return }
+        let ns = string as NSString
+        let origin = textContainerOrigin
+
+        if ns.length > 0 {
+            for idx in 0..<ns.length {
+                let u = ns.character(at: idx)
+                guard let symName = TspTextFormatter.inlineSymbolName(forUtf16: u) else { continue }
+                let glyphRange = lm.glyphRange(forCharacterRange: NSRange(location: idx, length: 1), actualCharacterRange: nil)
+                guard glyphRange.length > 0 else { continue }
+                var rect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
+                rect.origin.x += origin.x
+                rect.origin.y += origin.y
+                guard rect.intersects(dirtyRect) else { continue }
+                guard let rawSym = NSImage(systemSymbolName: symName, accessibilityDescription: nil) else { continue }
+                let isSkill = (u == 0xF0EB)
+                let tint = decorColor(at: idx) ?? (isSkill ? TspPalette.skill : TspPalette.accent)
+                let pt: CGFloat = isSkill ? 14 : 13
+                let cfg = NSImage.SymbolConfiguration(pointSize: pt, weight: isSkill ? .medium : .regular)
+                    .applying(.init(paletteColors: [tint]))
+                let img = rawSym.withSymbolConfiguration(cfg) ?? rawSym
+                let h: CGFloat = isSkill ? 14 : 13
+                let w = img.size.height > 0 ? (img.size.width / img.size.height) * h : h
+                let drawRect = NSRect(
+                    x: rect.midX - w / 2,
+                    y: rect.midY - h / 2,
+                    width: w,
+                    height: h
+                )
+                img.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+            }
+        }
+
+        // Draw inline ghost predictive text at the caret when at end of line/buffer.
+        if !ghostText.isEmpty, !hasMarkedText(), isCaretAtEndOfLine {
+            let caret = selectedRange().location
+            let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
+            let ghostAttrs: [NSAttributedString.Key: Any] = [
+                .font: TspPalette.bodyFont(size: 14),
+                .foregroundColor: TspPalette.dim,
+                .paragraphStyle: para,
+            ]
+            var drawX = origin.x
+            var drawY = origin.y
+            var lineH: CGFloat = 22
+            if ns.length > 0 && caret > 0 {
+                if ns.character(at: caret - 1) == 0x0A {
+                    let extra = lm.extraLineFragmentRect
+                    if extra.height > 0 {
+                        drawX = origin.x + extra.minX
+                        drawY = origin.y + extra.minY
+                        lineH = extra.height
+                    } else {
+                        let prevGlyph = lm.glyphIndexForCharacter(at: caret - 1)
+                        let lineRect = lm.lineFragmentRect(forGlyphAt: prevGlyph, effectiveRange: nil)
+                        drawX = origin.x + lineRect.minX
+                        drawY = origin.y + lineRect.maxY
+                        lineH = max(20, lineRect.height)
+                    }
+                } else {
+                    let prevGlyph = lm.glyphIndexForCharacter(at: caret - 1)
+                    let lineRect = lm.lineFragmentRect(forGlyphAt: prevGlyph, effectiveRange: nil)
+                    let usedRect = lm.lineFragmentUsedRect(forGlyphAt: prevGlyph, effectiveRange: nil)
+                    let prevRect = lm.boundingRect(forGlyphRange: NSRange(location: prevGlyph, length: 1), in: tc)
+                    drawX = origin.x + max(usedRect.maxX, prevRect.maxX)
+                    drawY = origin.y + lineRect.minY
+                    lineH = max(20, lineRect.height)
+                }
+            }
+            let maxRight = origin.x + max(0, tc.containerSize.width - 2)
+            let availW = max(0, maxRight - drawX)
+            if availW > 4 {
+                let singleLineGhost = ghostText.replacingOccurrences(of: "\n", with: " ↵ ")
+                let drawRect = NSRect(x: drawX, y: drawY, width: availW, height: lineH)
+                (singleLineGhost as NSString).draw(
+                    with: drawRect,
+                    options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                    attributes: ghostAttrs
+                )
+            }
+        }
+    }
+
+    var isCaretAtEndOfLine: Bool {
+        let sel = selectedRange()
+        guard sel.length == 0 else { return false }
+        let ns = string as NSString
+        return sel.location >= ns.length || ns.character(at: sel.location) == 0x0A
+    }
+
+    override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        guard super.shouldChangeText(in: affectedCharRange, replacementString: replacementString) else {
+            return false
+        }
+        guard !isSyncingFromProgram else {
+            return true
+        }
+        // Never allow attributed-only (`replacementString == nil`) local mutations to desync
+        // `nativeEditorView` from `omp`'s authoritative buffer without emitting `ev:edit`.
+        guard let rawReplacement = replacementString else {
+            return false
+        }
+        guard let sf = activeSurfaceId,
+              let id = activeNodeId else {
+            return true
+        }
+        let replacement = rawReplacement
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let beforeLen = (string as NSString).length
+        let from = affectedCharRange.location
+        let to = affectedCharRange.location + affectedCharRange.length
+        let insertedLen = (replacement as NSString).length
+        let newCursor = from + insertedLen
+        let updatedText = (string as NSString).replacingCharacters(in: affectedCharRange, with: replacement)
+        activeDecor = TspEditorDecor.adjusted(activeDecor, replacingFrom: from, to: to, insertedLen: insertedLen)
+        if from == beforeLen && to == beforeLen && !replacement.isEmpty && ghostText.hasPrefix(replacement) {
+            ghostText.removeFirst(replacement.count)
+        } else {
+            ghostText = ""
+        }
+        pendingLocalExpectedTexts.append(updatedText)
+        if pendingLocalExpectedTexts.count > 32 {
+            pendingLocalExpectedTexts.removeFirst(pendingLocalExpectedTexts.count - 32)
+        }
+        isApplyingLocalEdit = true
+        lastEmittedCursor = newCursor
+        onLocalTypingActivity?()
+        onEdit?(sf, id, from, to, replacement, newCursor, beforeLen)
+        return true
+    }
+
+    override func deleteBackward(_ sender: Any?) {
+        let sel = selectedRange()
+        if sel.length == 0, sel.location > 0, !hasMarkedText() {
+            let loc = sel.location
+            let len = (string as NSString).length
+            if let atom = activeDecor.first(where: { $0.isAtom && $0.from < loc && loc <= $0.to }) {
+                let start = max(0, min(len, atom.from))
+                let end = max(start, min(len, atom.to))
+                if end > start {
+                    let atomRange = NSRange(location: start, length: end - start)
+                    if shouldChangeText(in: atomRange, replacementString: "") {
+                        textStorage?.replaceCharacters(in: atomRange, with: "")
+                        setSelectedRange(NSRange(location: start, length: 0))
+                        didChangeText()
+                    }
+                    return
+                }
+            }
+        }
+        super.deleteBackward(sender)
+    }
+
+    override func deleteForward(_ sender: Any?) {
+        let sel = selectedRange()
+        let len = (string as NSString).length
+        if sel.length == 0, sel.location < len, !hasMarkedText() {
+            let loc = sel.location
+            if let atom = activeDecor.first(where: { $0.isAtom && $0.from <= loc && loc < $0.to }) {
+                let start = max(0, min(len, atom.from))
+                let end = max(start, min(len, atom.to))
+                if end > start {
+                    let atomRange = NSRange(location: start, length: end - start)
+                    if shouldChangeText(in: atomRange, replacementString: "") {
+                        textStorage?.replaceCharacters(in: atomRange, with: "")
+                        setSelectedRange(NSRange(location: start, length: 0))
+                        didChangeText()
+                    }
+                    return
+                }
+            }
+        }
+        super.deleteForward(sender)
+    }
+
+    override func moveUp(_ sender: Any?) {
+        if hasCaretAnchoredOverlay?() == true {
+            onSendOverlayArrow?(true)
+            return
+        }
+        super.moveUp(sender)
+    }
+
+    override func moveDown(_ sender: Any?) {
+        if hasCaretAnchoredOverlay?() == true {
+            onSendOverlayArrow?(false)
+            return
+        }
+        super.moveDown(sender)
+    }
+
+    private func containsAttachmentGlyphs() -> Bool {
+        let ns = string as NSString
+        for idx in 0..<ns.length {
+            if TspTextFormatter.inlineSymbolName(forUtf16: ns.character(at: idx)) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        isApplyingLocalEdit = false
+        if !activeDecor.isEmpty || hasAppliedDecorAttributes || containsAttachmentGlyphs() {
+            applyDefaultTypingAttributes()
+        } else {
+
+            let baseFont = TspPalette.bodyFont(size: 14)
+            let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
+            typingAttributes = [
+                .font: baseFont,
+                .foregroundColor: TspPalette.fg,
+                .paragraphStyle: para,
+            ]
+        }
+        onContentHeightChanged?()
+    }
+
+    private static func hasDroppableContent(in pasteboard: NSPasteboard) -> Bool {
+        if TspSurfaceView.pasteText(from: pasteboard, fileURLsOnly: true) != nil {
+            return true
+        }
+        if let types = pasteboard.types, types.contains(.string) {
+            return TspSurfaceView.pasteText(from: pasteboard, fileURLsOnly: false) != nil
+        }
+        return false
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if Self.hasDroppableContent(in: sender.draggingPasteboard) {
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if Self.hasDroppableContent(in: sender.draggingPasteboard) {
+            return .copy
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if Self.hasDroppableContent(in: sender.draggingPasteboard) {
+            return true
+        }
+        return super.prepareForDragOperation(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if let joined = TspSurfaceView.pasteText(from: sender.draggingPasteboard, fileURLsOnly: true) {
+            pendingLocalExpectedTexts.removeAll()
+            onDidDrop?()
+            DispatchQueue.main.async { [weak self] in
+                self?.onPasteTextToTerminal?(joined)
+            }
+            return true
+        }
+        if onPasteTextToTerminal != nil,
+           let rawText = TspSurfaceView.pasteText(from: sender.draggingPasteboard, fileURLsOnly: false),
+           !rawText.isEmpty {
+            let normalized = rawText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            pendingLocalExpectedTexts.removeAll()
+            onDidDrop?()
+            DispatchQueue.main.async { [weak self] in
+                self?.onPasteTextToTerminal?(normalized)
+            }
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        let pb = NSPasteboard.general
+        if let joined = TspSurfaceView.pasteText(from: pb, fileURLsOnly: true) {
+            pendingLocalExpectedTexts.removeAll()
+            onPasteTextToTerminal?(joined)
+            return
+        }
+        if let rawText = pb.string(forType: .string), !rawText.isEmpty {
+            let normalized = rawText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            let sel = selectedRange()
+            if let pasteToTerminal = onPasteTextToTerminal {
+                if sel.length > 0, shouldChangeText(in: sel, replacementString: "") {
+                    textStorage?.replaceCharacters(in: sel, with: "")
+                    setSelectedRange(NSRange(location: sel.location, length: 0))
+                    didChangeText()
+                }
+                pendingLocalExpectedTexts.removeAll()
+                pasteToTerminal(normalized)
+            } else {
+                insertText(normalized, replacementRange: sel)
+            }
+            return
+        }
+        if let types = pb.types, types.contains(.png) || types.contains(.tiff) {
+            pendingLocalExpectedTexts.removeAll()
+            onForwardPasteAction?()
+            return
+        }
+        super.paste(sender)
+    }
+
+    override func setSelectedRange(
+        _ charRange: NSRange,
+        affinity: NSSelectionAffinity,
+        stillSelecting stillSelectingFlag: Bool
+    ) {
+        if charRange.length == 0 {
+            selectionAnchor = nil
+        } else if let existing = selectionAnchor,
+                  existing != charRange.location && existing != NSMaxRange(charRange) {
+            selectionAnchor = nil
+        }
+        super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelectingFlag)
+        if !ghostText.isEmpty {
+            needsDisplay = true
+        }
+        guard !isSyncingFromProgram,
+              !isApplyingLocalEdit,
+              !stillSelectingFlag,
+              !hasMarkedText(),
+              charRange.length == 0,
+              charRange.location != lastEmittedCursor,
+              let sf = activeSurfaceId,
+              let id = activeNodeId else {
+            return
+        }
+        let len = (string as NSString).length
+        let clamped = max(0, min(len, charRange.location))
+        lastEmittedCursor = clamped
+        onEdit?(sf, id, clamped, clamped, "", clamped, len)
+    }
+
+    private func activeAnchorAndHead() -> (anchor: Int, head: Int) {
+        let cur = selectedRange()
+        if cur.length == 0 {
+            return (cur.location, cur.location)
+        }
+        let anchor: Int
+        if let existing = selectionAnchor,
+           existing == cur.location || existing == NSMaxRange(cur) {
+            anchor = existing
+        } else {
+            anchor = (selectionAffinity == .upstream) ? NSMaxRange(cur) : cur.location
+        }
+        let head = (anchor == cur.location) ? NSMaxRange(cur) : cur.location
+        return (anchor, head)
+    }
+
+    private func modifySelection(to target: Int) {
+        let len = (string as NSString).length
+        let clampedTarget = max(0, min(len, target))
+        let (anchor, _) = activeAnchorAndHead()
+        selectionAnchor = (clampedTarget == anchor) ? nil : anchor
+        let start = min(anchor, clampedTarget)
+        let end = max(anchor, clampedTarget)
+        let affinity: NSSelectionAffinity = clampedTarget < anchor ? .upstream : .downstream
+        setSelectedRange(NSRange(location: start, length: end - start), affinity: affinity, stillSelecting: false)
+        scrollRangeToVisible(NSRange(location: clampedTarget, length: 0))
+    }
+
+    private func visualLineRange(for charIndex: Int) -> NSRange {
+        let ns = string as NSString
+        let len = ns.length
+        guard len > 0 else { return NSRange(location: 0, length: 0) }
+        let clamped = max(0, min(len, charIndex))
+        // Caret at EOF right after a trailing newline sits on an empty final line.
+        if clamped == len, ns.character(at: len - 1) == 0x0A {
+            return NSRange(location: len, length: 0)
+        }
+        if let lm = layoutManager, let tc = textContainer, lm.numberOfGlyphs > 0 {
+            lm.ensureLayout(for: tc)
+            let probe = min(clamped, len - 1)
+            let glyphIdx = lm.glyphIndexForCharacter(at: probe)
+            var glyphLine = NSRange()
+            lm.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: &glyphLine)
+            let charLine = lm.characterRange(forGlyphRange: glyphLine, actualGlyphRange: nil)
+            var lineEnd = NSMaxRange(charLine)
+            if lineEnd > charLine.location, ns.character(at: lineEnd - 1) == 0x0A {
+                lineEnd -= 1
+            }
+            return NSRange(location: charLine.location, length: max(0, lineEnd - charLine.location))
+        }
+        var start = 0
+        var contentsEnd = 0
+        ns.getLineStart(&start, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: min(clamped, len), length: 0))
+        return NSRange(location: start, length: max(0, contentsEnd - start))
+    }
+
+    override func moveToBeginningOfLineAndModifySelection(_ sender: Any?) {
+        let (_, head) = activeAnchorAndHead()
+        modifySelection(to: visualLineRange(for: head).location)
+    }
+
+    override func moveToLeftEndOfLineAndModifySelection(_ sender: Any?) {
+        moveToBeginningOfLineAndModifySelection(sender)
+    }
+
+    override func moveToEndOfLineAndModifySelection(_ sender: Any?) {
+        let (_, head) = activeAnchorAndHead()
+        modifySelection(to: NSMaxRange(visualLineRange(for: head)))
+    }
+
+    override func moveToRightEndOfLineAndModifySelection(_ sender: Any?) {
+        moveToEndOfLineAndModifySelection(sender)
+    }
+
+    override func moveToBeginningOfParagraphAndModifySelection(_ sender: Any?) {
+        let ns = string as NSString
+        let (_, head) = activeAnchorAndHead()
+        var start = 0
+        ns.getParagraphStart(&start, end: nil, contentsEnd: nil, for: NSRange(location: min(head, ns.length), length: 0))
+        modifySelection(to: start)
+    }
+
+    override func moveToEndOfParagraphAndModifySelection(_ sender: Any?) {
+        let ns = string as NSString
+        let (_, head) = activeAnchorAndHead()
+        var contentsEnd = 0
+        ns.getParagraphStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: min(head, ns.length), length: 0))
+        modifySelection(to: contentsEnd)
+    }
+
+    override func moveToBeginningOfDocumentAndModifySelection(_ sender: Any?) {
+        modifySelection(to: 0)
+    }
+
+    override func moveToEndOfDocumentAndModifySelection(_ sender: Any?) {
+        modifySelection(to: (string as NSString).length)
+    }
+    @objc func undo(_ sender: Any?) {
+        guard canNativeUndo, let sf = activeSurfaceId, let id = activeNodeId else { return }
+        onUndo?(sf, id)
+    }
+
+    @IBAction func clearTerminal(_ sender: Any?) {
+        onForwardTerminalAction?(.clearTerminal)
+    }
+
+    @IBAction func increaseFontSize(_ sender: Any?) {
+        onForwardTerminalAction?(.increaseFontSize)
+    }
+
+    @IBAction func decreaseFontSize(_ sender: Any?) {
+        onForwardTerminalAction?(.decreaseFontSize)
+    }
+
+    private func isOnFirstVisualLine() -> Bool {
+        guard let lm = layoutManager, textContainer != nil else { return true }
+        let len = (string as NSString).length
+        if len == 0 { return true }
+        let loc = min(selectedRange().location, len)
+        let glyphIdx = lm.glyphIndexForCharacter(at: min(loc, len - 1))
+        var lineRange = NSRange()
+        lm.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: &lineRange)
+        return lineRange.location == 0
+    }
+
+    private func isOnLastVisualLine() -> Bool {
+        guard let lm = layoutManager, textContainer != nil else { return true }
+        let len = (string as NSString).length
+        if len == 0 { return true }
+        let loc = selectedRange().location
+        if loc >= len { return true }
+        let glyphIdx = lm.glyphIndexForCharacter(at: loc)
+        var lineRange = NSRange()
+        lm.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: &lineRange)
+        return NSMaxRange(lineRange) >= lm.numberOfGlyphs
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
+        // Home (0x73) / End (0x77) with Shift or Cmd+Shift: anchored line/document selection.
+        if event.keyCode == 0x73 || event.keyCode == 0x77 {
+            let toStart = (event.keyCode == 0x73)
+            if mods == [.command, .shift] {
+                if toStart {
+                    moveToBeginningOfDocumentAndModifySelection(nil)
+                } else {
+                    moveToEndOfDocumentAndModifySelection(nil)
+                }
+                return
+            }
+            if mods == .shift {
+                if toStart {
+                    moveToBeginningOfLineAndModifySelection(nil)
+                } else {
+                    moveToEndOfLineAndModifySelection(nil)
+                }
+                return
+            }
+            if mods == .command {
+                if toStart {
+                    moveToBeginningOfDocument(nil)
+                } else {
+                    moveToEndOfDocument(nil)
+                }
+                return
+            }
+        }
+        if mods.contains(.command) {
+            super.keyDown(with: event)
+            return
+        }
+        if mods.isEmpty && (event.keyCode == 0x74 || event.keyCode == 0x79) {
+            onPageScroll?(event.keyCode == 0x74)
+            return
+        }
+        if mods.isEmpty && (event.keyCode == 0x24 || event.keyCode == 0x4C) {
+            pendingLocalExpectedTexts.removeAll()
+            if onAcceptAutocomplete?() == true {
+                return
+            }
+            if allowBareExitCommand,
+               hasCaretAnchoredOverlay?() != true,
+               string.trimmingCharacters(in: .whitespacesAndNewlines) == "exit",
+               let sf = activeSurfaceId,
+               let id = activeNodeId {
+                let beforeLen = (string as NSString).length
+                onEdit?(sf, id, 0, beforeLen, "/exit", 5, beforeLen)
+            }
+            onForwardKey?(event)
+            return
+        }
+        if mods == .shift && (event.keyCode == 0x24 || event.keyCode == 0x4C) {
+            insertNewlineIgnoringFieldEditor(nil)
+            return
+        }
+        if event.keyCode == 0x30 || event.keyCode == 0x35 {
+            pendingLocalExpectedTexts.removeAll()
+            onForwardKey?(event)
+            return
+        }
+        if mods.isEmpty && event.keyCode == 0x7C && !ghostText.isEmpty && isCaretAtEndOfLine {
+            onForwardKey?(event)
+            return
+        }
+        if mods == .option, event.charactersIgnoringModifiers?.lowercased() == "p" {
+            onForwardKey?(event)
+            return
+        }
+        if mods == .control, let ch = event.charactersIgnoringModifiers?.lowercased() {
+            let overlayOpen = hasCaretAnchoredOverlay?() == true
+            if overlayOpen && (ch == "n" || ch == "p") {
+                onSendOverlayArrow?(ch == "p")
+                return
+            }
+            if ch == "c" || ch == "o" || ch == "l" || ch == "r" || ch == "."
+                || (ch == "d" && string.isEmpty)
+                || (ch == "f" && !ghostText.isEmpty && isCaretAtEndOfLine) {
+                onForwardKey?(event)
+                return
+            }
+
+        }
+        if mods.isEmpty && (event.keyCode == 0x7E || event.keyCode == 0x7D) {
+            let isUp = (event.keyCode == 0x7E)
+            if hasCaretAnchoredOverlay?() == true {
+                onSendOverlayArrow?(isUp)
+                return
+            }
+            let atEdge = isUp ? isOnFirstVisualLine() : isOnLastVisualLine()
+            if atEdge {
+                onForwardKey?(event)
+                return
+            }
+        }
+        super.keyDown(with: event)
+    }
+}
+
+/// Parses `omp`'s OSC 0 title (`"<sessionName> · #1245"`) and resolves GitHub/GitLab/Bitbucket PR URLs
+/// from the local `.git/config` without spawning subprocesses.
+enum TspGitPrHelper {
+    /// Splits a raw session title into clean session name + optional PR number when it ends with `· #<digits>`.
+    static func parseSessionAndPr(from raw: String) -> (sessionName: String, prNumber: Int?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", nil) }
+        if let range = trimmed.range(of: #"(?:^|\s)·\s*#([1-9][0-9]*)$"#, options: .regularExpression) {
+            let suffix = trimmed[range]
+            if let hashIdx = suffix.lastIndex(of: "#"),
+               let num = Int(suffix[suffix.index(after: hashIdx)...]) {
+                var name = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if name == "π" || name == "omp" { name = "" }
+                return (name, num)
+            }
+        }
+        if let range = trimmed.range(of: #"^#([1-9][0-9]*)$"#, options: .regularExpression),
+           let num = Int(trimmed[trimmed.index(after: range.lowerBound)...]) {
+            return ("", num)
+        }
+        return (trimmed, nil)
+    }
+
+    /// Reads the git remote URL (`origin` preferred, else first remote) for `workingDirectory`
+    /// (supporting normal repos and linked worktrees where `.git` is a `gitdir:` file).
+    static func gitRemoteURL(for workingDirectory: String) -> String? {
+        guard !workingDirectory.isEmpty else { return nil }
+        let fm = FileManager.default
+        var dir = URL(fileURLWithPath: workingDirectory, isDirectory: true).standardizedFileURL
+        while true {
+            let dotGit = dir.appendingPathComponent(".git")
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: dotGit.path, isDirectory: &isDir) {
+                let configURL: URL?
+                if isDir.boolValue {
+                    configURL = dotGit.appendingPathComponent("config")
+                } else if let text = try? String(contentsOf: dotGit, encoding: .utf8),
+                          let line = text.split(whereSeparator: \.isNewline)
+                              .first(where: { $0.lowercased().hasPrefix("gitdir:") }) {
+                    let rawPath = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let gitDir = rawPath.hasPrefix("/")
+                        ? URL(fileURLWithPath: rawPath, isDirectory: true)
+                        : dir.appendingPathComponent(rawPath, isDirectory: true).standardizedFileURL
+                    let commonDirFile = gitDir.appendingPathComponent("commondir")
+                    if let commonRaw = try? String(contentsOf: commonDirFile, encoding: .utf8)
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                       !commonRaw.isEmpty {
+                        let commonDir = commonRaw.hasPrefix("/")
+                            ? URL(fileURLWithPath: commonRaw, isDirectory: true)
+                            : gitDir.appendingPathComponent(commonRaw, isDirectory: true).standardizedFileURL
+                        configURL = commonDir.appendingPathComponent("config")
+                    } else {
+                        configURL = gitDir.appendingPathComponent("config")
+                    }
+                } else {
+                    configURL = nil
+                }
+                if let configURL, let configText = try? String(contentsOf: configURL, encoding: .utf8) {
+                    return parseRemoteURL(fromGitConfig: configText)
+                }
+                return nil
+            }
+            let parent = dir.deletingLastPathComponent()
+            if parent.path == dir.path { return nil }
+            dir = parent
+        }
+    }
+
+    /// Extracts `remote.origin.url` (or the first `[remote "..."]` url) from a `.git/config` file.
+    static func parseRemoteURL(fromGitConfig content: String) -> String? {
+        var currentRemote: String?
+        var firstRemoteURL: String?
+        for rawLine in content.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") { continue }
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                let header = line.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
+                if header.lowercased().hasPrefix("remote "),
+                   let q1 = header.firstIndex(of: "\""),
+                   let q2 = header.lastIndex(of: "\""), q2 > q1 {
+                    currentRemote = String(header[header.index(after: q1)..<q2])
+                } else {
+                    currentRemote = nil
+                }
+                continue
+            }
+            guard let remote = currentRemote else { continue }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+            guard key == "url" else { continue }
+            let val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            guard !val.isEmpty else { continue }
+            if remote == "origin" { return val }
+            if firstRemoteURL == nil { firstRemoteURL = val }
+        }
+        return firstRemoteURL
+    }
+
+    /// Builds a clickable HTTPS PR/MR URL from a git remote URL and PR number.
+    static func pullRequestURL(prNumber: Int, remoteURL: String) -> URL? {
+        let trimmed = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard prNumber > 0, !trimmed.isEmpty else { return nil }
+        let host: String
+        var repoPath: String
+
+        if trimmed.contains("://") {
+            guard let comps = URLComponents(string: trimmed),
+                  let h = comps.host, !h.isEmpty else { return nil }
+            host = h
+            repoPath = comps.path
+        } else if let colon = trimmed.firstIndex(of: ":") {
+            let hostPart = String(trimmed[..<colon])
+            host = hostPart.split(separator: "@").last.map(String.init) ?? hostPart
+            repoPath = String(trimmed[trimmed.index(after: colon)...])
+        } else {
+            return nil
+        }
+
+        while repoPath.hasPrefix("/") { repoPath.removeFirst() }
+        while repoPath.hasSuffix("/") { repoPath.removeLast() }
+        if repoPath.hasSuffix(".git") { repoPath.removeLast(4) }
+        guard !host.isEmpty, !repoPath.isEmpty else { return nil }
+
+        let lowerHost = host.lowercased()
+        let prPath: String
+        if lowerHost.contains("gitlab") {
+            prPath = "/\(repoPath)/-/merge_requests/\(prNumber)"
+        } else if lowerHost.contains("bitbucket") {
+            prPath = "/\(repoPath)/pull-requests/\(prNumber)"
+        } else {
+            prPath = "/\(repoPath)/pull/\(prNumber)"
+        }
+        return URL(string: "https://\(host)\(prPath)")
+    }
+
+    static func resolvePullRequestURL(prNumber: Int, workingDirectory: String) -> URL? {
+        guard let remote = gitRemoteURL(for: workingDirectory) else { return nil }
+        return pullRequestURL(prNumber: prNumber, remoteURL: remote)
+    }
+}
+
+/// Responsive composer footer bar: keeps model + effort tightly paired (`6pt`), halves inter-item
+/// spacing (`16pt` → `8pt`) when horizontal space gets tight, and completely hides context summary
+/// before dir/branch get crushed.
+final class TspComposerBarRow: NSStackView {
+    var normalSpacing: CGFloat = 16
+    var tightSpacing: CGFloat = 8
+    var modelEffortSpacing: CGFloat = 6
+    weak var modelView: NSView?
+    weak var effortView: NSView?
+    weak var contextView: NSView?
+    weak var flexSpacer: NSView?
+    var shrinkableViews: [NSView] = []
+    private var cachedNaturalWidths: [ObjectIdentifier: CGFloat] = [:]
+
+    private func naturalWidth(of view: NSView) -> CGFloat {
+        let id = ObjectIdentifier(view)
+        if let cached = cachedNaturalWidths[id], cached > 0 {
+            return cached
+        }
+        let intrinsic = view.intrinsicContentSize.width
+        let w = intrinsic > 0 ? intrinsic : view.fittingSize.width
+        if w > 0 { cachedNaturalWidths[id] = w }
+        return max(0, w)
+    }
+
+    private func totalWidth(spacing sp: CGFloat, includeContext: Bool, useShrinkFloor: Bool) -> CGFloat {
+        let shrinkSet = Set(shrinkableViews.map(ObjectIdentifier.init))
+        var items: [NSView] = []
+        for v in arrangedSubviews {
+            if v === flexSpacer { continue }
+            if v === contextView && !includeContext { continue }
+            items.append(v)
+        }
+        guard !items.isEmpty else { return 0 }
+        var sum: CGFloat = edgeInsets.left + edgeInsets.right
+        for (idx, v) in items.enumerated() {
+            if useShrinkFloor && shrinkSet.contains(ObjectIdentifier(v)) {
+                sum += min(naturalWidth(of: v), 72)
+            } else {
+                sum += naturalWidth(of: v)
+            }
+            if idx + 1 < items.count {
+                if v === modelView && items[idx + 1] === effortView {
+                    sum += modelEffortSpacing
+                } else {
+                    sum += sp
+                }
+            }
+        }
+        // Account for flexSpacer's extra gap when present between left and right groups.
+        if flexSpacer != nil, items.count >= 2 {
+            sum += sp
+        }
+        return sum
+    }
+
+    override func layout() {
+        let avail = bounds.width
+        if avail > 1 {
+            let naturalAtNormal = totalWidth(spacing: normalSpacing, includeContext: true, useShrinkFloor: false)
+            let isTight = naturalAtNormal > avail
+            let desiredSpacing = isTight ? tightSpacing : normalSpacing
+            if abs(spacing - desiredSpacing) > 0.5 {
+                spacing = desiredSpacing
+            }
+            if let modelView, effortView != nil {
+                setCustomSpacing(modelEffortSpacing, after: modelView)
+            }
+            if let contextView {
+                let minNeededWithContext = totalWidth(spacing: desiredSpacing, includeContext: true, useShrinkFloor: true)
+                let shouldHideContext = minNeededWithContext > avail
+                if contextView.isHidden != shouldHideContext {
+                    contextView.isHidden = shouldHideContext
+                }
+            }
+        }
+        super.layout()
+    }
+}

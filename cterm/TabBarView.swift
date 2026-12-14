@@ -78,10 +78,13 @@ final class TabBarView: NSView {
         return min(maxTabWidth, floor(availableWidth / CGFloat(count)))
     }
 
-    func update(items: [Item], availableWidth: CGFloat) {
-        self.items = items
+    @discardableResult
+    func update(items: [Item], availableWidth: CGFloat) -> Bool {
+        let countChanged = itemViews.count != items.count
         let usableWidth = max(0, availableWidth - Self.leadingPadding)
         let width = Self.tabWidth(count: items.count, availableWidth: usableWidth)
+        let widthChanged = abs(currentTabWidth - width) > 0.5
+        self.items = items
         currentTabWidth = width
 
         while itemViews.count < items.count {
@@ -101,23 +104,23 @@ final class TabBarView: NSView {
         }
 
         for (index, item) in items.enumerated() {
-            itemViews[index].configure(
-                title: item.title,
-                isSelected: item.isSelected,
-                isMaximized: item.isMaximized,
-                attention: item.attention
-            )
+            itemViews[index].configure(item)
         }
 
         let targetWidth = max(1, Self.leadingPadding + width * CGFloat(items.count))
-        if abs(frame.size.width - targetWidth) > 0.5 {
+        let frameWidthChanged = abs(frame.size.width - targetWidth) > 0.5
+        if frameWidthChanged {
             var updatedFrame = frame
             updatedFrame.size.width = targetWidth
             frame = updatedFrame
         }
-        needsLayout = true
-        layoutSubtreeIfNeeded()
+        if countChanged || widthChanged || frameWidthChanged || needsLayout {
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+        }
+        return countChanged || widthChanged || frameWidthChanged
     }
+
 
     func insertionIndex(for screenPoint: NSPoint) -> Int {
         guard let window, !items.isEmpty else { return 0 }
@@ -289,15 +292,15 @@ private final class NonInteractiveImageView: NSImageView {
 @MainActor
 private final class TabItemView: NSView {
     private static let activeBackground = NSColor(
-        srgbRed: 0x36 / 255.0,
-        green: 0x36 / 255.0,
-        blue: 0x36 / 255.0,
+        srgbRed: 0x26 / 255.0,
+        green: 0x26 / 255.0,
+        blue: 0x26 / 255.0,
         alpha: 1.0
     ).cgColor
     private static let inactiveBackground = NSColor(
-        srgbRed: 0x13 / 255.0,
-        green: 0x13 / 255.0,
-        blue: 0x13 / 255.0,
+        srgbRed: 0x00 / 255.0,
+        green: 0x00 / 255.0,
+        blue: 0x00 / 255.0,
         alpha: 1.0
     ).cgColor
     private static let activeTextColor = NSColor(
@@ -313,9 +316,9 @@ private final class TabItemView: NSView {
         alpha: 1.0
     )
     private static let separatorColor = NSColor(
-        srgbRed: 0x33 / 255.0,
-        green: 0x33 / 255.0,
-        blue: 0x33 / 255.0,
+        srgbRed: 0x22 / 255.0,
+        green: 0x22 / 255.0,
+        blue: 0x22 / 255.0,
         alpha: 1.0
     ).cgColor
 
@@ -334,6 +337,7 @@ private final class TabItemView: NSView {
     private var titleLeadingConstraint: NSLayoutConstraint!
     private var titleToCloseConstraint: NSLayoutConstraint!
     private var titleToMaximizeConstraint: NSLayoutConstraint!
+    private var lastItem: TabBarView.Item?
     override var mouseDownCanMoveWindow: Bool { false }
 
     override init(frame frameRect: NSRect) {
@@ -423,39 +427,45 @@ private final class TabItemView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    func configure(
-        title: String,
-        isSelected: Bool,
-        isMaximized: Bool,
-        attention: AgentAttentionState?
-    ) {
-        titleField.stringValue = title
-        titleField.font = NSFont.systemFont(ofSize: 12, weight: isSelected ? .medium : .regular)
-        titleField.textColor = isSelected ? Self.activeTextColor : Self.inactiveTextColor
-        let iconTint = isSelected ? Self.activeTextColor.withAlphaComponent(0.7) : Self.inactiveTextColor
-        maximizeIndicator.contentTintColor = iconTint
-        maximizeIndicator.isHidden = !isMaximized
-        titleToCloseConstraint.isActive = !isMaximized
-        titleToMaximizeConstraint.isActive = isMaximized
-        closeButton.contentTintColor = iconTint
-        layer?.backgroundColor = isSelected ? Self.activeBackground : Self.inactiveBackground
+    func configure(_ item: TabBarView.Item) {
+        let prev = lastItem
+        guard prev != item else { return }
+        lastItem = item
 
-        switch attention {
-        case .waiting:
-            attentionDot.layer?.backgroundColor = Self.waitingDotColor
-            attentionDot.isHidden = false
-            titleLeadingConstraint.constant = 20
-        case .failed:
-            attentionDot.layer?.backgroundColor = Self.failedDotColor
-            attentionDot.isHidden = false
-            titleLeadingConstraint.constant = 20
-        case .finished:
-            attentionDot.layer?.backgroundColor = Self.finishedDotColor
-            attentionDot.isHidden = false
-            titleLeadingConstraint.constant = 20
-        case .working, .idle, nil:
-            attentionDot.isHidden = true
-            titleLeadingConstraint.constant = 10
+        if prev?.title != item.title {
+            titleField.stringValue = item.title
+        }
+        if prev?.isSelected != item.isSelected {
+            titleField.font = NSFont.systemFont(ofSize: 12, weight: item.isSelected ? .medium : .regular)
+            titleField.textColor = item.isSelected ? Self.activeTextColor : Self.inactiveTextColor
+            let iconTint = item.isSelected ? Self.activeTextColor.withAlphaComponent(0.7) : Self.inactiveTextColor
+            maximizeIndicator.contentTintColor = iconTint
+            closeButton.contentTintColor = iconTint
+            layer?.backgroundColor = item.isSelected ? Self.activeBackground : Self.inactiveBackground
+        }
+        if prev?.isMaximized != item.isMaximized {
+            maximizeIndicator.isHidden = !item.isMaximized
+            titleToCloseConstraint.isActive = !item.isMaximized
+            titleToMaximizeConstraint.isActive = item.isMaximized
+        }
+        if prev?.attention != item.attention {
+            switch item.attention {
+            case .waiting:
+                attentionDot.layer?.backgroundColor = Self.waitingDotColor
+                attentionDot.isHidden = false
+                if titleLeadingConstraint.constant != 20 { titleLeadingConstraint.constant = 20 }
+            case .failed:
+                attentionDot.layer?.backgroundColor = Self.failedDotColor
+                attentionDot.isHidden = false
+                if titleLeadingConstraint.constant != 20 { titleLeadingConstraint.constant = 20 }
+            case .finished:
+                attentionDot.layer?.backgroundColor = Self.finishedDotColor
+                attentionDot.isHidden = false
+                if titleLeadingConstraint.constant != 20 { titleLeadingConstraint.constant = 20 }
+            case .working, .idle, nil:
+                attentionDot.isHidden = true
+                if titleLeadingConstraint.constant != 10 { titleLeadingConstraint.constant = 10 }
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Unified per-pane agent attention state following Tern's `notifs.md` urgency hierarchy.
+/// Unified per-pane agent attention state with an urgency hierarchy.
 enum AgentAttentionState: Int, Comparable, Equatable, Sendable {
     case idle = 0
     case finished = 1

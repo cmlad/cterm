@@ -22,13 +22,14 @@ nonisolated enum TspCapabilities {
         // Lists & Nav
         "list", "item", "tabs", "picker",
         // Progress & Motion
-        "spinner", "shimmer", "elapsed", "progress", "meter", "effort",
+        "spinner", "shimmer", "elapsed", "rate", "progress", "meter", "effort",
+
         // Inputs & Controls
         "editor", "input", "button", "buttons",
         // Chrome & Overlays
         "status", "seg", "toast", "overlay",
         // Agent & Chat
-        "tool", "checklist",
+        "tool", "checklist", "agent",
     ]
 
     static let supportedKindsSet: Set<String> = Set(supportedKinds)
@@ -39,6 +40,7 @@ nonisolated enum TspCapabilities {
         "settle",
         "scroll",
         "font",
+        "pace",
     ]
 
     nonisolated static func makeHelloReplyPayload(
@@ -169,6 +171,10 @@ final class TspSession {
 
     /// Local view-only fold overrides keyed by sibling `key` or node `id` (§7.3).
     private(set) var localFoldOverrides: [String: Bool] = [:]
+    /// The program's `collapsed` prop last seen per fold key; a change clears that key's override.
+    private var lastSeenCollapsedProps: [String: Bool?] = [:]
+    /// Child previews (`code`/`ansi` `preview.lines`) the user expanded locally, keyed by id + line count.
+    private(set) var localPreviewExpanded: Set<String> = []
     private(set) var localFoldVersion: UInt64 = 0
     /// Monotonic counter incremented whenever a binary blob (`b` verb) is stored (§6.2).
     private(set) var blobVersion: UInt64 = 0
@@ -325,6 +331,8 @@ final class TspSession {
         inlineSurface = nil
         programState = .none
         localFoldOverrides.removeAll()
+        lastSeenCollapsedProps.removeAll()
+        localPreviewExpanded.removeAll()
         blobs.removeAll()
         totalBlobBytes = 0
         if hadState { blobVersion &+= 1 }
@@ -729,20 +737,34 @@ final class TspSession {
         return false
     }
 
+    static func isModalOverlayNode(_ node: TspNode) -> Bool {
+        guard !node.isHidden, node.kind != "toast" else { return false }
+        if node.props["anchor"]?["caret"] != nil { return false }
+        if node.props["modal"]?.boolValue == false { return false }
+        return node.props["modal"]?.boolValue == true
+            || node.kind == "picker"
+            || node.kind == "overlay"
+            || (node.role?.hasPrefix("omp.overlay.") ?? false)
+    }
+
     var hasModalLayerOverlay: Bool {
         guard let layer = activeSurface?.document.layerNode else { return false }
         for childId in layer.children {
-            guard let child = activeSurface?.document.node(childId), !child.isHidden else { continue }
-            if child.props["anchor"]?["caret"] == nil { return true }
+            guard let child = activeSurface?.document.node(childId) else { continue }
+            if Self.isModalOverlayNode(child) { return true }
         }
         return false
     }
 
-    /// If a caret-anchored `omp.autocomplete` dropdown currently highlights any skill item
-    /// (`skill:` or `skill:<name>`), sends Tab (`0x09`) to autocomplete it inline (expanding `/skill:`
-    /// or splicing the `💡 <skill> ` token) without submitting the prompt.
+    /// If a caret-anchored `omp.autocomplete` overlay (`kind == "overlay"`, e.g. `/` commands,
+    /// `skill:` prefix/dir, concrete skills) currently has a selectable item, sends Tab (`0x09`)
+    /// so `omp` completes the highlighted item inline (expanding `/skill:` to dive deeper,
+    /// replacing `/mo` with `/model `, or splicing `💡 <skill> `) without ever auto-submitting.
+    ///
+    /// Caret-anchored `picker` overlays (`omp.mention-picker` for `@`) are intentionally excluded:
+    /// `omp` binds Tab to scope cycling on mention pickers while Enter completes inline.
     @discardableResult
-    func activateSelectedSkillAutocomplete() -> Bool {
+    func acceptSelectedAutocomplete() -> Bool {
         guard let surface = activeSurface else { return false }
         let doc = surface.document
         guard let layer = doc.layerNode else { return false }
@@ -756,24 +778,27 @@ final class TspSession {
             return nil
         }
 
-        func resolveSelectedItem(in listNode: TspNode) -> TspNode? {
+        func hasSelectableItem(in listNode: TspNode) -> Bool {
             if let selectedId = listNode.props["selected"]?.stringValue {
                 if let direct = doc.node(selectedId), !direct.isHidden {
-                    return direct
+                    return true
                 }
                 for cid in listNode.children {
                     guard let child = doc.node(cid), !child.isHidden else { continue }
                     if child.props["value"]?.stringValue == selectedId {
-                        return child
+                        return true
                     }
                 }
             }
             for cid in listNode.children {
-                if let first = doc.node(cid), !first.isHidden {
-                    return first
+                if let child = doc.node(cid), !child.isHidden {
+                    return true
                 }
             }
-            return nil
+            if let items = listNode.props["items"]?.arrayValue, !items.isEmpty {
+                return true
+            }
+            return false
         }
 
         for childId in layer.children {
@@ -782,22 +807,11 @@ final class TspSession {
                   overlay.kind == "overlay",
                   overlay.props["anchor"]?["caret"] != nil,
                   let listNode = findList(under: overlay),
-                  let selectedItem = resolveSelectedItem(in: listNode) else {
+                  hasSelectableItem(in: listNode) else {
                 continue
             }
-            let labelPlain: String = {
-                if let spans = selectedItem.props["label"]?.arrayValue {
-                    return spans.compactMap { $0["t"]?.stringValue }.joined()
-                }
-                return selectedItem.props["label"]?.stringValue ?? ""
-            }()
-            let isSkillItem = selectedItem.props["icon"]?.stringValue == "skill"
-                || selectedItem.id.contains("/skill:")
-                || labelPlain.hasPrefix("skill:")
-            if isSkillItem {
-                sendRawPty(Data([0x09]))
-                return true
-            }
+            sendRawPty(Data([0x09]))
+            return true
         }
         return false
     }
@@ -825,8 +839,14 @@ final class TspSession {
 
     // MARK: - Outbound User Interaction Events (§7.3–§7.4)
 
+    /// Fold state is scoped to the node's parent: sibling `key`s repeat across turns.
+    private func foldStorageKey(parentId: String?, nodeId: String, key: String?) -> String {
+        "\(parentId ?? "")/\(key ?? nodeId)"
+    }
+
     func toggleFold(surfaceId: String, nodeId: String, key: String?, currentlyCollapsed: Bool) {
-        let storageKey = key ?? nodeId
+        let parentId = openSurface(id: surfaceId)?.document.node(nodeId)?.parentId
+        let storageKey = foldStorageKey(parentId: parentId, nodeId: nodeId, key: key)
         let nextCollapsed = !currentlyCollapsed
         localFoldOverrides[storageKey] = nextCollapsed
         localFoldVersion &+= 1
@@ -840,12 +860,41 @@ final class TspSession {
         emitEvent(sf: surfaceId, ev: "toggle", fields: fields)
     }
 
+    /// Opens a fold host-locally (find reveals): no `toggle` reaches the program, and the fold stays
+    /// open until the user folds it again.
+    func revealFold(node: TspNode) {
+        let storageKey = foldStorageKey(parentId: node.parentId, nodeId: node.id, key: node.siblingKey)
+        guard localFoldOverrides[storageKey] != false else { return }
+        localFoldOverrides[storageKey] = false
+        localFoldVersion &+= 1
+    }
+
     func effectiveCollapsed(node: TspNode, defaultValue: Bool) -> Bool {
-        let storageKey = node.siblingKey ?? node.id
+        let storageKey = foldStorageKey(parentId: node.parentId, nodeId: node.id, key: node.siblingKey)
+        let prop = node.props["collapsed"]?.boolValue
+        // The program re-sending a different `collapsed` (e.g. Ctrl+O) wins over the user's toggle.
+        if let seen = lastSeenCollapsedProps[storageKey], seen != prop {
+            localFoldOverrides.removeValue(forKey: storageKey)
+        }
+        lastSeenCollapsedProps[storageKey] = prop
         if let override = localFoldOverrides[storageKey] {
             return override
         }
-        return node.props["collapsed"]?.boolValue ?? defaultValue
+        return prop ?? defaultValue
+    }
+
+    func isPreviewExpanded(nodeId: String, lines: Int) -> Bool {
+        localPreviewExpanded.contains("\(nodeId)#\(lines)")
+    }
+
+    /// Expands or re-clamps a standalone child preview; local only, no event.
+    func togglePreviewExpanded(nodeId: String, lines: Int) {
+        let key = "\(nodeId)#\(lines)"
+        if localPreviewExpanded.remove(key) == nil {
+            localPreviewExpanded.insert(key)
+        }
+        localFoldVersion &+= 1
+        onUpdate?()
     }
 
     func sendFocus(surfaceId: String, nodeId: String) {
@@ -1134,6 +1183,8 @@ final class TspSession {
             screenSurface = nil
             inlineSurface = surface
             localFoldOverrides.removeAll()
+            lastSeenCollapsedProps.removeAll()
+            localPreviewExpanded.removeAll()
         case .screen:
             screenSurface = surface
         }

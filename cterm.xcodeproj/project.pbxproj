@@ -72,6 +72,44 @@
 		B00000000000000000000107 /* mermaid.min.js.zlib in Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000204 /* mermaid.min.js.zlib */; };
 		B00000000000000000000108 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B00000000000000000000205 /* WebKit.framework */; };
 		B00000000000000000000109 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B00000000000000000000205 /* WebKit.framework */; };
+		D00000000000000000000101 /* ControlServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000201 /* ControlServer.swift */; };
+		D00000000000000000000102 /* ControlServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000201 /* ControlServer.swift */; };
+		D00000000000000000000103 /* AppDelegate+Control.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000202 /* AppDelegate+Control.swift */; };
+		D00000000000000000000104 /* ControlServerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000203 /* ControlServerTests.swift */; };
+		D00000000000000000000105 /* UiSnapshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000204 /* UiSnapshotTests.swift */; };
+		E00000000000000000000101 /* TspPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000201 /* TspPalette.swift */; };
+		E00000000000000000000102 /* TspPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000201 /* TspPalette.swift */; };
+		E00000000000000000000103 /* TspTextFormatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000202 /* TspTextFormatter.swift */; };
+		E00000000000000000000104 /* TspTextFormatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000202 /* TspTextFormatter.swift */; };
+		E00000000000000000000105 /* TspHelperViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000203 /* TspHelperViews.swift */; };
+		E00000000000000000000106 /* TspHelperViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000203 /* TspHelperViews.swift */; };
+		E00000000000000000000107 /* TspEditorTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000204 /* TspEditorTextView.swift */; };
+		E00000000000000000000108 /* TspEditorTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000204 /* TspEditorTextView.swift */; };
+		E00000000000000000000109 /* TspSurfaceView+Renderers.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000205 /* TspSurfaceView+Renderers.swift */; };
+		E0000000000000000000010A /* TspSurfaceView+Renderers.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000205 /* TspSurfaceView+Renderers.swift */; };
+		E00000000000000000000111 /* TspSurfaceView+Ask.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000209 /* TspSurfaceView+Ask.swift */; };
+		E00000000000000000000112 /* TspSurfaceView+Ask.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000209 /* TspSurfaceView+Ask.swift */; };
+		E00000000000000000000113 /* TspSurfaceView+Tools.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0000000000000000000020A /* TspSurfaceView+Tools.swift */; };
+		E00000000000000000000114 /* TspSurfaceView+Tools.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0000000000000000000020A /* TspSurfaceView+Tools.swift */; };
+		E00000000000000000000115 /* TspSurfaceView+Code.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0000000000000000000020B /* TspSurfaceView+Code.swift */; };
+		E00000000000000000000116 /* TspSurfaceView+Code.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0000000000000000000020B /* TspSurfaceView+Code.swift */; };
+		E00000000000000000000117 /* TspSyntaxHighlighter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0000000000000000000020C /* TspSyntaxHighlighter.swift */; };
+		E00000000000000000000118 /* TspSyntaxHighlighter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0000000000000000000020C /* TspSyntaxHighlighter.swift */; };
+		E00000000000000000000119 /* TspSurfaceView+Agent.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0000000000000000000020D /* TspSurfaceView+Agent.swift */; };
+		E0000000000000000000011A /* TspSurfaceView+Agent.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0000000000000000000020D /* TspSurfaceView+Agent.swift */; };
+		E0000000000000000000011B /* TspSurfaceFind.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0000000000000000000020E /* TspSurfaceFind.swift */; };
+		E0000000000000000000011C /* TspSurfaceFind.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0000000000000000000020E /* TspSurfaceFind.swift */; };
+		E0000000000000000000011D /* TspToolsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0000000000000000000020F /* TspToolsTests.swift */; };
+		E0000000000000000000011E /* TspCodeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000210 /* TspCodeTests.swift */; };
+		E0000000000000000000011F /* TspAgentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000211 /* TspAgentTests.swift */; };
+		E00000000000000000000120 /* TspFindTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000212 /* TspFindTests.swift */; };
+		E00000000000000000000121 /* TspMarkdownTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000213 /* TspMarkdownTests.swift */; };
+		E0000000000000000000010B /* TspPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000206 /* TspPickerView.swift */; };
+		E0000000000000000000010C /* TspPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000206 /* TspPickerView.swift */; };
+		E0000000000000000000010D /* TspListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000207 /* TspListView.swift */; };
+		E0000000000000000000010E /* TspListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000207 /* TspListView.swift */; };
+		E0000000000000000000010F /* TspOptionMenuPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000208 /* TspOptionMenuPopover.swift */; };
+		E00000000000000000000110 /* TspOptionMenuPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000208 /* TspOptionMenuPopover.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -125,6 +163,29 @@
 		B00000000000000000000203 /* TspMermaidRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspMermaidRenderer.swift; sourceTree = "<group>"; };
 		B00000000000000000000204 /* mermaid.min.js.zlib */ = {isa = PBXFileReference; lastKnownFileType = file; path = mermaid.min.js.zlib; sourceTree = "<group>"; };
 		B00000000000000000000205 /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
+		D00000000000000000000201 /* ControlServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlServer.swift; sourceTree = "<group>"; };
+		D00000000000000000000202 /* AppDelegate+Control.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppDelegate+Control.swift"; sourceTree = "<group>"; };
+		D00000000000000000000203 /* ControlServerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlServerTests.swift; sourceTree = "<group>"; };
+		D00000000000000000000204 /* UiSnapshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UiSnapshotTests.swift; sourceTree = "<group>"; };
+		E00000000000000000000201 /* TspPalette.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspPalette.swift; sourceTree = "<group>"; };
+		E00000000000000000000202 /* TspTextFormatter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspTextFormatter.swift; sourceTree = "<group>"; };
+		E00000000000000000000203 /* TspHelperViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspHelperViews.swift; sourceTree = "<group>"; };
+		E00000000000000000000204 /* TspEditorTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspEditorTextView.swift; sourceTree = "<group>"; };
+		E00000000000000000000205 /* TspSurfaceView+Renderers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TspSurfaceView+Renderers.swift"; sourceTree = "<group>"; };
+		E00000000000000000000209 /* TspSurfaceView+Ask.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TspSurfaceView+Ask.swift"; sourceTree = "<group>"; };
+		E0000000000000000000020A /* TspSurfaceView+Tools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TspSurfaceView+Tools.swift"; sourceTree = "<group>"; };
+		E0000000000000000000020B /* TspSurfaceView+Code.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TspSurfaceView+Code.swift"; sourceTree = "<group>"; };
+		E0000000000000000000020C /* TspSyntaxHighlighter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TspSyntaxHighlighter.swift"; sourceTree = "<group>"; };
+		E0000000000000000000020D /* TspSurfaceView+Agent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TspSurfaceView+Agent.swift"; sourceTree = "<group>"; };
+		E0000000000000000000020E /* TspSurfaceFind.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TspSurfaceFind.swift"; sourceTree = "<group>"; };
+		E0000000000000000000020F /* TspToolsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspToolsTests.swift; sourceTree = "<group>"; };
+		E00000000000000000000210 /* TspCodeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspCodeTests.swift; sourceTree = "<group>"; };
+		E00000000000000000000211 /* TspAgentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspAgentTests.swift; sourceTree = "<group>"; };
+		E00000000000000000000212 /* TspFindTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspFindTests.swift; sourceTree = "<group>"; };
+		E00000000000000000000213 /* TspMarkdownTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspMarkdownTests.swift; sourceTree = "<group>"; };
+		E00000000000000000000206 /* TspPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspPickerView.swift; sourceTree = "<group>"; };
+		E00000000000000000000207 /* TspListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspListView.swift; sourceTree = "<group>"; };
+		E00000000000000000000208 /* TspOptionMenuPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TspOptionMenuPopover.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -166,6 +227,8 @@
 				A00000000000000000000212 /* TabBarView.swift */,
 				A00000000000000000000219 /* AgentAttentionTracker.swift */,
 				B00000000000000000000201 /* OmpForkServer.swift */,
+				D00000000000000000000201 /* ControlServer.swift */,
+				D00000000000000000000202 /* AppDelegate+Control.swift */,
 				A0000000000000000000040A /* Mux */,
 				A00000000000000000000220 /* cterm-Bridging-Header.h */,
 				A00000000000000000000403 /* GhosttyBridge */,
@@ -194,14 +257,28 @@
 				A00000000000000000000214 /* TspWire.swift */,
 				A00000000000000000000215 /* TspDocument.swift */,
 				A00000000000000000000216 /* TspSession.swift */,
+				E00000000000000000000201 /* TspPalette.swift */,
+				E00000000000000000000202 /* TspTextFormatter.swift */,
+				E00000000000000000000203 /* TspHelperViews.swift */,
+				E00000000000000000000204 /* TspEditorTextView.swift */,
 				A00000000000000000000217 /* TspSurfaceView.swift */,
+				E00000000000000000000205 /* TspSurfaceView+Renderers.swift */,
+				E00000000000000000000209 /* TspSurfaceView+Ask.swift */,
+				E0000000000000000000020A /* TspSurfaceView+Tools.swift */,
+				E0000000000000000000020B /* TspSurfaceView+Code.swift */,
+				E0000000000000000000020C /* TspSyntaxHighlighter.swift */,
+				E0000000000000000000020D /* TspSurfaceView+Agent.swift */,
+				E0000000000000000000020E /* TspSurfaceFind.swift */,
+				E00000000000000000000206 /* TspPickerView.swift */,
+				E00000000000000000000207 /* TspListView.swift */,
+				E00000000000000000000208 /* TspOptionMenuPopover.swift */,
 				B00000000000000000000203 /* TspMermaidRenderer.swift */,
 			);
 			path = Tsp;
 			sourceTree = "<group>";
 		};
 		A00000000000000000000404 /* Resources */ = {isa = PBXGroup; children = (A00000000000000000000209 /* Ghostty-LICENSE.txt */, A00000000000000000000213 /* AppIcon.icns */, A00000000000000000000227 /* com.cmlad.cterm.mux.plist */, B00000000000000000000204 /* mermaid.min.js.zlib */,); path = Resources; sourceTree = "<group>"; };
-		A00000000000000000000405 /* ctermTests */ = {isa = PBXGroup; children = (A0000000000000000000020E /* PaneTreeTests.swift */, A00000000000000000000218 /* TspTests.swift */, A0000000000000000000021A /* AgentAttentionTests.swift */, A00000000000000000000229 /* MuxTests.swift */, B00000000000000000000202 /* OmpForkServerTests.swift */,); path = ctermTests; sourceTree = "<group>"; };
+		A00000000000000000000405 /* ctermTests */ = {isa = PBXGroup; children = (A0000000000000000000020E /* PaneTreeTests.swift */, A00000000000000000000218 /* TspTests.swift */, E0000000000000000000020F /* TspToolsTests.swift */, E00000000000000000000210 /* TspCodeTests.swift */, E00000000000000000000211 /* TspAgentTests.swift */, E00000000000000000000212 /* TspFindTests.swift */, E00000000000000000000213 /* TspMarkdownTests.swift */, A0000000000000000000021A /* AgentAttentionTests.swift */, A00000000000000000000229 /* MuxTests.swift */, B00000000000000000000202 /* OmpForkServerTests.swift */, D00000000000000000000203 /* ControlServerTests.swift */, D00000000000000000000204 /* UiSnapshotTests.swift */,); path = ctermTests; sourceTree = "<group>"; };
 		A00000000000000000000406 /* Frameworks */ = {isa = PBXGroup; children = (A0000000000000000000020A /* GhosttyKit.xcframework */, A00000000000000000000226 /* GhosttyVt.xcframework */, A0000000000000000000020B /* AppKit.framework */, A0000000000000000000020C /* UniformTypeIdentifiers.framework */, A0000000000000000000020D /* Carbon.framework */, A0000000000000000000022A /* ServiceManagement.framework */, B00000000000000000000205 /* WebKit.framework */,); name = Frameworks; sourceTree = "<group>"; };
 		A00000000000000000000407 /* Products */ = {isa = PBXGroup; children = (A0000000000000000000020F /* cterm.app */, A00000000000000000000210 /* ctermTests.xctest */, A00000000000000000000228 /* cterm-mux */,); name = Products; sourceTree = "<group>"; };
 		A00000000000000000000409 /* ctermMux */ = {isa = PBXGroup; children = (A00000000000000000000221 /* main.swift */, A00000000000000000000222 /* MuxServer.swift */, A00000000000000000000223 /* MuxPane.swift */, A00000000000000000000224 /* MuxWorkspaceTransaction.swift */, A00000000000000000000225 /* ctermMux-Bridging-Header.h */,); path = ctermMux; sourceTree = "<group>"; };
@@ -282,13 +359,13 @@
 			outputPaths = ();
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "for arch in x86_64 arm64; do\n  src=\"${SRCROOT}/.build/linux-mux/cterm-mux-linux-${arch}\"\n  if [ -f \"$src\" ]; then\n    cp -f \"$src\" \"${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/cterm-mux-linux-${arch}\"\n    chmod 755 \"${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/cterm-mux-linux-${arch}\"\n  fi\ndone\n";
+			shellScript = "for arch in x86_64 arm64; do\n  src=\"${SRCROOT}/.build/linux-mux/cterm-mux-linux-${arch}\"\n  dst=\"${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/cterm-mux-linux-${arch}\"\n  if [ -f \"$src\" ]; then\n    if [ ! -f \"$dst\" ] || [ \"$src\" -nt \"$dst\" ] || [ \"$(stat -f%z \"$src\")\" != \"$(stat -f%z \"$dst\")\" ]; then\n      cp -f \"$src\" \"$dst\"\n      chmod 755 \"$dst\"\n    fi\n  fi\ndone\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		A00000000000000000000601 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000101, A00000000000000000000102, A00000000000000000000103, A00000000000000000000112 /* TabBarView.swift in Sources */, A0000000000000000000011E /* AgentAttentionTracker.swift in Sources */, B00000000000000000000101 /* OmpForkServer.swift in Sources */, A00000000000000000000104, A00000000000000000000105, A00000000000000000000106, A00000000000000000000107, A00000000000000000000108, A00000000000000000000110 /* ModifierKeyState.swift in Sources */, A00000000000000000000115 /* TspWire.swift in Sources */, A00000000000000000000116 /* TspDocument.swift in Sources */, A00000000000000000000117 /* TspSession.swift in Sources */, A00000000000000000000118 /* TspSurfaceView.swift in Sources */, B00000000000000000000104 /* TspMermaidRenderer.swift in Sources */, A00000000000000000000121 /* MuxProtocol.swift in Sources */, A00000000000000000000122 /* MuxTerminalProfile.swift in Sources */, A00000000000000000000123 /* MuxClient.swift in Sources */, A00000000000000000000124 /* MuxProcess.c in Sources */, C00000000000000000000101 /* SshConfigParser.swift in Sources */, C00000000000000000000103 /* MuxSshTransport.swift in Sources */, C00000000000000000000104 /* MuxWorkspaceSession.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
-		A00000000000000000000602 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000010E /* PaneTree.swift in Sources */, A0000000000000000000010F /* PaneTreeTests.swift in Sources */, A00000000000000000000111 /* ModifierKeyState.swift in Sources */, A00000000000000000000113 /* TabBarView.swift in Sources */, A0000000000000000000011F /* AgentAttentionTracker.swift in Sources */, B00000000000000000000102 /* OmpForkServer.swift in Sources */, A00000000000000000000119 /* TspWire.swift in Sources */, A0000000000000000000011A /* TspDocument.swift in Sources */, A0000000000000000000011B /* TspSession.swift in Sources */, A0000000000000000000011C /* TspSurfaceView.swift in Sources */, B00000000000000000000105 /* TspMermaidRenderer.swift in Sources */, A0000000000000000000011D /* TspTests.swift in Sources */, A00000000000000000000120 /* AgentAttentionTests.swift in Sources */, A00000000000000000000131 /* MuxProtocol.swift in Sources */, A00000000000000000000132 /* MuxWorkspaceTransaction.swift in Sources */, A00000000000000000000133 /* MuxTests.swift in Sources */, C00000000000000000000102 /* SshConfigParser.swift in Sources */, B00000000000000000000103 /* OmpForkServerTests.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000601 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000101, A00000000000000000000102, A00000000000000000000103, A00000000000000000000112 /* TabBarView.swift in Sources */, A0000000000000000000011E /* AgentAttentionTracker.swift in Sources */, B00000000000000000000101 /* OmpForkServer.swift in Sources */, D00000000000000000000101 /* ControlServer.swift in Sources */, D00000000000000000000103 /* AppDelegate+Control.swift in Sources */, A00000000000000000000104, A00000000000000000000105, A00000000000000000000106, A00000000000000000000107, A00000000000000000000108, A00000000000000000000110 /* ModifierKeyState.swift in Sources */, A00000000000000000000115 /* TspWire.swift in Sources */, A00000000000000000000116 /* TspDocument.swift in Sources */, A00000000000000000000117 /* TspSession.swift in Sources */, E00000000000000000000101 /* TspPalette.swift in Sources */, E00000000000000000000103 /* TspTextFormatter.swift in Sources */, E00000000000000000000105 /* TspHelperViews.swift in Sources */, E00000000000000000000107 /* TspEditorTextView.swift in Sources */, A00000000000000000000118 /* TspSurfaceView.swift in Sources */, E00000000000000000000109 /* TspSurfaceView+Renderers.swift in Sources */, E00000000000000000000111 /* TspSurfaceView+Ask.swift in Sources */, E00000000000000000000113 /* TspSurfaceView+Tools.swift in Sources */, E00000000000000000000115 /* TspSurfaceView+Code.swift in Sources */, E00000000000000000000117 /* TspSyntaxHighlighter.swift in Sources */, E00000000000000000000119 /* TspSurfaceView+Agent.swift in Sources */, E0000000000000000000011B /* TspSurfaceFind.swift in Sources */, E0000000000000000000010B /* TspPickerView.swift in Sources */, E0000000000000000000010D /* TspListView.swift in Sources */, E0000000000000000000010F /* TspOptionMenuPopover.swift in Sources */, B00000000000000000000104 /* TspMermaidRenderer.swift in Sources */, A00000000000000000000121 /* MuxProtocol.swift in Sources */, A00000000000000000000122 /* MuxTerminalProfile.swift in Sources */, A00000000000000000000123 /* MuxClient.swift in Sources */, A00000000000000000000124 /* MuxProcess.c in Sources */, C00000000000000000000101 /* SshConfigParser.swift in Sources */, C00000000000000000000103 /* MuxSshTransport.swift in Sources */, C00000000000000000000104 /* MuxWorkspaceSession.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000602 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000010E /* PaneTree.swift in Sources */, A0000000000000000000010F /* PaneTreeTests.swift in Sources */, A00000000000000000000111 /* ModifierKeyState.swift in Sources */, A00000000000000000000113 /* TabBarView.swift in Sources */, A0000000000000000000011F /* AgentAttentionTracker.swift in Sources */, B00000000000000000000102 /* OmpForkServer.swift in Sources */, D00000000000000000000102 /* ControlServer.swift in Sources */, A00000000000000000000119 /* TspWire.swift in Sources */, A0000000000000000000011A /* TspDocument.swift in Sources */, A0000000000000000000011B /* TspSession.swift in Sources */, E00000000000000000000102 /* TspPalette.swift in Sources */, E00000000000000000000104 /* TspTextFormatter.swift in Sources */, E00000000000000000000106 /* TspHelperViews.swift in Sources */, E00000000000000000000108 /* TspEditorTextView.swift in Sources */, A0000000000000000000011C /* TspSurfaceView.swift in Sources */, E0000000000000000000010A /* TspSurfaceView+Renderers.swift in Sources */, E00000000000000000000112 /* TspSurfaceView+Ask.swift in Sources */, E00000000000000000000114 /* TspSurfaceView+Tools.swift in Sources */, E00000000000000000000116 /* TspSurfaceView+Code.swift in Sources */, E00000000000000000000118 /* TspSyntaxHighlighter.swift in Sources */, E0000000000000000000011A /* TspSurfaceView+Agent.swift in Sources */, E0000000000000000000011C /* TspSurfaceFind.swift in Sources */, E0000000000000000000011D /* TspToolsTests.swift in Sources */, E0000000000000000000011E /* TspCodeTests.swift in Sources */, E0000000000000000000011F /* TspAgentTests.swift in Sources */, E00000000000000000000120 /* TspFindTests.swift in Sources */, E00000000000000000000121 /* TspMarkdownTests.swift in Sources */, E0000000000000000000010C /* TspPickerView.swift in Sources */, E0000000000000000000010E /* TspListView.swift in Sources */, E00000000000000000000110 /* TspOptionMenuPopover.swift in Sources */, B00000000000000000000105 /* TspMermaidRenderer.swift in Sources */, A0000000000000000000011D /* TspTests.swift in Sources */, A00000000000000000000120 /* AgentAttentionTests.swift in Sources */, A00000000000000000000131 /* MuxProtocol.swift in Sources */, A00000000000000000000132 /* MuxWorkspaceTransaction.swift in Sources */, A00000000000000000000133 /* MuxTests.swift in Sources */, C00000000000000000000102 /* SshConfigParser.swift in Sources */, B00000000000000000000103 /* OmpForkServerTests.swift in Sources */, D00000000000000000000104 /* ControlServerTests.swift in Sources */, D00000000000000000000105 /* UiSnapshotTests.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000605 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000127 /* main.swift in Sources */, A00000000000000000000128 /* MuxServer.swift in Sources */, A00000000000000000000129 /* MuxPane.swift in Sources */, A0000000000000000000012A /* MuxWorkspaceTransaction.swift in Sources */, A0000000000000000000012B /* MuxProtocol.swift in Sources */, A0000000000000000000012C /* MuxTerminalProfile.swift in Sources */, A0000000000000000000012D /* MuxProcess.c in Sources */, A0000000000000000000012E /* TspWire.swift in Sources */, A0000000000000000000012F /* TspDocument.swift in Sources */, A00000000000000000000130 /* TspSession.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 

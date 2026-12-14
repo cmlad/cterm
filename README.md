@@ -22,7 +22,7 @@ A minimal, native macOS terminal emulator built in Swift/AppKit on top of [Ghost
 | `⌘D` / `⌘⇧D` | Split Right / Split Down |
 | `⌘⇧↩` | Maximize / Restore Pane |
 | `⌘⇧0` | Equalize Panes |
-| `⌘⇧←` `→` `↑` `↓` | Focus Pane Left / Right / Up / Down |
+| `⌘⌥←` `→` `↑` `↓` / `⌘⌃←` `→` `↑` `↓` | Focus Pane Left / Right / Up / Down |
 | `⌘⇧[` / `⌘⇧]` | Previous / Next Tab |
 | `⌘⇧I` | Rename Tab (blank resets to automatic title) |
 | `⌘⇧=` / `⌘⇧-` | Increase / Decrease Font Size |
