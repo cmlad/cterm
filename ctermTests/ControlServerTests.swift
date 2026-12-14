@@ -174,8 +174,8 @@ final class ControlServerTests: XCTestCase {
     /// drives PTY input, pane splits, tab creation, TSP injection, layout audit, and PNG capture.
     func testLiveAppEndToEndControlSocketAndScreenshots() throws {
         let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
-        let appBin = productsDir.appendingPathComponent("cterm.app/Contents/MacOS/cterm")
-        let muxBin = productsDir.appendingPathComponent("cterm.app/Contents/MacOS/cterm-mux")
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
         try XCTSkipUnless(
             FileManager.default.isExecutableFile(atPath: appBin.path)
                 && FileManager.default.isExecutableFile(atPath: muxBin.path),

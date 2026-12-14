@@ -1717,7 +1717,10 @@ final class TspSurfaceView: NSView {
                     // User prompts already carry a compact hover-tools strip below their rounded card.
                     setSpacingIfChanged(0, after: view)
                 } else if role == "omp.assistant" {
-                    setSpacingIfChanged(4, after: view)
+                    // A turn cut short by a follow-up prompt has no hover usage row; pad by that row's
+                    // height so the gap below the reply matches the user tools strip above it.
+                    let hasUsage = entry.node.children.contains { doc.node($0).map { $0.role == "omp.turn.usage" && !$0.isHidden } ?? false }
+                    setSpacingIfChanged(hasUsage ? 4 : 20, after: view)
                 }
             }
         }

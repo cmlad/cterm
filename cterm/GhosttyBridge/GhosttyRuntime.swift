@@ -98,7 +98,7 @@ final class GhosttyRuntime {
             case .configurationAllocationFailed:
                 "Ghostty could not allocate its configuration."
             case .configurationDiagnostics(let messages):
-                "Ghostty rejected cterm's built-in configuration:\n\(messages.joined(separator: "\n"))"
+                "Ghostty rejected cTerm's built-in configuration:\n\(messages.joined(separator: "\n"))"
             case .applicationAllocationFailed:
                 "Ghostty could not create its application runtime."
             }

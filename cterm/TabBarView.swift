@@ -53,8 +53,29 @@ final class TabBarView: NSView {
     private var currentTabWidth: CGFloat = maxTabWidth
     private let dropIndicator: NSView
     private var dropIndicatorIndex: Int?
+    private let serverLabel: NSTextField
+    /// X where the first tab starts: past the remote server label when one is shown.
+    private var tabsOriginX: CGFloat = TabBarView.leadingPadding
+
+    /// Remote server shown in bold before the first tab; `nil` for the local server.
+    var serverName: String? {
+        didSet {
+            guard serverName != oldValue else { return }
+            serverLabel.stringValue = serverName ?? ""
+            serverLabel.isHidden = serverName == nil
+            tabsOriginX = serverName == nil
+                ? Self.leadingPadding
+                : Self.leadingPadding + ceil(serverLabel.fittingSize.width) + 8
+            needsLayout = true
+        }
+    }
 
     override init(frame frameRect: NSRect) {
+        serverLabel = NSTextField(labelWithString: "")
+        serverLabel.font = .boldSystemFont(ofSize: 12)
+        serverLabel.textColor = .labelColor
+        serverLabel.lineBreakMode = .byClipping
+        serverLabel.isHidden = true
         dropIndicator = NSView()
         dropIndicator.wantsLayer = true
         dropIndicator.layer?.backgroundColor = NSColor(
@@ -66,6 +87,7 @@ final class TabBarView: NSView {
         dropIndicator.isHidden = true
         super.init(frame: frameRect)
         wantsLayer = true
+        addSubview(serverLabel)
         addSubview(dropIndicator)
     }
     @available(*, unavailable)
@@ -81,7 +103,7 @@ final class TabBarView: NSView {
     @discardableResult
     func update(items: [Item], availableWidth: CGFloat) -> Bool {
         let countChanged = itemViews.count != items.count
-        let usableWidth = max(0, availableWidth - Self.leadingPadding)
+        let usableWidth = max(0, availableWidth - tabsOriginX)
         let width = Self.tabWidth(count: items.count, availableWidth: usableWidth)
         let widthChanged = abs(currentTabWidth - width) > 0.5
         self.items = items
@@ -107,7 +129,7 @@ final class TabBarView: NSView {
             itemViews[index].configure(item)
         }
 
-        let targetWidth = max(1, Self.leadingPadding + width * CGFloat(items.count))
+        let targetWidth = max(1, tabsOriginX + width * CGFloat(items.count))
         let frameWidthChanged = abs(frame.size.width - targetWidth) > 0.5
         if frameWidthChanged {
             var updatedFrame = frame
@@ -125,7 +147,7 @@ final class TabBarView: NSView {
     func insertionIndex(for screenPoint: NSPoint) -> Int {
         guard let window, !items.isEmpty else { return 0 }
         let windowPoint = window.convertPoint(fromScreen: screenPoint)
-        let localX = convert(windowPoint, from: nil).x - Self.leadingPadding
+        let localX = convert(windowPoint, from: nil).x - tabsOriginX
         let width = max(1, currentTabWidth)
         let raw = Int(round(localX / width))
         return max(0, min(items.count, raw))
@@ -143,15 +165,24 @@ final class TabBarView: NSView {
 
     override func layout() {
         super.layout()
+        if !serverLabel.isHidden {
+            let size = serverLabel.fittingSize
+            serverLabel.frame = NSRect(
+                x: Self.leadingPadding,
+                y: floor((bounds.height - size.height) / 2),
+                width: ceil(size.width),
+                height: ceil(size.height)
+            )
+        }
         guard !itemViews.isEmpty else { return }
         let height = bounds.height
-        let usableWidth = max(0, bounds.width - Self.leadingPadding)
+        let usableWidth = max(0, bounds.width - tabsOriginX)
         let width = currentTabWidth > 0
             ? min(currentTabWidth, usableWidth / CGFloat(itemViews.count))
             : usableWidth / CGFloat(itemViews.count)
         for (index, itemView) in itemViews.enumerated() {
             itemView.frame = NSRect(
-                x: Self.leadingPadding + floor(CGFloat(index) * width),
+                x: tabsOriginX + floor(CGFloat(index) * width),
                 y: 0,
                 width: floor(width),
                 height: height
@@ -166,7 +197,7 @@ final class TabBarView: NSView {
             return
         }
         let width = max(1, currentTabWidth)
-        let x = Self.leadingPadding + floor(CGFloat(index) * width) - 1
+        let x = tabsOriginX + floor(CGFloat(index) * width) - 1
         dropIndicator.frame = NSRect(x: max(0, min(bounds.width - 2, x)), y: 2, width: 2, height: max(0, bounds.height - 4))
         dropIndicator.isHidden = false
     }
@@ -207,7 +238,7 @@ final class TabBarView: NSView {
                         previewWindow?.orderOut(nil)
                         self.onDragUpdate?(currentIndex, NSPoint(x: -1e9, y: -1e9))
                     }
-                    let localX = self.convert(window.convertPoint(fromScreen: screenPoint), from: nil).x - Self.leadingPadding
+                    let localX = self.convert(window.convertPoint(fromScreen: screenPoint), from: nil).x - self.tabsOriginX
                     let width = max(1, self.currentTabWidth)
                     let target = max(0, min(self.items.count - 1, Int(floor(localX / width))))
                     if target != currentIndex {

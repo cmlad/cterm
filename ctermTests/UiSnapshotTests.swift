@@ -312,6 +312,19 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tabbar_states", view: tabBar, window: window)
     }
 
+    func testSnapshotTabBarRemoteServer() throws {
+        let tabBar = TabBarView(frame: NSRect(x: 0, y: 0, width: 600, height: 28))
+        tabBar.serverName = "gpu-node-04"
+        let items: [TabBarView.Item] = [
+            .init(title: "zsh ~", isSelected: true, isMaximized: false),
+            .init(title: "htop", isSelected: false, isMaximized: false),
+        ]
+        let window = makeOffscreenWindow(width: 600, height: 28, contentView: tabBar)
+        tabBar.update(items: items, availableWidth: 600)
+
+        try renderAndAudit(name: "tabbar_remote", view: tabBar, window: window)
+    }
+
     // MARK: - Fixture 5: Blockquote After Table + Subtle Typo Underline in Editor
 
     func testSnapshotTspBlockquoteAndSubtleTypo() throws {
@@ -438,6 +451,52 @@ final class UiSnapshotTests: XCTestCase {
         view.renderNow()
 
         try renderAndAudit(name: "tsp_full_alignment_and_dock_chip", view: view, window: window)
+    }
+
+    /// A reply interrupted by a follow-up prompt has no usage row; its gaps to the surrounding
+    /// prompt cards must still match.
+    func testUsagelessAssistantTurnHasEqualMargins() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:gap","mode":"inline","title":"Gaps","font":"sans"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:gap","s":1,"ops":[
+          ["add","main","s:gap",null,{"id":"main","k":"col","c":[
+            {"id":"u1","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"u1/m","k":"md","p":{"text":"can you check how cterm can show tokens per second"}},
+              {"id":"u1/tools","k":"row","p":{"role":"omp.user.tools"},"c":[{"id":"u1/tools/t","k":"text","p":{"text":"20:19"}}]}
+            ]},
+            {"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"a1/m","k":"md","p":{"text":"Next, the omp side: what it actually sends over TSP for the composer bar."}}
+            ]},
+            {"id":"u2","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"u2/m","k":"md","p":{"text":"or not in the footer, up to you"}},
+              {"id":"u2/tools","k":"row","p":{"role":"omp.user.tools"},"c":[{"id":"u2/tools/t","k":"text","p":{"text":"20:19"}}]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 820, height: 400, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_usageless_assistant_gaps", view: view, window: window)
+
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == "tsp:\(id)" { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        func rect(_ v: NSView) -> NSRect { v.convert(v.bounds, to: nil) }
+        let u1Card = try XCTUnwrap(find("u1/m", in: view)?.superview?.superview, "u1 card")
+        let reply = try XCTUnwrap(find("a1/m", in: view))
+        let u2Card = try XCTUnwrap(find("u2/m", in: view)?.superview?.superview, "u2 card")
+        // Window coordinates are bottom-left origin.
+        let gapAbove = rect(u1Card).minY - rect(reply).maxY
+        let gapBelow = rect(reply).minY - rect(u2Card).maxY
+        XCTAssertEqual(gapAbove, gapBelow, accuracy: 1.5, "above \(gapAbove) below \(gapBelow)")
     }
 
     // MARK: - Fixture 7: Autocomplete Dropdown (`TspListView`) + Option Menu Popover

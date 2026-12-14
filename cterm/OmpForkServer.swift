@@ -101,7 +101,7 @@ nonisolated enum OmpForkWire {
         }
         let id = idNum.intValue
         guard let forkObj = dict["fork"] else {
-            return .error(id: id, kind: "unsupported", message: "cterm only supports the fork op")
+            return .error(id: id, kind: "unsupported", message: "cTerm only supports the fork op")
         }
         guard let forkDict = forkObj as? [String: Any],
               let blockNum = forkDict["block"] as? NSNumber,

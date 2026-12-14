@@ -59,4 +59,4 @@ Control socket (`--control-socket <path>` / `CTERM_CONTROL_SOCKET`, NDJSON over 
 
 Launch flags for non-disruptive testing:
 - `cterm-mux serve --socket /tmp/<unique>.sock` (note `--socket`, not `--mux-socket`)
-- `cterm.app/Contents/MacOS/cterm --mux-socket /tmp/<unique>.sock --control-socket /tmp/<unique>.ctrl.sock --no-activate`
+- `cTerm.app/Contents/MacOS/cTerm --mux-socket /tmp/<unique>.sock --control-socket /tmp/<unique>.ctrl.sock --no-activate`

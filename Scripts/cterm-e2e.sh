@@ -24,8 +24,8 @@ while [ $# -gt 0 ]; do
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
-APP_BIN="$DERIVED/Build/Products/$CONFIG/cterm.app/Contents/MacOS/cterm"
-MUX_BIN="$DERIVED/Build/Products/$CONFIG/cterm.app/Contents/MacOS/cterm-mux"
+APP_BIN="$DERIVED/Build/Products/$CONFIG/cTerm.app/Contents/MacOS/cTerm"
+MUX_BIN="$DERIVED/Build/Products/$CONFIG/cTerm.app/Contents/MacOS/cterm-mux"
 
 if [ "$BUILD" -eq 1 ]; then
   echo "==> Building cterm ($CONFIG)..."

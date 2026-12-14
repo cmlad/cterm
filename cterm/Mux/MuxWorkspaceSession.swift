@@ -831,7 +831,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         if let remoteHost {
             alert.messageText = "The session on \(remoteHost) was opened by another client."
         } else {
-            alert.messageText = "This cterm session was opened by another app instance."
+            alert.messageText = "This cTerm session was opened by another app instance."
         }
         alert.runModal()
         if remoteHost != nil {

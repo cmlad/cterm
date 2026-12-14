@@ -63,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             self.runtime = runtime
 
             let forkServer = OmpForkServer { [weak self] request in
-                self?.handleForkRequest(request) ?? .error(kind: "failed", message: "cterm is shutting down")
+                self?.handleForkRequest(request) ?? .error(kind: "failed", message: "cTerm is shutting down")
             }
             do {
                 try forkServer.start()
@@ -75,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             if let controlSocketPath = launchConfig.controlSocketPath {
                 let server = ControlServer(socketPath: controlSocketPath) { [weak self] command in
                     guard let self else {
-                        return ["ok": false, "error": "cterm is shutting down"]
+                        return ["ok": false, "error": "cTerm is shutting down"]
                     }
                     return await self.handleControlCommand(command)
                 }
@@ -101,7 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             } else {
                 let alert = NSAlert(error: error)
                 alert.alertStyle = .critical
-                alert.messageText = "cterm Could Not Start"
+                alert.messageText = "cTerm Could Not Start"
                 alert.runModal()
             }
             NSApp.terminate(nil)
@@ -223,7 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let hosts = SshConfigParser.hostAliases()
         let alert = NSAlert()
         alert.messageText = "Connect to Remote Server"
-        alert.informativeText = "Pick a host from ~/.ssh/config or enter a hostname / user@host. cterm will connect over SSH and manage the remote multiplexer automatically."
+        alert.informativeText = "Pick a host from ~/.ssh/config or enter a hostname / user@host. cTerm will connect over SSH and manage the remote multiplexer automatically."
         alert.addButton(withTitle: "Connect")
         alert.addButton(withTitle: "Cancel")
 
@@ -540,16 +540,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
-        let appMenu = NSMenu(title: "cterm")
+        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "cTerm"
+        let appMenu = NSMenu(title: appName)
         appItem.submenu = appMenu
-        appMenu.addItem(withTitle: "About cterm", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About \(appName)", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide cterm", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Hide \(appName)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit cterm", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         let fileItem = NSMenuItem()
         mainMenu.addItem(fileItem)

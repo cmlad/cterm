@@ -152,6 +152,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         self.tabContainerView = tabContainerView
 
         let tabBarView = TabBarView(frame: NSRect(x: 0, y: 0, width: TabBarView.maxTabWidth, height: 28))
+        tabBarView.serverName = session.remoteHost
         self.tabBarView = tabBarView
         self.tabBarAccessory = TabBarAccessoryViewController(tabBarView: tabBarView)
 
@@ -602,7 +603,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             return nil
         }
         guard session.structuralMutationEnabled else {
-            return .error(kind: "busy", message: "cterm is applying another workspace change")
+            return .error(kind: "busy", message: "cTerm is applying another workspace change")
         }
         guard let sessionFile = source.ompSessionFile, !sessionFile.isEmpty else {
             return .error(kind: "not_agent", message: "Pane \(paneNumber) has no active omp session")

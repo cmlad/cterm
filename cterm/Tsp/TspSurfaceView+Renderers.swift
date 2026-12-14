@@ -253,7 +253,7 @@ extension TspSurfaceView {
         var lastBodyView: NSView?
         for child in visibleChildren {
             let cv = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-            let arranged: NSView
+            var arranged: NSView
             if isAssistantTurn && child.role == "omp.turn.usage" {
                 let usageRow = FlippedView()
                 usageRow.translatesAutoresizingMaskIntoConstraints = false
@@ -273,6 +273,10 @@ extension TspSurfaceView {
             } else {
                 lastBodyView = cv
                 arranged = cv
+            }
+            if isWorkingRow, let label = arranged as? NSTextField {
+                // Mixed mono/sans/braille sizes: center each glyph band, not each line box.
+                arranged = Self.inkCenteredWrapper(for: label, kind: child.kind)
             }
             stack.addArrangedSubview(arranged)
             if orientation == .vertical {
@@ -959,9 +963,11 @@ extension TspSurfaceView {
         let effortNode = visible.first { $0.role == "omp.composer.effort" }
         let extrasNode = visible.first { $0.role == "omp.composer.extras" }
         let usageNode = visible.first { $0.role == "omp.composer.usage" }
+        let rateNode = visible.first { $0.role == "omp.composer.rate" }
         let otherNodes = visible.filter {
             $0.role != "omp.composer.model"
                 && $0.role != "omp.composer.effort"
+                && $0.role != "omp.composer.rate"
                 && $0.role != "omp.composer.extras"
                 && $0.role != "omp.composer.usage"
         }
@@ -1011,6 +1017,30 @@ extension TspSurfaceView {
             if let modelView {
                 row.setCustomSpacing(row.modelEffortSpacing, after: modelView)
             }
+        }
+        // 2b. Generation rate (`composer.tokenRate`): right after effort, as omp lays it out; updated in place
+        // while streaming so each new reading does not rebuild the dock.
+        if let rateNode {
+            let rateAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 13.5, weight: .regular),
+                .foregroundColor: TspPalette.footerFg,
+            ]
+            let rateLbl = makeLabel(
+                NSAttributedString(string: Self.formattedRate(rateNode), attributes: rateAttrs),
+                selectable: false,
+                wraps: false
+            )
+            rateLbl.toolTip = rateNode.props["title"]?.stringValue
+            if isBuildingDock && !rateNode.id.isEmpty {
+                dockTextUpdaters[rateNode.id] = { [weak rateLbl] updatedNode in
+                    guard let rateLbl else { return }
+                    let next = Self.formattedRate(updatedNode)
+                    if rateLbl.stringValue != next {
+                        rateLbl.attributedStringValue = NSAttributedString(string: next, attributes: rateAttrs)
+                    }
+                }
+            }
+            addFixed(rateLbl, compression: 220)
         }
         // 3. Working directory (click to copy; ellipsizes with full path in tooltip)
         var cwdChipView: NSView?
@@ -2403,16 +2433,23 @@ extension TspSurfaceView {
         pill.layer?.cornerRadius = 4
         pill.layer?.borderWidth = 1
         pill.layer?.borderColor = TspPalette.border.cgColor
-        let label = makeLabel(NSAttributedString(string: labelText, attributes: [
-            .font: TspPalette.monoFont(size: 11, weight: .medium),
+        let font = TspPalette.monoFont(size: 11, weight: .medium)
+        let attributed = NSAttributedString(string: labelText, attributes: [
+            .font: font,
             .foregroundColor: TspPalette.muted,
-        ]), selectable: false, wraps: false)
+        ])
+        let label = makeLabel(attributed, selectable: false, wraps: false)
         pill.addSubview(label)
+        // Center the visible glyph ink, not the line box: x-height-only labels
+        // like "esc" otherwise sit low because the line box reserves ascender room.
+        let ink = CTLineGetBoundsWithOptions(CTLineCreateWithAttributedString(attributed), .useGlyphPathBounds)
+        let lineCenter = (font.ascender + font.descender) / 2
+        let inkOffset = ink.isEmpty ? 0 : (lineCenter - ink.midY).rounded()
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 6),
             label.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -6),
-            label.topAnchor.constraint(equalTo: pill.topAnchor, constant: 2),
-            label.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -2),
+            label.centerYAnchor.constraint(equalTo: pill.centerYAnchor, constant: -inkOffset),
+            pill.heightAnchor.constraint(equalTo: label.heightAnchor, constant: 4),
         ])
         return pill
     }
@@ -2802,6 +2839,36 @@ extension TspSurfaceView {
         return stack
     }
 
+    /// Wraps a single-line label so its glyph ink band, not its line box, sits at the wrapper's
+    /// vertical center: the full braille cell for the spinner (its frames change ink), the digit
+    /// band for elapsed timers, otherwise the cap-height band.
+    static func inkCenteredWrapper(for label: NSTextField, kind: String) -> NSView {
+        let text = label.attributedStringValue
+        guard let font = (text.length > 0 ? text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil)
+            ?? label.font
+        else { return label }
+        var band = CGRect(x: 0, y: 0, width: 0, height: font.capHeight)
+        let sample = kind == "spinner" ? "⣿" : kind == "elapsed" ? "0123456789" : nil
+        if let sample {
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: sample, attributes: [.font: font]))
+            let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+            if !ink.isEmpty { band = ink }
+        }
+        let height = label.fittingSize.height
+        let delta = (label.firstBaselineOffsetFromTop - band.midY) - height / 2
+        guard abs(delta) >= 0.25 else { return label }
+        let wrapper = FlippedView()
+        wrapper.translatesAutoresizingMaskIntoConstraints = false
+        wrapper.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
+            label.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
+            label.centerYAnchor.constraint(equalTo: wrapper.centerYAnchor, constant: -delta),
+            wrapper.heightAnchor.constraint(equalTo: label.heightAnchor, constant: 2 * abs(delta)),
+        ])
+        return wrapper
+    }
+
     static func pickerCloseAction(for node: TspNode) -> String {
         for act in node.props["actions"]?.arrayValue ?? [] {
             let keys = act["keys"]?.arrayValue?.compactMap(\.stringValue) ?? []
@@ -3063,13 +3130,16 @@ extension TspSurfaceView {
         return label
     }
 
-    func buildRate(_ node: TspNode) -> NSView {
+    static func formattedRate(_ node: TspNode) -> String {
         let value = node.props["value"]?.numberValue ?? 0
         let unit = node.props["unit"]?.stringValue ?? "tok/s"
-        let formatted = value >= 100
+        return value >= 100
             ? String(format: "%.0f %@", value, unit)
             : String(format: "%.1f %@", value, unit)
-        return makeLabel(NSAttributedString(string: formatted, attributes: [
+    }
+
+    func buildRate(_ node: TspNode) -> NSView {
+        return makeLabel(NSAttributedString(string: Self.formattedRate(node), attributes: [
             .font: TspPalette.monoFont(size: 11.5),
             .foregroundColor: TspPalette.dim,
         ]), selectable: false, wraps: false)
@@ -3706,6 +3776,12 @@ extension TspSurfaceView {
     ) -> NSTextField {
         let field = TspSelectableLabel(labelWithAttributedString: attributed)
         field.translatesAutoresizingMaskIntoConstraints = false
+        // The cell positions single-line text by its own font (system 13pt by default), so a
+        // smaller mono run would draw below its box's center; match the text's leading font.
+        if attributed.length > 0, let font = attributed.attribute(.font, at: 0, effectiveRange: nil) as? NSFont {
+            field.font = font
+            field.attributedStringValue = attributed // the font setter restyles every run
+        }
         field.isSelectable = selectable
         field.allowsEditingTextAttributes = true
         field.drawsBackground = false

@@ -338,7 +338,7 @@ final class MuxTests: XCTestCase {
         let products = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
         let candidates = [
             products.appendingPathComponent("cterm-mux-products/cterm-mux").path,
-            products.appendingPathComponent("cterm.app/Contents/MacOS/cterm-mux").path,
+            products.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux").path,
         ]
         let executable = try XCTUnwrap(candidates.first {
             FileManager.default.isExecutableFile(atPath: $0)

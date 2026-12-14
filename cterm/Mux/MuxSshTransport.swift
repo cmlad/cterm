@@ -15,7 +15,7 @@ nonisolated enum MuxSshError: LocalizedError {
         case .unsupportedRemotePlatform(let os, let arch):
             "Remote platform \(os)/\(arch) is not supported."
         case .missingBundledBinary(let os, let arch):
-            "cterm-mux binary for \(os)/\(arch) is not bundled in cterm.app. Run Scripts/build-linux-mux.sh and rebuild."
+            "cterm-mux binary for \(os)/\(arch) is not bundled in cTerm.app. Run Scripts/build-linux-mux.sh and rebuild."
         case .uploadFailed(let message):
             "Failed to install cterm-mux on remote host: \(message)"
         }

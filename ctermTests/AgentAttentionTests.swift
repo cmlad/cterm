@@ -132,6 +132,6 @@ final class AgentAttentionTests: XCTestCase {
             ],
             availableWidth: 600
         )
-        XCTAssertEqual(tabBar.subviews.count, 4) // 3 tabs + dropIndicator
+        XCTAssertEqual(tabBar.subviews.count, 5) // 3 tabs + server label + dropIndicator
     }
 }

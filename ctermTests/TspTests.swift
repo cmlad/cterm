@@ -2267,6 +2267,73 @@ final class TspTests: XCTestCase {
     }
 
     @MainActor
+    func testComposerRateSitsAfterEffortAndUpdatesInPlace() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+              ]},
+              {"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+                {"id":"bar/model","k":"row","p":{"role":"omp.composer.model"},"c":[
+                  {"id":"bar/model/name","k":"text","p":{"text":"Opus"}}
+                ]},
+                {"id":"bar/effort","k":"row","p":{"role":"omp.composer.effort"},"c":[
+                  {"id":"bar/effort/level","k":"text","p":{"text":"high"}}
+                ]},
+                {"id":"bar/rate","k":"rate","p":{"role":"omp.composer.rate","value":42.5,"unit":"tok/s","title":"Generation rate"}},
+                {"id":"bar/extras","k":"status","p":{"role":"omp.composer.extras"},"c":[
+                  {"id":"bar/extras/git","k":"seg","p":{"icon":"branch","spans":[{"t":"main"}]}}
+                ]},
+                {"id":"bar/usage","k":"text","p":{"role":"omp.composer.usage","text":"$0.12"}}
+              ]}
+            ]}
+          ]}],
+          ["add","layer","s:1",null,{"id":"layer","k":"col"}],
+          ["focus","input"]
+        ]}
+        """#.utf8))
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        view.frame = window.contentView!.bounds
+        window.contentView?.addSubview(view)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func findBarRow(_ root: NSView) -> TspComposerBarRow? {
+            if let r = root as? TspComposerBarRow { return r }
+            for sub in root.subviews { if let f = findBarRow(sub) { return f } }
+            return nil
+        }
+        func findLabel(containing text: String, in root: NSView) -> NSTextField? {
+            if let l = root as? NSTextField, l.stringValue.contains(text) { return l }
+            for sub in root.subviews { if let f = findLabel(containing: text, in: sub) { return f } }
+            return nil
+        }
+
+        let bar = try XCTUnwrap(findBarRow(view))
+        let rate = try XCTUnwrap(findLabel(containing: "42.5 tok/s", in: bar), "Composer rate must render in the bar")
+        let effortIndex = try XCTUnwrap(bar.arrangedSubviews.firstIndex { $0 === bar.effortView })
+        XCTAssertTrue(bar.arrangedSubviews[effortIndex + 1] === rate, "Rate must sit right after the thinking effort")
+        XCTAssertEqual(rate.toolTip, "Generation rate")
+
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["set","bar/rate",{"value":128.4}]]}"#.utf8))
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(findBarRow(view) === bar, "A new rate reading must not rebuild the dock")
+        XCTAssertEqual(rate.stringValue, "128 tok/s")
+    }
+
+    @MainActor
     func testComposerBarAndWorkingDockHaveUnambiguousStableHeightAcrossRebuilds() throws {
         _ = NSApplication.shared
         let session = TspSession(role: .authoritative) { _ in }
