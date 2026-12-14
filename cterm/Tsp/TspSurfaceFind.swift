@@ -86,6 +86,11 @@ enum TspFindText {
                 for item in phase["items"]?.arrayValue ?? [] { add(item["text"]) }
             }
             for item in props["items"]?.arrayValue ?? [] { add(item["text"]) }
+        case "json":
+            // A string root is already searched as `value`.
+            if props["value"]?.stringValue == nil {
+                add(TspJsonView.inlineText(props["value"] ?? .null).map(TspValue.string))
+            }
         case "kv":
             for item in props["items"]?.arrayValue ?? [] {
                 add(item["k"])

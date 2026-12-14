@@ -765,6 +765,8 @@ private nonisolated(unsafe) var tspMarkdownWidgetStateKey: UInt8 = 0
 /// the surface view so a transcript rebuild or a streamed re-render keeps the reader's choice.
 final class TspMarkdownWidgetState {
     var openDetails: Set<String> = []
+    /// `json` fold overrides by node id, then entry path.
+    var jsonFolds: [String: [String: Bool]] = [:]
     var selectedTabs: [String: Int] = [:]
     var expansionPopover: NSPopover?
 }

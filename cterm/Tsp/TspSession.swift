@@ -18,7 +18,7 @@ nonisolated enum TspCapabilities {
         // Text & Code
         "text", "md", "code", "shell", "diff", "ansi", "rows",
         // Data & Media
-        "kv", "stats", "table", "badge", "kbd", "icon", "image",
+        "kv", "stats", "table", "json", "badge", "kbd", "icon", "image",
         // Lists & Nav
         "list", "item", "tabs", "picker",
         // Progress & Motion

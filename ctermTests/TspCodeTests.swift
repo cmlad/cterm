@@ -44,6 +44,46 @@ final class TspCodeTests: XCTestCase {
         XCTAssertLessThan(preview.frame.height, lineHeight * 6, "the long first line truncates instead of wrapping")
     }
 
+    // MARK: JSON
+
+    func testJsonRowsFoldPastOpenAndKeepShortContainersWhole() {
+        let value: TspValue = .object([
+            "name": .string("highlight_batch"),
+            "args": .object(["stream": .number(0), "lines": .number(70)]),
+            "events": .array((0..<30).map { .object(["ts": .number(Double($0)), "tag": .string("long-tag-\($0)")]) }),
+            "note": .string("a\nb"),
+        ])
+        let folded = TspJsonView.rows(value, open: 0, overrides: [:])
+        XCTAssertEqual(folded.map(\.text), [
+            "args: {lines: 70, stream: 0}",
+            "events: (30) [{…}, {…}, {…}, {…}, {…}, {…}, {…}, {…}, {…}, {…}, {…}, …]",
+            "name: \"highlight_batch\"",
+            "note: \"a\" … (2 lines)",
+        ])
+        XCTAssertEqual(folded.map(\.toggle), [nil, "/events", nil, "/note"])
+
+        let opened = TspJsonView.rows(value, open: 0, overrides: ["/events": true])
+        XCTAssertEqual(opened.count, 4 + 30)
+        XCTAssertEqual(opened[2].text, " 0  {tag: \"long-tag-0\", ts: 0}")
+        XCTAssertEqual(opened[2].depth, 1)
+        XCTAssertEqual(TspJsonView.rows(value, open: 1, overrides: [:]).count, 4 + 30 + 2, "open: 1 expands top-level containers")
+        XCTAssertEqual(TspJsonView.rows(.number(3.5), open: 0, overrides: [:]).map(\.text), ["3.5"])
+        XCTAssertEqual(TspJsonView.rows(.array([]), open: 0, overrides: [:]).map(\.text), ["[]"])
+    }
+
+    func testJsonNodeIsAcceptedSoOlderBlocksInsertedBeforeItLand() {
+        // omp resumes newest-first, inserting each older block before the next; a rejected
+        // `json` block used to drop every block older than it.
+        let view = render([
+            #"["add","main/2","main",null,{"id":"main/2","k":"col","c":[{"id":"main/2/args","k":"json","p":{"value":{"query":"x","limit":5}}}]}]"#,
+            #"["add","main/1","main","main/2",{"id":"main/1","k":"text","p":{"text":"older block"}}]"#,
+        ])
+        let doc = try! XCTUnwrap(view.session.inlineSurface?.document)
+        XCTAssertEqual(doc.mainNode?.children, ["main/1", "main/2"])
+        XCTAssertNotNil(all(TspJsonView.self, in: view).first)
+        XCTAssertTrue(TspCapabilities.supportedKinds.contains("json"))
+    }
+
     // MARK: Diff parsing
 
     func testUnifiedTextParsesHunksNumbersAndFunctionContext() {

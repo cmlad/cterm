@@ -85,6 +85,8 @@ extension TspSurfaceView {
             content = buildStats(node, sans: sans)
         case "table":
             content = buildTable(node, sans: sans)
+        case "json":
+            content = buildJson(node)
         case "badge":
             content = buildBadge(node, sans: sans)
         case "kbd":
