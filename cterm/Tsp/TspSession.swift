@@ -16,7 +16,7 @@ nonisolated enum TspCapabilities {
         // Layout
         "col", "row", "card", "section", "rule", "spacer", "scroll", "empty",
         // Text & Code
-        "text", "md", "code", "diff", "ansi", "rows",
+        "text", "md", "code", "shell", "diff", "ansi", "rows",
         // Data & Media
         "kv", "stats", "table", "badge", "kbd", "icon", "image",
         // Lists & Nav

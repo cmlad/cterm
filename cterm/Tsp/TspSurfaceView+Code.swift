@@ -733,6 +733,58 @@ final class TspDiffContainerView: NSView {
 extension TspSurfaceView {
     static let codeLineByteCap = 4096
 
+    /// Command text of a `shell` node, drawn as tern's plain renderer does: each presentation row's
+    /// segments joined, failures marked `×`; Pseudo rows indent by `depth` and append `meta`. Output
+    /// is not part of it: the run box's sibling `ansi` segment shows that.
+    static func shellCommandText(_ node: TspNode) -> (text: String, raw: Bool) {
+        let presentation = node.props["presentation"]
+        let raw = presentation?["preferences"]?["view"]?.stringValue == "raw"
+        var lines: [String] = []
+        for row in presentation?["rows"]?.arrayValue ?? [] {
+            let own = row["node"]?.stringValue
+            let rowFailed = row["state"]?.stringValue == "fail"
+            var command = ""
+            var failed = Set<String>()
+            var marked = false
+            var gutter = false
+            for segment in row["segments"]?.arrayValue ?? [] {
+                let execution = segment["executionNode"]?.stringValue ?? segment["node"]?.stringValue ?? own
+                if segment["state"]?.stringValue == "fail", !(execution.map(failed.contains) ?? false) {
+                    marked = true
+                    if command.isEmpty && rowFailed { gutter = true } else { command += "× " }
+                    if let execution { failed.insert(execution) }
+                }
+                command += segment["text"]?.stringValue ?? ""
+            }
+            if command.hasSuffix("\n") { command.removeLast() }
+            if command.hasSuffix("\r") { command.removeLast() }
+            for watch in row["annotations"]?.arrayValue ?? [] {
+                command += "  ‹\(watch["name"]?.stringValue ?? "") = \(watch["value"]?.stringValue ?? "")›"
+            }
+            let glyph = gutter || (rowFailed && !marked) ? "× " : ""
+            if raw {
+                lines.append(glyph + command)
+            } else {
+                let depth = max(0, row["depth"]?.intValue ?? 0)
+                let meta = row["meta"]?.stringValue.flatMap { $0.isEmpty ? nil : "  \($0)" } ?? ""
+                lines.append(glyph + String(repeating: "  ", count: depth) + command + meta)
+            }
+        }
+        return (lines.joined(separator: "\n"), raw)
+    }
+
+    /// A `code` stand-in for a `shell` node: same id and parent, so preview clamps, folds and
+    /// run-box flushing resolve exactly as for a plain command.
+    static func shellCodeNode(_ node: TspNode) -> TspNode {
+        let (text, raw) = shellCommandText(node)
+        var props: [String: TspValue] = ["text": .string(text), "wrap": .bool(true)]
+        props["lang"] = raw ? node.props["lang"] ?? .string("bash") : .string("python")
+        for key in ["role", "preview", "hidden"] {
+            if let value = node.props[key] { props[key] = value }
+        }
+        return TspNode(id: node.id, kind: "code", props: props, parentId: node.parentId, version: node.version, nowMs: 0)
+    }
+
     /// Nearest ancestor that flattens a diff (tool body, card or section).
     func diffIsFlush(_ node: TspNode, in doc: TspDocument?) -> Bool {
         guard let doc else { return false }

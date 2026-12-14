@@ -71,6 +71,8 @@ extension TspSurfaceView {
             content = buildMarkdown(node, sans: sans)
         case "code":
             content = buildCode(node, doc: doc, surface: surface)
+        case "shell":
+            content = buildCode(Self.shellCodeNode(node), doc: doc, surface: surface)
         case "diff":
             content = buildDiff(node, doc: doc)
         case "ansi":

@@ -394,6 +394,8 @@ extension TspSurfaceView {
         switch node.kind {
         case "code", "ansi", "diff":
             return max(1, Self.previewLineCount(node.props["text"]?.stringValue ?? node.props["patch"]?.stringValue ?? ""))
+        case "shell":
+            return max(1, Self.previewLineCount(Self.shellCommandText(node).text))
         case "col", "section", "card":
             let sum = node.children.compactMap { doc.node($0) }
                 .filter { hasVisibleContent($0, in: doc) }

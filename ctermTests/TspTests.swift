@@ -77,6 +77,43 @@ final class TspTests: XCTestCase {
         XCTAssertEqual(doc.node("ed")?.props["text"]?.stringValue, "aOKb")
     }
 
+    /// omp ≥19.5 puts a `shell` node in every bash run box; rejecting it dropped the tool and,
+    /// through `before` anchors on it, the next user prompt.
+    @MainActor
+    func testShellKindAcceptedAndDrawnAsCommandText() throws {
+        let doc = TspDocument(surfaceId: "s:1", nowMs: 1000)
+        func seg(_ text: String, _ extra: [String: TspValue] = [:]) -> TspValue {
+            .object(extra.merging(["text": .string(text)]) { $1 })
+        }
+        let rows: [TspValue] = [
+            .object(["id": .string("r0"), "depth": .number(0), "segments": .array([seg("for "), seg("i"), seg(" in [1, 2]:")])]),
+            .object(["id": .string("r1"), "depth": .number(1), "state": .string("fail"), "segments": .array([
+                seg("print("), seg("i", ["state": .string("fail"), "node": .string("n1")]), seg(")\n"),
+            ])]),
+        ]
+        let shell: TspValue = .object([
+            "id": .string("run/input"), "k": .string("shell"),
+            "p": .object(["role": .string("omp.tool.bash.command"), "lang": .string("bash"), "presentation": .object([
+                "preferences": .object(["view": .string("pseudo")]), "rows": .array(rows),
+            ])]),
+        ])
+        let errs = doc.applyFrame(ops: [
+            .array([.string("add"), .string("main"), .string("s:1"), .null, .object(["id": .string("main"), "k": .string("col")])]),
+            .array([.string("add"), .string("t"), .string("main"), .null, .object([
+                "id": .string("t"), "k": .string("tool"),
+                "c": .array([.object(["id": .string("run"), "k": .string("col"), "c": .array([shell])])]),
+            ])]),
+            .array([.string("add"), .string("u"), .string("main"), .string("t"), .object(["id": .string("u"), "k": .string("card")])]),
+        ], allowedKinds: TspCapabilities.supportedKindsSet, nowMs: 1000)
+        XCTAssertTrue(errs.isEmpty)
+        XCTAssertEqual(doc.node("main")?.children, ["u", "t"])
+        let node = try XCTUnwrap(doc.node("run/input"))
+        let drawn = TspSurfaceView.shellCommandText(node)
+        XCTAssertFalse(drawn.raw)
+        XCTAssertEqual(drawn.text, "for i in [1, 2]:\n  print(× i)")
+        XCTAssertEqual(TspSurfaceView.shellCodeNode(node).props["lang"]?.stringValue, "python")
+    }
+
     func testAtomicAddValidationAndDirtySubtreeStamps() {
         let doc = TspDocument(surfaceId: "s:1", nowMs: 1000)
         let allowed = TspCapabilities.supportedKindsSet
