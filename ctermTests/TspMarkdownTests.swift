@@ -506,6 +506,30 @@ final class TspMarkdownTests: XCTestCase {
         XCTAssertEqual(link.string, "INFERENCE", "a link's text stays a link")
     }
 
+    func testBareAndAngleUrlsBecomeLinks() {
+        func links(_ text: String) -> [String: String] {
+            let out = TspTextFormatter.inlineMarkdown(text, sans: true, size: 13, weight: .regular, color: .white)
+            var found: [String: String] = [:]
+            out.enumerateAttribute(.link, in: NSRange(location: 0, length: out.length)) { value, range, _ in
+                if let href = value as? String { found[(out.string as NSString).substring(with: range)] = href }
+            }
+            return found
+        }
+        XCTAssertEqual(links("See https://example.com/a_b__init__.py, then (www.x.dev/p)."), [
+            "https://example.com/a_b__init__.py": "https://example.com/a_b__init__.py",
+            "www.x.dev/p": "http://www.x.dev/p",
+        ])
+        XCTAssertEqual(links("Wiki https://en.wikipedia.org/wiki/Foo_(bar)! and https://a.io/?x=1&amp;"),
+                       ["https://en.wikipedia.org/wiki/Foo_(bar)": "https://en.wikipedia.org/wiki/Foo_(bar)",
+                        "https://a.io/?x=1": "https://a.io/?x=1"])
+        XCTAssertEqual(links("<https://a.io/x> <me@a.io> <javascript:alert(1)> <a b>"),
+                       ["https://a.io/x": "https://a.io/x", "me@a.io": "mailto:me@a.io"])
+        XCTAssertEqual(links("xhttps://a.io ftp://a.io https:// `https://a.io` [doc](https://d.io)"),
+                       ["doc": "https://d.io"])
+        let bold = TspTextFormatter.inlineMarkdown("**see https://a.io**", sans: true, size: 13, weight: .regular, color: .white)
+        XCTAssertEqual(bold.string, "see https://a.io")
+    }
+
     func testFileLocationsInProseNeedASeparatorOrPositionAndAnExtension() {
         XCTAssertEqual(
             TspTextFormatter.proseLocations(in: "See src/a.rs:42, (a.ts#L4) and ./b.md:3:7 or x.rs:10-20. Also crates/x/y.rs here."),

@@ -909,7 +909,19 @@ enum TspTextFormatter {
         var plainStart = i
         while i < end {
             let ch = text[i]
-            if ch == "`" {
+            if let link = autolink(in: text, at: i) {
+                appendPlain(text[plainStart..<i])
+                out.append(NSAttributedString(string: link.text, attributes: [
+                    .font: baseFont,
+                    .foregroundColor: TspPalette.accent,
+                    .link: link.href,
+                    .underlineStyle: NSUnderlineStyle.single.rawValue,
+                    .paragraphStyle: paraStyle,
+                ]))
+                i = link.end
+                plainStart = i
+                continue
+            } else if ch == "`" {
                 let next = text.index(after: i)
                 if let close = text[next..<end].firstIndex(of: "`") {
                     appendPlain(text[plainStart..<i])
@@ -1024,6 +1036,107 @@ enum TspTextFormatter {
         }
         appendPlain(text[plainStart..<end])
         return out
+    }
+
+    /// A link written in prose at `start`: an angle autolink (`<https://…>`, `<a@b.co>`) or a GFM bare
+    /// URL (`http://`, `https://`, `file://`, `www.`) after a left boundary (start, whitespace, `*`,
+    /// `_`, `~`, `(`), trimmed of trailing punctuation, an unbalanced `)` and an entity-like `&name;`.
+    static func autolink(in text: String, at start: String.Index) -> (text: String, href: String, end: String.Index)? {
+        let u = text.utf8
+        switch u[start] {
+        case UInt8(ascii: "<"):
+            return angleAutolink(in: text, at: start)
+        case UInt8(ascii: "h"), UInt8(ascii: "H"), UInt8(ascii: "f"), UInt8(ascii: "F"),
+             UInt8(ascii: "w"), UInt8(ascii: "W"):
+            break
+        default:
+            return nil
+        }
+        func hasPrefix(_ prefix: String) -> Bool {
+            var idx = start
+            for expected in prefix.utf8 {
+                guard idx < u.endIndex else { return false }
+                var c = u[idx]
+                if c >= 65, c <= 90 { c += 32 }
+                guard c == expected else { return false }
+                idx = u.index(after: idx)
+            }
+            return true
+        }
+        let www = hasPrefix("www.")
+        guard let schemeLength = www ? 4 : ["http://", "https://", "file://"].first(where: hasPrefix)?.utf8.count
+        else { return nil }
+        if start > text.startIndex {
+            let prev = text[text.index(before: start)]
+            guard prev.isWhitespace || prev == "*" || prev == "_" || prev == "~" || prev == "(" else { return nil }
+        }
+        // Up to whitespace, `<` or a mark placeholder (U+100000 and above).
+        let stop = text.unicodeScalars[start...].firstIndex {
+            $0.properties.isWhitespace || $0 == "<" || $0.value >= 0x100000
+        } ?? text.endIndex
+        let bytes = Array(u[start..<stop])
+        var opens = 0, closes = 0
+        for c in bytes {
+            if c == UInt8(ascii: "(") { opens += 1 } else if c == UInt8(ascii: ")") { closes += 1 }
+        }
+        var end = bytes.count
+        trim: while end > schemeLength {
+            switch bytes[end - 1] {
+            case UInt8(ascii: ";"):
+                var amp = end - 1
+                while amp > 0, isAsciiLetter(bytes[amp - 1]) || (bytes[amp - 1] >= 48 && bytes[amp - 1] <= 57) {
+                    amp -= 1
+                }
+                end = amp < end - 1 && amp > 0 && bytes[amp - 1] == UInt8(ascii: "&") ? amp - 1 : end - 1
+            case UInt8(ascii: "."), UInt8(ascii: ","), UInt8(ascii: ":"), UInt8(ascii: "!"), UInt8(ascii: "?"),
+                 UInt8(ascii: "*"), UInt8(ascii: "_"), UInt8(ascii: "~"):
+                end -= 1
+            case UInt8(ascii: ")") where closes > opens:
+                closes -= 1
+                end -= 1
+            default:
+                break trim
+            }
+        }
+        guard end > schemeLength else { return nil }
+        let link = String(decoding: bytes[..<end], as: UTF8.self)
+        return (link, www ? "http://" + link : link, u.index(start, offsetBy: end))
+    }
+
+    /// `<scheme:…>` (`http`, `https`, `mailto`, `file`) or `<local@domain>` at `start`.
+    private static func angleAutolink(in text: String, at start: String.Index) -> (text: String, href: String, end: String.Index)? {
+        let b = Array(text.utf8[text.utf8.index(after: start)...].prefix(2048))
+        func isAlpha(_ c: UInt8) -> Bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+        func isAlnum(_ c: UInt8) -> Bool { isAlpha(c) || (c >= 48 && c <= 57) }
+        func result(_ count: Int, href: (String) -> String) -> (text: String, href: String, end: String.Index) {
+            let body = String(decoding: b[..<count], as: UTF8.self)
+            return (body, href(body), text.utf8.index(start, offsetBy: count + 2))
+        }
+        var scheme = 0
+        while scheme < b.count, isAlpha(b[scheme])
+            || (scheme > 0 && (isAlnum(b[scheme]) || b[scheme] == UInt8(ascii: "+") || b[scheme] == UInt8(ascii: ".")
+                || b[scheme] == UInt8(ascii: "-"))) { scheme += 1 }
+        if (2...32).contains(scheme), scheme < b.count, b[scheme] == UInt8(ascii: ":") {
+            var close = scheme + 1
+            while close < b.count, b[close] > 0x20, b[close] != UInt8(ascii: "<"), b[close] != UInt8(ascii: ">"),
+                  b[close] != 0x7F { close += 1 }
+            let name = String(decoding: b[..<scheme], as: UTF8.self).lowercased()
+            guard close < b.count, b[close] == UInt8(ascii: ">"), ["http", "https", "mailto", "file"].contains(name)
+            else { return nil }
+            return result(close) { $0 }
+        }
+        // `local@domain`: CommonMark's email autolink.
+        let localPunct = Set(".!#$%&'*+/=?^_`{|}~-".utf8)
+        var at = 0
+        while at < b.count, isAlnum(b[at]) || localPunct.contains(b[at]) { at += 1 }
+        guard at > 0, at < b.count, b[at] == UInt8(ascii: "@") else { return nil }
+        var close = at + 1
+        while close < b.count, isAlnum(b[close]) || b[close] == UInt8(ascii: "-") || b[close] == UInt8(ascii: ".") {
+            close += 1
+        }
+        guard close > at + 1, close < b.count, b[close] == UInt8(ascii: ">"),
+              isAlnum(b[at + 1]), isAlnum(b[close - 1]) else { return nil }
+        return result(close) { "mailto:" + $0 }
     }
 
     /// `^123]` right after a `[`: a footnote reference (1–3 digits).
