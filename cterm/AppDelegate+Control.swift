@@ -526,6 +526,7 @@ extension AppDelegate {
             ]
             if let title = tsp.title { open["title"] = .string(title) }
             if let role = tsp.role { open["role"] = .string(role) }
+            if tsp.inPlaceOfInline { open["inline"] = .bool(true) }
             encode("o", open)
             let doc = tsp.document
             var ops: [TspValue] = doc.root.children.compactMap { doc.node($0) }.map {

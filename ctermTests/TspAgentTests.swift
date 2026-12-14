@@ -228,6 +228,124 @@ final class TspAgentTests: XCTestCase {
         XCTAssertNotNil(body.attributedStringValue.attribute(.obliqueness, at: 0, effectiveRange: nil), "thought prose is italic")
     }
 
+    // MARK: - effort
+
+    @MainActor
+    private func views<T: NSView>(_ type: T.Type, in view: NSView) -> [T] {
+        var out: [T] = []
+        if let match = view as? T { out.append(match) }
+        for sub in view.subviews { out.append(contentsOf: views(type, in: sub)) }
+        return out
+    }
+
+    @MainActor
+    func testEffortMenuListsSentLevelsAndPersistentReadsAsInfinity() throws {
+        let (view, _) = makeView(#"""
+        ["add","bar","dock",null,{"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+          {"id":"bar/model","k":"row","p":{"role":"omp.composer.model"},"c":[{"id":"bar/model/name","k":"text","p":{"text":"Opus"}}]},
+          {"id":"bar/effort","k":"row","p":{"role":"omp.composer.effort","actions":{"click":"thinking.cycle"}},"c":[
+            {"id":"bar/effort/glyph","k":"effort","p":{"level":"persistent","levels":["auto","low","high","max","persistent"]}}
+          ]}
+        ]}]
+        """#)
+        XCTAssertNotNil(label("∞", in: view.dockContainer), "persistent draws the infinity glyph")
+        XCTAssertNil(label("persistent", in: view.dockContainer), "no level text beside the glyph")
+
+        try click("∞", in: view.dockContainer)
+        let menu = try XCTUnwrap(view.activeOptionMenu)
+        XCTAssertEqual(menu.options.map(\.id), ["auto", "low", "high", "max", "persistent"])
+        XCTAssertEqual(menu.options.filter(\.isCurrent).map(\.id), ["persistent"])
+        XCTAssertEqual(menu.options.last?.label, "∞ persistent")
+
+        events.removeAll()
+        menu.onSelect?("auto")
+        XCTAssertNil(view.activeOptionMenu)
+        XCTAssertTrue(events.contains {
+            $0.contains(#""ev":"action""#) && $0.contains(#""act":"thinking.set""#) && $0.contains(#""value":"auto""#)
+        })
+    }
+
+    @MainActor
+    func testModelEffortWithoutLevelsFallsBackToTheFixedLadder() throws {
+        let (view, _) = makeView(#"""
+        ["add","bar","dock",null,{"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+          {"id":"bar/model","k":"row","p":{"role":"omp.composer.model","actions":{"click":"status.model"}},"c":[
+            {"id":"bar/model/effort","k":"effort","p":{"level":"auto","role":"omp.composer.model.effort","actions":{"click":"thinking.cycle"}}},
+            {"id":"bar/model/name","k":"text","p":{"text":"Opus"}}
+          ]}
+        ]}]
+        """#)
+        try click("auto", in: view.dockContainer)
+        let menu = try XCTUnwrap(view.activeOptionMenu)
+        XCTAssertEqual(menu.options.map(\.id), TspSurfaceView.defaultEffortLevels)
+        XCTAssertTrue(menu.options.allSatisfy { !$0.isCurrent }, "auto is off the fixed ladder")
+        view.dismissActiveOptionMenu()
+    }
+
+    // MARK: - jobs
+
+    @MainActor
+    func testJobLinesHangAsATreeAndTheirMenuSendsActs() throws {
+        let (view, _) = makeView(#"""
+        ["add","act","dock",null,{"id":"act","k":"row","p":{"role":"omp.hud.activity"},"c":[
+          {"id":"act/s","k":"text","p":{"role":"omp.hud.status","text":"Working"}}
+        ]}],
+        ["add","jobs","dock",null,{"id":"jobs","k":"col","p":{"role":"omp.hud.jobs"},"c":[
+          {"id":"jobs/j1","k":"row","p":{"role":"omp.hud.job","status":"running","aria":"lint, eslint src","actions":{"click":"jobs.open=j1","menu":[{"id":"jobs.open=j1","label":"Show job details"},{"id":"jobs.cancel=j1","label":"Cancel job","danger":true}]}},"c":[
+            {"id":"jobs/j1/hook","k":"text","p":{"role":"omp.hud.job.hook","spans":[]}},
+            {"id":"jobs/j1/dot","k":"text","p":{"role":"omp.hud.job.dot","spans":[]}},
+            {"id":"jobs/j1/name","k":"text","p":{"role":"omp.hud.job.name","text":"lint","wrap":"none"}},
+            {"id":"jobs/j1/tail","k":"text","p":{"role":"omp.hud.job.tail","spans":[{"t":"eslint src","s":"dim"}],"grow":1}},
+            {"id":"jobs/j1/time","k":"elapsed","p":{"role":"omp.hud.job.time","age":65000,"format":"short"}}
+          ]},
+          {"id":"jobs/j2","k":"row","p":{"role":"omp.hud.job","status":"queued","actions":{"click":"jobs.open=j2"}},"c":[
+            {"id":"jobs/j2/hook","k":"text","p":{"role":"omp.hud.job.hook","spans":[]}},
+            {"id":"jobs/j2/dot","k":"text","p":{"role":"omp.hud.job.dot.queued","spans":[]}},
+            {"id":"jobs/j2/name","k":"text","p":{"role":"omp.hud.job.name","text":"tests"}},
+            {"id":"jobs/j2/tail","k":"text","p":{"role":"omp.hud.job.tail","spans":[{"t":"queued","s":"dim"}],"grow":1}},
+            {"id":"jobs/j2/time","k":"elapsed","p":{"role":"omp.hud.job.time","age":1000,"format":"short"}}
+          ]},
+          {"id":"jobs/more","k":"row","p":{"role":"omp.hud.job.more","actions":{"click":"jobs.open"}},"c":[
+            {"id":"jobs/more/hook","k":"text","p":{"role":"omp.hud.job.hook","spans":[]}},
+            {"id":"jobs/more/t","k":"text","p":{"spans":[{"t":"+3 more","s":"dim"}]}}
+          ]}
+        ]}]
+        """#)
+        let dock = view.dockContainer
+        for text in ["lint", "eslint src", "tests", "+3 more"] {
+            XCTAssertNotNil(label(text, in: dock), "job lines show \(text)")
+        }
+        XCTAssertEqual(views(TspJobHookView.self, in: dock).map(\.last), [false, false, true], "the last line bends into an elbow")
+        XCTAssertEqual(views(TspJobDotView.self, in: dock).map(\.queued), [false, true])
+        let lines = views(TspJobLineView.self, in: dock)
+        XCTAssertEqual(lines.count, 3)
+        XCTAssertTrue(lines.allSatisfy { $0.frame.height == TspSurfaceView.hudJobLineHeight }, "one compact line each")
+        let name = try XCTUnwrap(label("lint", in: dock))
+        let time = try XCTUnwrap(label("1m", in: dock))
+        XCTAssertGreaterThan(time.convert(time.bounds, to: dock).minX, name.convert(name.bounds, to: dock).maxX)
+
+        events.removeAll()
+        try click("lint", in: dock)
+        XCTAssertTrue(events.contains { $0.contains(#""act":"jobs.open""#) && $0.contains(#""value":"j1""#) })
+
+        var cursor: NSView? = name
+        while let current = cursor, !(current is TspInteractiveBox) { cursor = current.superview }
+        let box = try XCTUnwrap(cursor as? TspInteractiveBox)
+        let rightClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        let menu = try XCTUnwrap(box.menu(for: rightClick))
+        XCTAssertEqual(menu.items.map(\.title), ["Show job details", "Cancel job"])
+        let danger = try XCTUnwrap(menu.items[1].attributedTitle)
+        XCTAssertEqual(danger.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, TspPalette.error)
+        XCTAssertNil(menu.items[0].attributedTitle, "only the danger item is red")
+
+        events.removeAll()
+        menu.performActionForItem(at: 1)
+        XCTAssertTrue(events.contains { $0.contains(#""act":"jobs.cancel""#) && $0.contains(#""value":"j1""#) })
+    }
+
     // MARK: - errors
 
     @MainActor

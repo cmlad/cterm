@@ -333,7 +333,9 @@ final class TspSurfaceView: NSView {
     func focusNativeEditorIfEligible() -> Bool {
         guard !isHidden,
               isUsingNativeEditor,
-              session.activeSurface?.mode == .inline,
+              let surface = session.activeSurface,
+              surface.drawsInline,
+              surface === session.inputSurface,
               !session.hasModalLayerOverlay,
               let window,
               nativeEditorBox.window === window else {
@@ -615,7 +617,7 @@ final class TspSurfaceView: NSView {
         }
         nativeEditorView.onContentHeightChanged = { [weak self] in
             guard let self else { return }
-            let wasNearBottom = (self.session.activeSurface?.mode == .inline) && self.isMainScrolledNearBottom()
+            let wasNearBottom = (self.session.activeSurface?.drawsInline == true) && self.isMainScrolledNearBottom()
             let savedOrigin = self.mainScrollView.contentView.bounds.origin
             if self.updateNativeEditorHeightAndPlaceholder() {
                 self.layoutSubtreeIfNeeded()
@@ -634,7 +636,7 @@ final class TspSurfaceView: NSView {
         }
         nativeEditorView.onDidBecomeFirstResponder = { [weak self] in
             guard let self else { return }
-            if self.session.activeSurface?.mode == .inline,
+            if self.session.activeSurface?.drawsInline == true,
                !self.session.hasModalLayerOverlay,
                self.nativeEditorBox.superview != nil {
                 self.isUsingNativeEditor = true
@@ -1110,7 +1112,7 @@ final class TspSurfaceView: NSView {
     }
 
     func handleAsyncDiagramRendered() {
-        let wasNearBottom = (session.activeSurface?.mode == .inline) && isMainScrolledNearBottom()
+        let wasNearBottom = (session.activeSurface?.drawsInline == true) && isMainScrolledNearBottom()
         let savedOrigin = mainScrollView.contentView.bounds.origin
         layoutSubtreeIfNeeded()
         if wasNearBottom {
@@ -1275,7 +1277,7 @@ final class TspSurfaceView: NSView {
             dockTextUpdaters.removeAll()
             mainLiveClockUpdaters.removeAll()
             lastLayerSubtreeVersion = 0
-            if surface.mode == .screen {
+            if !surface.drawsInline {
                 isUsingNativeEditor = false
             }
         }
@@ -1287,7 +1289,7 @@ final class TspSurfaceView: NSView {
         let savedScrollOrigin = mainScrollView.contentView.bounds.origin
         let foldChanged = (session.localFoldVersion != lastRenderedFoldVersion)
         lastRenderedFoldVersion = session.localFoldVersion
-        let wasNearBottom = (surface.mode == .inline) && isMainScrolledNearBottom()
+        let wasNearBottom = surface.drawsInline && isMainScrolledNearBottom()
         hasLiveClockNodes = false
         mainHasLiveClockNodes = false
         let dockVer = doc.dockNode?.subtreeVersion ?? 0
@@ -1397,7 +1399,7 @@ final class TspSurfaceView: NSView {
                 defer { mainContentView.allowProgrammaticScrollToVisible = false }
                 targetView.scrollToVisible(targetView.bounds)
             }
-        } else if surface.mode == .screen {
+        } else if !surface.drawsInline {
             if surfaceChanged {
                 scrollMainToTop()
             }
@@ -1418,13 +1420,14 @@ final class TspSurfaceView: NSView {
         // 5. Preserve / route keyboard focus reliably across startup, dock rebuilds, pickers, and modals.
         let modalOverlayActive = session.hasModalLayerOverlay
         let userActivelyEditingInline = !modalOverlayActive
-            && surface.mode == .inline
+            && surface.drawsInline
             && nativeEditorBox.superview != nil
             && (preFirstResponder === nativeEditorView || window?.firstResponder === nativeEditorView)
         if userActivelyEditingInline && !isUsingNativeEditor {
             isUsingNativeEditor = true
         }
-        if modalOverlayActive || surface.mode == .screen || !isUsingNativeEditor {
+        // Until an in-place screen surface's first node lands, input already goes to it, not the drawn inline surface.
+        if modalOverlayActive || !surface.drawsInline || !isUsingNativeEditor || surface !== session.inputSurface {
             if paneOwnedFocus || window?.firstResponder === nativeEditorView {
                 onRequestTerminalFirstResponder?()
             }
@@ -1578,7 +1581,7 @@ final class TspSurfaceView: NSView {
             guard visible.count == 1 else { return nil }
             let only = visible[0]
             if only.kind == "picker" {
-                return (surface.mode == .screen || only.props["size"]?.stringValue == "screen") ? only : nil
+                return (!surface.drawsInline || only.props["size"]?.stringValue == "screen") ? only : nil
             }
             if only.kind == "col" || only.kind == "row" || only.kind == "card" || only.kind == "box" {
                 current = only

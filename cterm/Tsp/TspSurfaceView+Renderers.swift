@@ -1364,8 +1364,9 @@ extension TspSurfaceView {
     /// Effort chip in composer bar: understated non-bold level text (no loud colored dot).
     func buildComposerEffort(_ node: TspNode, doc: TspDocument, sans: Bool) -> NSView {
         let children = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
+        // `persistent` arrives as the glyph alone (omp sends no level text beside it).
         let textLabel = children.first(where: { $0.kind == "text" }).map(plainText)
-            ?? children.first(where: { $0.kind == "effort" })?.props["level"]?.stringValue
+            ?? children.first(where: { $0.kind == "effort" })?.props["level"]?.stringValue.map(Self.effortGlyphText)
             ?? ""
         return makeLabel(NSAttributedString(string: textLabel, attributes: [
             .font: TspPalette.bodyFont(sans: sans, size: 13, weight: .regular),
@@ -1776,229 +1777,6 @@ extension TspSurfaceView {
         return makeLabel(attr, selectable: !isSingleLineRole, wraps: !wrapNone)
     }
 
-    func buildMarkdown(_ node: TspNode, sans: Bool) -> NSView {
-        // Pasted prompts may carry `\r` / `\r\n`; AppKit would draw each `\r` as an extra paragraph.
-        let text = (node.props["text"]?.stringValue ?? "")
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        let streamState = markdownStreamState
-        streamState.noteMarkdownPass(surfaceKey: activeSurfaceStreamKey, version: activeDocumentVersion)
-        if node.props["stream"]?.boolValue == true, !node.id.isEmpty {
-            return streamingMarkdownView(for: node, source: text, sans: sans)
-        }
-        streamState.views.removeObject(forKey: node.id as NSString)
-        return buildMarkdownContent(text.trimmingCharacters(in: .whitespacesAndNewlines), sans: sans)
-    }
-
-    /// One rendered markdown block plus what the stack needs to space it from its neighbours.
-    struct MarkdownBlockItem {
-        let view: NSView
-        let headingLevel: Int?
-        /// Quotes, callouts and footnote lists take a wider gap on both sides.
-        let isBoxed: Bool
-        /// Level of the heading on a prose block's last line (streaming paragraph splits only).
-        let endsWithHeadingLevel: Int?
-        let isProse: Bool
-    }
-
-    func buildMarkdownContent(_ text: String, sans: Bool) -> NSView {
-        let blocks = TspTextFormatter.parseMarkdownBlocks(text)
-        if blocks.count == 1, case let .prose(prose, list) = blocks[0] {
-            return makeLabel(TspTextFormatter.attributedString(forMarkdown: prose, sans: sans, list: list))
-        }
-        guard !blocks.isEmpty else {
-            return makeLabel(NSAttributedString())
-        }
-        let stack = makeMarkdownStack()
-        var previous: MarkdownBlockItem?
-        for block in blocks {
-            let item = buildMarkdownBlock(block, sans: sans)
-            appendMarkdownBlock(item, to: stack, after: previous)
-            previous = item
-        }
-        return stack
-    }
-
-    func makeMarkdownStack() -> NSStackView {
-        let stack = NSStackView()
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        stack.setClippingResistancePriority(.init(1), for: .horizontal)
-        stack.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        stack.setHuggingPriority(.required, for: .vertical)
-        return stack
-    }
-
-    func appendMarkdownBlock(_ item: MarkdownBlockItem, to stack: NSStackView, after previous: MarkdownBlockItem?) {
-        if let previous {
-            if let headingLevel = item.headingLevel {
-                stack.setCustomSpacing(TspTextFormatter.headingSpacing(level: headingLevel).before, after: previous.view)
-            } else if item.isBoxed || previous.isBoxed {
-                stack.setCustomSpacing(10, after: previous.view)
-            } else if let level = previous.endsWithHeadingLevel {
-                stack.setCustomSpacing(TspTextFormatter.headingSpacing(level: level).after + 2, after: previous.view)
-            } else if item.isProse && previous.isProse {
-                // Paragraphs split apart while streaming keep the in-label paragraph gap.
-                stack.setCustomSpacing(10, after: previous.view)
-            }
-        }
-        stack.addArrangedSubview(item.view)
-        item.view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-    }
-
-    func buildMarkdownBlock(_ block: TspTextFormatter.MarkdownBlock, sans: Bool) -> MarkdownBlockItem {
-        var v: NSView
-        var startsWithHeadingLevel: Int?
-        var endsWithHeadingLevel: Int?
-        var isBlockquote = false
-        var isProse = false
-        var indent: CGFloat = 0
-        switch block {
-        case let .prose(prose, list):
-            isProse = true
-            let lines = prose.split(separator: "\n", omittingEmptySubsequences: true)
-            if let firstLine = lines.first,
-               let h = TspTextFormatter.parseHeadingLine(String(firstLine).trimmingCharacters(in: .whitespaces)) {
-                startsWithHeadingLevel = h.level
-            }
-            if let lastLine = lines.last,
-               let h = TspTextFormatter.parseHeadingLine(String(lastLine).trimmingCharacters(in: .whitespaces)) {
-                endsWithHeadingLevel = h.level
-            }
-            v = makeLabel(TspTextFormatter.attributedString(forMarkdown: prose, sans: sans, list: list))
-        case let .blockquote(quoteText, quoteIndent):
-            isBlockquote = true
-            indent = quoteIndent
-            v = buildBlockquote(quoteText, sans: sans)
-        case let .callout(kind, body, calloutIndent):
-            isBlockquote = true
-            indent = calloutIndent
-            v = buildCallout(kind: kind, body: body, sans: sans)
-        case let .footnotes(items, notesIndent):
-            isBlockquote = true
-            indent = notesIndent
-            v = buildFootnoteList(items, sans: sans)
-        case let .code(lang, codeText, codeIndent):
-            indent = codeIndent
-            if TspSvgRenderer.isSvg(lang: lang, text: codeText),
-               let rendered = TspSvgRenderer.renderImage(svgSource: codeText) {
-                v = TspSvgContainerView(svgSource: codeText, image: rendered.image, intrinsicSize: rendered.size)
-            } else if TspMermaidRenderer.isMermaid(lang: lang, text: codeText) {
-                var props: [String: TspValue] = ["text": .string(codeText)]
-                if let lang { props["lang"] = .string(lang) }
-                let codeNode = TspNode(id: "", kind: "code", props: props, parentId: nil, version: 0, nowMs: 0)
-                let fallback = buildCode(codeNode, allowRichDiagram: false, fence: true)
-                v = TspMermaidContainerView(mermaidSource: codeText, fallbackView: fallback) { [weak self] in
-                    self?.handleAsyncDiagramRendered()
-                }
-            } else {
-                var props: [String: TspValue] = ["text": .string(codeText)]
-                if let lang { props["lang"] = .string(lang) }
-                let codeNode = TspNode(id: "", kind: "code", props: props, parentId: nil, version: 0, nowMs: 0)
-                v = buildCode(codeNode, allowRichDiagram: false, fence: true)
-            }
-        case let .table(headers, alignments, rows, tableIndent):
-            indent = tableIndent
-            v = buildNativeTableView(headers: headers, alignments: alignments, rows: rows, sans: sans)
-        case .rule:
-            v = buildRule()
-        }
-        if indent > 0 {
-            // Nested inside a list item: keep the block under the item's text, not the bullet.
-            let inner = v
-            let wrapper = FlippedView()
-            wrapper.translatesAutoresizingMaskIntoConstraints = false
-            wrapper.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-            wrapper.setContentHuggingPriority(.required, for: .vertical)
-            wrapper.addSubview(inner)
-            NSLayoutConstraint.activate([
-                inner.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: indent),
-                inner.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
-                inner.topAnchor.constraint(equalTo: wrapper.topAnchor),
-                inner.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor),
-            ])
-            v = wrapper
-        }
-        return MarkdownBlockItem(
-            view: v,
-            headingLevel: startsWithHeadingLevel,
-            isBoxed: isBlockquote,
-            endsWithHeadingLevel: endsWithHeadingLevel,
-            isProse: isProse
-        )
-    }
-
-    /// GFM alert box: icon + title line over the body, with a tinted fill and leading bar in the
-    /// kind's tone (note → info, tip → success, important → accent, warning, caution → error).
-    func buildCallout(kind: String, body: String, sans: Bool) -> NSView {
-        let style = Self.calloutStyle(kind)
-        let tone = TspPalette.color(forTone: style.tone)
-        let box = FlippedView()
-        box.translatesAutoresizingMaskIntoConstraints = false
-        box.wantsLayer = true
-        box.layer?.backgroundColor = tone.withAlphaComponent(0.07).cgColor
-        box.layer?.cornerRadius = 6
-        box.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        box.setContentHuggingPriority(.required, for: .vertical)
-
-        let bar = NSView()
-        bar.translatesAutoresizingMaskIntoConstraints = false
-        bar.wantsLayer = true
-        bar.layer?.backgroundColor = tone.withAlphaComponent(0.7).cgColor
-        bar.layer?.cornerRadius = 1
-
-        let head = NSMutableAttributedString()
-        let titleFont = TspPalette.bodyFont(sans: sans, size: 12.5, weight: .medium)
-        if let symbol = NSImage(systemSymbolName: style.symbol, accessibilityDescription: style.title) {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-                .applying(.init(paletteColors: [tone]))
-            let image = symbol.withSymbolConfiguration(cfg) ?? symbol
-            let attachment = NSTextAttachment()
-            attachment.image = image
-            let h: CGFloat = 13
-            let w = image.size.height > 0 ? image.size.width / image.size.height * h : h
-            attachment.bounds = NSRect(x: 0, y: titleFont.descender + 1, width: w, height: h)
-            head.append(NSAttributedString(attachment: attachment))
-            head.append(NSAttributedString(string: "  ", attributes: [.font: titleFont]))
-        }
-        head.append(NSAttributedString(string: style.title, attributes: [
-            .font: titleFont,
-            .foregroundColor: tone,
-        ]))
-        let title = makeLabel(head, selectable: false, wraps: false)
-
-        let content = buildMarkdownContent(body.trimmingCharacters(in: .whitespacesAndNewlines), sans: sans)
-        box.addSubview(bar)
-        box.addSubview(title)
-        box.addSubview(content)
-        NSLayoutConstraint.activate([
-            bar.leadingAnchor.constraint(equalTo: box.leadingAnchor),
-            bar.topAnchor.constraint(equalTo: box.topAnchor),
-            bar.bottomAnchor.constraint(equalTo: box.bottomAnchor),
-            bar.widthAnchor.constraint(equalToConstant: 2),
-            title.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14),
-            title.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -12),
-            title.topAnchor.constraint(equalTo: box.topAnchor, constant: 9),
-            content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14),
-            content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -12),
-            content.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 4),
-            content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -10),
-        ])
-        return box
-    }
-
-    static func calloutStyle(_ kind: String) -> (title: String, symbol: String, tone: String) {
-        switch kind {
-        case "tip": return ("Tip", "lightbulb", "success")
-        case "important": return ("Important", "exclamationmark.bubble", "accent")
-        case "warning": return ("Warning", "exclamationmark.triangle", "warning")
-        case "caution": return ("Caution", "exclamationmark.octagon", "error")
-        default: return ("Note", "info.circle", "info")
-        }
-    }
-
     /// Footnote definitions as a compact muted list under a short hairline.
     func buildFootnoteList(_ items: [(label: String, text: String)], sans: Bool) -> NSView {
         let container = FlippedView()
@@ -2057,7 +1835,14 @@ extension TspSurfaceView {
         rail.layer?.backgroundColor = TspPalette.quoteBar.cgColor
         rail.layer?.cornerRadius = 1.5
 
-        let label = makeLabel(TspTextFormatter.attributedString(
+        // A quote holding a directive or callout lays out its blocks; plain quotes stay one label.
+        let holdsBlocks = TspTextFormatter.parseMarkdownBlocks(text).contains {
+            switch $0 {
+            case .directive, .callout: return true
+            default: return false
+            }
+        }
+        let label: NSView = holdsBlocks ? buildMarkdownContent(text, sans: sans) : makeLabel(TspTextFormatter.attributedString(
             forMarkdown: text,
             sans: sans,
             baseSize: 13,
@@ -3230,8 +3015,40 @@ extension TspSurfaceView {
         return row
     }
 
+    /// Hard-coded effort menu when the `effort` node carries no `levels`.
+    static let defaultEffortLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+    /// What an `effort` level reads as: `persistent` has no depth and draws an infinity loop.
+    static func effortGlyphText(_ level: String) -> String {
+        level == "persistent" ? "∞" : level
+    }
+
+    /// The effort menu's label for a level: the infinity glyph keeps its name beside it.
+    static func effortMenuLabel(_ level: String) -> String {
+        level == "persistent" ? "∞ persistent" : level
+    }
+
+    /// The current level and selectable `levels` of an effort chip: on the node itself (the
+    /// model chip's own `effort`) or on its `effort` glyph child (the `omp.composer.effort` row).
+    func effortState(of node: TspNode, in doc: TspDocument) -> (level: String, levels: [String]?) {
+        func levels(_ n: TspNode) -> [String]? {
+            n.props["levels"]?.arrayValue.map { $0.compactMap(\.stringValue) }
+        }
+        if let direct = node.props["level"]?.stringValue { return (direct, levels(node)) }
+        var levelText: String?
+        for cid in node.children {
+            guard let child = doc.node(cid) else { continue }
+            if let lvl = child.props["level"]?.stringValue { return (lvl, levels(child)) }
+            if levelText == nil, child.kind == "text" {
+                let t = plainText(of: child)
+                if !t.isEmpty { levelText = t }
+            }
+        }
+        return (levelText ?? "", levels(node))
+    }
+
     func buildEffort(_ node: TspNode) -> NSView {
-        let level = node.props["level"]?.stringValue ?? ""
+        let level = Self.effortGlyphText(node.props["level"]?.stringValue ?? "")
         return makeLabel(NSAttributedString(string: level, attributes: [
             .font: TspPalette.bodyFont(size: 13),
             .foregroundColor: TspPalette.accent,
@@ -3271,7 +3088,7 @@ extension TspSurfaceView {
                 return !doc.isDescendant(fid, of: "main")
             }()
             let effectiveNativeFocus = isFocused
-                || (isDockComposer && surface.mode == .inline && !modalOverlayActive && !otherNonMainFocused)
+                || (isDockComposer && surface.drawsInline && !modalOverlayActive && !otherNonMainFocused)
             isUsingNativeEditor = effectiveNativeFocus
             if isDockComposer {
                 lastMountedDockEditorId = node.id
@@ -3642,13 +3459,13 @@ extension TspSurfaceView {
         if !menuRaw.isEmpty {
             wrapper.contextMenuItems = menuRaw.compactMap { entry in
                 if let s = entry.stringValue {
-                    if s == "-" { return ("", "", true) }
-                    return (s, s, false)
+                    if s == "-" { return ("", "", true, false) }
+                    return (s, s, false, false)
                 }
                 if let obj = entry.objectValue,
                    let id = obj["id"]?.stringValue,
                    let label = obj["label"]?.stringValue {
-                    return (id, label, false)
+                    return (id, label, false, obj["danger"]?.boolValue == true)
                 }
                 return nil
             }
@@ -3684,27 +3501,14 @@ extension TspSurfaceView {
             dismissActiveOptionMenu()
             return
         }
-        let doc = surface.document
-        let currentLevel: String = {
-            if let direct = node.props["level"]?.stringValue { return direct }
-            for cid in node.children {
-                guard let child = doc.node(cid) else { continue }
-                if let lvl = child.props["level"]?.stringValue { return lvl }
-                if child.kind == "text" {
-                    let t = plainText(of: child)
-                    if !t.isEmpty { return t }
-                }
-            }
-            return ""
-        }()
-
-        let levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        let state = effortState(of: node, in: surface.document)
+        let levels = state.levels.flatMap { $0.isEmpty ? nil : $0 } ?? Self.defaultEffortLevels
         let items = levels.map { level in
             TspOptionMenuPopover.Option(
                 id: level,
-                label: level,
+                label: Self.effortMenuLabel(level),
                 detail: nil,
-                isCurrent: level == currentLevel
+                isCurrent: level == state.level
             )
         }
         let sans = surface.font != "mono"
@@ -3936,7 +3740,7 @@ extension TspSurfaceView {
 
     /// Applies a reveal step, keeping an inline transcript pinned to its bottom if it was there.
     func applyStreamingReveal(_ change: () -> Void) {
-        let follow = session.activeSurface?.mode == .inline && isMainScrolledNearBottom()
+        let follow = session.activeSurface?.drawsInline == true && isMainScrolledNearBottom()
         change()
         guard follow else { return }
         layoutSubtreeIfNeeded()
@@ -4081,6 +3885,9 @@ final class TspStreamingMarkdownView: NSView {
     private var timer: Timer?
     private(set) var displayedText = ""
     private var hasRendered = false
+    /// The `md` node's marks, folder and ids, captured from the pass that made or updated it
+    /// (reveal ticks render outside it).
+    private var markdownContext = TspTextFormatter.markdownContext
 
     init(owner: TspSurfaceView, source: String, sans: Bool, revealAll: Bool) {
         self.owner = owner
@@ -4110,6 +3917,7 @@ final class TspStreamingMarkdownView: NSView {
     }
 
     func update(source newSource: String, sans newSans: Bool) {
+        markdownContext = TspTextFormatter.markdownContext
         if newSans != sans {
             sans = newSans
             hasRendered = false
@@ -4177,7 +3985,8 @@ final class TspStreamingMarkdownView: NSView {
             return "t\(indent)\u{1}" + headers.joined(separator: "\u{2}") + "\u{1}"
                 + rows.map { $0.joined(separator: "\u{2}") }.joined(separator: "\u{3}")
         case .rule: return "r"
-        case let .callout(kind, body, indent): return "a\(kind)\(indent)\u{1}" + body
+        case let .callout(kind, title, body, indent): return "a\(kind)\(indent)\u{2}\(title)\u{1}" + body
+        case let .directive(directive, indent): return "d\(indent)\u{1}" + String(describing: directive)
         case let .footnotes(items, indent):
             return "f\(indent)\u{1}" + items.map { $0.label + "\u{2}" + $0.text }.joined(separator: "\u{3}")
         }
@@ -4209,7 +4018,9 @@ final class TspStreamingMarkdownView: NSView {
         }
         blocks.removeSubrange(keep...)
         for index in keep..<parsed.count {
-            var item = owner.buildMarkdownBlock(parsed[index], sans: sans)
+            var item = TspTextFormatter.withMarkdownContext(markdownContext) {
+                owner.buildMarkdownBlock(parsed[index], sans: sans)
+            }
             if item.isProse, let label = item.view as? NSTextField {
                 item = TspSurfaceView.MarkdownBlockItem(
                     view: TspCaretHostView(label: label),

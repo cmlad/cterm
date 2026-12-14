@@ -448,7 +448,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     ) {
         self.sans = sans
         self.closeAction = closeAction
-        let newIsScreen = surface.mode == .screen || node.props["size"]?.stringValue == "screen"
+        let newIsScreen = !surface.drawsInline || node.props["size"]?.stringValue == "screen"
         let newIsCaret = node.props["anchor"]?["caret"] != nil
         let newIsSnug = newIsCaret || (node.props["density"]?.stringValue == "snug")
         let snugChanged = (newIsSnug != isSnug)

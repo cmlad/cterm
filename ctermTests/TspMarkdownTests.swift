@@ -90,6 +90,8 @@ final class TspMarkdownTests: XCTestCase {
 
     func testHelloAdvertisesPace() {
         XCTAssertTrue(TspCapabilities.supportedFeatures.contains("pace"))
+        XCTAssertTrue(TspCapabilities.supportedFeatures.contains("jobs"))
+        XCTAssertTrue(TspCapabilities.supportedFeatures.contains("inline"))
     }
 
     // MARK: Callouts & footnotes
@@ -99,8 +101,9 @@ final class TspMarkdownTests: XCTestCase {
         XCTAssertEqual(blocks.count, 2)
         guard case let .blockquote(quote, _) = blocks[0] else { return XCTFail("expected blockquote") }
         XCTAssertEqual(quote, "Plain quote.")
-        guard case let .callout(kind, body, _) = blocks[1] else { return XCTFail("expected callout") }
+        guard case let .callout(kind, title, body, _) = blocks[1] else { return XCTFail("expected callout") }
         XCTAssertEqual(kind, "warning")
+        XCTAssertEqual(title, "")
         XCTAssertEqual(body, "Acks arrive after paint.\nSecond line.")
         if case .callout = TspTextFormatter.parseMarkdownBlocks("> [!FOO]\n> x")[0] {
             XCTFail("unknown marker must stay a blockquote")
@@ -271,5 +274,299 @@ final class TspMarkdownTests: XCTestCase {
         let host = try XCTUnwrap(find(TspCaretHostView.self, in: streaming))
         XCTAssertFalse(host.caret.isHidden)
         XCTAssertGreaterThan(host.caret.frame.minX, 40, "caret sits after the last glyph")
+    }
+
+    // MARK: Directives
+
+    private typealias Formatter = TspTextFormatter
+
+    private func directive(_ block: Formatter.MarkdownBlock?) -> Formatter.MarkdownDirectiveBlock? {
+        guard case let .directive(directive, _)? = block else { return nil }
+        return directive
+    }
+
+    private func prose(_ block: Formatter.MarkdownBlock?) -> String? {
+        guard case let .prose(text, _)? = block else { return nil }
+        return text
+    }
+
+    func testDirectiveOpenersReadNamesAliasesAndTitles() {
+        XCTAssertEqual(Formatter.directiveOpener(":::note"), .init(colons: 3, name: .callout("note"), title: ""))
+        XCTAssertEqual(Formatter.directiveOpener("::: Warning  Breaking change "),
+                       .init(colons: 3, name: .callout("warning"), title: "Breaking change"))
+        XCTAssertEqual(Formatter.directiveOpener(":::tip[Use this]"), .init(colons: 3, name: .callout("tip"), title: "Use this"))
+        XCTAssertEqual(Formatter.directiveOpener("::::TABS"), .init(colons: 4, name: .tabs, title: ""))
+        XCTAssertEqual(Formatter.directiveOpener(":::fold More"), .init(colons: 3, name: .details, title: "More"))
+        XCTAssertEqual(Formatter.directiveOpener(":::timeline")?.name, .steps)
+        XCTAssertEqual(Formatter.directiveOpener(":::metrics")?.name, .stats)
+        XCTAssertEqual(Formatter.directiveOpener(":::grid")?.name, .cards)
+        for no in [":::spoiler", ":::note:", "::note", ":::", ":::1note"] {
+            XCTAssertNil(Formatter.directiveOpener(no), no)
+        }
+        XCTAssertEqual(Formatter.directiveCloser("::::  \t"), 4)
+        XCTAssertNil(Formatter.directiveCloser("::: x"))
+        XCTAssertEqual(Formatter.directiveCloserTarget([4, 3, 3], closing: 3), 2)
+        XCTAssertEqual(Formatter.directiveCloserTarget([4, 3, 3], closing: 4), 0)
+        XCTAssertEqual(Formatter.directiveCloserTarget([4, 3, 3], closing: 5), 2, "fewer colons: the innermost")
+        XCTAssertNil(Formatter.directiveCloserTarget([4], closing: 3))
+    }
+
+    func testTabsCloseByCountWhetherWrappedWithMoreOrEqualColons() {
+        let expected: Formatter.MarkdownDirectiveBlock = .panes(.tab, [
+            .init(title: "A", body: "one"), .init(title: "B", body: "two"),
+        ])
+        for md in [
+            "::::tabs\n:::tab A\none\n:::\n:::tab B\ntwo\n:::\n::::\nafter",
+            ":::tabs\n:::tab A\none\n:::\n:::tab B\ntwo\n:::\n:::\nafter",
+            ":::tab A\none\n:::\n\n:::tab B\ntwo\n:::\nafter",
+        ] {
+            let blocks = Formatter.parseMarkdownBlocks(md)
+            XCTAssertEqual(blocks.count, 2, md)
+            XCTAssertEqual(directive(blocks.first), expected, md)
+            XCTAssertEqual(prose(blocks.last), "after", md)
+        }
+        // Blocks inside `:::tabs` before the first tab lead it; a group with no tab is its body.
+        let led = Formatter.parseMarkdownBlocks(":::tabs\nintro\n:::tab A\nx\n:::\n:::")
+        XCTAssertEqual(directive(led.first), .panes(.tab, [.init(title: "A", body: "intro\n\nx")]))
+        XCTAssertEqual(prose(Formatter.parseMarkdownBlocks(":::columns\njust text\n:::").first), "just text")
+    }
+
+    func testDirectiveClosersFewerColonsUnclosedFencesAndUnknownNames() {
+        guard case let .callout(kind, _, body, _)? = Formatter.parseMarkdownBlocks(":::note\nbody\n::::\nafter").first else {
+            return XCTFail("expected callout")
+        }
+        XCTAssertEqual(kind, "note")
+        XCTAssertEqual(body, "body", "a longer closer closes the innermost directive with fewer colons")
+
+        guard case let .callout(_, _, kept, _)? = Formatter.parseMarkdownBlocks("::::note\nbody\n:::\nmore\n::::").first else {
+            return XCTFail("expected callout")
+        }
+        XCTAssertEqual(kept, "body\n:::\nmore", "a shorter closer than every open directive is text")
+
+        XCTAssertEqual(directive(Formatter.parseMarkdownBlocks(":::details\nhidden\n\nstill").first),
+                       .details(summary: "", body: "hidden\n\nstill"), "an unclosed directive runs to the end")
+
+        guard case let .callout(_, _, fenced, _)? = Formatter.parseMarkdownBlocks(":::note\n```\n:::\n```\nend\n:::\nout").first else {
+            return XCTFail("expected callout")
+        }
+        XCTAssertEqual(fenced, "```\n:::\n```\nend", "colon lines in a fence are code")
+
+        let unknown = Formatter.parseMarkdownBlocks(":::spoiler\ntext\n:::")
+        XCTAssertEqual(unknown.count, 1)
+        XCTAssertEqual(prose(unknown.first), ":::spoiler\ntext\n:::", "an unknown name stays text")
+
+        // Nested: a fold inside a tab keeps the tab's closer for the tab.
+        let nested = Formatter.parseMarkdownBlocks("::::tabs\n:::tab A\n:::details More\ninner\n:::\nrest\n:::\n::::")
+        XCTAssertEqual(directive(nested.first), .panes(.tab, [.init(title: "A", body: ":::details More\ninner\n:::\nrest")]))
+        XCTAssertEqual(directive(Formatter.parseMarkdownBlocks(":::details More\ninner\n:::").first),
+                       .details(summary: "More", body: "inner"))
+    }
+
+    func testCalloutTitlesAliasesAndInsight() {
+        func callout(_ md: String) -> (kind: String, title: String, body: String)? {
+            guard case let .callout(kind, title, body, _)? = Formatter.parseMarkdownBlocks(md).first else { return nil }
+            return (kind, title, body)
+        }
+        let quote = callout("> [!warning] Breaking change\n> Acks moved.")
+        XCTAssertEqual(quote?.kind, "warning")
+        XCTAssertEqual(quote?.title, "Breaking change")
+        XCTAssertEqual(quote?.body, "Acks moved.")
+        XCTAssertEqual(callout("> [!INSIGHT]\n> x")?.kind, "insight")
+        XCTAssertEqual(callout("> [!hint]\n> x")?.kind, "tip")
+        let bracket = callout(":::danger[Stop here]\nx\n:::")
+        XCTAssertEqual(bracket?.kind, "caution")
+        XCTAssertEqual(bracket?.title, "Stop here")
+        XCTAssertEqual(callout(":::INFO\nx\n:::")?.kind, "note")
+        XCTAssertEqual(callout(":::warn Careful\nx\n:::")?.title, "Careful")
+        XCTAssertEqual(callout(":::error\nx\n:::")?.kind, "caution")
+        XCTAssertEqual(TspSurfaceView.calloutStyle("insight").title, "Insight")
+    }
+
+    func testStepsStatsAndTreeParse() {
+        let steps = directive(Formatter.parseMarkdownBlocks(
+            ":::steps\nPlan:\n- ✓ Parse the fence\n- ✗ Render diagrams\n  with detail\n- ○ Ship\n- [x] Tested\n- no marker\n:::"
+        ).first)
+        XCTAssertEqual(steps, .steps([
+            .markdown("Plan:"),
+            .steps([
+                .init(status: .done, text: "Parse the fence"),
+                .init(status: .failed, text: "Render diagrams\nwith detail"),
+                .init(status: .pending, text: "Ship"),
+                .init(status: .done, text: "Tested"),
+                .init(status: .pending, text: "no marker"),
+            ]),
+        ]))
+
+        let stats = directive(Formatter.parseMarkdownBlocks(
+            ":::stats\n- 42 · tests\n- 120ms → 80ms · p95 latency\n- **3** -> **6**\n:::\n"
+        ).first)
+        XCTAssertEqual(stats, .stats(before: "", tiles: [
+            .init(from: nil, value: "42", label: "tests", delta: nil, body: ""),
+            .init(from: "120ms", value: "80ms", label: "p95 latency", delta: -33, body: ""),
+            .init(from: "**3**", value: "**6**", label: nil, delta: 100, body: ""),
+        ], after: ""))
+
+        let tree = directive(Formatter.parseMarkdownBlocks(
+            "Layout:\n\n:::tree\n- src/\n  - main.rs\n  - ui/\n- Cargo.toml\n:::"
+        ).last)
+        XCTAssertEqual(tree, .tree(before: "", nodes: [
+            .init(label: "src/", isDirectory: true, children: [
+                .init(label: "main.rs", isDirectory: false, children: []),
+                .init(label: "ui/", isDirectory: true, children: []),
+            ]),
+            .init(label: "Cargo.toml", isDirectory: false, children: []),
+        ], after: ""))
+    }
+
+    func testCardsAndColumnsGroupPanes() {
+        XCTAssertEqual(directive(Formatter.parseMarkdownBlocks(":::cards\n:::card One\na\n:::\n:::card Two\nb\n:::\n:::").first),
+                       .panes(.card, [.init(title: "One", body: "a"), .init(title: "Two", body: "b")]))
+        XCTAssertEqual(directive(Formatter.parseMarkdownBlocks(":::column\nleft\n:::\n:::column Right\nright\n:::").first),
+                       .panes(.column, [.init(title: "", body: "left"), .init(title: "Right", body: "right")]))
+    }
+
+    // MARK: Inline tags & file locations
+
+    func testInferenceTagBecomesAWarningPillOutsideCodeAndLinks() {
+        let pill = TspTextFormatter.inlineMarkdown("Likely [INFERENCE] cached and [Inference].", sans: true, size: 13, weight: .regular, color: .white)
+        XCTAssertFalse(pill.string.lowercased().contains("[inference]"), pill.string)
+        XCTAssertEqual(pill.string.filter { $0 == "\u{FFFC}" }.count, 2, "both tags draw as pills")
+        let code = TspTextFormatter.inlineMarkdown("`[INFERENCE]`", sans: true, size: 13, weight: .regular, color: .white)
+        XCTAssertEqual(code.string, "[INFERENCE]", "code keeps the tag literal")
+        let link = TspTextFormatter.inlineMarkdown("[INFERENCE](https://example.com)", sans: true, size: 13, weight: .regular, color: .white)
+        XCTAssertEqual(link.string, "INFERENCE", "a link's text stays a link")
+    }
+
+    func testFileLocationsInProseNeedASeparatorOrPositionAndAnExtension() {
+        XCTAssertEqual(
+            TspTextFormatter.proseLocations(in: "See src/a.rs:42, (a.ts#L4) and ./b.md:3:7 or x.rs:10-20. Also crates/x/y.rs here."),
+            ["src/a.rs:42", "a.ts#L4", "./b.md:3:7", "x.rs:10-20", "crates/x/y.rs"]
+        )
+        XCTAssertEqual(
+            TspTextFormatter.proseLocations(in: "ui.now and/or styles/*.css Makefile:3 localhost:8080 0.0.0.0:3000 https://x.dev/a.html e.g. done."),
+            []
+        )
+        XCTAssertEqual(TspTextFormatter.proseLocations(in: "x=b.rs:4 and c.rs:5:text"), ["c.rs:5"], "a location needs a left boundary")
+
+        let whole = TspTextFormatter.markdownLocation("src/foo.ts:42-50")
+        XCTAssertEqual(whole, .init(path: "src/foo.ts", line: 42, column: nil, endLine: 50))
+        XCTAssertEqual(TspTextFormatter.markdownLocation("./a/b.rs:3:7")?.column, 7)
+        XCTAssertNil(TspTextFormatter.markdownLocation("foo.ts"))
+        XCTAssertNil(TspTextFormatter.markdownLocation("foo.ts:0"))
+
+        let url = TspTextFormatter.locationURL(.init(path: "src/a.rs", line: 3, column: 7), cwd: "/tmp/proj")
+        XCTAssertEqual(url?.absoluteString, "file:///tmp/proj/src/a.rs#L3C7")
+        XCTAssertNil(TspTextFormatter.locationURL(.init(path: "src/a.rs"), cwd: nil), "a relative path needs a folder")
+
+        // A whole code span is a chip linking to the file at the line, resolved under the md `cwd`.
+        let chip = TspTextFormatter.withMarkdownContext(.init(cwd: "/tmp/proj")) {
+            TspTextFormatter.inlineMarkdown("open `src/a.rs:12` now", sans: true, size: 13, weight: .regular, color: .white)
+        }
+        XCTAssertEqual(chip.string, "open src/a.rs:12 now")
+        let link = chip.attribute(.link, at: (chip.string as NSString).range(of: "a.rs").location, effectiveRange: nil) as? URL
+        XCTAssertEqual(link?.absoluteString, "file:///tmp/proj/src/a.rs#L12")
+        XCTAssertEqual(TspSurfaceView.fragmentPosition("L12C4").line, 12)
+        XCTAssertEqual(TspSurfaceView.fragmentPosition("L12C4").column, 4)
+    }
+
+    func testClickingALocationChipOpensTheFileAtTheLineUnderTheNodeCwd() throws {
+        let session = makeSession()
+        send(session, seq: 1, ops: roots() + #",["add","m","main",null,{"id":"m","k":"md","p":{"text":"Fix src/a.rs:9 first","cwd":"/tmp/proj"}}]"#)
+        let view = TspSurfaceView(session: session)
+        var opened: [URL] = []
+        view.onOpenURL = { opened.append($0) }
+        view.frame = NSRect(x: 0, y: 0, width: 700, height: 300)
+        view.renderNow()
+        let label = try XCTUnwrap(labels(in: view).first { $0.stringValue.contains("src/a.rs:9") } as? TspSelectableLabel)
+        let attr = label.attributedStringValue
+        let link = try XCTUnwrap(attr.attribute(.link, at: (attr.string as NSString).range(of: "a.rs").location, effectiveRange: nil))
+        XCTAssertTrue(label.textView(NSTextView(), clickedOnLink: link, at: 0))
+        XCTAssertEqual(opened.map(\.absoluteString), ["file:///tmp/proj/src/a.rs#L9"])
+    }
+
+    // MARK: Marks
+
+    func testMarksPlaceByOffsetsElseEarliestThenLongestMatch() {
+        let placed = TspTextFormatter.placingMarks(
+            [.object(["t": .string("[Paste #1]"), "from": .number(4), "to": .number(14)])],
+            in: "see [Paste #1] ok [Paste #1]"
+        )
+        XCTAssertEqual(placed.unicodeScalars.map(\.value).filter { $0 >= 0x100000 }, [0x100000], "from/to place one mark")
+        XCTAssertEqual(Array(placed.unicodeScalars)[4].value, 0x100000)
+
+        let loose = TspTextFormatter.placingMarks(
+            [.object(["t": .string("ab")]), .object(["t": .string("abc")])],
+            in: "xabcx ab"
+        )
+        XCTAssertEqual(loose.unicodeScalars.map(\.value), [
+            UInt32(("x" as Unicode.Scalar).value), 0x100001, UInt32(("x" as Unicode.Scalar).value),
+            UInt32((" " as Unicode.Scalar).value), 0x100000,
+        ], "the earliest match wins, the longest on a tie, at every occurrence")
+    }
+
+    func testFleetMarkIsAStatusChipSendingFleetThreadAndPasteMarkExpands() throws {
+        var sent: [String] = []
+        let session = TspSession(role: .authoritative) { data in sent.append(String(decoding: data, as: UTF8.self)) }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","listen":true}"#.utf8))
+        let marks = ##"[{"t":"@scout","s":"statusLineSubagents strong","href":"agent://scout","status":"running","from":4,"to":10},{"t":"[Paste #1]","s":"accent strong","fg":"#ffb366","expansion":"line one\nline two","from":15,"to":25}]"##
+        send(session, seq: 1, ops: roots() + #",["add","m","main",null,{"id":"m","k":"md","p":{"text":"ask @scout and [Paste #1] now","marks":\#(marks)}}]"#)
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 700, height: 300)
+        view.renderNow()
+        let label = try XCTUnwrap(labels(in: view).first { $0.stringValue.hasPrefix("ask ") } as? TspSelectableLabel)
+        let attr = label.attributedStringValue
+        XCTAssertEqual(attr.string, "ask \u{FFFC} and \u{FFFC} now", "marks draw as chips in place of their text")
+        XCTAssertEqual(attr.attribute(.toolTip, at: 4, effectiveRange: nil) as? String, "@scout")
+        let fleet = try XCTUnwrap(attr.attribute(.link, at: 4, effectiveRange: nil) as? URL)
+        XCTAssertEqual(fleet.scheme, "cterm-md")
+        XCTAssertEqual(fleet.host, "fleet")
+        let before = sent.count
+        XCTAssertTrue(label.textView(NSTextView(), clickedOnLink: fleet, at: 0))
+        let action = try XCTUnwrap(sent.dropFirst(before).first { $0.contains("fleet.thread") })
+        XCTAssertTrue(action.contains(#""val":"scout""#) || action.contains(#""value":"scout""#), action)
+        XCTAssertTrue(action.contains(#""id":"m""#), action)
+
+        let paste = try XCTUnwrap(attr.attribute(.link, at: 10, effectiveRange: nil) as? URL)
+        XCTAssertEqual(paste.host, "expand")
+        XCTAssertEqual(view.markdownExpansion(nodeId: "m", mark: 1), "line one\nline two")
+    }
+
+    // MARK: Interactive directives
+
+    func testFoldAndTabStateSurvivesRebuilds() throws {
+        let session = makeSession()
+        let md = #":::details Why\nBecause **reasons**.\n:::\n\n:::tabs\n:::tab First\nalpha\n:::\n:::tab Second\nbeta\n:::\n:::"#
+        send(session, seq: 1, ops: roots() + #",["add","m","main",null,{"id":"m","k":"md","p":{"text":"\#(md)"}}]"#)
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 700, height: 500)
+        view.renderNow()
+        var details = try XCTUnwrap(find(TspMarkdownDetailsView.self, in: view))
+        XCTAssertFalse(details.isOpen)
+        XCTAssertNil(details.bodyView, "a closed fold builds no body")
+        details.header.onClick?(try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+        XCTAssertTrue(details.isOpen)
+        var tabs = try XCTUnwrap(find(TspMarkdownTabsView.self, in: view))
+        XCTAssertEqual(tabs.selected, 0)
+        tabs.select(1)
+        XCTAssertTrue(labels(in: tabs.selectedPanel ?? NSView()).contains { $0.stringValue.contains("beta") })
+
+        // A streamed edit rebuilds the node; the reader's choices stay.
+        send(session, seq: 2, ops: #"["set","m",{"text":"\#(md)\n\nmore"}]"#)
+        view.renderNow()
+        details = try XCTUnwrap(find(TspMarkdownDetailsView.self, in: view))
+        tabs = try XCTUnwrap(find(TspMarkdownTabsView.self, in: view))
+        XCTAssertTrue(details.isOpen)
+        XCTAssertTrue(labels(in: details.bodyView ?? NSView()).contains { $0.stringValue.contains("Because reasons") })
+        XCTAssertEqual(tabs.selected, 1)
+    }
+
+    func testDiffFenceSplitsIntoFileSectionsWithPaths() {
+        let text = "diff --git a/x/old.rs b/x/new.rs\nindex 1..2\n--- a/x/old.rs\n+++ b/x/new.rs\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/y.rs b/y.rs\n--- a/y.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone"
+        let files = TspTextFormatter.markdownDiffFiles(path: nil, text: text)
+        XCTAssertEqual(files.map(\.path), ["x/new.rs", "y.rs"])
+        XCTAssertEqual(files.first?.text, "@@ -1 +1 @@\n-a\n+b")
+        XCTAssertEqual(TspTextFormatter.markdownDiffFiles(path: "info.rs", text: "-a\n+b").first?.path, "info.rs")
+        XCTAssertTrue(TspTextFormatter.markdownDiffFiles(path: nil, text: "just context").isEmpty, "no change draws as code")
     }
 }

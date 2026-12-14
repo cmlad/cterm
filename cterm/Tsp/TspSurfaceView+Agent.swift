@@ -248,6 +248,114 @@ final class TspStepGutterView: NSView {
     }
 }
 
+/// A job line's tree branch (`omp.hud.job.hook`): the trunk through the line and a stub across its
+/// middle; the last line bends from its top into the stub instead (`├` / `└`).
+final class TspJobHookView: NSView {
+    let last: Bool
+    static let width: CGFloat = 12
+    static let bend: CGFloat = 6
+
+    init(last: Bool) {
+        self.last = last
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: Self.width),
+            heightAnchor.constraint(equalToConstant: TspSurfaceView.hudJobLineHeight),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let x: CGFloat = 0.5
+        let midY = (bounds.height / 2).rounded(.down) + 0.5
+        let path = NSBezierPath()
+        if last {
+            path.move(to: NSPoint(x: x, y: 0))
+            path.line(to: NSPoint(x: x, y: midY - Self.bend))
+            path.appendArc(
+                withCenter: NSPoint(x: x + Self.bend, y: midY - Self.bend),
+                radius: Self.bend,
+                startAngle: 180,
+                endAngle: 90,
+                clockwise: true
+            )
+        } else {
+            path.move(to: NSPoint(x: x, y: 0))
+            path.line(to: NSPoint(x: x, y: bounds.height))
+            path.move(to: NSPoint(x: x + 0.5, y: midY))
+        }
+        path.line(to: NSPoint(x: bounds.width, y: midY))
+        path.lineWidth = 1
+        TspPalette.dim.withAlphaComponent(0.55).setStroke()
+        path.stroke()
+    }
+}
+
+/// A job's state dot (`omp.hud.job.dot` / `.queued`): accent and breathing while it runs, a muted
+/// ring while it waits.
+final class TspJobDotView: NSView {
+    let queued: Bool
+    static let diameter: CGFloat = 6
+
+    init(queued: Bool) {
+        self.queued = queued
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = Self.diameter / 2
+        if queued {
+            layer?.borderWidth = 1
+            layer?.borderColor = TspPalette.dim.cgColor
+        } else {
+            layer?.backgroundColor = TspPalette.accent.cgColor
+            let pulse = CABasicAnimation(keyPath: "opacity")
+            pulse.fromValue = 1
+            pulse.toValue = 0.4
+            pulse.duration = 0.8
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            layer?.add(pulse, forKey: "tsp.job.pulse")
+        }
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: Self.diameter),
+            heightAnchor.constraint(equalToConstant: Self.diameter),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
+/// A job line's box: reports pointer enter/exit so the line's words light up (no fill, which
+/// would cover the tree).
+final class TspJobLineView: NSView {
+    var onHover: ((Bool) -> Void)?
+    private var hoverArea: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { onHover?(true) }
+    override func mouseExited(with event: NSEvent) { onHover?(false) }
+}
+
 // MARK: - Pure models (checklist progress, thought steps, compact numbers)
 
 struct TspChecklistItemModel: Equatable {
@@ -478,6 +586,8 @@ extension TspSurfaceView {
         switch role {
         case "omp.hud.activity" where node.kind == "row":
             return buildHudActivity(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        case "omp.hud.jobs" where node.kind == "col":
+            return buildHudJobs(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "omp.error" where node.kind == "card":
             return buildErrorCard(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "omp.error.message" where node.kind == "text":
@@ -1189,6 +1299,132 @@ extension TspSurfaceView {
         }
         row.heightAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
         return row
+    }
+
+    // MARK: - Job lines (`omp.hud.jobs`)
+
+    static let hudJobLineHeight: CGFloat = 22
+    /// The working row's spinner center from the dock's content edge: a hooked line's trunk drops
+    /// from it, an unhooked line's dot sits in its column.
+    static let hudJobTrunkX: CGFloat = 4.5
+
+    /// The background jobs under the activity line: one compact line per job (`omp.hud.job`) and
+    /// `+N more` (`omp.hud.job.more`). A click sends the line's `jobs.open=<id>`; its context menu
+    /// lists the line's `actions.menu`.
+    func buildHudJobs(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        let col = agentStack(.vertical, spacing: 0)
+        let lines = node.children.compactMap { doc.node($0) }.filter { hasVisibleContent($0, in: doc) }
+        for (idx, line) in lines.enumerated() {
+            let view: NSView
+            if line.role == "omp.hud.job" || line.role == "omp.hud.job.more" {
+                view = attachActionsIfNeeded(
+                    buildHudJobLine(line, last: idx == lines.count - 1, doc: doc, sans: sans, nowMs: nowMs),
+                    node: line,
+                    surface: surface
+                )
+                view.identifier = NSUserInterfaceItemIdentifier("tsp:\(line.id)")
+            } else {
+                view = buildView(for: line, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            }
+            col.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+        }
+        return col
+    }
+
+    /// One job line: `[hook] dot · name · tail … time`, a single 22pt line whose tail truncates first.
+    func buildHudJobLine(_ node: TspNode, last: Bool, doc: TspDocument, sans: Bool, nowMs: Double) -> NSView {
+        let row = agentStack(.horizontal, spacing: 8)
+        let children = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
+        let hooked = children.contains { $0.role == "omp.hud.job.hook" }
+        // Each label's resting and hovered colors.
+        var tints: [(label: NSTextField, rest: NSColor, hover: NSColor)] = []
+        func label(_ text: String, rest: NSColor, hover: NSColor, compression: Float) -> NSTextField {
+            let field = agentLabel(text, sans: sans, size: 12, weight: .regular, color: rest, compression: compression)
+            tints.append((field, rest, hover))
+            return field
+        }
+        var grows = false
+        for child in children {
+            switch child.role {
+            case "omp.hud.job.hook":
+                row.addArrangedSubview(TspJobHookView(last: last))
+            case "omp.hud.job.dot", "omp.hud.job.dot.queued":
+                row.addArrangedSubview(TspJobDotView(queued: child.role == "omp.hud.job.dot.queued"))
+            case "omp.hud.job.name":
+                row.addArrangedSubview(label(plainText(of: child), rest: TspPalette.footerFg, hover: TspPalette.fg, compression: 300))
+            case "omp.hud.job.tail":
+                grows = true
+                let text = plainText(of: child)
+                if text.isEmpty {
+                    row.addArrangedSubview(agentFlexSpacer())
+                } else {
+                    let tail = label(text, rest: TspPalette.dim, hover: TspPalette.muted, compression: 100)
+                    tail.setContentHuggingPriority(.init(1), for: .horizontal)
+                    row.addArrangedSubview(tail)
+                }
+            default:
+                if child.kind == "elapsed" {
+                    if !grows {
+                        grows = true
+                        row.addArrangedSubview(agentFlexSpacer())
+                    }
+                    row.addArrangedSubview(buildHudJobTime(child, nowMs: nowMs))
+                } else if child.kind == "text" {
+                    let text = plainText(of: child)
+                    if !text.isEmpty {
+                        row.addArrangedSubview(label(text, rest: TspPalette.dim, hover: TspPalette.fg, compression: 300))
+                    }
+                }
+            }
+        }
+
+        let box = TspJobLineView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(row)
+        NSLayoutConstraint.activate([
+            box.heightAnchor.constraint(equalToConstant: Self.hudJobLineHeight),
+            row.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: hooked ? Self.hudJobTrunkX - 0.5 : Self.hudJobTrunkX - 3),
+            row.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -8),
+            row.centerYAnchor.constraint(equalTo: box.centerYAnchor),
+        ])
+        box.onHover = { hovered in
+            for tint in tints {
+                let color = hovered ? tint.hover : tint.rest
+                let restyled = NSMutableAttributedString(attributedString: tint.label.attributedStringValue)
+                restyled.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: restyled.length))
+                tint.label.attributedStringValue = restyled
+            }
+        }
+        if let aria = node.props["aria"]?.stringValue, !aria.isEmpty {
+            box.toolTip = aria
+        }
+        return box
+    }
+
+    /// A job's clock (`omp.hud.job.time`): small tabular digits, dim, counting live.
+    func buildHudJobTime(_ node: TspNode, nowMs: Double) -> NSView {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+            .foregroundColor: TspPalette.dim,
+        ]
+        let stopped = node.props["stopped"]?.numberValue
+        func text(_ now: Double) -> String {
+            let ms = stopped ?? node.displayedAgeMs(nowMs: now) ?? max(0, node.props["age"]?.numberValue ?? 0)
+            return TspTextFormatter.formatDuration(ms)
+        }
+        let label = makeLabel(NSAttributedString(string: text(nowMs), attributes: attrs), selectable: false, wraps: false)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        guard stopped == nil else { return label }
+        registerAgentClock { [weak label, weak node] _, tickNowMs in
+            guard let label, node != nil else { return }
+            let next = text(tickNowMs)
+            if label.stringValue != next {
+                label.attributedStringValue = NSAttributedString(string: next, attributes: attrs)
+            }
+        }
+        return label
     }
 
     // MARK: - Thinking (`omp.thinking`, `omp.thinking.live`)

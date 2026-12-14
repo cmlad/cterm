@@ -217,20 +217,37 @@ enum TspTextFormatter {
         case code(lang: String?, text: String, indent: CGFloat)
         case table(headers: [String], alignments: [NSTextAlignment], rows: [[String]], indent: CGFloat)
         case rule
-        /// GFM alert (`> [!NOTE]` … `> [!CAUTION]`); `kind` is the lowercased marker.
-        case callout(kind: String, body: String, indent: CGFloat)
+        /// Callout: a `> [!KIND] Title` quote or a `:::KIND Title` directive. `kind` is the canonical
+        /// kind (aliases resolved); `title` is empty when none is written.
+        case callout(kind: String, title: String, body: String, indent: CGFloat)
         /// Consecutive footnote definitions (`[^1]: text`).
         case footnotes([(label: String, text: String)], indent: CGFloat)
+        /// A rich `:::name` directive block (fold, tab/column/card group, steps, stats, tree).
+        case directive(MarkdownDirectiveBlock, indent: CGFloat)
     }
 
-    static let calloutKinds: Set<String> = ["note", "tip", "important", "warning", "caution"]
+    /// Callout kinds and their aliases (`info`, `hint`, `warn`, `danger`, `error`) → canonical kind.
+    static let calloutAliases: [String: String] = [
+        "note": "note", "info": "note",
+        "tip": "tip", "hint": "tip",
+        "important": "important",
+        "warning": "warning", "warn": "warning",
+        "caution": "caution", "danger": "caution", "error": "caution",
+        "insight": "insight",
+    ]
 
-    /// `[!NOTE]` (ASCII case-insensitive) opening a blockquote: the kind and any text after the marker.
-    static func parseCalloutMarker(_ line: String) -> (kind: String, rest: String)? {
+    /// The canonical callout kind `name` (ASCII case-insensitive, aliases included) names.
+    static func calloutKind(named name: some StringProtocol) -> String? {
+        calloutAliases[name.lowercased()]
+    }
+
+    /// `[!NOTE]` (ASCII case-insensitive) opening a blockquote: the kind and the title after the marker.
+    static func parseCalloutMarker(_ line: String) -> (kind: String, title: String)? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard trimmed.hasPrefix("[!"), let close = trimmed.firstIndex(of: "]") else { return nil }
-        let kind = trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)..<close].lowercased()
-        guard calloutKinds.contains(kind) else { return nil }
+        guard let kind = calloutKind(named: trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)..<close]) else {
+            return nil
+        }
         return (kind, trimmed[trimmed.index(after: close)...].trimmingCharacters(in: .whitespaces))
     }
 
@@ -443,9 +460,61 @@ enum TspTextFormatter {
             proseBuffer.removeAll()
         }
 
+        // Index of a group of loose `:::tab` / `:::column` / `:::card` blocks the next pane joins.
+        var loosePaneGroup: Int?
+        func appendDirective(_ opener: MarkdownDirectiveOpener, body: [String], indent: CGFloat) {
+            let text = body.joined(separator: "\n")
+            switch opener.name {
+            case let .callout(kind):
+                blocks.append(.callout(kind: kind, title: opener.title, body: text, indent: indent))
+            case .details:
+                blocks.append(.directive(.details(summary: opener.title, body: text), indent: indent))
+            case .tab, .column, .card:
+                guard let kind = opener.name.paneKind else { return }
+                let pane = MarkdownPane(title: opener.title, body: text)
+                if loosePaneGroup == blocks.count - 1,
+                   case let .directive(.panes(groupKind, panes), groupIndent)? = blocks.last, groupKind == kind {
+                    blocks[blocks.count - 1] = .directive(.panes(kind, panes + [pane]), indent: groupIndent)
+                } else {
+                    blocks.append(.directive(.panes(kind, [pane]), indent: indent))
+                    loosePaneGroup = blocks.count - 1
+                }
+            case .tabs, .columns, .cards:
+                guard let kind = opener.name.paneKind else { return }
+                if let panes = paneGroup(body, kind: kind) {
+                    blocks.append(.directive(.panes(kind, panes), indent: indent))
+                } else {
+                    blocks.append(contentsOf: parseMarkdownBlocks(text))
+                }
+            case .steps:
+                blocks.append(.directive(.steps(parseSteps(body)), indent: indent))
+            case .stats:
+                let parts = firstListParts(body)
+                let tiles = parts.items.map(parseStatTile)
+                blocks.append(.directive(.stats(before: parts.before, tiles: tiles, after: parts.after), indent: indent))
+            case .tree:
+                let parts = firstListParts(body)
+                blocks.append(.directive(
+                    .tree(before: parts.before, nodes: parseTreeNodes(parts.items), after: parts.after),
+                    indent: indent
+                ))
+            }
+        }
+
         var i = 0
         while i < lines.count {
             let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+            // `:::name Title` directive: its body runs to the colon line that closes it.
+            if let opener = directiveOpener(trimmed) {
+                flushProse()
+                let cols = MarkdownListContext.leadingColumns(lines[i])
+                let indent = list.blockIndent(cols: cols)
+                let bounds = directiveBodyEnd(lines, from: i + 1, colons: opener.colons)
+                let body = lines[(i + 1)..<bounds.end].map { dedent($0, columns: cols) }
+                i = bounds.next
+                appendDirective(opener, body: body, indent: indent)
+                continue
+            }
             // Fenced code block.
             if trimmed.hasPrefix("```") {
                 flushProse()
@@ -461,15 +530,7 @@ enum TspTextFormatter {
                 }
                 if i < lines.count { i += 1 }
                 // Strip the fence's own indentation (list nesting) from every code line.
-                let dedented = codeLines.map { line -> String in
-                    var dropped = 0
-                    var index = line.startIndex
-                    while index < line.endIndex, dropped < fenceCols, line[index] == " " || line[index] == "\t" {
-                        dropped += line[index] == "\t" ? 2 : 1
-                        index = line.index(after: index)
-                    }
-                    return String(line[index...])
-                }
+                let dedented = codeLines.map { dedent($0, columns: fenceCols) }
                 blocks.append(.code(lang: lang, text: dedented.joined(separator: "\n"), indent: indent))
                 continue
             }
@@ -501,9 +562,12 @@ enum TspTextFormatter {
                     }
                 }
                 if let first = quoteLines.first, let marker = parseCalloutMarker(first) {
-                    var body = Array(quoteLines.dropFirst())
-                    if !marker.rest.isEmpty { body.insert(marker.rest, at: 0) }
-                    blocks.append(.callout(kind: marker.kind, body: body.joined(separator: "\n"), indent: indent))
+                    blocks.append(.callout(
+                        kind: marker.kind,
+                        title: marker.title,
+                        body: quoteLines.dropFirst().joined(separator: "\n"),
+                        indent: indent
+                    ))
                 } else {
                     blocks.append(.blockquote(quoteLines.joined(separator: "\n"), indent: indent))
                 }
@@ -825,17 +889,14 @@ enum TspTextFormatter {
         let end = text.endIndex
 
         let paraStyle = TspPalette.bodyParagraphStyle()
+        let plainAttributes: [NSAttributedString.Key: Any] = [
+            .font: baseFont,
+            .foregroundColor: color,
+            .paragraphStyle: paraStyle,
+        ]
         func appendPlain(_ s: Substring) {
             guard !s.isEmpty else { return }
-            out.append(Self.attributedStringReplacingAttachmentGlyphs(
-                String(s),
-                attributes: [
-                    .font: baseFont,
-                    .foregroundColor: color,
-                    .paragraphStyle: paraStyle,
-                ],
-                font: baseFont
-            ))
+            appendProse(s, to: out, attributes: plainAttributes, font: baseFont, size: size, sans: sans)
         }
 
         var plainStart = i
@@ -845,8 +906,15 @@ enum TspTextFormatter {
                 let next = text.index(after: i)
                 if let close = text[next..<end].firstIndex(of: "`") {
                     appendPlain(text[plainStart..<i])
+                    let code = restoringMarkPlaceholders(String(text[next..<close]))
+                    if let location = markdownLocation(code) {
+                        out.append(locationChip(code, location: location, size: size))
+                        i = text.index(after: close)
+                        plainStart = i
+                        continue
+                    }
                     out.append(Self.attributedStringReplacingAttachmentGlyphs(
-                        String(text[next..<close]),
+                        code,
                         attributes: [
                             .font: codeFont,
                             .foregroundColor: TspPalette.success,
@@ -911,6 +979,13 @@ enum TspTextFormatter {
                 }
             } else if ch == "[" {
                 let next = text.index(after: i)
+                if let pillEnd = inferenceTagEnd(in: text, at: i) {
+                    appendPlain(text[plainStart..<i])
+                    out.append(inferencePill(size: size))
+                    i = pillEnd
+                    plainStart = i
+                    continue
+                }
                 if let ref = footnoteRef(in: text, at: next) {
                     appendPlain(text[plainStart..<i])
                     out.append(footnotePill(ref.label, size: size))
@@ -923,7 +998,7 @@ enum TspTextFormatter {
                     if afterBracket < end, text[afterBracket] == "(",
                        let closeParen = text[text.index(after: afterBracket)..<end].firstIndex(of: ")") {
                         appendPlain(text[plainStart..<i])
-                        let label = String(text[next..<closeBracket])
+                        let label = restoringMarkPlaceholders(String(text[next..<closeBracket]))
                         let url = String(text[text.index(after: afterBracket)..<closeParen])
                         out.append(NSAttributedString(string: label, attributes: [
                             .font: baseFont,
@@ -1150,5 +1225,1122 @@ enum TspTextFormatter {
         }
         if h == 0 { return String(format: "%dm %02ds", m, s) }
         return String(format: "%dh %02dm", h, m)
+    }
+}
+
+// MARK: - Directives (`:::name Title` … `:::`)
+
+extension TspTextFormatter {
+    enum MarkdownPaneKind: String, Equatable {
+        case tab, column, card
+    }
+
+    /// One tab, column or card: its title (empty when none) and Markdown body.
+    struct MarkdownPane: Equatable {
+        var title: String
+        var body: String
+    }
+
+    enum MarkdownStepStatus: String, Equatable {
+        case done, failed, pending
+    }
+
+    struct MarkdownStep: Equatable {
+        var status: MarkdownStepStatus
+        /// Markdown after the status marker.
+        var text: String
+    }
+
+    /// A `steps` directive's lists (steps) and the Markdown between them.
+    enum MarkdownStepsPart: Equatable {
+        case markdown(String)
+        case steps([MarkdownStep])
+    }
+
+    /// A `stats` tile: `value · label` or `before → after · label` (inline Markdown pieces).
+    struct MarkdownTile: Equatable {
+        var from: String?
+        var value: String?
+        var label: String?
+        /// Change from `from` to `value` in percent (same unit, nonzero `from`), when not 0.
+        var delta: Int?
+        /// The item's blocks after its first paragraph.
+        var body: String
+    }
+
+    struct MarkdownTreeNode: Equatable {
+        var label: String
+        var isDirectory: Bool
+        var children: [MarkdownTreeNode]
+    }
+
+    enum MarkdownDirectiveBlock: Equatable {
+        /// `:::details Summary` / `:::fold`: closed, its summary toggling it.
+        case details(summary: String, body: String)
+        /// A tab, column or card group.
+        case panes(MarkdownPaneKind, [MarkdownPane])
+        case steps([MarkdownStepsPart])
+        case stats(before: String, tiles: [MarkdownTile], after: String)
+        case tree(before: String, nodes: [MarkdownTreeNode], after: String)
+    }
+
+    enum MarkdownDirectiveName: Equatable {
+        case callout(String)
+        case details, tabs, tab, columns, column, steps, stats, tree, cards, card
+
+        /// The vocabulary entry for `name`, ASCII case-insensitively (aliases included).
+        init?(_ name: Substring) {
+            switch name.lowercased() {
+            case "details", "fold": self = .details
+            case "tabs": self = .tabs
+            case "tab": self = .tab
+            case "columns": self = .columns
+            case "column": self = .column
+            case "steps", "timeline": self = .steps
+            case "stats", "metrics": self = .stats
+            case "tree": self = .tree
+            case "cards", "grid": self = .cards
+            case "card": self = .card
+            default:
+                guard let kind = TspTextFormatter.calloutKind(named: name) else { return nil }
+                self = .callout(kind)
+            }
+        }
+
+        /// The pane kind a pane directive is, or a group directive holds.
+        var paneKind: MarkdownPaneKind? {
+            switch self {
+            case .tab, .tabs: return .tab
+            case .column, .columns: return .column
+            case .card, .cards: return .card
+            default: return nil
+            }
+        }
+
+        var isPane: Bool { self == .tab || self == .column || self == .card }
+    }
+
+    struct MarkdownDirectiveOpener: Equatable {
+        var colons: Int
+        var name: MarkdownDirectiveName
+        /// Empty when none.
+        var title: String
+    }
+
+    private static func leadingColonCount(_ line: Substring) -> Int? {
+        let count = line.prefix { $0 == ":" }.count
+        return count >= 3 ? count : nil
+    }
+
+    /// The opener `rest` (a line from its first non-space) is: three or more colons, a known name
+    /// ending at the line end, whitespace or `[`, then the title (`:::tip[Title]` brackets stripped).
+    static func directiveOpener(_ rest: String) -> MarkdownDirectiveOpener? {
+        let line = Substring(rest)
+        guard let colons = leadingColonCount(line) else { return nil }
+        let after = line.dropFirst(colons).drop { $0 == " " || $0 == "\t" }
+        guard let first = after.first, first.isASCII, first.isLetter else { return nil }
+        let name = after.prefix { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        let tail = after.dropFirst(name.count)
+        if let next = tail.first, next != " ", next != "\t", next != "[" { return nil }
+        guard let kind = MarkdownDirectiveName(name) else { return nil }
+        let blanks = CharacterSet(charactersIn: " \t")
+        var title = tail.trimmingCharacters(in: blanks)
+        if title.count >= 2, title.hasPrefix("["), title.hasSuffix("]") {
+            title = String(title.dropFirst().dropLast()).trimmingCharacters(in: blanks)
+        }
+        return MarkdownDirectiveOpener(colons: colons, name: kind, title: title)
+    }
+
+    /// The colons of the closer `rest` (a line from its first non-space) is: colons alone.
+    static func directiveCloser(_ rest: String) -> Int? {
+        let line = Substring(rest)
+        guard let colons = leadingColonCount(line) else { return nil }
+        return line.dropFirst(colons).allSatisfy { $0 == " " || $0 == "\t" } ? colons : nil
+    }
+
+    /// Which of the open directives (their colons, outermost first) a closer of `colons` closes:
+    /// the innermost opened with as many, else the innermost opened with fewer.
+    static func directiveCloserTarget(_ open: [Int], closing colons: Int) -> Int? {
+        open.lastIndex(of: colons) ?? open.lastIndex { $0 < colons }
+    }
+
+    /// The end (exclusive) of the body starting at `start` of a directive opened with `colons`, and
+    /// the line after its closer; an unclosed one runs to the end. Colon lines in fences are code.
+    static func directiveBodyEnd(_ lines: [String], from start: Int, colons: Int) -> (end: Int, next: Int) {
+        var open = [colons]
+        var inFence = false
+        var j = start
+        while j < lines.count {
+            let trimmed = lines[j].trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                inFence.toggle()
+            } else if !inFence {
+                if let opener = directiveOpener(trimmed) {
+                    open.append(opener.colons)
+                } else if let closing = directiveCloser(trimmed),
+                          let target = directiveCloserTarget(open, closing: closing) {
+                    open.removeSubrange(target...)
+                    if open.isEmpty { return (j, j + 1) }
+                }
+            }
+            j += 1
+        }
+        return (lines.count, lines.count)
+    }
+
+    /// `line` without up to `columns` leading columns of indentation (a tab counts 2).
+    static func dedent(_ line: String, columns: Int) -> String {
+        guard columns > 0 else { return line }
+        var dropped = 0
+        var index = line.startIndex
+        while index < line.endIndex, dropped < columns, line[index] == " " || line[index] == "\t" {
+            dropped += line[index] == "\t" ? 2 : 1
+            index = line.index(after: index)
+        }
+        return String(line[index...])
+    }
+
+    /// `lines` without leading and trailing blank lines.
+    static func trimmedBlankLines<C: Collection>(_ lines: C) -> [String] where C.Element == String {
+        var out = Array(lines)
+        while out.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { out.removeLast() }
+        while out.first?.trimmingCharacters(in: .whitespaces).isEmpty == true { out.removeFirst() }
+        return out
+    }
+
+    /// A top-level directive (opener, its lines and body lines) or a run of other lines.
+    struct MarkdownDirectiveSegment {
+        var opener: MarkdownDirectiveOpener?
+        var lines: Range<Int>
+        var body: Range<Int>
+        /// The opener's indentation.
+        var columns: Int
+    }
+
+    static func directiveSegments(_ lines: [String]) -> [MarkdownDirectiveSegment] {
+        var out: [MarkdownDirectiveSegment] = []
+        var textStart = 0
+        var inFence = false
+        var i = 0
+        while i < lines.count {
+            let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                inFence.toggle()
+            } else if !inFence, let opener = directiveOpener(trimmed) {
+                if textStart < i {
+                    out.append(MarkdownDirectiveSegment(opener: nil, lines: textStart..<i, body: textStart..<i, columns: 0))
+                }
+                let bounds = directiveBodyEnd(lines, from: i + 1, colons: opener.colons)
+                out.append(MarkdownDirectiveSegment(
+                    opener: opener,
+                    lines: i..<bounds.next,
+                    body: (i + 1)..<bounds.end,
+                    columns: MarkdownListContext.leadingColumns(lines[i])
+                ))
+                i = bounds.next
+                textStart = i
+                continue
+            }
+            i += 1
+        }
+        if textStart < lines.count {
+            out.append(MarkdownDirectiveSegment(
+                opener: nil, lines: textStart..<lines.count, body: textStart..<lines.count, columns: 0
+            ))
+        }
+        return out
+    }
+
+    /// The panes of a `tabs` / `columns` / `cards` body: each pane directive with the blocks after
+    /// it up to the next; blocks before the first lead it. `nil` when the body holds no pane.
+    static func paneGroup(_ lines: [String], kind: MarkdownPaneKind) -> [MarkdownPane]? {
+        let segments = directiveSegments(lines)
+        func isPane(_ segment: MarkdownDirectiveSegment) -> Bool {
+            guard let name = segment.opener?.name else { return false }
+            return name.isPane && name.paneKind == kind
+        }
+        guard let first = segments.firstIndex(where: isPane) else { return nil }
+        var panes: [(title: String, parts: [[String]])] = []
+        for segment in segments[first...] {
+            if isPane(segment), let opener = segment.opener {
+                panes.append((opener.title, [lines[segment.body].map { dedent($0, columns: segment.columns) }]))
+            } else {
+                panes[panes.count - 1].parts.append(Array(lines[segment.lines]))
+            }
+        }
+        panes[0].parts.insert(contentsOf: segments[..<first].map { Array(lines[$0.lines]) }, at: 0)
+        return panes.map { pane in
+            MarkdownPane(
+                title: pane.title,
+                body: pane.parts.map { trimmedBlankLines($0).joined(separator: "\n") }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n\n")
+            )
+        }
+    }
+
+    // MARK: Lists inside directives
+
+    struct MarkdownListItemSource: Equatable {
+        var marker: String
+        /// The text after the marker, then the item's other lines dedented to its content column.
+        var lines: [String]
+    }
+
+    enum MarkdownListChunk {
+        case text([String])
+        case list([MarkdownListItemSource], raw: [String])
+
+        var raw: [String] {
+            switch self {
+            case let .text(lines): return lines
+            case let .list(_, raw): return raw
+            }
+        }
+    }
+
+    private static func isListItemLine(_ trimmed: String) -> Bool {
+        MarkdownListContext.itemMarker(trimmed) != nil && !isHorizontalRule(trimmed)
+    }
+
+    /// `lines` split into top-level lists and the runs of other lines between them.
+    static func listChunks(_ lines: [String]) -> [MarkdownListChunk] {
+        var chunks: [MarkdownListChunk] = []
+        var text: [String] = []
+        var inFence = false
+        var i = 0
+        while i < lines.count {
+            let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+            if !inFence, MarkdownListContext.leadingColumns(lines[i]) < 4, isListItemLine(trimmed) {
+                if !text.isEmpty {
+                    chunks.append(.text(text))
+                    text.removeAll()
+                }
+                let start = i
+                let items = readListItems(lines, at: &i)
+                chunks.append(.list(items, raw: Array(lines[start..<i])))
+                continue
+            }
+            if trimmed.hasPrefix("```") { inFence.toggle() }
+            text.append(lines[i])
+            i += 1
+        }
+        if !text.isEmpty { chunks.append(.text(text)) }
+        return chunks
+    }
+
+    /// Reads the list whose first item line is `i`, leaving `i` after the list.
+    private static func readListItems(_ lines: [String], at i: inout Int) -> [MarkdownListItemSource] {
+        var items: [MarkdownListItemSource] = []
+        var contentCol = 0
+        var inFence = false
+        var afterBlank = false
+        while i < lines.count {
+            let line = lines[i]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let cols = MarkdownListContext.leadingColumns(line)
+            if inFence {
+                items[items.count - 1].lines.append(dedent(line, columns: contentCol))
+                if trimmed.hasPrefix("```") { inFence = false }
+                i += 1
+                continue
+            }
+            if trimmed.isEmpty {
+                // A blank line stays in the list only when an indented line or another item follows.
+                var k = i + 1
+                while k < lines.count, lines[k].trimmingCharacters(in: .whitespaces).isEmpty { k += 1 }
+                guard k < lines.count else { break }
+                let nextCols = MarkdownListContext.leadingColumns(lines[k])
+                let nextTrimmed = lines[k].trimmingCharacters(in: .whitespaces)
+                guard nextCols >= contentCol || (nextCols < 4 && isListItemLine(nextTrimmed)) else { break }
+                items[items.count - 1].lines.append("")
+                afterBlank = true
+                i += 1
+                continue
+            }
+            if items.isEmpty || (cols < contentCol && isListItemLine(trimmed)),
+               let item = MarkdownListContext.itemMarker(trimmed) {
+                items.append(MarkdownListItemSource(marker: item.marker, lines: [item.content]))
+                contentCol = cols + item.marker.count + 1
+                afterBlank = false
+                i += 1
+                continue
+            }
+            guard !items.isEmpty else { break }
+            if cols >= contentCol {
+                items[items.count - 1].lines.append(dedent(line, columns: contentCol))
+                if trimmed.hasPrefix("```") { inFence = true }
+                afterBlank = false
+                i += 1
+                continue
+            }
+            // A lazy continuation line of the item's paragraph.
+            if !afterBlank, parseHeadingLine(trimmed) == nil, !trimmed.hasPrefix("```"), !trimmed.hasPrefix(">"),
+               directiveOpener(trimmed) == nil, directiveCloser(trimmed) == nil {
+                items[items.count - 1].lines.append(trimmed)
+                i += 1
+                continue
+            }
+            break
+        }
+        return items
+    }
+
+    /// The blocks before the first list of `lines`, its items and the blocks after it.
+    static func firstListParts(_ lines: [String]) -> (before: String, items: [MarkdownListItemSource], after: String) {
+        let chunks = listChunks(lines)
+        for (index, chunk) in chunks.enumerated() {
+            guard case let .list(items, _) = chunk else { continue }
+            return (
+                trimmedBlankLines(chunks[..<index].flatMap(\.raw)).joined(separator: "\n"),
+                items,
+                trimmedBlankLines(chunks[(index + 1)...].flatMap(\.raw)).joined(separator: "\n")
+            )
+        }
+        return (trimmedBlankLines(lines).joined(separator: "\n"), [], "")
+    }
+
+    /// A step's status marker (`✓`/`✔`/`[x]` done, `✗`/`✘`/`[!]` failed, `○`/`[ ]` pending) and its
+    /// length in characters.
+    static func stepMarker(_ text: String) -> (status: MarkdownStepStatus, length: Int)? {
+        if text.hasPrefix("[x]") || text.hasPrefix("[X]") { return (.done, 3) }
+        if text.hasPrefix("[ ]") { return (.pending, 3) }
+        if text.hasPrefix("[!]") { return (.failed, 3) }
+        switch text.unicodeScalars.first {
+        case "✓", "✔": return (.done, 1)
+        case "✗", "✘": return (.failed, 1)
+        case "○": return (.pending, 1)
+        default: return nil
+        }
+    }
+
+    static func parseSteps(_ lines: [String]) -> [MarkdownStepsPart] {
+        listChunks(lines).compactMap { chunk in
+            switch chunk {
+            case let .text(text):
+                let body = trimmedBlankLines(text).joined(separator: "\n")
+                return body.isEmpty ? nil : .markdown(body)
+            case let .list(items, _):
+                return .steps(items.map(parseStep))
+            }
+        }
+    }
+
+    static func parseStep(_ item: MarkdownListItemSource) -> MarkdownStep {
+        var first = item.lines.first ?? ""
+        var status = MarkdownStepStatus.pending
+        if let marker = stepMarker(first) {
+            let after = first.dropFirst(marker.length)
+            if after.isEmpty || after.first == " " || after.first == "\t" {
+                status = marker.status
+                first = String(after.drop { $0 == " " || $0 == "\t" })
+            }
+        }
+        return MarkdownStep(status: status, text: trimmedBlankLines([first] + item.lines.dropFirst()).joined(separator: "\n"))
+    }
+
+    static func parseStatTile(_ item: MarkdownListItemSource) -> MarkdownTile {
+        let paragraph = item.lines.prefix { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let body = trimmedBlankLines(item.lines.dropFirst(paragraph.count)).joined(separator: "\n")
+        var value = paragraph.map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: "\n")
+        var label: String?
+        if let sep = value.range(of: " · ", options: .backwards) {
+            label = String(value[sep.upperBound...])
+            value = String(value[..<sep.lowerBound])
+        }
+        var from: String?
+        if let arrow = [" → ", " -> "].compactMap({ value.range(of: $0) }).min(by: { $0.lowerBound < $1.lowerBound }) {
+            from = String(value[..<arrow.lowerBound])
+            value = String(value[arrow.upperBound...])
+        }
+        func piece(_ text: String?) -> String? {
+            guard let trimmed = text?.trimmingCharacters(in: .whitespaces), !trimmed.isEmpty else { return nil }
+            return trimmed
+        }
+        let before = piece(from)
+        let after = piece(value)
+        var delta: Int?
+        if let before, let after { delta = percentDelta(from: before, to: after) }
+        return MarkdownTile(from: before, value: after, label: piece(label), delta: delta, body: body)
+    }
+
+    /// `before` → `after` in percent (rounded half up) when both start with a number and the same
+    /// unit and `before` is not 0; `nil` when it rounds to 0.
+    static func percentDelta(from before: String, to after: String) -> Int? {
+        guard let a = leadingNumber(markdownPlainText(before)), let b = leadingNumber(markdownPlainText(after)),
+              a.unit.trimmingCharacters(in: .whitespaces) == b.unit.trimmingCharacters(in: .whitespaces),
+              a.value != 0 else { return nil }
+        let pct = ((b.value - a.value) / a.value * 100 + 0.5).rounded(.down)
+        guard pct.isFinite, pct != 0 else { return nil }
+        return Int(pct)
+    }
+
+    /// `[-+]?\d+(\.\d+)?` at the start of `text` and the text after it.
+    private static func leadingNumber(_ text: String) -> (value: Double, unit: String)? {
+        let b = Array(text.trimmingCharacters(in: .whitespaces).utf8)
+        func isDigit(_ k: Int) -> Bool { k < b.count && b[k] >= 48 && b[k] <= 57 }
+        var i = (b.first == UInt8(ascii: "-") || b.first == UInt8(ascii: "+")) ? 1 : 0
+        let digitsStart = i
+        while isDigit(i) { i += 1 }
+        guard i > digitsStart else { return nil }
+        // Grouping commas (`1,000`) make no number.
+        if i < b.count, b[i] == UInt8(ascii: ","), isDigit(i + 1) { return nil }
+        if i < b.count, b[i] == UInt8(ascii: ".") {
+            var k = i + 1
+            while isDigit(k) { k += 1 }
+            if k > i + 1 { i = k }
+        }
+        guard let value = Double(String(decoding: b[..<i], as: UTF8.self)) else { return nil }
+        return (value, String(decoding: b[i...], as: UTF8.self))
+    }
+
+    /// `text` without inline emphasis and code markers.
+    static func markdownPlainText(_ text: String) -> String {
+        text.filter { $0 != "*" && $0 != "`" && $0 != "_" }
+    }
+
+    static func parseTreeNodes(_ items: [MarkdownListItemSource]) -> [MarkdownTreeNode] {
+        items.map { item in
+            let label = (item.lines.first ?? "").trimmingCharacters(in: .whitespaces)
+            var children: [MarkdownTreeNode] = []
+            for chunk in listChunks(Array(item.lines.dropFirst())) {
+                if case let .list(kids, _) = chunk {
+                    children = parseTreeNodes(kids)
+                    break
+                }
+            }
+            let isDirectory = !children.isEmpty
+                || markdownPlainText(label).trimmingCharacters(in: .whitespaces).hasSuffix("/")
+            return MarkdownTreeNode(label: label, isDirectory: isDirectory, children: children)
+        }
+    }
+
+    // MARK: Diff fences
+
+    /// One file's part of a ```` ```diff ```` fence: its path and its hunk lines (headers dropped).
+    struct MarkdownDiffFile: Equatable {
+        var path: String?
+        var text: String
+    }
+
+    private static func isDiffHeader(_ line: String) -> Bool {
+        ["diff ", "index ", "--- ", "+++ ", "new file", "deleted file", "similarity", "rename"]
+            .contains { line.hasPrefix($0) }
+    }
+
+    private static func diffHeaderPath(_ line: String, marker: String, prefix: String) -> String? {
+        guard line.hasPrefix(marker) else { return nil }
+        var path = String(line.dropFirst(marker.count).split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+        path = path.trimmingCharacters(in: .whitespaces)
+        if path.hasPrefix(prefix) { path.removeFirst(prefix.count) }
+        return path.isEmpty ? nil : path
+    }
+
+    private static func diffSectionPath(_ header: [String]) -> String? {
+        let plus = header.lazy.compactMap { diffHeaderPath($0, marker: "+++ ", prefix: "b/") }.first
+        if plus == "/dev/null" {
+            return header.lazy.compactMap { diffHeaderPath($0, marker: "--- ", prefix: "a/") }.first
+        }
+        if let plus { return plus }
+        return header.lazy.compactMap { line -> String? in
+            guard line.hasPrefix("diff --git "), let at = line.range(of: " b/", options: .backwards) else { return nil }
+            let path = String(line[at.upperBound...])
+            return path.isEmpty ? nil : path
+        }.first
+    }
+
+    /// The file sections of diff fence `text` (a section starts at each `diff ` line, and at a
+    /// `--- ` line right before a `+++ ` one after a hunk); `path` (the info string's second word)
+    /// names the first. Empty when the text adds and deletes nothing (it draws as code then).
+    static func markdownDiffFiles(path: String?, text: String) -> [MarkdownDiffFile] {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var files: [(header: [String], body: [String])] = []
+        var header: [String] = []
+        var body: [String] = []
+        var inHunk = false
+        var changed = false
+        for (k, line) in lines.enumerated() {
+            let nextPlus = k + 1 < lines.count && lines[k + 1].hasPrefix("+++ ")
+            let startsFile = line.hasPrefix("diff ") || (inHunk && line.hasPrefix("--- ") && nextPlus)
+            if startsFile, inHunk || !header.isEmpty {
+                files.append((header, body))
+                header = []
+                body = []
+                inHunk = false
+            }
+            if startsFile || (!inHunk && isDiffHeader(line)) {
+                header.append(line)
+                continue
+            }
+            inHunk = true
+            if line.hasPrefix("@@") || line.hasPrefix("+") || line.hasPrefix("-") { changed = true }
+            body.append(line)
+        }
+        files.append((header, body))
+        guard changed else { return [] }
+        return files
+            .filter { !$0.body.isEmpty || !$0.header.isEmpty }
+            .enumerated()
+            .map { index, file in
+                MarkdownDiffFile(
+                    path: (index == 0 ? path : nil) ?? diffSectionPath(file.header),
+                    text: trimmedBlankLines(file.body).joined(separator: "\n")
+                )
+            }
+    }
+}
+
+// MARK: - File locations (`src/a.rs:42`, `a.ts#L4`)
+
+extension TspTextFormatter {
+    /// A file location: the path as written and its position.
+    struct MarkdownLocation: Equatable {
+        var path: String
+        var line: Int?
+        var column: Int?
+        var endLine: Int?
+    }
+
+    private static func isPathByte(_ c: UInt8) -> Bool {
+        (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || c == UInt8(ascii: "_") || c == UInt8(ascii: ".") || c == UInt8(ascii: "@")
+            || c == UInt8(ascii: "+") || c == UInt8(ascii: "-")
+    }
+
+    private static func isAsciiLetter(_ c: UInt8) -> Bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+    /// 1–7 digits at `at` of `b` and the offset after them.
+    private static func locationNumber(_ b: [UInt8], _ at: Int) -> (value: Int, end: Int)? {
+        var i = at
+        while i < b.count, i - at < 8, b[i] >= 48, b[i] <= 57 { i += 1 }
+        guard (1...7).contains(i - at) else { return nil }
+        return (b[at..<i].reduce(0) { $0 * 10 + Int($1 - 48) }, i)
+    }
+
+    /// The location at byte `at` of `b` whose end `ends` accepts. PATH is an optional `/`, `~/` or
+    /// repeated `./` / `../` prefix, then segments of `[A-Za-z0-9_.@+-]` joined by `/`; then `:LINE`
+    /// (`:COL`, `-END`, `–END`) or `#LLINE` (`CCOL`, `-LEND`). With a position the path holds a `/` or
+    /// an extension; without one it needs both.
+    private static func readLocation(_ b: [UInt8], at: Int, ends: (Int) -> Bool) -> (MarkdownLocation, Int)? {
+        let n = b.count
+        let slashByte = UInt8(ascii: "/"), dotByte = UInt8(ascii: ".")
+        var i = at
+        var slash = false
+        if i < n, b[i] == slashByte {
+            i += 1
+            slash = true
+        } else if i + 1 < n, b[i] == UInt8(ascii: "~"), b[i + 1] == slashByte {
+            i += 2
+            slash = true
+        } else {
+            while true {
+                if i + 1 < n, b[i] == dotByte, b[i + 1] == slashByte {
+                    i += 2
+                } else if i + 2 < n, b[i] == dotByte, b[i + 1] == dotByte, b[i + 2] == slashByte {
+                    i += 3
+                } else {
+                    break
+                }
+                slash = true
+            }
+        }
+        let firstSegment = i
+        var segment = i
+        while true {
+            segment = i
+            while i < n, isPathByte(b[i]) { i += 1 }
+            if i == segment { return nil }
+            if i + 1 < n, b[i] == slashByte, isPathByte(b[i + 1]) {
+                i += 1
+                slash = true
+            } else {
+                break
+            }
+        }
+        var pathEnd = i
+        func hasExtension(_ end: Int) -> Bool {
+            var dot = end - 1
+            while dot > segment, b[dot] != dotByte { dot -= 1 }
+            guard dot > segment, b[dot] == dotByte, end - dot - 1 >= 1, end - dot - 1 <= 12 else { return false }
+            return isAsciiLetter(b[dot + 1]) && b[(dot + 1)..<end].allSatisfy { isAsciiLetter($0) || ($0 >= 48 && $0 <= 57) }
+        }
+        func found(_ end: Int, line: Int?, column: Int? = nil, endLine: Int? = nil) -> (MarkdownLocation, Int) {
+            let path = String(decoding: b[at..<pathEnd], as: UTF8.self)
+            return (MarkdownLocation(path: path, line: line, column: column, endLine: endLine), end)
+        }
+        if slash || hasExtension(pathEnd), pathEnd < n {
+            if b[pathEnd] == UInt8(ascii: ":"), let number = locationNumber(b, pathEnd + 1), number.value >= 1 {
+                let line = number.value, afterLine = number.end
+                if afterLine < n, b[afterLine] == UInt8(ascii: ":"),
+                   let column = locationNumber(b, afterLine + 1), ends(column.end) {
+                    return found(column.end, line: line, column: column.value)
+                }
+                var dash = 0
+                if afterLine < n, b[afterLine] == UInt8(ascii: "-") {
+                    dash = 1
+                } else if afterLine + 2 < n, b[afterLine] == 0xE2, b[afterLine + 1] == 0x80, b[afterLine + 2] == 0x93 {
+                    dash = 3
+                }
+                if dash > 0, let last = locationNumber(b, afterLine + dash), ends(last.end) {
+                    return found(last.end, line: line, endLine: last.value)
+                }
+                if ends(afterLine) { return found(afterLine, line: line) }
+            } else if b[pathEnd] == UInt8(ascii: "#"), pathEnd + 1 < n, b[pathEnd + 1] == UInt8(ascii: "L"),
+                      let number = locationNumber(b, pathEnd + 2), number.value >= 1 {
+                let line = number.value, afterLine = number.end
+                if afterLine < n, b[afterLine] == UInt8(ascii: "C"),
+                   let column = locationNumber(b, afterLine + 1), ends(column.end) {
+                    return found(column.end, line: line, column: column.value)
+                }
+                if afterLine < n, b[afterLine] == UInt8(ascii: "-") {
+                    var start = afterLine + 1
+                    if start < n, b[start] == UInt8(ascii: "L") { start += 1 }
+                    if let last = locationNumber(b, start), ends(last.end) {
+                        return found(last.end, line: line, endLine: last.value)
+                    }
+                }
+                if ends(afterLine) { return found(afterLine, line: line) }
+            }
+        }
+        // A bare path: a separator and an extension (trailing dots are punctuation).
+        guard slash else { return nil }
+        while pathEnd > segment + 1, b[pathEnd - 1] == dotByte { pathEnd -= 1 }
+        guard hasExtension(pathEnd), ends(pathEnd) else { return nil }
+        // `www.example.com/a.html` is a web address.
+        if b[firstSegment...].starts(with: Array("www.".utf8)) { return nil }
+        return found(pathEnd, line: nil)
+    }
+
+    /// `text` as a whole, when it is a file location (a code span's text).
+    static func markdownLocation(_ text: String) -> MarkdownLocation? {
+        let b = Array(text.utf8)
+        guard !b.isEmpty else { return nil }
+        return readLocation(b, at: 0) { $0 == b.count }?.0
+    }
+
+    private static func isLocationRightBoundary(_ c: UInt8) -> Bool {
+        switch c {
+        case UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\n"), UInt8(ascii: "\r"),
+             UInt8(ascii: ")"), UInt8(ascii: "]"), UInt8(ascii: "\""), UInt8(ascii: "'"),
+             UInt8(ascii: ","), UInt8(ascii: "."), UInt8(ascii: ";"), UInt8(ascii: ":"),
+             UInt8(ascii: "!"), UInt8(ascii: "?"):
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// The location starting at byte `at` of prose `b`, between a left boundary (start, whitespace,
+    /// `(`, `[`, `"`, `'`) and a right one (end, whitespace, closing punctuation), with its end.
+    private static func bareLocation(_ b: [UInt8], at: Int) -> (MarkdownLocation, Int)? {
+        if at > 0 {
+            switch b[at - 1] {
+            case UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\n"), UInt8(ascii: "("),
+                 UInt8(ascii: "["), UInt8(ascii: "\""), UInt8(ascii: "'"):
+                break
+            default:
+                return nil
+            }
+        }
+        return readLocation(b, at: at) { $0 == b.count || isLocationRightBoundary(b[$0]) }
+    }
+
+    /// A run of prose (UTF-8 offsets): plain text, a mark placeholder or a file location.
+    enum MarkdownProseToken: Equatable {
+        case text(Range<Int>)
+        case mark(Int)
+        case location(Range<Int>, MarkdownLocation)
+    }
+
+    static func proseTokens(_ b: [UInt8]) -> [MarkdownProseToken] {
+        var out: [MarkdownProseToken] = []
+        var runStart = 0
+        var p = 0
+        while p < b.count {
+            let c = b[p]
+            if c == 0xF4, let index = markPlaceholderIndex(b, at: p) {
+                if runStart < p { out.append(.text(runStart..<p)) }
+                out.append(.mark(index))
+                p += 4
+                runStart = p
+                continue
+            }
+            if c < 0x80, isPathByte(c) || c == UInt8(ascii: "/") || c == UInt8(ascii: "~"),
+               let match = bareLocation(b, at: p) {
+                if runStart < p { out.append(.text(runStart..<p)) }
+                out.append(.location(p..<match.1, match.0))
+                p = match.1
+                runStart = p
+                continue
+            }
+            p += 1
+        }
+        if runStart < b.count { out.append(.text(runStart..<b.count)) }
+        return out
+    }
+
+    /// The file locations in prose `text`, as written.
+    static func proseLocations(in text: String) -> [String] {
+        let b = Array(text.utf8)
+        return proseTokens(b).compactMap { token in
+            guard case let .location(range, _) = token else { return nil }
+            return String(decoding: b[range], as: UTF8.self)
+        }
+    }
+
+    /// Appends prose run `s`: text with attachment glyphs, mark chips and location chips.
+    static func appendProse(
+        _ s: Substring,
+        to out: NSMutableAttributedString,
+        attributes: [NSAttributedString.Key: Any],
+        font: NSFont,
+        size: CGFloat,
+        sans: Bool
+    ) {
+        let mayHold = s.utf8.contains {
+            $0 == UInt8(ascii: "/") || $0 == UInt8(ascii: ":") || $0 == UInt8(ascii: "#") || $0 == 0xF4
+        }
+        guard mayHold else {
+            out.append(attributedStringReplacingAttachmentGlyphs(String(s), attributes: attributes, font: font))
+            return
+        }
+        let b = Array(s.utf8)
+        for token in proseTokens(b) {
+            switch token {
+            case let .text(range):
+                out.append(attributedStringReplacingAttachmentGlyphs(
+                    String(decoding: b[range], as: UTF8.self), attributes: attributes, font: font
+                ))
+            case let .mark(index):
+                out.append(markChip(index, size: size, sans: sans))
+            case let .location(range, location):
+                out.append(locationChip(String(decoding: b[range], as: UTF8.self), location: location, size: size))
+            }
+        }
+    }
+
+    /// Where `location` opens: an absolute file URL (relative paths under `cwd`) whose fragment
+    /// carries the position (`#L12`, `#L12C4`, `#L10-L20`); `nil` for a relative path without `cwd`.
+    static func locationURL(_ location: MarkdownLocation, cwd: String?) -> URL? {
+        var path = location.path
+        if path.hasPrefix("~/") {
+            path = NSHomeDirectory() + path.dropFirst()
+        } else if !path.hasPrefix("/") {
+            guard let cwd, !cwd.isEmpty else { return nil }
+            path = (cwd as NSString).appendingPathComponent(path)
+        }
+        var components = URLComponents()
+        components.scheme = "file"
+        components.host = ""
+        components.path = (path as NSString).standardizingPath
+        if let line = location.line {
+            var fragment = "L\(line)"
+            if let column = location.column {
+                fragment += "C\(column)"
+            } else if let endLine = location.endLine {
+                fragment += "-L\(endLine)"
+            }
+            components.fragment = fragment
+        }
+        return components.url
+    }
+
+    /// A compact path chip: directory muted, name strong, position quiet; a link opening the file.
+    static func locationChip(_ text: String, location: MarkdownLocation, size: CGFloat) -> NSAttributedString {
+        let pointSize = max(10.5, size - 0.5)
+        let font = TspPalette.monoFont(size: pointSize)
+        let path = location.path
+        let cut = path.lastIndex(of: "/").map { path.index(after: $0) } ?? path.startIndex
+        let paragraph = TspPalette.bodyParagraphStyle()
+        let out = NSMutableAttributedString()
+        out.append(NSAttributedString(string: String(path[..<cut]), attributes: [
+            .font: font, .foregroundColor: TspPalette.muted, .paragraphStyle: paragraph,
+        ]))
+        out.append(NSAttributedString(string: String(path[cut...]), attributes: [
+            .font: TspPalette.monoFont(size: pointSize, weight: .medium),
+            .foregroundColor: TspPalette.fg,
+            .paragraphStyle: paragraph,
+        ]))
+        out.append(NSAttributedString(string: String(text.dropFirst(path.count)), attributes: [
+            .font: font, .foregroundColor: TspPalette.dim, .paragraphStyle: paragraph,
+        ]))
+        let range = NSRange(location: 0, length: out.length)
+        out.addAttribute(.backgroundColor, value: TspPalette.pillBg, range: range)
+        out.addAttribute(.toolTip, value: text, range: range)
+        if let url = locationURL(location, cwd: markdownContext.cwd) {
+            out.addAttribute(.link, value: url, range: range)
+        }
+        return out
+    }
+}
+
+// MARK: - `md` marks, inline tags and node context
+
+extension TspTextFormatter {
+    /// What the `md` node being drawn lends its prose: its `marks`, its folder, its id.
+    struct MarkdownContext: Sendable {
+        var marks: [TspValue] = []
+        /// Absolute folder relative file locations resolve under.
+        var cwd: String?
+        var nodeId = ""
+        var surfaceId: String?
+    }
+
+    /// The context of the `md` node being drawn (main thread only; see `withMarkdownContext`).
+    nonisolated(unsafe) static var markdownContext = MarkdownContext()
+
+    static func withMarkdownContext<R>(_ context: MarkdownContext, _ body: () throws -> R) rethrows -> R {
+        let saved = markdownContext
+        markdownContext = context
+        defer { markdownContext = saved }
+        return try body()
+    }
+
+    /// First scalar of the Plane-16 private use range standing for mark `n` (`0x100000 + n`).
+    private static let markPlaceholderBase: UInt32 = 0x100000
+
+    /// The mark index of the placeholder scalar at byte `at` of `b` (UTF-8 `F4 8x xx xx`).
+    private static func markPlaceholderIndex(_ b: [UInt8], at p: Int) -> Int? {
+        guard p + 3 < b.count, b[p] == 0xF4, b[p + 1] & 0xF0 == 0x80 else { return nil }
+        let scalar = (UInt32(b[p] & 0x07) << 18) | (UInt32(b[p + 1] & 0x3F) << 12)
+            | (UInt32(b[p + 2] & 0x3F) << 6) | UInt32(b[p + 3] & 0x3F)
+        let index = Int(scalar - markPlaceholderBase)
+        return index < markdownContext.marks.count ? index : nil
+    }
+
+    /// `text` with each mark's text replaced by a placeholder scalar the prose renderer draws as
+    /// the mark. A mark's `from`/`to` (UTF-16 offsets) place it; one without them stands wherever
+    /// its text occurs (the earliest match at each point, the longest on a tie).
+    static func placingMarks(_ marks: [TspValue], in text: String) -> String {
+        guard !marks.isEmpty else { return text }
+        let units = Array(text.utf16)
+        var placed: [(from: Int, to: Int, index: Int)] = []
+        var loose: [(index: Int, units: [UInt16])] = []
+        for (index, mark) in marks.enumerated() {
+            guard let label = mark["t"]?.stringValue, !label.isEmpty else { continue }
+            if let from = mark["from"]?.intValue, let to = mark["to"]?.intValue, from >= 0, to > from, to <= units.count {
+                placed.append((from, to, index))
+            } else {
+                loose.append((index, Array(label.utf16)))
+            }
+        }
+        placed.sort { $0.from < $1.from }
+        var fixed: [(from: Int, to: Int, index: Int)] = []
+        for mark in placed where fixed.last.map({ mark.from >= $0.to }) ?? true {
+            fixed.append(mark)
+        }
+        var all = fixed
+        if !loose.isEmpty {
+            var next = 0
+            var i = 0
+            while i < units.count {
+                while next < fixed.count, fixed[next].to <= i { next += 1 }
+                if next < fixed.count, fixed[next].from <= i {
+                    i = fixed[next].to
+                    continue
+                }
+                let limit = next < fixed.count ? fixed[next].from : units.count
+                var best: (index: Int, length: Int)?
+                for mark in loose where mark.units.count > (best?.length ?? 0) && i + mark.units.count <= limit {
+                    if units[i..<(i + mark.units.count)].elementsEqual(mark.units) {
+                        best = (mark.index, mark.units.count)
+                    }
+                }
+                if let best {
+                    all.append((i, i + best.length, best.index))
+                    i += best.length
+                } else {
+                    i += 1
+                }
+            }
+            all.sort { $0.from < $1.from }
+        }
+        guard !all.isEmpty else { return text }
+        var out: [UInt16] = []
+        out.reserveCapacity(units.count)
+        var cursor = 0
+        for mark in all {
+            out.append(contentsOf: units[cursor..<mark.from])
+            if let scalar = Unicode.Scalar(markPlaceholderBase + UInt32(mark.index)) {
+                out.append(contentsOf: Character(scalar).utf16)
+            }
+            cursor = mark.to
+        }
+        out.append(contentsOf: units[cursor...])
+        return String(decoding: out, as: UTF16.self)
+    }
+
+    /// `text` with mark placeholders back to the marks' text (code, link text).
+    static func restoringMarkPlaceholders(_ text: String) -> String {
+        let marks = markdownContext.marks
+        guard !marks.isEmpty, text.unicodeScalars.contains(where: { $0.value >= markPlaceholderBase }) else { return text }
+        var out = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            let index = Int(scalar.value) - Int(markPlaceholderBase)
+            if index >= 0, index < marks.count, let label = marks[index]["t"]?.stringValue {
+                out.append(contentsOf: label.unicodeScalars)
+            } else {
+                out.append(scalar)
+            }
+        }
+        return String(out)
+    }
+
+    /// The id of a fleet chip's `agent://<id>` / `job://<id>` href.
+    static func fleetThreadId(_ href: String) -> String? {
+        for scheme in ["agent://", "job://"] where href.hasPrefix(scheme) {
+            let id = String(href.dropFirst(scheme.count))
+            return id.isEmpty ? nil : id
+        }
+        return nil
+    }
+
+    /// A fleet chip's status glyph and color.
+    static func fleetStatusStyle(_ status: String?) -> (glyph: String, color: NSColor) {
+        switch status {
+        case "failed": return ("✗", TspPalette.error)
+        case "queued": return ("○", TspPalette.dim)
+        case "running": return ("◐", TspPalette.pending)
+        case "done": return ("✓", TspPalette.success)
+        case "stopped": return ("■", TspPalette.muted)
+        default: return ("●", TspPalette.info)
+        }
+    }
+
+    /// `cterm-md://<action>?…`: a link the surface view handles itself.
+    static func markdownActionURL(_ action: String, _ query: [(String, String?)]) -> URL? {
+        var components = URLComponents()
+        components.scheme = "cterm-md"
+        components.host = action
+        components.queryItems = query.compactMap { name, value in value.map { URLQueryItem(name: name, value: $0) } }
+        return components.url
+    }
+
+    private static func hexColor(_ text: String) -> NSColor? {
+        var hex = text.hasPrefix("#") ? String(text.dropFirst()) : text
+        if hex.count == 3 { hex = hex.map { "\($0)\($0)" }.joined() }
+        guard hex.count == 6, let value = UInt32(hex, radix: 16) else { return nil }
+        return NSColor(
+            srgbRed: CGFloat((value >> 16) & 0xFF) / 255,
+            green: CGFloat((value >> 8) & 0xFF) / 255,
+            blue: CGFloat(value & 0xFF) / 255,
+            alpha: 1
+        )
+    }
+
+    /// Mark `index` of the current `md` node drawn as a chip in its span style: a fleet chip
+    /// (`agent://` / `job://` href) shows its status and sends `fleet.thread`; a mark with an
+    /// `expansion` opens the full text; another `href` is a link.
+    static func markChip(_ index: Int, size: CGFloat, sans: Bool) -> NSAttributedString {
+        let context = markdownContext
+        guard index < context.marks.count, var mark = context.marks[index].objectValue,
+              let label = mark["t"]?.stringValue else { return NSAttributedString() }
+        let fleetId = mark["href"]?.stringValue.flatMap(fleetThreadId)
+        let expands = mark["expansion"]?.stringValue?.isEmpty == false
+        let href = mark["href"]?.stringValue
+        mark["href"] = nil
+        let status = fleetId.map { _ in fleetStatusStyle(mark["status"]?.stringValue) }
+        if let status { mark["t"] = .string("\(status.glyph) \(label)") }
+        let text = NSMutableAttributedString(attributedString: attributedString(
+            forSpans: [.object(mark)], sans: sans, baseSize: size - 0.5
+        ))
+        let textRange = NSRange(location: 0, length: text.length)
+        guard textRange.length > 0 else { return text }
+        let tint = status?.color ?? mark["fg"]?.stringValue.flatMap(hexColor)
+        if let tint {
+            text.addAttribute(.foregroundColor, value: tint, range: textRange)
+        }
+        text.removeAttribute(.paragraphStyle, range: textRange)
+        // A pill image: link styling would repaint text chips in the system link color.
+        let textSize = text.size()
+        let height = ceil(textSize.height + 3)
+        let width = ceil(textSize.width + 12)
+        let fill = (tint ?? TspPalette.fg).withAlphaComponent(0.13)
+        let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
+            fill.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).fill()
+            text.draw(at: NSPoint(x: 6, y: (rect.height - textSize.height) / 2))
+            return true
+        }
+        let attachment = NSTextAttachment()
+        attachment.image = image
+        let font = TspPalette.bodyFont(sans: sans, size: size)
+        attachment.bounds = NSRect(x: 0, y: round((font.capHeight - height) / 2), width: width, height: height)
+        let chip = NSMutableAttributedString(attachment: attachment)
+        let range = NSRange(location: 0, length: chip.length)
+        chip.addAttribute(.toolTip, value: label, range: range)
+        let action: URL?
+        if let fleetId {
+            action = markdownActionURL("fleet", [("id", fleetId), ("node", context.nodeId), ("surface", context.surfaceId)])
+        } else if expands {
+            action = markdownActionURL("expand", [("node", context.nodeId), ("mark", String(index)), ("surface", context.surfaceId)])
+        } else {
+            action = href.flatMap { URL(string: $0) }
+        }
+        if let action {
+            chip.addAttribute(.link, value: action, range: range)
+        }
+        if let tip = mark["hovercard"]?.stringValue ?? mark["hovercard"]?["text"]?.stringValue {
+            chip.addAttribute(.toolTip, value: tip, range: range)
+        }
+        return chip
+    }
+
+    /// The end of an `[INFERENCE]` tag (ASCII case-insensitive) whose `[` is at `start`, unless a
+    /// link takes it (`(` or `[` follows) or it opens a reference definition (`:` follows).
+    static func inferenceTagEnd(in text: String, at start: String.Index) -> String.Index? {
+        var index = text.index(after: start)
+        for expected in "inference]" {
+            guard index < text.endIndex, text[index].lowercased() == String(expected) else { return nil }
+            index = text.index(after: index)
+        }
+        if index < text.endIndex, text[index] == "(" || text[index] == "[" || text[index] == ":" { return nil }
+        return index
+    }
+
+    /// Only touched from rendering on the main thread.
+    nonisolated(unsafe) private static var inferencePillCache: [CGFloat: NSImage] = [:]
+
+    /// A small warning-tone pill (an icon, then "inference") for an `[INFERENCE]` tag.
+    static func inferencePill(size: CGFloat) -> NSAttributedString {
+        let pillFont = TspPalette.bodyFont(size: max(9, size - 2.5), weight: .medium)
+        let height = ceil(pillFont.pointSize + 6)
+        let image: NSImage
+        if let cached = inferencePillCache[height] {
+            image = cached
+        } else {
+            let tone = TspPalette.warning
+            let textAttrs: [NSAttributedString.Key: Any] = [.font: pillFont, .foregroundColor: tone]
+            let label = "inference" as NSString
+            let textSize = label.size(withAttributes: textAttrs)
+            let iconSide = ceil(pillFont.pointSize)
+            let icon = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: pillFont.pointSize - 1, weight: .medium)
+                    .applying(.init(paletteColors: [tone])))
+            let width = ceil(6 + iconSide + 3 + textSize.width + 7)
+            image = NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
+                let shape = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: rect.height / 2, yRadius: rect.height / 2)
+                tone.withAlphaComponent(0.14).setFill()
+                shape.fill()
+                tone.withAlphaComponent(0.35).setStroke()
+                shape.lineWidth = 1
+                shape.stroke()
+                if let icon {
+                    let iconHeight = min(iconSide, icon.size.height)
+                    let iconWidth = icon.size.height > 0 ? icon.size.width / icon.size.height * iconHeight : iconHeight
+                    icon.draw(in: NSRect(x: 6, y: (rect.height - iconHeight) / 2, width: iconWidth, height: iconHeight))
+                }
+                label.draw(at: NSPoint(x: 6 + iconSide + 3, y: (rect.height - textSize.height) / 2), withAttributes: textAttrs)
+                return true
+            }
+            inferencePillCache[height] = image
+        }
+        let attachment = NSTextAttachment()
+        attachment.image = image
+        let font = TspPalette.bodyFont(size: size)
+        attachment.bounds = NSRect(x: 0, y: round((font.capHeight - height) / 2), width: image.size.width, height: height)
+        let out = NSMutableAttributedString(attachment: attachment)
+        out.addAttribute(.toolTip, value: "[INFERENCE]", range: NSRange(location: 0, length: out.length))
+        return out
     }
 }

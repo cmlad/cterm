@@ -164,6 +164,8 @@ final class TspDocument {
     }
 
     var root: TspNode { nodes[surfaceId]! }
+    /// Whether the document holds any node besides its root.
+    var holdsNode: Bool { nodes.count > 1 }
     var mainNode: TspNode? { nodes["main"] }
     var dockNode: TspNode? { nodes["dock"] }
     var layerNode: TspNode? { nodes["layer"] }

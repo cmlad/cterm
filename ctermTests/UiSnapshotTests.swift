@@ -837,6 +837,178 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tsp_snapcompacted_working_dock", view: view, window: window)
     }
 
+    // MARK: - Fixture 10c: Background Job Lines Under The Working Row + Persistent Effort
+
+    func testSnapshotTspJobTreeAndPersistentEffort() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:jobs","mode":"inline","title":"omp","font":"sans"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:jobs","s":1,"ops":[
+          ["add","main","s:jobs",null,{"id":"main","k":"col"}],
+          ["add","dock","s:jobs",null,{"id":"dock","k":"col","c":[
+            {"id":"act","k":"row","p":{"role":"omp.hud.activity","align":"center","gap":"sm"},"c":[
+              {"id":"st","k":"col","p":{"role":"omp.hud.status"},"c":[
+                {"id":"wk","k":"row","p":{"role":"omp.working","align":"center","gap":"sm"},"c":[
+                  {"id":"wk/spin","k":"spinner","p":{"style":"starburst","tone":"accent"}},
+                  {"id":"wk/age","k":"elapsed","p":{"age":42000,"format":"short"}},
+                  {"id":"wk/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+                  {"id":"wk/lbl","k":"shimmer","p":{"spans":[{"t":"Waiting on background jobs"}],"role":"omp.working.label"}}
+                ]}
+              ]}
+            ]},
+            {"id":"jobs","k":"col","p":{"role":"omp.hud.jobs"},"c":[
+              {"id":"jobs/j1","k":"row","p":{"role":"omp.hud.job","status":"running","actions":{"click":"jobs.open=j1","menu":[{"id":"jobs.open=j1","label":"Show job details"},{"id":"jobs.cancel=j1","label":"Cancel job","danger":true}]}},"c":[
+                {"id":"jobs/j1/hook","k":"text","p":{"role":"omp.hud.job.hook","spans":[]}},
+                {"id":"jobs/j1/dot","k":"text","p":{"role":"omp.hud.job.dot","spans":[]}},
+                {"id":"jobs/j1/name","k":"text","p":{"role":"omp.hud.job.name","text":"bun test packages/coding-agent","wrap":"none","truncate":"end","shrink":1}},
+                {"id":"jobs/j1/tail","k":"text","p":{"role":"omp.hud.job.tail","spans":[{"t":"412 pass · 3 skip · running dock/jobs.test.ts","s":"dim"}],"wrap":"none","truncate":"end","grow":1,"shrink":1}},
+                {"id":"jobs/j1/time","k":"elapsed","p":{"role":"omp.hud.job.time","age":95000,"format":"short"}}
+              ]},
+              {"id":"jobs/j2","k":"row","p":{"role":"omp.hud.job","status":"queued","actions":{"click":"jobs.open=j2"}},"c":[
+                {"id":"jobs/j2/hook","k":"text","p":{"role":"omp.hud.job.hook","spans":[]}},
+                {"id":"jobs/j2/dot","k":"text","p":{"role":"omp.hud.job.dot.queued","spans":[]}},
+                {"id":"jobs/j2/name","k":"text","p":{"role":"omp.hud.job.name","text":"cargo clippy"}},
+                {"id":"jobs/j2/tail","k":"text","p":{"role":"omp.hud.job.tail","spans":[{"t":"queued","s":"dim"}],"grow":1}},
+                {"id":"jobs/j2/time","k":"elapsed","p":{"role":"omp.hud.job.time","age":3000,"format":"short"}}
+              ]},
+              {"id":"jobs/more","k":"row","p":{"role":"omp.hud.job.more","actions":{"click":"jobs.open"}},"c":[
+                {"id":"jobs/more/hook","k":"text","p":{"role":"omp.hud.job.hook","spans":[]}},
+                {"id":"jobs/more/t","k":"text","p":{"spans":[{"t":"+2 more","s":"dim"}]}}
+              ]}
+            ]},
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+              ]},
+              {"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+                {"id":"bar/m","k":"row","p":{"role":"omp.composer.model"},"c":[{"id":"bar/m/t","k":"text","p":{"spans":[{"t":"Opus 5"}]}}]},
+                {"id":"bar/e","k":"row","p":{"role":"omp.composer.effort","actions":{"click":"thinking.cycle"}},"c":[
+                  {"id":"bar/e/g","k":"effort","p":{"level":"persistent","levels":["auto","low","high","max","persistent"]}}
+                ]},
+                {"id":"bar/u","k":"text","p":{"role":"omp.composer.usage","text":"$1.20"}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        view.workingDirectoryProvider = { "~/src/cterm" }
+        let window = makeOffscreenWindow(width: 720, height: 360, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_job_tree_persistent_effort", view: view, window: window)
+    }
+
+    // MARK: - Markdown directives, chips, diff fences
+
+    func testSnapshotTspMarkdownDirectivesChipsAndDiff() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:md","mode":"inline","title":"Markdown"}"#.utf8))
+        let md = [
+            "> [!warning] Breaking change",
+            "> Acks now arrive after paint. See src/tsp/session.rs:42 and `cterm/Tsp/TspSession.swift:923`.",
+            "",
+            "The cache is warm [INFERENCE] after the first pass.",
+            "",
+            ":::insight Why it matters",
+            "Fewer round trips per frame.",
+            ":::",
+            "",
+            ":::details Show the trace",
+            "hidden",
+            ":::",
+            "",
+            "::::tabs",
+            ":::tab macOS",
+            "Run `make app`.",
+            ":::",
+            ":::tab Linux",
+            "Run `make linux`.",
+            ":::",
+            "::::",
+            "",
+            ":::columns",
+            ":::column Before",
+            "Acks before paint.",
+            ":::",
+            ":::column After",
+            "Acks after paint.",
+            ":::",
+            ":::",
+            "",
+            ":::steps",
+            "- ✓ Parse directives",
+            "- ✗ Render diagrams",
+            "- ○ Ship it",
+            ":::",
+            "",
+            ":::stats",
+            "- 42 · tests",
+            "- 120ms → 80ms · p95 latency",
+            "- 3 → 6 · panes",
+            ":::",
+            "",
+            ":::cards",
+            ":::card Parser",
+            "Directives and lists.",
+            ":::",
+            ":::card Renderer",
+            "Native AppKit views.",
+            ":::",
+            ":::",
+            "",
+            ":::tree",
+            "- cterm/",
+            "  - Tsp/",
+            "    - TspTextFormatter.swift",
+            "  - AppDelegate.swift",
+            "- README.md",
+            ":::",
+            "",
+            "```diff",
+            "diff --git a/src/a.rs b/src/a.rs",
+            "--- a/src/a.rs",
+            "+++ b/src/a.rs",
+            "@@ -1,3 +1,3 @@",
+            " fn main() {",
+            "-    old();",
+            "+    new();",
+            " }",
+            "```",
+        ].joined(separator: "\n")
+        let text = try XCTUnwrap(String(data: JSONSerialization.data(withJSONObject: md, options: [.fragmentsAllowed]), encoding: .utf8))
+        let marks = ##"[{"t":"@scout","s":"statusLineSubagents strong","href":"agent://scout","status":"running","from":4,"to":10},{"t":"[Paste #1 +20 lines]","s":"accent strong","fg":"#ffb366","expansion":"x","from":15,"to":35}]"##
+        let frame = #"""
+        f;{"sf":"s:md","s":1,"ops":[
+          ["add","main","s:md",null,{"id":"main","k":"col"}],
+          ["add","u","main",null,{"id":"u","k":"md","p":{"text":"ask @scout and [Paste #1 +20 lines] about it","marks":\#(marks)}}],
+          ["add","m","main",null,{"id":"m","k":"md","p":{"text":\#(text),"cwd":"/tmp/proj"}}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+        let view = TspSurfaceView(session: session)
+        let window = makeOffscreenWindow(width: 820, height: 1900, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_markdown_directives", view: view, window: window)
+
+        // Narrow: columns stack, cards and tiles wrap, an opened fold and the second tab show.
+        let narrow = TspSurfaceView(session: session)
+        let narrowWindow = makeOffscreenWindow(width: 380, height: 2600, contentView: narrow)
+        narrow.renderNow()
+        func first<T: NSView>(_ type: T.Type, in root: NSView) -> T? {
+            (root as? T) ?? root.subviews.lazy.compactMap { first(type, in: $0) }.first
+        }
+        first(TspMarkdownDetailsView.self, in: narrow)?.setOpen(true)
+        first(TspMarkdownTabsView.self, in: narrow)?.select(1)
+        try renderAndAudit(name: "tsp_markdown_directives_narrow", view: narrow, window: narrowWindow)
+    }
+
     // MARK: - Fixture 11: Non-TSP PaneTree Chrome (Splits, Dimming, SearchBar, ProgressBar, LinkPreview, MaximizedBadge)
 
     func testSnapshotPaneTreeChromeOverlays() throws {

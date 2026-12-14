@@ -41,6 +41,8 @@ nonisolated enum TspCapabilities {
         "scroll",
         "font",
         "pace",
+        "jobs",
+        "inline",
     ]
 
     nonisolated static func makeHelloReplyPayload(
@@ -103,6 +105,11 @@ final class TspSurface {
     var closable: Bool
     var chat: Bool
     var font: String
+    /// A screen surface opened with `inline:true` over the live inline surface (feature `inline`):
+    /// it is drawn as the inline surface draws. Cleared when the inline surface beneath it closes.
+    var inPlaceOfInline: Bool
+    /// Whether this in-place surface's document has held a node, so it now stands in for the inline surface.
+    var hasTakenInlinePlace = false
     let document: TspDocument
     let incarnation: UInt64
     var highestAppliedUpdateSequence: UInt64 = 0
@@ -124,6 +131,7 @@ final class TspSurface {
         closable: Bool,
         chat: Bool,
         font: String,
+        inPlaceOfInline: Bool = false,
         incarnation: UInt64,
         nowMs: Double
     ) {
@@ -135,9 +143,13 @@ final class TspSurface {
         self.closable = closable
         self.chat = chat
         self.font = font
+        self.inPlaceOfInline = inPlaceOfInline
         self.incarnation = incarnation
         self.document = TspDocument(surfaceId: id, nowMs: nowMs)
     }
+
+    /// Drawn as an inline surface: in the chat column, scrolling with the pane, its composer native.
+    var drawsInline: Bool { mode == .inline || inPlaceOfInline }
 }
 
 /// Per-pane TSP protocol state machine (§3–§7).
@@ -213,8 +225,8 @@ final class TspSession {
     }
 
 
-    /// Topmost live, non-suspended surface that should currently own the pane.
-    var activeSurface: TspSurface? {
+    /// Topmost live, non-suspended surface: the one that takes input (keys, focus, view events).
+    var inputSurface: TspSurface? {
         if let screen = screenSurface, !screen.document.suspended {
             return screen
         }
@@ -222,6 +234,17 @@ final class TspSession {
             return inline
         }
         return nil
+    }
+
+    /// The surface the pane draws: the input surface, except that a screen surface opened in place of
+    /// the inline one leaves the inline surface drawn until its own document first holds a node.
+    var activeSurface: TspSurface? {
+        guard let input = inputSurface else { return nil }
+        if input.inPlaceOfInline, !input.hasTakenInlinePlace,
+           let inline = inlineSurface, !inline.document.suspended {
+            return inline
+        }
+        return input
     }
 
     var hasLiveSurface: Bool {
@@ -387,6 +410,7 @@ final class TspSession {
             ]
             if let title = surface.title { open["title"] = .string(title) }
             if let role = surface.role { open["role"] = .string(role) }
+            if surface.inPlaceOfInline { open["inline"] = .bool(true) }
             if let payload = rawPayload(verb: "o", json: open) { append(payload, surface: surface) }
             var frameSequence = 0
             for ops in surface.document.canonicalRestoreOps(nowMs: nowMsProvider()) {
@@ -605,9 +629,7 @@ final class TspSession {
         currentCellW = safeW
         currentCellH = safeH
 
-        if let surface = activeSurface {
-            emitResizeIfNeeded(for: surface)
-        }
+        emitResizeForShownSurfaces()
     }
 
     func setVisible(_ visible: Bool) {
@@ -643,8 +665,8 @@ final class TspSession {
         if let cellW { currentCellW = max(1, cellW.rounded()) }
         if let cellH { currentCellH = max(1, cellH.rounded()) }
 
+        emitResizeForShownSurfaces()
         guard let surface = activeSurface else { return }
-        emitResizeIfNeeded(for: surface)
         if role == .mirror {
             let sequence = surface.highestAppliedUpdateSequence
             guard sequence > surface.lastRenderedUpdateSequence else { return }
@@ -683,6 +705,15 @@ final class TspSession {
             surface.document.pendingScroll = nil
         }
         flushAck(for: surface)
+    }
+
+    /// View events go to the input surface, and to the drawn one while an in-place surface awaits its first node.
+    private func emitResizeForShownSurfaces() {
+        guard let input = inputSurface else { return }
+        emitResizeIfNeeded(for: input)
+        if let drawn = activeSurface, drawn !== input {
+            emitResizeIfNeeded(for: drawn)
+        }
     }
 
     private func emitResizeIfNeeded(for surface: TspSurface) {
@@ -818,7 +849,7 @@ final class TspSession {
 
     func shouldInterceptPageKey() -> Bool {
         guard let surface = activeSurface,
-              surface.mode == .inline,
+              surface.drawsInline,
               let focusedId = surface.document.focusedId,
               let focused = surface.document.node(focusedId),
               focused.kind == "editor",
@@ -1160,6 +1191,7 @@ final class TspSession {
         let closable = parsed["closable"]?.boolValue ?? false
         let chat = (parsed["chat"]?.boolValue ?? false) || (role == "omp.session")
         let font = parsed["font"]?.stringValue ?? "mono"
+        let inPlaceOfInline = mode == .screen && parsed["inline"]?.boolValue == true && inlineSurface != nil
 
         let incarnation = applyingCanonicalIncarnation ?? ((incarnationClock[id] ?? 0) &+ 1)
         incarnationClock[id] = max(incarnationClock[id] ?? 0, incarnation)
@@ -1172,6 +1204,7 @@ final class TspSession {
             closable: closable,
             chat: chat,
             font: font,
+            inPlaceOfInline: inPlaceOfInline,
             incarnation: incarnation,
             nowMs: nowMsProvider()
         )
@@ -1233,6 +1266,9 @@ final class TspSession {
             producerSequence: seq,
             requestRetainedCapacity: requestRetainedCapacity
         )
+        if surface.inPlaceOfInline, surface.document.holdsNode {
+            surface.hasTakenInlinePlace = true
+        }
         if surface.listen {
             for err in result.errors {
                 emitError(sf: sf, seq: seq, op: err.opIndex, msg: err.message)
@@ -1275,6 +1311,8 @@ final class TspSession {
         } else if let inline = inlineSurface, inline.id == id {
             inline.document.closeKeepMain()
             inlineSurface = nil
+            // With no inline surface beneath it, an in-place screen surface covers the pane as any screen does.
+            screenSurface?.inPlaceOfInline = false
             if !hasLiveSurface { onTitleChange?(nil) }
             onUpdate?()
         }

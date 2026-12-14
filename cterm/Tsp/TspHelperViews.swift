@@ -215,7 +215,7 @@ final class TspHoverRevealContainer: NSView {
 final class TspInteractiveBox: NSView {
     var onClick: ((NSEvent) -> Void)?
     var onDoubleClick: ((NSEvent) -> Void)?
-    var contextMenuItems: [(id: String, label: String, isSeparator: Bool)] = []
+    var contextMenuItems: [(id: String, label: String, isSeparator: Bool, isDanger: Bool)] = []
     var onMenuAction: ((String) -> Void)?
     var onFocusTerminal: (() -> Void)?
 
@@ -264,6 +264,12 @@ final class TspInteractiveBox: NSView {
                 let item = NSMenuItem(title: entry.label, action: #selector(handleMenuItem(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = entry.id
+                if entry.isDanger {
+                    item.attributedTitle = NSAttributedString(string: entry.label, attributes: [
+                        .font: NSFont.menuFont(ofSize: 0),
+                        .foregroundColor: TspPalette.error,
+                    ])
+                }
                 menu.addItem(item)
             }
         }
