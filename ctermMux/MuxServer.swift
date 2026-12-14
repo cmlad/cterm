@@ -160,6 +160,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
     private var metadataTimer: DispatchSourceTimer?
     private var idleTimer: DispatchSourceTimer?
     private var clipboardOwners: [UUID: MuxPaneID] = [:]
+    /// Geometry a mirror requested before its pane exists; mirrors lay out before the commit lands.
+    private var requestedPaneSizes: [MuxPaneID: MuxPaneSize] = [:]
     private let stopped = DispatchSemaphore(value: 0)
 
     init(endpoint: MuxEndpoint, autoStarted: Bool, programVersion: String) {
@@ -399,7 +401,11 @@ nonisolated final class MuxServer: @unchecked Sendable {
             startNextBootstrap(for: candidate)
             finishAttachIfReady(candidate)
         case .paneResize(let paneID, let size):
-            panes[paneID]?.resize(size)
+            if let pane = panes[paneID] {
+                pane.resize(size)
+            } else {
+                requestedPaneSizes[paneID] = size
+            }
             sendPaneMessage(.paneResizeApplied(paneID: paneID, size: size), paneID: paneID, to: candidate)
         case .paneFocus(let paneID, let focused): panes[paneID]?.setFocus(focused)
         case .paneClear(let paneID, let kind):
@@ -577,6 +583,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
             commit: commit,
             launch: { [weak self] launch, completion in
                 guard let self else { return }
+                var launch = launch
+                if let size = self.requestedPaneSizes.removeValue(forKey: launch.paneID) {
+                    launch.initialSize = size
+                }
                 let inherited = launch.inheritWorkingDirectoryFrom.flatMap { self.panes[$0]?.metadata.workingDirectory }
                 MuxPane.stage(
                     launch: launch,
@@ -597,6 +607,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 self.inFlightTransaction = nil
                 switch result {
                 case .failure(let error):
+                    for launch in commit.launches {
+                        self.requestedPaneSizes.removeValue(forKey: launch.paneID)
+                    }
                     if !candidate.closed {
                         self.send(.structuralResult(
                             id: commit.id,
@@ -656,6 +669,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
 
     private func install(_ pane: MuxPane) {
         panes[pane.id] = pane
+        if let size = requestedPaneSizes.removeValue(forKey: pane.id) {
+            pane.resize(size)
+        }
         pane.onDisplay = { [weak self] id, bytes in
             guard let self, let client = self.client, client.attached else { return }
             self.sendPaneDisplay(bytes, paneID: id, to: client)
@@ -1069,6 +1085,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 $0.setVisibility(false)
             }
             clipboardOwners.removeAll(keepingCapacity: false)
+            requestedPaneSizes.removeAll(keepingCapacity: false)
             client = nil
             scheduleIdleExitIfNeeded()
         }

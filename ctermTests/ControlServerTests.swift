@@ -269,6 +269,19 @@ final class ControlServerTests: XCTestCase {
         XCTAssertGreaterThan(grid["columns"] as? Int ?? 0, 10)
         XCTAssertGreaterThan(grid["rows"] as? Int ?? 0, 5)
 
+        // A fresh pane's PTY must take the window's geometry, not the 80x24 launch default:
+        // the mirror's first resize request reaches the daemon before the pane exists.
+        let sizePath = "/tmp/cterm-e2e-size-\(runID).txt"
+        defer { unlink(sizePath) }
+        _ = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "send_pty", "text": "stty size > '\(sizePath)'\n"])
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            (try? String(contentsOfFile: sizePath, encoding: .utf8))?.contains(" ") == true
+        })
+        let ptySize = ((try? String(contentsOfFile: sizePath, encoding: .utf8)) ?? "")
+            .split(separator: " ").compactMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        XCTAssertEqual(ptySize, [grid["rows"] as? Int ?? -1, grid["columns"] as? Int ?? -1])
+        XCTAssertGreaterThan(grid["columns"] as? Int ?? 0, 80, "920pt window should be wider than the 80-column launch default")
+
         // 3. Split pane + add second tab and verify state reflects structural mutations.
         XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "split_right"])["ok"] as? Bool, true)
         XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 4000])["ok"] as? Bool, true)

@@ -86,9 +86,11 @@ nonisolated enum TspValue: Equatable, Hashable, Sendable {
             }
             return .number(num.doubleValue)
         #else
-        case let bool as Bool:
-            return .bool(bool)
+        // corelibs bridges NSNumber 0/1 to Bool, so `as Bool` would turn `"v":[1]` into `true`.
         case let num as NSNumber:
+            if type(of: num) == linuxBooleanNumberType {
+                return .bool(num.boolValue)
+            }
             return .number(num.doubleValue)
         #endif
         case let str as String:
@@ -106,6 +108,10 @@ nonisolated enum TspValue: Equatable, Hashable, Sendable {
             return .null
         }
     }
+
+    #if !canImport(Darwin)
+    private static let linuxBooleanNumberType = type(of: NSNumber(value: true))
+    #endif
 
     func toFoundation() -> Any {
         switch self {

@@ -9,7 +9,7 @@ import Foundation
 
 nonisolated enum MuxProtocolVersion {
     static let major = 1
-    static let daemonBuildTag = "cterm-mux-v1-2026-12-12"
+    static let daemonBuildTag = "cterm-mux-v1-2026-12-13"
 }
 
 nonisolated enum MuxLimits {
