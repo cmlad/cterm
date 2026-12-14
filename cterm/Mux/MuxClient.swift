@@ -116,6 +116,50 @@ final class MuxClient {
         connect()
     }
 
+    /// Stops the default local daemon serving this connection (ending every pane it owns) and
+    /// reconnects once it has exited, which starts a fresh daemon from the current app bundle.
+    func restartLocalDaemon() async throws {
+        guard isDefaultLocal, fd >= 0 else {
+            throw NSError(domain: "cterm.mux", code: Int(ENOTCONN), userInfo: [
+                NSLocalizedDescriptionKey: "Not connected to the local multiplexer.",
+            ])
+        }
+        // The endpoint is a user-only socket, so its peer is our own daemon.
+        var pid: pid_t = 0
+        var length = socklen_t(MemoryLayout<pid_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0, pid > 1 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        // Hold reconnects until the old daemon is gone: launchd will not start the agent
+        // again while its previous process is still running.
+        intentionallyDisconnected = true
+        disconnectTransport()
+        state = .disconnected
+        delegate?.muxClientTransportClosed(self)
+        defer {
+            intentionallyDisconnected = false
+            retryConnect()
+        }
+        guard kill(pid, SIGTERM) == 0 || errno == ESRCH else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        func exited(within seconds: Int) async -> Bool {
+            let deadline = ContinuousClock.now + .seconds(seconds)
+            while kill(pid, 0) == 0 || errno != ESRCH {
+                if ContinuousClock.now >= deadline { return false }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            return true
+        }
+        if await exited(within: 3) { return }
+        _ = kill(pid, SIGKILL)
+        guard await exited(within: 2) else {
+            throw NSError(domain: "cterm.mux", code: Int(ETIMEDOUT), userInfo: [
+                NSLocalizedDescriptionKey: "The multiplexer (PID \(pid)) did not exit.",
+            ])
+        }
+    }
+
     func disconnectPermanently() {
         intentionallyDisconnected = true
         disconnectTransport()

@@ -173,7 +173,14 @@ do {
         let version = MuxProtocolVersion.daemonBuildTag
         #endif
         let server = MuxServer(endpoint: endpoint, autoStarted: autoStarted, programVersion: version)
+        // SIGTERM (File > Restart Server, launchctl) ends panes and releases the endpoint cleanly.
+        signal(SIGTERM, SIG_IGN)
+        let terminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+        // `@Sendable`: top-level code is main-actor isolated, but this runs on a global queue.
+        terminate.setEventHandler { @Sendable in server.stop(terminatePanes: true) }
+        terminate.resume()
         try server.run()
+        terminate.cancel()
     case .proxy(let endpoint):
         try runProxy(endpoint: endpoint)
     }

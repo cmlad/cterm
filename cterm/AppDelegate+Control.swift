@@ -346,6 +346,13 @@ extension AppDelegate {
             newWindow(nil)
             return ["ok": true]
         }
+        if name == "restart_server" {
+            guard localSession?.muxClient.isDefaultLocal == true else {
+                return ["ok": false, "error": "restart_server needs the default local endpoint"]
+            }
+            restartLocalServer(nil)
+            return ["ok": true]
+        }
         guard let controller = resolveWindowController(command) else {
             return ["ok": false, "error": "no matching window"]
         }

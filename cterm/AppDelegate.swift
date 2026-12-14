@@ -253,6 +253,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         controller.session.detachAndClose()
     }
 
+    /// Restarts the local `cterm-mux` daemon so it runs the installed app's build. Every local
+    /// terminal and its processes end; the workspace reopens with one fresh window.
+    @IBAction func restartLocalServer(_ sender: Any?) {
+        guard let session = localSession, session.muxClient.isDefaultLocal else { return }
+        if !noActivate {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Restart the Local Server?"
+            alert.informativeText = "All local terminals and the processes running in them will be closed. Remote sessions are not affected."
+            alert.addButton(withTitle: "Restart")
+            alert.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        Task { @MainActor [noActivate] in
+            do {
+                try await session.muxClient.restartLocalDaemon()
+            } catch {
+                if noActivate {
+                    NSLog("cterm(no-activate): restart server failed: %@", error.localizedDescription)
+                    return
+                }
+                let alert = NSAlert(error: error)
+                alert.messageText = "Could Not Restart the Server"
+                alert.runModal()
+            }
+        }
+    }
+
     func connectToRemoteServer(host rawHost: String) {
         guard let runtime else { return }
         let host: String
@@ -382,6 +411,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(jumpToNextAlert(_:)) {
             return allWindowControllers.contains { $0.highestUrgencyUnreadSurface() != nil }
+        }
+        if menuItem.action == #selector(restartLocalServer(_:)) {
+            return localSession?.muxClient.isDefaultLocal == true
         }
         if menuItem.action == #selector(disconnectFromServer(_:)) {
             if let host = keyTerminalWindowController?.session.remoteHost {
@@ -566,6 +598,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         connectItem.target = self
         let disconnectItem = fileMenu.addItem(withTitle: "Disconnect from Server", action: #selector(disconnectFromServer(_:)), keyEquivalent: "")
         disconnectItem.target = self
+        let restartItem = fileMenu.addItem(withTitle: "Restart Local Server…", action: #selector(restartLocalServer(_:)), keyEquivalent: "")
+        restartItem.target = self
         fileMenu.addItem(.separator())
         let closeItem = fileMenu.addItem(withTitle: "Close Pane", action: #selector(closePaneOrWindow(_:)), keyEquivalent: "w")
         closeItem.target = self
