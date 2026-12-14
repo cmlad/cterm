@@ -38,6 +38,75 @@ final class TspMarkdownTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(seconds))
     }
 
+    // MARK: Click stability
+
+    /// Clicking a markdown label swaps in the TextKit 2 field editor, which places `lineSpacing`
+    /// above each line where the cell drew it below: every line must keep its pixel rows.
+    func testClickingMarkdownLabelKeepsEveryLineInPlace() throws {
+        let md = """
+        ### Optional terminal features (omp works without them)
+
+        - **`inline`**: an `o` message with `inline:true` on a `screen` surface draws it in place of the live inline chat and keeps the inline document hidden until it closes.
+        - **`jobs`**: right-click a running or queued job in the working row (omp 19.5.0).
+
+        ---
+        Plain paragraph after a rule.
+        1. numbered item
+        ## Input and launch
+        Closing line.
+        """
+        let session = makeSession()
+        let json = try String(data: JSONSerialization.data(withJSONObject: md, options: [.fragmentsAllowed]), encoding: .utf8)!
+        send(session, seq: 1, ops: roots() + #",["add","m1","main",null,{"id":"m1","k":"md","p":{"text":\#(json)}}]"#)
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        window.contentView = view
+        view.renderNow()
+        window.layoutIfNeeded()
+
+        /// Vertical midpoints (in pixels) of each run of rows holding glyph ink.
+        func lineMidpoints(_ label: NSView) -> [Double] {
+            guard let rep = label.bitmapImageRepForCachingDisplay(in: label.bounds) else { return [] }
+            label.cacheDisplay(in: label.bounds, to: rep)
+            var mids: [Double] = []
+            var runStart: Int?
+            for y in 0...rep.pixelsHigh {
+                let inked = y < rep.pixelsHigh && (0..<rep.pixelsWide).contains { x in
+                    guard let c = rep.colorAt(x: x, y: y) else { return false }
+                    return c.alphaComponent > 0.3 && max(c.redComponent, c.greenComponent, c.blueComponent) > 0.3
+                }
+                if inked, runStart == nil { runStart = y }
+                if !inked, let start = runStart {
+                    mids.append(Double(start + y - 1) / 2)
+                    runStart = nil
+                }
+            }
+            return mids
+        }
+
+        let mdLabels = labels(in: view).compactMap { $0 as? TspSelectableLabel }.filter { $0.isSelectable }
+        var lineCount = 0
+        for label in mdLabels {
+            let frameBefore = label.convert(label.bounds, to: nil)
+            let before = lineMidpoints(label)
+            lineCount += before.count
+            label.selectText(nil)
+            (label.currentEditor() as? NSTextView)?.setSelectedRange(NSRange(location: 3, length: 0))
+            window.layoutIfNeeded()
+            let during = lineMidpoints(label)
+            XCTAssertEqual(label.convert(label.bounds, to: nil), frameBefore)
+            XCTAssertEqual(during.count, before.count, label.stringValue)
+            for (b, d) in zip(before, during) {
+                // Antialiasing may move one edge row; a spacing mismatch moves the whole line ≥ 1pt.
+                XCTAssertEqual(b, d, accuracy: 0.5, "\(label.stringValue.prefix(20)): line at \(b) moved to \(d) on click")
+            }
+            window.makeFirstResponder(nil)
+        }
+        XCTAssertGreaterThanOrEqual(lineCount, 8)
+    }
+
     // MARK: Icons
 
     /// Every icon name omp sends (SpecFindMisc §6.1/§6.2 plus tool-head names) must resolve to an
