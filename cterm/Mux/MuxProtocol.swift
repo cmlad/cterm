@@ -377,6 +377,10 @@ nonisolated struct MuxClipboardRequest: Codable, Equatable, Sendable {
     var mimes: [String]
     var list: Bool
     var contents: [MuxClipboardContentDescriptor]
+
+    /// Writes are allowed without confirmation (Ghostty's default
+    /// `clipboard-write = allow`); reads ask unless already granted.
+    var requiresPrompt: Bool { kind == .read && !granted }
 }
 
 nonisolated struct MuxClipboardChunk: Codable, Equatable, Sendable {

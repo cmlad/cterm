@@ -773,7 +773,7 @@ final class GhosttyRuntime {
             }
         }
 
-        guard !request.granted else {
+        guard request.requiresPrompt else {
             perform(true)
             return
         }

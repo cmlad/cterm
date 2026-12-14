@@ -198,6 +198,18 @@ final class MuxTests: XCTestCase {
         XCTAssertNil(queue.beginNext())
     }
 
+    func testClipboardWritesSkipPromptButUngrantedReadsAsk() {
+        func request(_ kind: MuxClipboardKind, granted: Bool) -> MuxClipboardRequest {
+            MuxClipboardRequest(
+                id: UUID(), paneID: MuxPaneID(), token: 1, kind: kind, location: .standard,
+                name: "", granted: granted, canRemember: false, mimes: [], list: false, contents: []
+            )
+        }
+        XCTAssertFalse(request(.write, granted: false).requiresPrompt)
+        XCTAssertTrue(request(.read, granted: false).requiresPrompt)
+        XCTAssertFalse(request(.read, granted: true).requiresPrompt)
+    }
+
     func testPrimaryScrollbackTargetUsesPrimaryResidentBytes() {
         XCTAssertEqual(
             MuxRetention.primaryScrollbackLimit(

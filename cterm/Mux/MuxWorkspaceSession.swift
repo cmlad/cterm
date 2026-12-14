@@ -692,7 +692,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         }
         pending.inFlight = true
         pendingClipboardRequests[id] = pending
-        if pending.request.granted {
+        if !pending.request.requiresPrompt {
             fulfillClipboardRequest(id, presentingPrompt: false)
         } else {
             muxClipboardPromptQueue.enqueue(
