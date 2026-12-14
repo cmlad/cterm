@@ -66,6 +66,8 @@ xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Debug -derivedD
 
 Bundled builds register the per-user `com.cmlad.cterm.mux` LaunchAgent on demand. Development builds use a detached `cterm-mux` process. The daemon and GUI communicate over a user-only Unix socket at `~/Library/Application Support/cterm/mux-v1.sock`; `CTERM_MUX_SOCKET` or `--mux-socket <path>` selects an existing endpoint. Override endpoints are never auto-started.
 
+Debug builds are a separate app (`com.cmlad.cterm.dev`, shown as "cterm Dev") with their own detached daemon at `~/Library/Application Support/cterm-dev/mux-v1.sock`, so developing cterm never attaches to or replaces the daemon of an installed Release build.
+
 Application quit only detaches mirrors. Explicitly closing a pane, tab, or window destroys its daemon-owned process. The newest compatible client is the sole attached client. Sessions are in memory and do not survive daemon exit, reboot, or logout.
 
 ### Remote Linux & macOS over SSH / Tailscale

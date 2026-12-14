@@ -565,6 +565,10 @@ final class MuxClient {
 
     private func startDefaultDaemon() async throws {
         let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/cterm-mux").path
+        #if CTERM_DEV
+        // The LaunchAgent label is shared with release; debug daemons stay detached.
+        try spawnDetachedDaemon(helper: helper)
+        #else
         let plist = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents/com.cmlad.cterm.mux.plist").path
         if FileManager.default.isExecutableFile(atPath: helper), FileManager.default.fileExists(atPath: plist) {
             do {
@@ -582,6 +586,7 @@ final class MuxClient {
             }
         }
         try spawnDetachedDaemon(helper: helper)
+        #endif
     }
 
     private func spawnDetachedDaemon(helper: String) throws {

@@ -146,6 +146,10 @@ nonisolated struct MuxEndpoint: Equatable, Sendable {
             .appendingPathComponent(".local/state/cterm/mux-v1.sock")
         if stateCandidate.utf8.count < 104 { return stateCandidate }
         return "/tmp/cterm-\(getuid())/mux-v1.sock"
+        #elseif CTERM_DEV
+        // Debug builds run their own daemon so development never touches the daily one.
+        return (homeDirectory as NSString)
+            .appendingPathComponent("Library/Application Support/cterm-dev/mux-v1.sock")
         #else
         return (homeDirectory as NSString)
             .appendingPathComponent("Library/Application Support/cterm/mux-v1.sock")
