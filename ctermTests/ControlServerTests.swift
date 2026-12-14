@@ -188,9 +188,13 @@ final class ControlServerTests: XCTestCase {
         let markerPath = "/tmp/cterm-e2e-marker-\(runID).txt"
         let keyReadyPath = "/tmp/cterm-e2e-key-ready-\(runID).txt"
         let keyLogPath = "/tmp/cterm-e2e-keys-\(runID).bin"
-        let sourceURL = URL(fileURLWithPath: #filePath)
-        let repoRoot = sourceURL.deletingLastPathComponent().deletingLastPathComponent()
-        let shotsDir = repoRoot.appendingPathComponent(".build/e2e-shots", isDirectory: true)
+        let shotsDir: URL
+        if let envDir = ProcessInfo.processInfo.environment["CTERM_E2E_SHOTS_DIR"], !envDir.isEmpty {
+            shotsDir = URL(fileURLWithPath: envDir, isDirectory: true)
+        } else {
+            let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            shotsDir = repoRoot.appendingPathComponent(".build/e2e-shots", isDirectory: true)
+        }
         try FileManager.default.createDirectory(at: shotsDir, withIntermediateDirectories: true)
 
         let muxErr = Pipe()

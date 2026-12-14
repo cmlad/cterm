@@ -472,8 +472,15 @@ final class TspSurfaceView: NSView {
         TspHoverRevealContainer.handlePointerExit(from: self)
         if pointerShowsHandCursor {
             pointerShowsHandCursor = false
-            NSCursor.arrow.set()
+            setPointerCursor(.arrow)
         }
+    }
+
+    /// The cursor is system-wide: only the active app may change it, so background, `--no-activate`,
+    /// and test processes receiving (synthesized) hover events never restyle the user's pointer.
+    private func setPointerCursor(_ cursor: NSCursor) {
+        guard NSApp.isActive else { return }
+        cursor.set()
     }
 
     private func updatePointerHover(atWindowPoint windowPoint: NSPoint) {
@@ -515,11 +522,11 @@ final class TspSurfaceView: NSView {
         let wantsHand = (copyButton != nil) || (clickableBox != nil && !overTextInput)
         if wantsHand {
             pointerShowsHandCursor = true
-            NSCursor.pointingHand.set()
+            setPointerCursor(.pointingHand)
         } else if pointerShowsHandCursor {
             pointerShowsHandCursor = false
             if !overTextInput {
-                NSCursor.arrow.set()
+                setPointerCursor(.arrow)
             }
         }
     }

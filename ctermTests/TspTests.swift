@@ -2731,7 +2731,6 @@ final class TspTests: XCTestCase {
         )
         window.contentViewController = tree.rootViewController
         window.setContentSize(NSSize(width: 1200, height: 600))
-        window.makeKeyAndOrderFront(nil)
         window.layoutIfNeeded()
 
         let session = TspSession(role: .authoritative) { _ in }
@@ -3486,7 +3485,6 @@ f;{"sf":"s:1","s":1,"ops":[
         view.onPasteTextToTerminal = { text in pastedDrops.append(text) }
         view.frame = NSRect(x: 0, y: 0, width: 900, height: 500)
         window.contentView = view
-        window.makeKeyAndOrderFront(nil)
         view.renderNow()
         window.layoutIfNeeded()
 

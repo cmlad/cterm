@@ -1295,7 +1295,10 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     func setMouseVisible(_ visible: Bool) {
         mouseVisible = visible
-        NSCursor.setHiddenUntilMouseMoves(!visible)
+        // Hiding is system-wide; a background (`--no-activate`) app must not hide the user's pointer.
+        if visible || NSApp.isActive {
+            NSCursor.setHiddenUntilMouseMoves(!visible)
+        }
         window?.invalidateCursorRects(for: self)
     }
 

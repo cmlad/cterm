@@ -4,9 +4,19 @@
 - Agents often run **inside** a live `cterm` session. NEVER run `pkill`/`killall` on `cterm` or `cterm-mux`, and NEVER touch the default mux socket (`~/Library/Application Support/cterm/mux-v1.sock`).
 - Always isolate test runs with explicit `--socket /tmp/...` (for `cterm-mux`) and `--mux-socket /tmp/... --control-socket /tmp/... --no-activate` (for `cterm.app`), scrubbing inherited `CTERM_MUX_SOCKET`, `CTERM_CONTROL_SOCKET`, `TERN_PANE_SOCKET`, and `TERN_BLOCK_ID` env vars, and terminate only child PIDs you spawned.
 
+## Parallel Agents
+- Work in your own git worktree (`git worktree add ../cterm-wt/<task> -b <branch>`, then `ln -s ~/src/cterm/Vendor ../cterm-wt/<task>/Vendor` for the gitignored GhosttyKit build): edits, `.build/` DerivedData, snapshots, and e2e shots are then per-agent. Builds in a shared checkout compile other agents' half-finished edits.
+- NEVER share a `-derivedDataPath`, `CTERM_SNAPSHOT_DIR`, or `CTERM_E2E_SHOTS_DIR` with another agent (lock fights on `build.db`; binaries and PNGs overwritten mid-run). In a shared checkout, suffix each with a unique agent/task name (`.build/DerivedData-<task>`).
+- Pass env overrides to `xcodebuild test` with the `TEST_RUNNER_` prefix (`TEST_RUNNER_CTERM_SNAPSHOT_DIR=…`); bare variables do not reach the test process.
+
+## Don't Disturb the User's Desktop
+- NEVER launch `cTerm.app` without `--no-activate` (no `open`, no bare binary). `--no-activate` windows are accessory, ordered behind, ignore real mouse input, and never change the system cursor; drive them only through the control socket.
+- The test bundle (`TestDesktopGuard`) runs with a prohibited activation policy and fails any test that leaves a window on a real screen: keep test windows unordered (no `makeKeyAndOrderFront`/`orderFront`), or offscreen if a test truly needs one ordered in.
+- `screenshot` mode `screencapture` captures the real screen; use `view`/`window`/`content` unless the Ghostty Metal surface itself must be captured.
+
 ## Autonomous Testing & Visual Verification
 
-Prefer running tests via `xcodebuild` (allowlisted in `saferun`) with an isolated `-derivedDataPath` (e.g. `.build/DerivedData-test`) so concurrent builds/agents do not collide on `build.db`.
+Run tests via `xcodebuild` (allowlisted in `saferun`) with an `-derivedDataPath` of your own (see Parallel Agents); `.build/DerivedData-test` below stands for that path.
 
 ### 1. Fast UI & Layout Iteration (Offscreen Snapshots — ~1-2s, no app rebuild)
 Use the lightweight `ctermTests` scheme (skips rebuilding `cterm.app` and `cterm-mux`) after editing TSP views, `TabBarView`, `PaneTree` chrome, or AppKit layout/styling:
@@ -15,7 +25,7 @@ xcodebuild -project cterm.xcodeproj -scheme ctermTests -configuration Debug \
   -derivedDataPath .build/DerivedData-test \
   -only-testing:ctermTests/UiSnapshotTests test
 ```
-- Renders offscreen 2x Retina PNGs into `.build/snapshots/` (override dir with `CTERM_SNAPSHOT_DIR`) and asserts `ViewLayoutAudit` invariants (no `NaN`/negative frames, zero-sized text/controls, vertical text clipping, or horizontal overflow—including inside vertical-only scroll views).
+- Renders offscreen 2x Retina PNGs into `.build/snapshots/` (override dir with `TEST_RUNNER_CTERM_SNAPSHOT_DIR`) and asserts `ViewLayoutAudit` invariants (no `NaN`/negative frames, zero-sized text/controls, vertical text clipping, or horizontal overflow—including inside vertical-only scroll views).
 - Inspect the generated PNGs directly with the `read` tool to catch typography, spacing, clipping, contrast, or layout bugs visually, or diff before/after captures with `magick compare -metric AE before.png after.png diff.png`.
 - Add new fixtures in `ctermTests/UiSnapshotTests.swift` whenever fixing a visual regression so it stays covered.
 - Real omp documents: capture a live pane with the `dump_tsp` control command (e.g. resume a session with `omp --resume <copy-of-session.jsonl>` inside an isolated `cterm.app`), then render every page offscreen with `TEST_RUNNER_CTERM_TSP_DUMPS=/path/a.json:/path/b.json` (optional `TEST_RUNNER_CTERM_TSP_DUMP_WIDTH`) and `-only-testing:ctermTests/UiSnapshotTests/testRenderRecordedTspDumps` → `<snapshots>/dump-<name>/NNN.png`.
@@ -27,7 +37,7 @@ xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Debug \
   -derivedDataPath .build/DerivedData-test \
   -only-testing:ctermTests/ControlServerTests test
 ```
-- Writes live captures to `.build/e2e-shots/` (`e2e-window.png`, `e2e-tsp.png`, `e2e-tabbar.png`). Inspect with `read`.
+- Writes live captures to `.build/e2e-shots/` (override dir with `TEST_RUNNER_CTERM_E2E_SHOTS_DIR`; `e2e-window.png`, `e2e-tsp.png`, `e2e-tabbar.png`). Inspect with `read`.
 - To add a new end-to-end test scenario that runs without `saferun` prompts, add a test method in `ctermTests/ControlServerTests.swift` using the existing isolated `Process` + `sendControl` pattern.
 
 ### 3. Targeted Unit Tests (use `-scheme ctermTests` for fast runs)

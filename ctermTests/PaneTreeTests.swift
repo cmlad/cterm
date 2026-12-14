@@ -573,7 +573,6 @@ final class PaneTreeTests: XCTestCase {
             defer: false
         )
         window.contentView = container
-        window.orderBack(nil)
 
         let tabA = makeTab(prefix: "A", panes: 3, turns: 50)
         let tabB = makeTab(prefix: "B", panes: 3, turns: 50)

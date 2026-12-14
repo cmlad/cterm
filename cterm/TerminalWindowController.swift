@@ -185,6 +185,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             window.center()
         }
         window.setFrameAutosaveName("")
+        // `--no-activate` (agent/test) windows sit behind the user's windows: let real clicks and scrolls
+        // pass through so they can never activate the app or land in it. Control-socket input is
+        // delivered with `sendEvent` and is unaffected.
+        window.ignoresMouseEvents = session.appDelegate.noActivate
         let titlebarHeightSpacer = NSTitlebarAccessoryViewController()
         titlebarHeightSpacer.layoutAttribute = .bottom
         titlebarHeightSpacer.automaticallyAdjustsSize = false
