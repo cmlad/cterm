@@ -1774,7 +1774,42 @@ extension TspSurfaceView {
         let isInRow = ["row", "status", "buttons"].contains(parent?.kind ?? "")
         let wrap = node.props["wrap"]?.stringValue
         let wrapNone = wrap == "none" || isSingleLineRole || (isInRow && wrap == nil)
+        if wrapNone, !isSingleLineRole, let lines = node.props["lines"]?.intValue, lines > 1,
+           let clipped = Self.truncatedLines(attr, max: lines) {
+            // `wrap: "none"` with `lines: N` (a paste preview): up to N unwrapped lines, each ending in `…`.
+            // A single-line field would draw only the first line.
+            let label = makeLabel(clipped, selectable: true, wraps: true)
+            label.attributedStringValue = clipped // the cell's line break mode restyles every run
+            return label
+        }
         return makeLabel(attr, selectable: !isSingleLineRole, wraps: !wrapNone)
+    }
+
+    /// The first `max` lines of `attr`, each truncated at its tail instead of wrapping; nil when it is one line.
+    static func truncatedLines(_ attr: NSAttributedString, max: Int) -> NSAttributedString? {
+        let out = NSMutableAttributedString(attributedString: attr)
+        let s = out.mutableString
+        // Pasted text may carry `\r\n` / `\r`; each `\r` would draw as an extra paragraph.
+        s.replaceOccurrences(of: "\r\n", with: "\n", options: [], range: NSRange(location: 0, length: s.length))
+        s.replaceOccurrences(of: "\r", with: "\n", options: [], range: NSRange(location: 0, length: s.length))
+        var searchFrom = 0
+        for _ in 0..<max {
+            let r = s.range(of: "\n", options: [], range: NSRange(location: searchFrom, length: s.length - searchFrom))
+            guard r.location != NSNotFound else { searchFrom = s.length; break }
+            searchFrom = r.location + 1
+        }
+        if searchFrom < s.length { out.deleteCharacters(in: NSRange(location: searchFrom, length: s.length - searchFrom)) }
+        while s.hasSuffix("\n") { out.deleteCharacters(in: NSRange(location: s.length - 1, length: 1)) }
+        guard s.contains("\n") else { return nil }
+        let full = NSRange(location: 0, length: out.length)
+        var styles: [(NSRange, NSParagraphStyle?)] = []
+        out.enumerateAttribute(.paragraphStyle, in: full) { value, range, _ in styles.append((range, value as? NSParagraphStyle)) }
+        for (range, style) in styles {
+            let p = (style?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+            p.lineBreakMode = .byTruncatingTail
+            out.addAttribute(.paragraphStyle, value: p, range: range)
+        }
+        return out
     }
 
     /// Footnote definitions as a compact muted list under a short hairline.

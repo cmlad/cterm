@@ -27,6 +27,23 @@ final class TspCodeTests: XCTestCase {
         return out
     }
 
+    // MARK: Paste preview
+
+    func testPastePreviewShowsItsLinesUnwrapped() {
+        let long = String(repeating: "x", count: 400)
+        let view = render([
+            ##"["add","chip","main",null,{"id":"chip","k":"card","p":{"role":"omp.composer.chip","head":[{"t":"#1","s":"strong"}]},"c":[{"id":"chip/p","k":"text","p":{"spans":[{"t":"https://\##(long)\r\n\r\nHi, Fal.\r\n9 replies","s":"muted"}],"wrap":"none","lines":4}},{"id":"chip/n","k":"text","p":{"spans":[{"t":"+18 lines","s":"dim"}],"wrap":"none"}}]}]"##,
+        ], width: 600)
+        guard let preview = all(NSTextField.self, in: view).first(where: { $0.stringValue.hasPrefix("https://") }) else {
+            return XCTFail("paste preview label missing")
+        }
+        XCTAssertEqual(preview.stringValue, "https://\(long)\n\nHi, Fal.\n9 replies")
+        XCTAssertFalse(preview.usesSingleLineMode, "a single-line field draws only the first line")
+        let lineHeight = NSLayoutManager().defaultLineHeight(for: preview.font ?? .systemFont(ofSize: 13))
+        XCTAssertGreaterThanOrEqual(preview.frame.height, lineHeight * 4 - 1, "all four lines get room")
+        XCTAssertLessThan(preview.frame.height, lineHeight * 6, "the long first line truncates instead of wrapping")
+    }
+
     // MARK: Diff parsing
 
     func testUnifiedTextParsesHunksNumbersAndFunctionContext() {
