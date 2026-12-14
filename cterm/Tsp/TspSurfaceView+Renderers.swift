@@ -2840,7 +2840,8 @@ extension TspSurfaceView {
     }
 
     /// Wraps a single-line label so its glyph ink band, not its line box, sits at the wrapper's
-    /// vertical center: the full braille cell for the spinner (its frames change ink), the digit
+    /// vertical center: the six-dot braille band every spinner frame draws in (frames change ink;
+    /// the full eight-dot cell would center on the empty bottom row and sit the dots high), the digit
     /// band for elapsed timers, otherwise the cap-height band.
     static func inkCenteredWrapper(for label: NSTextField, kind: String) -> NSView {
         let text = label.attributedStringValue
@@ -2848,7 +2849,7 @@ extension TspSurfaceView {
             ?? label.font
         else { return label }
         var band = CGRect(x: 0, y: 0, width: 0, height: font.capHeight)
-        let sample = kind == "spinner" ? "⣿" : kind == "elapsed" ? "0123456789" : nil
+        let sample = kind == "spinner" ? "⠿" : kind == "elapsed" ? "0123456789" : nil
         if let sample {
             let line = CTLineCreateWithAttributedString(NSAttributedString(string: sample, attributes: [.font: font]))
             let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
