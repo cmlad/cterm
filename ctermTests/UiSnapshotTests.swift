@@ -295,6 +295,61 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertTrue(view.bounds.contains(footerFrame), "the ask's actions stay in the pane: \(footerFrame)")
     }
 
+    /// omp's `<booldeck>` card: its round ↺ ✕ ✎ ♥ buttons (and the icon-only skip) read as a list of
+    /// worded answers taken from their titles, answers first and Back last.
+    func testSnapshotTspSwipeDeckAnswersReadAsWords() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:deck","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        func card(_ key: String, role: String, title: String, text: String) -> String {
+            #"{"id":"t.deck/\#(key)","k":"col","p":{"role":"\#(role)","actions":{"swipe":{"left":"no","right":"yes","up":"note"}}},"c":[{"id":"t.deck/\#(key)/copy","k":"col","p":{"role":"omp.swipe.copy","gap":"xs"},"c":[{"id":"t.deck/\#(key)/copy/t","k":"text","p":{"role":"omp.swipe.title","wrap":"word","text":"\#(title)"}},{"id":"t.deck/\#(key)/copy/1","k":"text","p":{"role":"omp.ask.text","wrap":"word","text":"\#(text)"}}]},{"id":"t.deck/\#(key)/yes","k":"text","p":{"role":"omp.swipe.stamp","tone":"success","text":"Remove"}},{"id":"t.deck/\#(key)/no","k":"text","p":{"role":"omp.swipe.stamp","tone":"error","text":"Keep"}}]}"#
+        }
+        let frame = #"""
+        f;{"sf":"s:deck","s":1,"ops":[
+          ["add","main","s:deck",null,{"id":"main","k":"col"}],
+          ["add","t","main",null,{"id":"t","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
+            {"id":"t.head","k":"row","p":{"role":"omp.ask.card.head","gap":"sm"},"c":[{"id":"t.head/0","k":"text","p":{"role":"omp.ask.card.tag","spans":[{"t":"ask","s":"accent"}]}},{"id":"t.head/1","k":"text","p":{"role":"omp.ask.card.progress","spans":[{"t":"1 of 8","s":"muted"}]}}]},
+            {"id":"t.body","k":"col","p":{"role":"omp.ask.card.body","gap":"lg"},"c":[
+              {"id":"t.deck","k":"col","p":{"role":"omp.swipe.deck"},"c":[
+                \#(card("k1", role: "omp.swipe.next", title: "billing-fix-212", text: "Branch has unpushed commits.")),
+                \#(card("k0", role: "omp.swipe.card", title: "analytics-plat-9034", text: "PR 1068 MERGED, clean, nothing unpushed. Also delete local branch."))
+              ]},
+              {"id":"t.buttons","k":"row","p":{"role":"omp.swipe.buttons","align":"center","gap":"md"},"c":[
+                {"id":"t.buttons/undo","k":"button","p":{"label":"↺","tone":"warning","title":"Back  ↓","disabled":"This is the first card","actions":{"click":"undo"}}},
+                {"id":"t.buttons/no","k":"button","p":{"label":"✕","tone":"error","title":"Keep  ←","actions":{"click":"no"}}},
+                {"id":"t.buttons/note","k":"button","p":{"label":"✎","tone":"accent","title":"Note  ↑","actions":{"click":"note"}}},
+                {"id":"t.buttons/yes","k":"button","p":{"label":"♥","tone":"success","title":"Remove  →","actions":{"click":"yes"}}},
+                {"id":"t.buttons/skip","k":"button","p":{"label":"","icon":"frame-next","tone":"info","title":"Skip  s","actions":{"click":"skip"}}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 760, height: 560, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_swipe_deck_answers", view: view, window: window)
+
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        func texts(in root: NSView) -> [String] {
+            ((root as? NSTextField).map { [$0.stringValue] } ?? []) + root.subviews.flatMap { texts(in: $0) }
+        }
+        let ids = ["yes", "no", "skip", "note", "undo"].map { "tsp:t.buttons/\($0)" }
+        let rows = try ids.map { try XCTUnwrap(find($0, in: view), $0) }
+        XCTAssertEqual(rows.map(texts(in:)), [["Remove", "→"], ["Keep", "←"], ["Skip", "s"], ["Note", "↑"], ["Back", "↓"]])
+        let tops = rows.map { $0.convert($0.bounds, to: view).minY }
+        let flipped = view.isFlipped
+        XCTAssertEqual(tops, flipped ? tops.sorted() : tops.sorted(by: >), "answers first, Back last, one per row")
+        XCTAssertGreaterThan(rows[0].frame.width, 300, "each answer fills its row")
+    }
+
     // MARK: - Fixture 4: TabBarView States
 
     func testSnapshotTabBarAllStates() throws {

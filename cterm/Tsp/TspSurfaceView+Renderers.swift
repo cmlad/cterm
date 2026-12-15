@@ -3284,13 +3284,25 @@ extension TspSurfaceView {
     }
 
     func buildButton(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool) -> NSView {
-        let text = node.props["label"]?.stringValue ?? node.props["text"]?.stringValue
-        let icon = node.props["icon"]?.stringValue
+        // A card deck's button reads as its answer ("Remove") with its key, not omp's glyph.
+        let choice = swipeChoice(node, doc: doc)
+        let text = choice?.label ?? node.props["label"]?.stringValue ?? node.props["text"]?.stringValue
+        let icon = choice == nil ? node.props["icon"]?.stringValue : nil
         let label = (text?.isEmpty == false || icon == nil) ? (text ?? "Action") : nil
+        let keyHint = choice?.key.map {
+            makeLabel(
+                NSAttributedString(string: $0, attributes: [
+                    .font: TspPalette.bodyFont(sans: sans, size: 12),
+                    .foregroundColor: TspPalette.muted,
+                ]),
+                selectable: false,
+                wraps: false
+            )
+        }
         let plate = buildOmpButtonPlate(
             label: label.map { NSAttributedString(string: $0, attributes: [.font: TspPalette.bodyFont(sans: sans, size: 13)]) },
             icon: icon,
-            trailing: [],
+            trailing: keyHint.map { [$0] } ?? [],
             node: node,
             doc: doc,
             sans: sans

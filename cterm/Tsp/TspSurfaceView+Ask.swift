@@ -152,9 +152,7 @@ extension TspSurfaceView {
             let label = askLabel(node, doc: doc, sans: sans, size: 10, weight: .regular, color: TspPalette.dim, wraps: false)
             return askCentered(label)
         case "omp.swipe.buttons":
-            let row = buildStack(node, orientation: .horizontal, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
-            if let stack = row as? NSStackView { stack.spacing = 14 }
-            return askCentered(row)
+            return buildSwipeChoices(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "omp.swipe.stamp":
             return askEmpty()
         default:
@@ -877,6 +875,37 @@ extension TspSurfaceView {
         return card
     }
 
+    /// The deck's buttons as a list of worded answers (answers first, Back last) in place of omp's
+    /// round ↺ ✕ ✎ ♥ glyphs: cterm cannot drag a card, so each choice has to say what it does.
+    private func buildSwipeChoices(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        let order = ["yes", "no", "skip", "note", "undo"]
+        func rank(_ button: TspNode) -> Int {
+            order.firstIndex { button.id.hasSuffix("/\($0)") || button.id.hasSuffix(".\($0)") } ?? order.count
+        }
+        let buttons = askVisibleChildren(node, doc: doc).enumerated()
+            .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
+            .map(\.element)
+        let stack = askVerticalStack(spacing: 6)
+        for button in buttons {
+            let view = buildView(for: button, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            stack.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        return askCentered(stack, maxWidth: 420)
+    }
+
+    /// A deck button's words: omp titles each `<answer>  <key>` with the deck's own yes/no labels
+    /// ("Remove  →"); nil off the deck.
+    func swipeChoice(_ node: TspNode, doc: TspDocument) -> (label: String, key: String?)? {
+        guard node.parentId.flatMap({ doc.node($0) })?.role == "omp.swipe.buttons",
+              let title = node.props["title"]?.stringValue else { return nil }
+        let parts = title.components(separatedBy: "  ")
+        let label = parts[0].trimmingCharacters(in: .whitespaces)
+        guard !label.isEmpty else { return nil }
+        let key = parts.dropFirst().joined(separator: "  ").trimmingCharacters(in: .whitespaces)
+        return (label, key.isEmpty ? nil : key)
+    }
+
     // MARK: Buttons
 
     /// Whether `node` sits in a sheet (overlay panel, the ask docked or inline) where a button says
@@ -895,7 +924,7 @@ extension TspSurfaceView {
 
     /// omp's button plate (`button` nodes and the `omp.btn` rows older omp builds send): a filled
     /// control, the primary (`tone: accent` / `variant: primary`) inverted, danger tinted, quiet bare,
-    /// `on` lifted, `disabled` dimmed. Option pills sit on their track; the swipe deck's are round.
+    /// `on` lifted, `disabled` dimmed. Option pills sit on their track; the swipe deck's fill its list row.
     func buildOmpButtonPlate(
         label: NSAttributedString?,
         icon: String?,
@@ -909,9 +938,9 @@ extension TspSurfaceView {
         let tone = node.props["tone"]?.stringValue
         let variant = node.props["variant"]?.stringValue
         let isPill = role == "omp.ask.pill" || role == "omp.ask.pill.more"
-        let isRound = parentRole == "omp.swipe.buttons"
-        let isPrimary = !isPill && (variant == "primary" || (tone == "accent" && !isRound))
-        let isDanger = variant == "danger" || (tone == "error" && !isRound)
+        let isDeckChoice = parentRole == "omp.swipe.buttons"
+        let isPrimary = !isPill && (variant == "primary" || (tone == "accent" && !isDeckChoice))
+        let isDanger = variant == "danger" || (tone == "error" && !isDeckChoice)
         // The ask's Hide steps back from the answer actions.
         let isQuiet = variant == "quiet" || variant == "bare"
             || (node.id.hasSuffix("/hide") && isInOmpSheet(node, doc: doc))
@@ -923,8 +952,8 @@ extension TspSurfaceView {
         if isPill {
             ink = isOn ? TspPalette.fg : (role == "omp.ask.pill.more" ? TspPalette.muted : TspAskStyle.secondaryText)
             fill = isOn ? TspAskStyle.fillStrong : .clear
-        } else if isRound {
-            ink = tone.map { TspPalette.color(forTone: $0) } ?? TspPalette.fg
+        } else if isDeckChoice {
+            ink = TspPalette.fg
             fill = TspAskStyle.fill
         } else if isPrimary {
             ink = TspAskStyle.primaryInk
@@ -945,8 +974,8 @@ extension TspSurfaceView {
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 6
-        row.setHuggingPriority(.required, for: .horizontal)
-        let fontSize: CGFloat = isRound ? 17 : (isSmall ? 12.5 : 13)
+        row.setHuggingPriority(isDeckChoice ? .defaultLow : .required, for: .horizontal)
+        let fontSize: CGFloat = isSmall ? 12.5 : 13
         if let icon, !isPill, let symbol = TspPalette.symbolName(forIcon: icon),
            let image = NSImage(systemSymbolName: symbol, accessibilityDescription: icon) {
             let view = NSImageView(image: image.withSymbolConfiguration(.init(pointSize: fontSize - 1, weight: .medium)) ?? image)
@@ -960,6 +989,8 @@ extension TspSurfaceView {
             restyled.addAttribute(.foregroundColor, value: ink, range: NSRange(location: 0, length: restyled.length))
             let field = makeLabel(restyled, selectable: false, wraps: false)
             field.setContentCompressionResistancePriority(isPill ? .init(200) : .required, for: .horizontal)
+            // A deck answer reads on the left of its row, its key hint on the right.
+            if isDeckChoice { field.setContentHuggingPriority(.defaultLow, for: .horizontal) }
             row.addArrangedSubview(field)
         }
         trailing.forEach { row.addArrangedSubview($0) }
@@ -969,28 +1000,19 @@ extension TspSurfaceView {
         plate.wantsLayer = true
         plate.layer?.backgroundColor = fill.cgColor
         plate.addSubview(row)
-        plate.alphaValue = node.props["disabled"]?.boolValue == true ? 0.4 : 1
-        plate.setContentHuggingPriority(.required, for: .horizontal)
-        if isRound {
-            let side: CGFloat = 44
-            plate.layer?.cornerRadius = side / 2
-            NSLayoutConstraint.activate([
-                plate.widthAnchor.constraint(equalToConstant: side),
-                plate.heightAnchor.constraint(equalToConstant: side),
-                row.centerXAnchor.constraint(equalTo: plate.centerXAnchor),
-                row.centerYAnchor.constraint(equalTo: plate.centerYAnchor),
-            ])
-        } else {
-            let height: CGFloat = isSmall ? 24 : 28
-            let hPad: CGFloat = isSmall ? 9 : 10
-            plate.layer?.cornerRadius = isPill ? 6 : 8
-            NSLayoutConstraint.activate([
-                plate.heightAnchor.constraint(equalToConstant: height),
-                row.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: hPad),
-                row.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -hPad),
-                row.centerYAnchor.constraint(equalTo: plate.centerYAnchor),
-            ])
-        }
+        // omp sends `disabled` as a reason string ("This is the first card") as well as a bool.
+        let disabled = node.props["disabled"]
+        plate.alphaValue = disabled?.boolValue == true || disabled?.stringValue != nil ? 0.4 : 1
+        plate.setContentHuggingPriority(isDeckChoice ? .defaultLow : .required, for: .horizontal)
+        let height: CGFloat = isDeckChoice ? 32 : (isSmall ? 24 : 28)
+        let hPad: CGFloat = isDeckChoice ? 12 : (isSmall ? 9 : 10)
+        plate.layer?.cornerRadius = isPill ? 6 : 8
+        NSLayoutConstraint.activate([
+            plate.heightAnchor.constraint(equalToConstant: height),
+            row.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: hPad),
+            row.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -hPad),
+            row.centerYAnchor.constraint(equalTo: plate.centerYAnchor),
+        ])
         return plate
     }
 }
