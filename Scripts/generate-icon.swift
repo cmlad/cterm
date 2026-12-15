@@ -214,7 +214,7 @@ ctx.fillPath()
 
 ctx.restoreGState() // end outerPath clip
 
-// 4. Deep black recessed terminal screen
+// 4. Deep black recessed screen
 ctx.saveGState()
 ctx.addPath(innerPath)
 ctx.clip()
@@ -256,64 +256,32 @@ ctx.drawLinearGradient(
     options: []
 )
 
-// 5. Prompt mark: "> _"
-let screenLeft = innerRect.minX
-let screenTop = innerRect.maxY
-
-let promptX = screenLeft + 100.0
-let promptTopY = screenTop - 122.0
-let strokeW: CGFloat = 34.0
-let glyphH: CGFloat = 164.0
-let promptMidY = promptTopY - glyphH / 2.0
-let promptBotY = promptTopY - glyphH
-
-func buildPromptShape() -> CGPath {
-    let combined = CGMutablePath()
-
-    let chevLeft = promptX
-    let chevW: CGFloat = 104.0
-    let chevHalfH: CGFloat = 68.0
-    let chevPath = CGMutablePath()
-    chevPath.move(to: CGPoint(x: chevLeft, y: promptMidY + chevHalfH))
-    chevPath.addLine(to: CGPoint(x: chevLeft + chevW, y: promptMidY))
-    chevPath.addLine(to: CGPoint(x: chevLeft, y: promptMidY - chevHalfH))
-    combined.addPath(chevPath.copy(
-        strokingWithWidth: strokeW,
-        lineCap: .butt,
-        lineJoin: .miter,
-        miterLimit: 4.0
-    ))
-
-    let underLeft = chevLeft + chevW + 84.0
-    let underW: CGFloat = 140.0
-    let underH: CGFloat = strokeW
-    let underRect = CGRect(x: underLeft, y: promptBotY - 10.0, width: underW, height: underH)
-    combined.addPath(CGPath(roundedRect: underRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil))
-
-    return combined
-}
-
-let promptPath = buildPromptShape()
+// 5. Block cursor at the top-left prompt position
+let cursorSize = CGSize(width: 175.0, height: 240.0)
+let cursorRect = CGRect(
+    x: innerRect.minX + 91.0,
+    y: innerRect.maxY - 122.0 - cursorSize.height,
+    width: cursorSize.width,
+    height: cursorSize.height
+)
 
 ctx.saveGState()
-ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 11, color: color(0xFFFFFF, alpha: 0.14))
-ctx.addPath(promptPath)
+ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 16, color: color(0xFFFFFF, alpha: 0.14))
 ctx.setFillColor(color(0xEDF1F6, alpha: 1.0))
-ctx.fillPath()
+ctx.fill(cursorRect)
 ctx.restoreGState()
 
 ctx.saveGState()
-ctx.addPath(promptPath)
-ctx.clip()
-let glyphGrad = makeGradient([
+ctx.clip(to: cursorRect)
+let cursorGrad = makeGradient([
     (0.00, 0xFFFFFF, 1.0),
     (0.45, 0xF0F3F8, 1.0),
     (1.00, 0xB8C0CC, 1.0),
 ])
 ctx.drawLinearGradient(
-    glyphGrad,
-    start: CGPoint(x: 0, y: promptTopY + 14),
-    end: CGPoint(x: 0, y: promptBotY - 28),
+    cursorGrad,
+    start: CGPoint(x: 0, y: cursorRect.maxY),
+    end: CGPoint(x: 0, y: cursorRect.minY),
     options: []
 )
 ctx.restoreGState()
