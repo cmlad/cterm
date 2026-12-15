@@ -25,6 +25,8 @@ enum TspPalette {
     static let dim = NSColor(srgbRed: 0.40, green: 0.41, blue: 0.43, alpha: 1)
     static let accent = NSColor(srgbRed: 0.72, green: 0.75, blue: 0.79, alpha: 1)
     static let link = NSColor(srgbRed: 0.54, green: 0.70, blue: 0.88, alpha: 1)
+    /// Markdown hyperlinks: the vivid system link blue.
+    static let hyperlink = NSColor.linkColor
     static let success = NSColor(srgbRed: 0.36, green: 0.80, blue: 0.56, alpha: 1)
     /// Softened green for inline code spans (between sage and `success`); path-like code keeps `success`.
     static let code = NSColor(srgbRed: 0.50, green: 0.76, blue: 0.60, alpha: 1)

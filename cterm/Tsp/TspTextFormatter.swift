@@ -913,7 +913,7 @@ enum TspTextFormatter {
                 appendPlain(text[plainStart..<i])
                 out.append(NSAttributedString(string: link.text, attributes: [
                     .font: baseFont,
-                    .foregroundColor: TspPalette.accent,
+                    .foregroundColor: TspPalette.hyperlink,
                     .link: link.href,
                     .tspHoverUnderline: link.href,
                     .paragraphStyle: paraStyle,
@@ -1020,7 +1020,7 @@ enum TspTextFormatter {
                         let url = String(text[text.index(after: afterBracket)..<closeParen])
                         out.append(NSAttributedString(string: label, attributes: [
                             .font: baseFont,
-                            .foregroundColor: TspPalette.accent,
+                            .foregroundColor: TspPalette.hyperlink,
                             .link: url,
                             .tspHoverUnderline: url,
                             .paragraphStyle: paraStyle,
