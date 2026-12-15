@@ -90,6 +90,28 @@ final class TspInlineCoverTests: XCTestCase {
         XCTAssertNil(inline.document.node("sub-0"))
     }
 
+    /// Scrolling up a few points from the end releases the pin: frames that grow the transcript keep
+    /// the viewport where the user left it, and returning to the end pins it again.
+    @MainActor
+    func testSmallScrollUpFromEndIsNotSnappedBackByRenders() throws {
+        let session = makeSession()
+        let view = makeView(session)
+        XCTAssertTrue(isScrolledToEnd(view))
+
+        view.scrollMain(dy: -8)
+        let heldY = try XCTUnwrap(view.debugInspectionState["scroll_y"] as? Double)
+        for seq in 2...4 {
+            session.handleApcPayload(Data(#"f;{"sf":"s:1","s":\#(seq),"ops":[["add","grow-\#(seq)","main",null,{"id":"grow-\#(seq)","k":"text","p":{"text":"row \#(seq)"}}]]}"#.utf8))
+            view.renderNow()
+            XCTAssertEqual(view.debugInspectionState["scroll_y"] as? Double, heldY, "frame \(seq) must not snap to the end")
+        }
+
+        view.scrollMain(toBottom: true)
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":5,"ops":[["add","grow-5","main",null,{"id":"grow-5","k":"text","p":{"text":"row 5"}}]]}"#.utf8))
+        view.renderNow()
+        XCTAssertTrue(isScrolledToEnd(view), "at the end, new content keeps the transcript pinned")
+    }
+
     @MainActor
     func testPlainScreenSurfaceCoversInlineAtOnceAndStartsAtTop() throws {
         let session = makeSession()

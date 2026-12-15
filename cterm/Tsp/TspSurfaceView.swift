@@ -34,6 +34,11 @@ final class TspSurfaceView: NSView {
     let dockSeparator = NSView()
     let dockContainer = FlippedView()
     let layerHost = TspLayerHostView()
+    /// Inline transcripts stick to their bottom while this is set. It follows the viewport's position
+    /// whenever the clip origin moves (user or programmatic scroll), never content growth, so
+    /// scrolling up a few points releases the pin instead of being snapped back by the next render.
+    var mainFollowsBottom = true
+    var lastObservedMainClipOriginY: CGFloat = 0
 
     /// Incremental cache of top-level `main` child views keyed by node ID (§5.1).
     var mainItemCache: [String: (view: NSView, subtreeVersion: UInt64, foldVersion: UInt64, blobVersion: UInt64, hasLiveClock: Bool)] = [:]
@@ -617,7 +622,7 @@ final class TspSurfaceView: NSView {
         }
         nativeEditorView.onContentHeightChanged = { [weak self] in
             guard let self else { return }
-            let wasNearBottom = (self.session.activeSurface?.drawsInline == true) && self.isMainScrolledNearBottom()
+            let wasNearBottom = (self.session.activeSurface?.drawsInline == true) && self.mainFollowsBottom
             let savedOrigin = self.mainScrollView.contentView.bounds.origin
             if self.updateNativeEditorHeightAndPlaceholder() {
                 self.layoutSubtreeIfNeeded()
@@ -841,6 +846,12 @@ final class TspSurfaceView: NSView {
         mainWidth.priority = .init(999)
         mainStackWidthConstraint = mainWidth
         mainWidth.isActive = true
+        clipView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: clipView, queue: nil) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.mainClipBoundsDidChange()
+            }
+        }
         for name in [NSScrollView.willStartLiveScrollNotification, NSScrollView.didLiveScrollNotification] {
             NotificationCenter.default.addObserver(forName: name, object: mainScrollView, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -1112,7 +1123,7 @@ final class TspSurfaceView: NSView {
     }
 
     func handleAsyncDiagramRendered() {
-        let wasNearBottom = (session.activeSurface?.drawsInline == true) && isMainScrolledNearBottom()
+        let wasNearBottom = (session.activeSurface?.drawsInline == true) && mainFollowsBottom
         let savedOrigin = mainScrollView.contentView.bounds.origin
         layoutSubtreeIfNeeded()
         if wasNearBottom {
@@ -1289,7 +1300,7 @@ final class TspSurfaceView: NSView {
         let savedScrollOrigin = mainScrollView.contentView.bounds.origin
         let foldChanged = (session.localFoldVersion != lastRenderedFoldVersion)
         lastRenderedFoldVersion = session.localFoldVersion
-        let wasNearBottom = surface.drawsInline && isMainScrolledNearBottom()
+        let wasNearBottom = surface.drawsInline && mainFollowsBottom
         hasLiveClockNodes = false
         mainHasLiveClockNodes = false
         let dockVer = doc.dockNode?.subtreeVersion ?? 0
@@ -1460,11 +1471,14 @@ final class TspSurfaceView: NSView {
         clip.scroll(to: NSPoint(x: 0, y: 0))
         mainScrollView.reflectScrolledClipView(clip)
     }
-    func isMainScrolledNearBottom() -> Bool {
+    /// Re-derives `mainFollowsBottom` only when the clip origin moved; viewport resizes (dock growth)
+    /// and content growth keep the current pin.
+    func mainClipBoundsDidChange() {
         let clip = mainScrollView.contentView
-        let docHeight = mainContentView.frame.height
-        let visibleMaxY = clip.bounds.origin.y + clip.bounds.height
-        return docHeight <= clip.bounds.height + 1 || (docHeight - visibleMaxY) <= 44
+        let y = clip.bounds.origin.y
+        guard abs(y - lastObservedMainClipOriginY) > 0.01 else { return }
+        lastObservedMainClipOriginY = y
+        mainFollowsBottom = mainContentView.frame.height - (y + clip.bounds.height) <= 1
     }
 
     func scrollMainToBottom() {
@@ -1472,6 +1486,7 @@ final class TspSurfaceView: NSView {
         let maxY = max(0, mainContentView.frame.height - clip.bounds.height)
         clip.scroll(to: NSPoint(x: 0, y: maxY))
         mainScrollView.reflectScrolledClipView(clip)
+        mainFollowsBottom = true
     }
 
     func applyScrollAmount(_ amount: String) {

@@ -3777,7 +3777,7 @@ extension TspSurfaceView {
 
     /// Applies a reveal step, keeping an inline transcript pinned to its bottom if it was there.
     func applyStreamingReveal(_ change: () -> Void) {
-        let follow = session.activeSurface?.drawsInline == true && isMainScrolledNearBottom()
+        let follow = session.activeSurface?.drawsInline == true && mainFollowsBottom
         change()
         guard follow else { return }
         layoutSubtreeIfNeeded()
