@@ -257,7 +257,7 @@ ctx.drawLinearGradient(
 )
 
 // 5. Block cursor at the top-left prompt position
-let cursorSize = CGSize(width: 175.0, height: 256.0)
+let cursorSize = CGSize(width: 159.0, height: 256.0)
 let cursorRect = CGRect(
     x: innerRect.minX + 91.0,
     y: innerRect.maxY - 362.0,
