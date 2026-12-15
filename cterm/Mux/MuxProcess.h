@@ -49,6 +49,8 @@ int cterm_spawn_detached_mux_socket(
     pid_t *out_pid
 );
 int cterm_proxy_stdio_to_socket(int sock_fd);
+/// PID of the process on the other end of a connected Unix socket, or -1 with errno set.
+pid_t cterm_socket_peer_pid(int sock_fd);
 int cterm_spawn_ssh_proxy(
     const char *host,
     const char *remote_command,

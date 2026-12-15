@@ -25,6 +25,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <libproc.h>
+#include <sys/un.h>
 #include <sys/termios.h>
 #include <util.h>
 #else
@@ -443,6 +444,20 @@ done:
 #endif
 }
 
+pid_t cterm_socket_peer_pid(int sock_fd) {
+#ifdef __APPLE__
+    pid_t pid = 0;
+    socklen_t length = sizeof(pid);
+    if (getsockopt(sock_fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) != 0) return -1;
+    return pid;
+#else
+    struct ucred cred;
+    socklen_t length = sizeof(cred);
+    if (getsockopt(sock_fd, SOL_SOCKET, SO_PEERCRED, &cred, &length) != 0) return -1;
+    return cred.pid;
+#endif
+}
+
 int cterm_proxy_stdio_to_socket(int sock_fd) {
     if (sock_fd < 0) return EINVAL;
     (void)set_nonblocking_cloexec(sock_fd);
@@ -601,6 +616,7 @@ int cterm_spawn_ssh_proxy(
         "/usr/bin/ssh",
         "-T",
         "-o", "BatchMode=yes",
+        "-o", "ClearAllForwardings=yes",
         "-o", "ConnectTimeout=15",
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3",

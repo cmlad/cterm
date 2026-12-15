@@ -51,6 +51,8 @@ final class MuxClient {
         return nil
     }
     private var instance: UUID?
+    /// Build tag of the daemon actually serving this client; `nil` for daemons that predate reporting it.
+    private(set) var serverBuild: String?
     private(set) var replacedServerInstance = false
     private var token = UUID()
     private var fd: Int32 = -1
@@ -158,6 +160,25 @@ final class MuxClient {
                 NSLocalizedDescriptionKey: "The multiplexer (PID \(pid)) did not exit.",
             ])
         }
+    }
+
+    /// Stops the remote daemon serving this connection (ending every pane it owns) and reconnects,
+    /// which starts the cterm-mux build installed on the host.
+    func restartRemoteDaemon() async throws {
+        guard case .ssh(let host) = transport else {
+            throw NSError(domain: "cterm.mux", code: Int(ENOTCONN), userInfo: [
+                NSLocalizedDescriptionKey: "Not connected to a remote multiplexer.",
+            ])
+        }
+        intentionallyDisconnected = true
+        disconnectTransport()
+        state = .disconnected
+        delegate?.muxClientTransportClosed(self)
+        defer {
+            intentionallyDisconnected = false
+            retryConnect()
+        }
+        try await MuxSshBootstrap.stopRemoteDaemon(host: host)
     }
 
     func disconnectPermanently() {
@@ -405,11 +426,14 @@ final class MuxClient {
 
     private func handle(_ message: MuxMessage) -> Bool {
         switch message {
-        case .serverHello(let major, let serverInstance):
+        case .serverHello(let major, let serverInstance, let build):
             guard major == MuxProtocolVersion.major else {
-                fail(MuxProtocolError.malformedMessage("mux protocol version mismatch"))
+                fail(MuxProtocolError.malformedMessage(
+                    "The running cterm-mux speaks protocol \(major); this cTerm needs \(MuxProtocolVersion.major). Its sessions keep running; restart that server yourself once they are done."
+                ))
                 return true
             }
+            serverBuild = build
             let sameInstance = instance == serverInstance
             replacedServerInstance = instance != nil && !sameInstance
             instance = serverInstance
@@ -557,9 +581,8 @@ final class MuxClient {
         disconnectTransport()
         guard !intentionallyDisconnected, state != .displaced else { return }
         if case .ssh(let host) = transport, !hadAttachedInstance {
-            let detail = stderrText.isEmpty
-                ? "SSH connection to \(host) closed before multiplexer handshake."
-                : stderrText
+            let detail = "cterm-mux proxy on \(host) exited before the multiplexer handshake"
+                + (stderrText.isEmpty ? "." : ":\n\(stderrText)")
             fail(MuxSshError.sshFailed(detail))
             return
         }

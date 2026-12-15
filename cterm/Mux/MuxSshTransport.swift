@@ -5,7 +5,7 @@ nonisolated enum MuxSshError: LocalizedError {
     case invalidHost(String)
     case sshFailed(String)
     case unsupportedRemotePlatform(os: String, arch: String)
-    case missingBundledBinary(os: String, arch: String)
+    case missingBundledBinary(host: String, os: String, arch: String, remoteVersion: String)
     case uploadFailed(String)
 
     var errorDescription: String? {
@@ -14,8 +14,12 @@ nonisolated enum MuxSshError: LocalizedError {
         case .sshFailed(let message): message
         case .unsupportedRemotePlatform(let os, let arch):
             "Remote platform \(os)/\(arch) is not supported."
-        case .missingBundledBinary(let os, let arch):
-            "cterm-mux binary for \(os)/\(arch) is not bundled in cTerm.app. Run Scripts/build-linux-mux.sh and rebuild."
+        case .missingBundledBinary(let host, let os, let arch, let remoteVersion):
+            """
+            \(host) needs \(MuxProtocolVersion.daemonBuildTag) (installed: \
+            \(remoteVersion.isEmpty ? "none" : remoteVersion)), but this cTerm.app does not bundle \
+            the \(os) \(arch) binary. \(os == "Linux" ? "Run Scripts/build-linux-mux.sh, then rebuild cTerm." : "Rebuild cTerm.")
+            """
         case .uploadFailed(let message):
             "Failed to install cterm-mux on remote host: \(message)"
         }
@@ -65,7 +69,7 @@ nonisolated enum MuxSshBootstrap {
             guard probe.status == 0 else {
                 let detail = probe.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 throw MuxSshError.sshFailed(
-                    detail.isEmpty ? "ssh to \(host) exited with status \(probe.status)" : detail
+                    "ssh \(host) exited with status \(probe.status)" + (detail.isEmpty ? "." : ":\n\(detail)")
                 )
             }
 
@@ -74,7 +78,10 @@ nonisolated enum MuxSshBootstrap {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             guard lines.count >= 3 else {
-                throw MuxSshError.sshFailed("Unexpected SSH probe output from \(host).")
+                let output = (probe.stdout + probe.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+                throw MuxSshError.sshFailed(
+                    "Unexpected SSH probe output from \(host)" + (output.isEmpty ? "." : ":\n\(output)")
+                )
             }
             let remoteOS = lines[0]
             let remoteArch = lines[1]
@@ -83,12 +90,18 @@ nonisolated enum MuxSshBootstrap {
 
             if remoteVersion != MuxProtocolVersion.daemonBuildTag {
                 let localBinaryURL = try resolveLocalBinary(
+                    host: host,
                     remoteOS: remoteOS,
                     remoteArch: remoteArch,
+                    remoteVersion: remoteVersion,
                     resourcesURL: resourcesURL,
                     macHelperURL: macHelperURL
                 )
-                onStatus("Installing cterm-mux on \(host) (\(remoteOS) \(remoteArch))…")
+                onStatus(
+                    remoteVersion.isEmpty
+                        ? "Installing cterm-mux on \(host) (\(remoteOS) \(remoteArch))…"
+                        : "Updating cterm-mux on \(host): \(remoteVersion) → \(MuxProtocolVersion.daemonBuildTag)…"
+                )
                 let rawBinaryData = try Data(contentsOf: localBinaryURL)
                 try Task.checkCancellation()
                 let compressed = remoteHasGunzip ? gzipCompress(rawBinaryData) : nil
@@ -100,7 +113,7 @@ nonisolated enum MuxSshBootstrap {
                 guard install.status == 0 else {
                     let detail = install.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                     throw MuxSshError.uploadFailed(
-                        detail.isEmpty ? "exit status \(install.status)" : detail
+                        "\(host): " + (detail.isEmpty ? "exit status \(install.status)" : detail)
                     )
                 }
             }
@@ -131,9 +144,25 @@ nonisolated enum MuxSshBootstrap {
         }.value
     }
 
+    /// Stops the default cterm-mux daemon on `host`, ending every pane it owns.
+    static func stopRemoteDaemon(host: String) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let result = try runSshCommand(host: host, command: MuxSshRemoteScripts.stopCommand, stdinData: nil)
+            guard result.status == 0 else {
+                let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                throw MuxSshError.sshFailed(
+                    "Stopping cterm-mux on \(host) exited with status \(result.status)"
+                        + (detail.isEmpty ? "." : ":\n\(detail)")
+                )
+            }
+        }.value
+    }
+
     private static func resolveLocalBinary(
+        host: String,
         remoteOS: String,
         remoteArch: String,
+        remoteVersion: String,
         resourcesURL: URL?,
         macHelperURL: URL?
     ) throws -> URL {
@@ -159,12 +188,12 @@ nonisolated enum MuxSshBootstrap {
             if fm.isReadableFile(atPath: cwdCandidate.path) {
                 return cwdCandidate
             }
-            throw MuxSshError.missingBundledBinary(os: remoteOS, arch: remoteArch)
+            throw MuxSshError.missingBundledBinary(host: host, os: remoteOS, arch: remoteArch, remoteVersion: remoteVersion)
         case "Darwin":
             if let macHelperURL, fm.isReadableFile(atPath: macHelperURL.path) {
                 return macHelperURL
             }
-            throw MuxSshError.missingBundledBinary(os: remoteOS, arch: remoteArch)
+            throw MuxSshError.missingBundledBinary(host: host, os: remoteOS, arch: remoteArch, remoteVersion: remoteVersion)
         default:
             throw MuxSshError.unsupportedRemotePlatform(os: remoteOS, arch: remoteArch)
         }
@@ -222,6 +251,7 @@ nonisolated enum MuxSshBootstrap {
         process.arguments = [
             "-T",
             "-o", "BatchMode=yes",
+            "-o", "ClearAllForwardings=yes",
             "-o", "ConnectTimeout=15",
             "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=3",

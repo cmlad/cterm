@@ -9,7 +9,9 @@ import Foundation
 
 nonisolated enum MuxProtocolVersion {
     static let major = 1
-    static let daemonBuildTag = "cterm-mux-v1-2026-12-13"
+    /// `cterm-mux <major>.<build>`. Bump the build whenever cterm-mux changes: connecting installs
+    /// the new binary on remote hosts, and a server still running an older build shows `*`.
+    static let daemonBuildTag = "cterm-mux 1.1"
 }
 
 nonisolated enum MuxLimits {
@@ -483,7 +485,8 @@ nonisolated struct MuxErrorPayload: Codable, Equatable, Sendable {
 
 nonisolated enum MuxMessage: Codable, Sendable {
     case clientHello(major: Int)
-    case serverHello(major: Int, instance: UUID)
+    /// `build` is the running daemon's `daemonBuildTag`; daemons older than this field send none.
+    case serverHello(major: Int, instance: UUID, build: String?)
     case attach(kind: MuxAttachKind, token: UUID)
     case attachManifest(MuxWorkspaceManifest)
     case attachReady

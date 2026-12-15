@@ -13,11 +13,12 @@ private enum MuxCommand {
     case version
     case serve(endpoint: MuxEndpoint, autoStarted: Bool)
     case proxy(endpoint: MuxEndpoint)
+    case stop(endpoint: MuxEndpoint)
 
     init(arguments: [String], environment: [String: String]) throws {
         guard arguments.count >= 2 else {
             throw MuxProtocolError.invalidEndpoint(
-                "usage: cterm-mux <serve|proxy|version> [--socket PATH] [--auto-started]"
+                "usage: cterm-mux <serve|proxy|stop|version> [--socket PATH] [--auto-started]"
             )
         }
         let subcommand = arguments[1]
@@ -25,9 +26,9 @@ private enum MuxCommand {
             self = .version
             return
         }
-        guard subcommand == "serve" || subcommand == "proxy" else {
+        guard ["serve", "proxy", "stop"].contains(subcommand) else {
             throw MuxProtocolError.invalidEndpoint(
-                "usage: cterm-mux <serve|proxy|version> [--socket PATH] [--auto-started]"
+                "usage: cterm-mux <serve|proxy|stop|version> [--socket PATH] [--auto-started]"
             )
         }
         var endpointArguments = [arguments[0]]
@@ -50,10 +51,10 @@ private enum MuxCommand {
             }
         }
         let endpoint = try MuxEndpoint.resolve(arguments: endpointArguments, environment: environment)
-        if subcommand == "serve" {
-            self = .serve(endpoint: endpoint, autoStarted: autoStarted)
-        } else {
-            self = .proxy(endpoint: endpoint)
+        switch subcommand {
+        case "serve": self = .serve(endpoint: endpoint, autoStarted: autoStarted)
+        case "stop": self = .stop(endpoint: endpoint)
+        default: self = .proxy(endpoint: endpoint)
         }
     }
 }
@@ -135,6 +136,41 @@ private func spawnBackgroundDaemon(endpoint: MuxEndpoint) throws {
     }
 }
 
+/// Stops the daemon serving `endpoint` (ending every pane it owns): SIGTERM, then SIGKILL after 3s.
+private func runStop(endpoint: MuxEndpoint) throws {
+    let attempt = connectUnixSocket(path: endpoint.path)
+    guard attempt.fd >= 0 else {
+        guard attempt.err == ENOENT || attempt.err == ECONNREFUSED else {
+            throw MuxServer.ServerError.socket(attempt.err)
+        }
+        print("cterm-mux: not running")
+        return
+    }
+    let pid = cterm_socket_peer_pid(attempt.fd)
+    let peerError = errno
+    close(attempt.fd)
+    guard pid > 1 else { throw MuxServer.ServerError.socket(peerError) }
+    func exited(withinMilliseconds limit: Int) -> Bool {
+        var waited = 0
+        while kill(pid, 0) == 0 || errno != ESRCH {
+            if waited >= limit { return false }
+            usleep(20_000)
+            waited += 20
+        }
+        return true
+    }
+    guard kill(pid, SIGTERM) == 0 || errno == ESRCH else {
+        throw MuxServer.ServerError.socket(errno)
+    }
+    if !exited(withinMilliseconds: 3_000) {
+        _ = kill(pid, SIGKILL)
+        guard exited(withinMilliseconds: 2_000) else {
+            throw MuxServer.ServerError.protocolFailure("cterm-mux (PID \(pid)) did not exit")
+        }
+    }
+    print("cterm-mux: stopped PID \(pid)")
+}
+
 private func runProxy(endpoint: MuxEndpoint) throws {
     var attempt = connectUnixSocket(path: endpoint.path)
     if attempt.fd < 0 && (attempt.err == ENOENT || attempt.err == ECONNREFUSED) {
@@ -170,7 +206,7 @@ do {
         #if canImport(Darwin)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1"
         #else
-        let version = MuxProtocolVersion.daemonBuildTag
+        let version = String(MuxProtocolVersion.daemonBuildTag.dropFirst("cterm-mux ".count))
         #endif
         let server = MuxServer(endpoint: endpoint, autoStarted: autoStarted, programVersion: version)
         // SIGTERM (File > Restart Server, launchctl) ends panes and releases the endpoint cleanly.
@@ -183,6 +219,8 @@ do {
         terminate.cancel()
     case .proxy(let endpoint):
         try runProxy(endpoint: endpoint)
+    case .stop(let endpoint):
+        try runStop(endpoint: endpoint)
     }
 } catch {
     FileHandle.standardError.write(Data("cterm-mux: \(error.localizedDescription)\n".utf8))

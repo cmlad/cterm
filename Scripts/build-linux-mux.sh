@@ -8,6 +8,7 @@ set -euo pipefail
 # Output:
 #   .build/linux-mux/cterm-mux-linux-x86_64
 #   .build/linux-mux/cterm-mux-linux-arm64
+#   .build/linux-mux/cterm-mux-linux-<arch>.version  (daemonBuildTag; checked when bundling)
 
 root_dir="$(cd "$(dirname "$0")/.." && pwd)"
 ghostty_commit="83fb95624b0439ee660c2679b43b38c8b63769cd"
@@ -20,6 +21,8 @@ docker_image="cterm-swift-static-linux:6.1"
 sdk_version="swift-6.1-RELEASE_static-linux-0.0.1"
 sdk_url="https://download.swift.org/swift-6.1-release/static-sdk/swift-6.1-RELEASE/${sdk_version}.artifactbundle.tar.gz"
 sdk_checksum="111c6f7d280a651208b8c74c0521dd99365d785c1976a6e23162f55f65379ac6"
+
+mux_version="$(grep 'static let daemonBuildTag = ' "$root_dir/cterm/Mux/MuxProtocol.swift" | cut -d'"' -f2)"
 
 archs=("x86_64" "arm64")
 if [[ $# -gt 0 ]]; then
@@ -184,6 +187,7 @@ for arch in "${archs[@]}"; do
     "
   file "$out_dir/cterm-mux-linux-${norm_arch}"
   ls -lh "$out_dir/cterm-mux-linux-${norm_arch}"
+  echo "$mux_version" > "$out_dir/cterm-mux-linux-${norm_arch}.version"
 done
 
 echo "==> Done. Built Linux binaries in $out_dir"

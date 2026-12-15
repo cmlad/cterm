@@ -220,10 +220,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             NSLog("cterm(no-activate): ignoring modal connectToServer dialog")
             return
         }
-        let hosts = SshConfigParser.hostAliases()
+        let recent = recentRemoteHosts
+        let hosts = recent + SshConfigParser.hostAliases().filter { !recent.contains($0) }
         let alert = NSAlert()
         alert.messageText = "Connect to Remote Server"
-        alert.informativeText = "Pick a host from ~/.ssh/config or enter a hostname / user@host. cTerm will connect over SSH and manage the remote multiplexer automatically."
+        alert.informativeText = "Pick a recent host or one from ~/.ssh/config, or enter a hostname / user@host. cTerm will connect over SSH and install or update cterm-mux on the host automatically."
         alert.addButton(withTitle: "Connect")
         alert.addButton(withTitle: "Cancel")
 
@@ -231,10 +232,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         combo.isEditable = true
         combo.completes = true
         combo.usesDataSource = false
-        combo.placeholderString = hosts.first ?? "user@hostname"
+        combo.placeholderString = "user@hostname"
+        combo.numberOfVisibleItems = 12
         combo.addItems(withObjectValues: hosts)
-        if let first = hosts.first {
-            combo.stringValue = first
+        if let last = recent.first {
+            combo.stringValue = last
         }
         alert.accessoryView = combo
         alert.window.initialFirstResponder = combo
@@ -247,10 +249,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         connectToRemoteServer(host: host)
     }
 
+    private static let recentRemoteHostsKey = "RecentRemoteHosts"
+
+    /// Hosts that reached a ready multiplexer, most recent first.
+    private var recentRemoteHosts: [String] {
+        UserDefaults.standard.stringArray(forKey: Self.recentRemoteHostsKey) ?? []
+    }
+
+    private func rememberRemoteHost(_ host: String) {
+        var hosts = recentRemoteHosts.filter { $0 != host }
+        hosts.insert(host, at: 0)
+        UserDefaults.standard.set(Array(hosts.prefix(10)), forKey: Self.recentRemoteHostsKey)
+    }
+
     @IBAction func disconnectFromServer(_ sender: Any?) {
         guard let controller = keyTerminalWindowController,
               controller.session.remoteHost != nil else { return }
         controller.session.detachAndClose()
+    }
+
+    /// File-menu restart: the key window's remote server when it has one, else the local server.
+    @IBAction func restartServer(_ sender: Any?) {
+        guard let session = keyTerminalWindowController?.session, let host = session.remoteHost else {
+            restartLocalServer(sender)
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Restart the Server on \(host)?"
+        alert.informativeText = """
+        All terminals on \(host) and the processes running in them will be closed, and \(host) \
+        starts \(MuxProtocolVersion.daemonBuildTag). Local and other remote sessions are not affected.
+        """
+        alert.addButton(withTitle: "Restart")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        Task { @MainActor in
+            do {
+                try await session.muxClient.restartRemoteDaemon()
+            } catch {
+                let alert = NSAlert(error: error)
+                alert.messageText = "Could Not Restart the Server on \(host)"
+                alert.runModal()
+            }
+        }
     }
 
     /// Restarts the local `cterm-mux` daemon so it runs the installed app's build. Every local
@@ -317,8 +360,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             guard let self, self.connectingHost == host else { return }
             self.connectingLabel?.stringValue = status
         }
-        session.onAttachReady = { [weak self] in
-            guard let self, self.connectingHost == host else { return }
+        session.onAttachReady = { [weak self, weak session] in
+            guard let self else { return }
+            if session?.muxAttachReady == true { self.rememberRemoteHost(host) }
+            guard self.connectingHost == host else { return }
             self.dismissConnectingPanel()
         }
         session.onDidClose = { [weak self] in
@@ -352,8 +397,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         content.addSubview(spinner)
 
         let label = NSTextField(labelWithString: status)
-        label.frame = NSRect(x: 48, y: 60, width: 312, height: 20)
+        label.frame = NSRect(x: 48, y: 48, width: 312, height: 34)
+        label.maximumNumberOfLines = 2
         label.lineBreakMode = .byTruncatingTail
+        label.cell?.wraps = true
         content.addSubview(label)
 
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelRemoteConnect(_:)))
@@ -412,7 +459,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if menuItem.action == #selector(jumpToNextAlert(_:)) {
             return allWindowControllers.contains { $0.highestUrgencyUnreadSurface() != nil }
         }
-        if menuItem.action == #selector(restartLocalServer(_:)) {
+        if menuItem.action == #selector(restartServer(_:)) {
+            if let session = keyTerminalWindowController?.session, let host = session.remoteHost {
+                menuItem.title = session.remoteServerOutdated
+                    ? "Restart Server on \(host) to Update…"
+                    : "Restart Server on \(host)…"
+                return session.muxAttachReady
+            }
+            menuItem.title = "Restart Local Server…"
             return localSession?.muxClient.isDefaultLocal == true
         }
         if menuItem.action == #selector(disconnectFromServer(_:)) {
@@ -598,7 +652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         connectItem.target = self
         let disconnectItem = fileMenu.addItem(withTitle: "Disconnect from Server", action: #selector(disconnectFromServer(_:)), keyEquivalent: "")
         disconnectItem.target = self
-        let restartItem = fileMenu.addItem(withTitle: "Restart Local Server…", action: #selector(restartLocalServer(_:)), keyEquivalent: "")
+        let restartItem = fileMenu.addItem(withTitle: "Restart Local Server…", action: #selector(restartServer(_:)), keyEquivalent: "")
         restartItem.target = self
         fileMenu.addItem(.separator())
         let closeItem = fileMenu.addItem(withTitle: "Close Pane", action: #selector(closePaneOrWindow(_:)), keyEquivalent: "w")

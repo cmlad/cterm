@@ -267,6 +267,10 @@ nonisolated enum MuxSshRemoteScripts {
         """
     }
 
+    /// Stops the remote default daemon. The XDG_RUNTIME_DIR fallback matches `proxyCommand`'s
+    /// Linux endpoint resolution and is a no-op on macOS (no /run/user).
+    static let stopCommand = #"/bin/sh -c 'uid=$(id -u); if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$uid" ] && [ -w "/run/user/$uid" ]; then export XDG_RUNTIME_DIR="/run/user/$uid"; fi; exec "$HOME/.local/bin/cterm-mux" stop'"#
+
     static func proxyCommand(remoteOS: String) -> String {
         if remoteOS == "Linux" {
             return #"/bin/sh -c 'uid=$(id -u); if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$uid" ] && [ -w "/run/user/$uid" ]; then export XDG_RUNTIME_DIR="/run/user/$uid"; fi; exec "$HOME/.local/bin/cterm-mux" proxy'"#

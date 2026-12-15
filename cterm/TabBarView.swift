@@ -70,6 +70,11 @@ final class TabBarView: NSView {
         }
     }
 
+    var serverToolTip: String? {
+        get { serverLabel.toolTip }
+        set { serverLabel.toolTip = newValue }
+    }
+
     override init(frame frameRect: NSRect) {
         serverLabel = NSTextField(labelWithString: "")
         serverLabel.font = .boldSystemFont(ofSize: 12)

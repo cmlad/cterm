@@ -559,10 +559,30 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         }
     }
 
+    /// The attached remote daemon runs an older build than this cTerm ships; restarting it updates it.
+    var remoteServerOutdated: Bool {
+        remoteHost != nil && muxAttachReady && muxClient.serverBuild != MuxProtocolVersion.daemonBuildTag
+    }
+
+    /// Tab-bar server label; a trailing `*` marks a remote server that needs a restart to update.
+    var serverLabel: (text: String, toolTip: String?)? {
+        guard let remoteHost else { return nil }
+        guard remoteServerOutdated else { return (remoteHost, nil) }
+        return (
+            "\(remoteHost) *",
+            """
+            \(remoteHost) is running \(muxClient.serverBuild ?? "an older cterm-mux"); \
+            this cTerm ships \(MuxProtocolVersion.daemonBuildTag). cTerm never restarts a running \
+            server on its own. Use File > Restart Server on \(remoteHost) to update; that ends its sessions.
+            """
+        )
+    }
+
     func muxClientReady(_ client: MuxClient) {
         muxAttachReady = true
         onAttachReady?()
         for controller in windowControllers.values {
+            controller.refreshServerLabel()
             presentWindow(controller, makeKey: false)
         }
         let preferred = client.manifest.windows.first.flatMap { window in

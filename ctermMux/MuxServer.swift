@@ -373,7 +373,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 return
             }
             candidate.greeted = true
-            send(.serverHello(major: MuxProtocolVersion.major, instance: instance), to: candidate)
+            send(
+                .serverHello(major: MuxProtocolVersion.major, instance: instance, build: MuxProtocolVersion.daemonBuildTag),
+                to: candidate
+            )
             return
         }
         if case .attach(let kind, let token) = message {

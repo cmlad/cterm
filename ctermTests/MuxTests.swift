@@ -61,7 +61,7 @@ final class MuxTests: XCTestCase {
     }
 
     func testIncrementalFrameDecoding() throws {
-        let message = MuxMessage.serverHello(major: 1, instance: UUID())
+        let message = MuxMessage.serverHello(major: 1, instance: UUID(), build: "test-build")
         let encoded = try MuxFrameEncoder.control(message)
         var decoder = MuxFrameDecoder()
         var frames: [MuxFrame] = []
@@ -69,10 +69,23 @@ final class MuxTests: XCTestCase {
             frames.append(contentsOf: try decoder.append(Data([byte])))
         }
         XCTAssertEqual(frames.count, 1)
-        guard case .serverHello(let major, _) = try MuxFrameEncoder.decodeControl(frames[0].payload) else {
+        guard case .serverHello(let major, _, let build) = try MuxFrameEncoder.decodeControl(frames[0].payload) else {
             return XCTFail("wrong decoded message")
         }
         XCTAssertEqual(major, 1)
+        XCTAssertEqual(build, "test-build")
+    }
+
+    func testServerHelloFromDaemonWithoutBuildDecodes() throws {
+        let instance = UUID()
+        let json = #"{"serverHello":{"major":1,"instance":"\#(instance.uuidString)"}}"#
+        guard case .serverHello(let major, let decodedInstance, let build) =
+                try MuxFrameEncoder.decodeControl(Data(json.utf8)) else {
+            return XCTFail("wrong decoded message")
+        }
+        XCTAssertEqual(major, 1)
+        XCTAssertEqual(decodedInstance, instance)
+        XCTAssertNil(build)
     }
 
     func testOversizedFrameRejectedBeforePayload() throws {
@@ -398,7 +411,7 @@ final class MuxTests: XCTestCase {
             return false
         }
         XCTAssertTrue(helloMessages.contains {
-            if case .serverHello(let major, _) = $0 { return major == MuxProtocolVersion.major }
+            if case .serverHello(let major, _, _) = $0 { return major == MuxProtocolVersion.major }
             return false
         })
 
