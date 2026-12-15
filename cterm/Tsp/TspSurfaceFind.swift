@@ -573,6 +573,7 @@ extension TspSurfaceView {
             cursor = node.parentId.flatMap { doc.node($0) }
         }
         guard let rootId = chain.last, let rootView = mainItemCache[rootId]?.view else { return }
+        attachMainItem(id: rootId)
         var viewsById: [String: NSView] = [:]
         let wanted = Set(chain.map { "tsp:\($0)" })
         func collect(_ view: NSView) {

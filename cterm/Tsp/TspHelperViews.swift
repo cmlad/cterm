@@ -19,6 +19,61 @@ final class TspMainDocumentView: NSView {
     }
 }
 
+/// The `mainStack` arranged view holding one top-level `main` item. Far from the viewport the item's
+/// view is detached and the slot keeps its last height, so AppKit's per-scroll-frame work (tracking
+/// areas, safe-area layout, display traversal) covers the items near the viewport, not the whole
+/// transcript.
+final class TspMainItemSlot: NSView {
+    let content: NSView
+    private var pins: [NSLayoutConstraint] = []
+    private var placeholderHeight: NSLayoutConstraint!
+    private(set) var isContentAttached = true
+
+    override var isFlipped: Bool { true }
+
+    /// `hugsWidth`: the item keeps its intrinsic width (leading-aligned) instead of filling the slot.
+    init(content: NSView, hugsWidth: Bool) {
+        self.content = content
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        content.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(content)
+        let trailing = hugsWidth
+            ? content.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor)
+            : content.trailingAnchor.constraint(equalTo: trailingAnchor)
+        trailing.priority = hugsWidth ? .defaultHigh : .init(998)
+        pins = [
+            content.leadingAnchor.constraint(equalTo: leadingAnchor),
+            trailing,
+            content.topAnchor.constraint(equalTo: topAnchor),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ]
+        placeholderHeight = heightAnchor.constraint(equalToConstant: 0)
+        NSLayoutConstraint.activate(pins)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// Replaces the item with a spacer of its current height.
+    func detachContent() {
+        guard isContentAttached else { return }
+        placeholderHeight.constant = bounds.height
+        placeholderHeight.isActive = true
+        content.removeFromSuperview()
+        isContentAttached = false
+    }
+
+    /// Puts the item back; the slot takes the item's height again on the next layout pass.
+    func attachContent() {
+        guard !isContentAttached else { return }
+        addSubview(content)
+        NSLayoutConstraint.activate(pins)
+        placeholderHeight.isActive = false
+        isContentAttached = true
+    }
+}
+
 @MainActor
 final class TspHoverRevealContainer: NSView {
     private static weak var activeHovered: TspHoverRevealContainer?
@@ -715,7 +770,63 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
     override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
         isDrawingInterior = true
         defer { isDrawingInterior = false }
+        if drawCachedLayout(withFrame: cellFrame, in: controlView) { return }
         super.drawInterior(withFrame: cellFrame, in: controlView)
+    }
+
+    /// Multi-line text laid out once per (text, width) and drawn glyph range by glyph range.
+    /// `NSTextFieldCell` typesets its whole string on every draw, and AppKit draws a tall label in
+    /// strips as it scrolls in, so long replies, code and tool output re-typeset for every strip.
+    private var textLayout: (source: NSAttributedString, width: CGFloat, content: NSTextContentStorage, manager: NSTextLayoutManager)?
+
+    private func drawCachedLayout(withFrame cellFrame: NSRect, in controlView: NSView) -> Bool {
+        guard let field = controlView as? NSTextField,
+              field.maximumNumberOfLines == 0,
+              controlView.isFlipped,
+              backgroundStyle == .normal,
+              isEnabled,
+              let context = NSGraphicsContext.current else { return false }
+        let rect = titleRect(forBounds: cellFrame)
+        guard rect.width > 0 else { return false }
+        let value = attributedStringValue // links already stripped while drawing
+        let width = wraps ? rect.width : CGFloat.greatestFiniteMagnitude
+        let manager: NSTextLayoutManager
+        if let cached = textLayout, cached.width == width,
+           cached.source === value || cached.source.isEqual(to: value) {
+            manager = cached.manager
+        } else {
+            let text = NSMutableAttributedString(attributedString: value)
+            let full = NSRange(location: 0, length: text.length)
+            // Runs without a color draw in the cell's, as `NSTextFieldCell` draws them.
+            text.enumerateAttribute(.foregroundColor, in: full) { color, range, _ in
+                if color == nil { text.addAttribute(.foregroundColor, value: textColor ?? .labelColor, range: range) }
+            }
+            // TextKit 2, like the field editor that takes over on click, so text never shifts.
+            let content = NSTextContentStorage()
+            manager = NSTextLayoutManager()
+            // `NSTextFieldCell` (string drawing) ignores font leading; lines must land where it drew them.
+            manager.usesFontLeading = false
+            content.addTextLayoutManager(manager)
+            let container = NSTextContainer(size: NSSize(width: width, height: 0))
+            container.lineFragmentPadding = 2
+            manager.textContainer = container
+            content.attributedString = text
+            textLayout = (value, width, content, manager)
+        }
+        let clip = context.cgContext.boundingBoxOfClipPath
+        let visible = clip.isNull || clip.isInfinite ? rect : rect.intersection(clip)
+        guard !visible.isEmpty else { return true }
+        let top = visible.minY - rect.minY
+        let bottom = visible.maxY - rect.minY
+        let cg = context.cgContext
+        manager.enumerateTextLayoutFragments(from: manager.documentRange.location, options: [.ensuresLayout]) { fragment in
+            let frame = fragment.layoutFragmentFrame
+            if frame.maxY < top { return true }
+            if frame.minY > bottom { return false }
+            fragment.draw(at: NSPoint(x: rect.minX + frame.minX, y: rect.minY + frame.minY), in: cg)
+            return true
+        }
+        return true
     }
 
     private static func configureFieldEditor(_ textObj: NSText) {

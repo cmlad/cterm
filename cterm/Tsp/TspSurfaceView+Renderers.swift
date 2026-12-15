@@ -4198,13 +4198,33 @@ final class TspCaretHostView: NSView {
 
 /// Scroll view that only takes horizontal wheel gestures, passing vertical ones to the transcript.
 final class TspHorizontalScrollView: NSScrollView {
+    private var gestureIsHorizontal = false
+
     override func scrollWheel(with event: NSEvent) {
-        let overflows = (documentView?.frame.width ?? 0) > contentView.bounds.width + 0.5
-        if overflows, abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) {
+        if TspScrollAxisLatch.startsDecision(event) {
+            let overflows = (documentView?.frame.width ?? 0) > contentView.bounds.width + 0.5
+            gestureIsHorizontal = overflows && TspScrollAxisLatch.isHorizontal(event)
+        }
+        if gestureIsHorizontal {
             super.scrollWheel(with: event)
         } else {
             nextResponder?.scrollWheel(with: event)
         }
+    }
+}
+
+/// One axis per wheel gesture: a trackpad gesture (and its momentum) keeps the axis chosen by its
+/// first event, so a slightly sideways start never splits it between a nested pane and the
+/// transcript, which would drop the transcript's momentum mid-gesture.
+enum TspScrollAxisLatch {
+    /// The event starts a gesture (`mayBegin` on touch resets to vertical, `began` decides) or is a
+    /// discrete mouse-wheel tick, decided on its own.
+    static func startsDecision(_ event: NSEvent) -> Bool {
+        event.phase == .mayBegin || event.phase == .began || (event.phase.isEmpty && event.momentumPhase.isEmpty)
+    }
+
+    static func isHorizontal(_ event: NSEvent) -> Bool {
+        abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
     }
 }
 

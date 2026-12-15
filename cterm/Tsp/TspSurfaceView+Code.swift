@@ -321,6 +321,8 @@ final class TspCodeLinesView: NSView {
     private var contentHeight: CGFloat = 0
     private var contentWidth: CGFloat = 0
     private var panX: CGFloat = 0
+    private var lastLayoutSize: NSSize = .zero
+    private var gestureIsHorizontal = false
 
     static let gapHeight: CGFloat = 23
 
@@ -501,18 +503,24 @@ final class TspCodeLinesView: NSView {
         let width = bounds.width
         guard width > 0 else { return }
         let oldHeight = contentHeight
-        if abs(measuredWidth - width) > 0.25 { measure(width: width) }
+        let remeasured = abs(measuredWidth - width) > 0.25
+        if remeasured { measure(width: width) }
         if abs(oldHeight - contentHeight) > 0.25 { invalidateIntrinsicContentSize() }
         let clipWidth = max(0, width - textX + 2)
         clip.frame = NSRect(x: textX - 2, y: verticalPadding, width: clipWidth, height: contentHeight + 4)
         let labelWidth = wraps ? textWidth(forWidth: width) + 4 : max(contentWidth + 4, clipWidth)
         panX = min(panX, max(0, labelWidth - clipWidth))
         label.frame = NSRect(x: -panX, y: 0, width: labelWidth, height: contentHeight + 4)
-        needsDisplay = true
+        // Layout passes reach every code view in an item; repaint only when the drawn geometry moved.
+        if remeasured || bounds.size != lastLayoutSize { needsDisplay = true }
+        lastLayoutSize = bounds.size
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard !wraps, abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) else {
+        if TspScrollAxisLatch.startsDecision(event) {
+            gestureIsHorizontal = !wraps && TspScrollAxisLatch.isHorizontal(event)
+        }
+        guard gestureIsHorizontal else {
             super.scrollWheel(with: event)
             return
         }
@@ -671,7 +679,6 @@ final class TspSplitDiffView: NSView {
         let (lw, rw) = halves(bounds.width)
         left.frame = NSRect(x: 0, y: 0, width: lw, height: contentHeight)
         right.frame = NSRect(x: lw + 1, y: 0, width: rw, height: contentHeight)
-        needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {

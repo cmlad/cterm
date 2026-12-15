@@ -40,8 +40,16 @@ final class TspSurfaceView: NSView {
     var mainFollowsBottom = true
     var lastObservedMainClipOriginY: CGFloat = 0
 
-    /// Incremental cache of top-level `main` child views keyed by node ID (§5.1).
-    var mainItemCache: [String: (view: NSView, subtreeVersion: UInt64, foldVersion: UInt64, blobVersion: UInt64, hasLiveClock: Bool)] = [:]
+    /// Incremental cache of top-level `main` child views keyed by node ID (§5.1); `slot` is the
+    /// `mainStack` arranged view holding `view`.
+    var mainItemCache: [String: (view: NSView, slot: TspMainItemSlot, subtreeVersion: UInt64, foldVersion: UInt64, blobVersion: UInt64, hasLiveClock: Bool)] = [:]
+    /// Clip origin of the last `updateMainItemMounting` pass; scrolling re-evaluates once it moves a
+    /// quarter viewport from here.
+    var lastMountPassClipY: CGFloat?
+    var isUpdatingMainItemMounting = false
+    /// Between `willStartLiveScroll` and `didEndLiveScroll` of `mainScrollView` (trackpad gesture
+    /// including momentum).
+    var isMainLiveScrolling = false
     /// Eventless folds, the todo popover and the floating toast (`TspSurfaceView+Agent`).
     let agentUi = TspAgentUiState()
     var blobImageCache: [String: NSImage] = [:]
@@ -879,9 +887,17 @@ final class TspSurfaceView: NSView {
         for name in [NSScrollView.willStartLiveScrollNotification, NSScrollView.didLiveScrollNotification] {
             NotificationCenter.default.addObserver(forName: name, object: mainScrollView, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    if name == NSScrollView.willStartLiveScrollNotification {
+                        self?.isMainLiveScrolling = true
+                    }
                     self?.clearHoverState()
                     TspHoverRevealContainer.suppressForScroll()
                 }
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSScrollView.didEndLiveScrollNotification, object: mainScrollView, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isMainLiveScrolling = false
             }
         }
     }
@@ -1090,6 +1106,7 @@ final class TspSurfaceView: NSView {
             "focused_id": surface?.document.focusedId ?? NSNull(),
             "render_scheduled": renderScheduled,
             "main_item_count": mainItemCache.count,
+            "mounted_item_count": mainItemCache.values.filter { $0.slot.isContentAttached }.count,
             "scroll_y": Double(clip.bounds.origin.y),
             "viewport_height": Double(clip.bounds.height),
             "document_height": Double(mainContentView.frame.height),
@@ -1432,6 +1449,7 @@ final class TspSurfaceView: NSView {
         } else if let pendingReveal = doc.pendingReveal {
             doc.pendingReveal = nil
             if let targetView = mainItemCache[pendingReveal.id]?.view {
+                attachMainItem(id: pendingReveal.id)
                 mainContentView.allowProgrammaticScrollToVisible = true
                 defer { mainContentView.allowProgrammaticScrollToVisible = false }
                 targetView.scrollToVisible(targetView.bounds)
@@ -1452,6 +1470,9 @@ final class TspSurfaceView: NSView {
                     mainScrollView.reflectScrolledClipView(clip)
                 }
             }
+        }
+        if mainChanged || surfaceChanged || consumedTransients {
+            updateMainItemMounting(force: true)
         }
 
         // 5. Preserve / route keyboard focus reliably across startup, dock rebuilds, pickers, and modals.
@@ -1505,6 +1526,78 @@ final class TspSurfaceView: NSView {
         guard abs(y - lastObservedMainClipOriginY) > 0.01 else { return }
         lastObservedMainClipOriginY = y
         mainFollowsBottom = mainContentView.frame.height - (y + clip.bounds.height) <= 1
+        updateMainItemMounting(force: false)
+    }
+
+    /// Attaches `main` items within one viewport of the visible rect and detaches those more than two
+    /// viewports away (the gap keeps small scrolls from churning). Attaching can change an item's
+    /// height (its spacer kept a stale one across width changes or async content), so the first
+    /// visible item stays put on screen, or the bottom pin holds.
+    func updateMainItemMounting(force: Bool) {
+        guard !isUpdatingMainItemMounting else { return }
+        let clip = mainScrollView.contentView.bounds
+        guard clip.height > 0 else { return }
+        if !force, let last = lastMountPassClipY, abs(clip.minY - last) < clip.height / 4 { return }
+        lastMountPassClipY = clip.minY
+        let slots = mainStack.arrangedSubviews.compactMap { $0 as? TspMainItemSlot }
+        guard !slots.isEmpty else { return }
+        isUpdatingMainItemMounting = true
+        defer { isUpdatingMainItemMounting = false }
+
+        let keepAll = mainIsFullScreenPicker
+        let attachRange = (clip.minY - clip.height)...(clip.maxY + clip.height)
+        let keepRange = (clip.minY - 2 * clip.height)...(clip.maxY + 2 * clip.height)
+        let responder = window?.firstResponder as? NSView
+        var toAttach: [TspMainItemSlot] = []
+        for slot in slots {
+            let frame = mainStack.convert(slot.frame, to: mainContentView)
+            let span = frame.minY...max(frame.minY, frame.maxY)
+            if keepAll || span.overlaps(attachRange) {
+                if !slot.isContentAttached { toAttach.append(slot) }
+            } else if slot.isContentAttached, !span.overlaps(keepRange),
+                      !(responder.map { $0.isDescendant(of: slot.content) } ?? false) {
+                slot.detachContent()
+            }
+        }
+        guard !toAttach.isEmpty else { return }
+        withMainScrollAnchor(slots: slots) {
+            toAttach.forEach { $0.attachContent() }
+        }
+    }
+
+    /// Attaches the `main` item `id` (find and reveal need its laid-out views).
+    func attachMainItem(id: String) {
+        guard let slot = mainItemCache[id]?.slot, !slot.isContentAttached else { return }
+        let slots = mainStack.arrangedSubviews.compactMap { $0 as? TspMainItemSlot }
+        isUpdatingMainItemMounting = true
+        defer { isUpdatingMainItemMounting = false }
+        withMainScrollAnchor(slots: slots) { slot.attachContent() }
+    }
+
+    /// Runs `mutate`, lays `main` out, then restores the first visible slot's on-screen offset (or the
+    /// bottom pin) so height changes above the viewport never move what the user is reading.
+    private func withMainScrollAnchor(slots: [TspMainItemSlot], _ mutate: () -> Void) {
+        let clipView = mainScrollView.contentView
+        let top = clipView.bounds.minY
+        func docMinY(_ slot: TspMainItemSlot) -> CGFloat {
+            mainStack.convert(slot.frame, to: mainContentView).minY
+        }
+        let anchor = slots.first { mainStack.convert($0.frame, to: mainContentView).maxY > top }
+        let offset = anchor.map { docMinY($0) - top }
+        let followsBottom = mainFollowsBottom
+        mutate()
+        mainScrollView.layoutSubtreeIfNeeded()
+        if followsBottom, session.activeSurface?.drawsInline == true {
+            scrollMainToBottom()
+        } else if let anchor, let offset {
+            let maxY = max(0, mainContentView.frame.height - clipView.bounds.height)
+            let y = min(max(0, docMinY(anchor) - offset), maxY)
+            if abs(y - clipView.bounds.minY) > 0.5 {
+                clipView.scroll(to: NSPoint(x: clipView.bounds.minX, y: y))
+                mainScrollView.reflectScrolledClipView(clipView)
+            }
+        }
+        lastMountPassClipY = clipView.bounds.minY
     }
 
     func scrollMainToBottom() {
@@ -1561,10 +1654,13 @@ final class TspSurfaceView: NSView {
                         self.lastDockStructuralSignature = ""
                         self.scheduleRender()
                     }
-                    if self.mainHasLiveClockNodes {
+                    // Transcript clocks wait out a live scroll (each tick re-lays out the stack under the
+                    // moving content) and skip items detached far from the viewport.
+                    if self.mainHasLiveClockNodes && !self.isMainLiveScrolling {
                         let hasMainUpdaters = self.mainLiveClockUpdaters.values.contains { !$0.isEmpty }
                         if hasMainUpdaters {
-                            for updaters in self.mainLiveClockUpdaters.values {
+                            for (rootId, updaters) in self.mainLiveClockUpdaters
+                            where self.mainItemCache[rootId]?.slot.isContentAttached != false {
                                 for updater in updaters {
                                     updater(self.clockPhase, nowMs)
                                 }
@@ -1614,6 +1710,13 @@ final class TspSurfaceView: NSView {
         }
     }
 
+
+    /// Slots span `mainStack`'s width; the item inside decides whether it fills or hugs.
+    private func pinMainSlotWidth(_ slot: NSView, inset: CGFloat) {
+        let fill = slot.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -inset)
+        fill.priority = .init(998)
+        fill.isActive = true
+    }
 
     /// Returns the sole visible screen-sized `picker` in `main` (unwrapping single-child layout containers).
     func singleScreenPickerNode(in doc: TspDocument, surface: TspSurface) -> TspNode? {
@@ -1675,8 +1778,8 @@ final class TspSurfaceView: NSView {
         for existingId in Array(mainItemCache.keys) where !desiredSet.contains(existingId) {
             mainLiveClockUpdaters.removeValue(forKey: existingId)
             if let removed = mainItemCache.removeValue(forKey: existingId) {
-                mainStack.removeArrangedSubview(removed.view)
-                removed.view.removeFromSuperview()
+                mainStack.removeArrangedSubview(removed.slot)
+                removed.slot.removeFromSuperview()
                 didMutate = true
             }
         }
@@ -1695,19 +1798,22 @@ final class TspSurfaceView: NSView {
                cached.subtreeVersion == node.subtreeVersion,
                cached.foldVersion == session.localFoldVersion,
                cached.blobVersion == session.blobVersion {
-                view = cached.view
+                view = cached.slot
                 containsClock = cached.hasLiveClock
             } else {
                 containsClock = subtreeHasLiveClock(node, in: doc)
                 mainLiveClockUpdaters[childId] = []
                 currentMainRootChildId = childId
-                view = buildView(for: node, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+                let content = buildView(for: node, in: doc, surface: surface, sans: sans, nowMs: nowMs)
                 currentMainRootChildId = nil
                 if mainLiveClockUpdaters[childId]?.isEmpty == true {
                     mainLiveClockUpdaters.removeValue(forKey: childId)
                 }
+                let slot = TspMainItemSlot(content: content, hugsWidth: Self.isIntrinsicWidthLeaf(node))
+                view = slot
                 mainItemCache[childId] = (
-                    view: view,
+                    view: content,
+                    slot: slot,
                     subtreeVersion: node.subtreeVersion,
                     foldVersion: session.localFoldVersion,
                     blobVersion: session.blobVersion,
@@ -1802,7 +1908,7 @@ final class TspSurfaceView: NSView {
                     mainStack.removeArrangedSubview(oldView)
                     oldView.removeFromSuperview()
                     mainStack.insertArrangedSubview(newView, at: idx)
-                    pinVerticalChildWidth(newView, node: resolvedEntries[idx].node, to: mainStack, inset: fillInset)
+                    pinMainSlotWidth(newView, inset: fillInset)
                 }
                 configureSpacing()
                 return true
@@ -1815,7 +1921,7 @@ final class TspSurfaceView: NSView {
             for idx in existingArranged.count..<resolvedEntries.count {
                 let newView = resolvedEntries[idx].view
                 mainStack.addArrangedSubview(newView)
-                pinVerticalChildWidth(newView, node: resolvedEntries[idx].node, to: mainStack, inset: fillInset)
+                pinMainSlotWidth(newView, inset: fillInset)
             }
             configureSpacing()
             return true
@@ -1829,7 +1935,7 @@ final class TspSurfaceView: NSView {
         for entry in resolvedEntries {
             let view = entry.view
             mainStack.addArrangedSubview(view)
-            pinVerticalChildWidth(view, node: entry.node, to: mainStack, inset: fillInset)
+            pinMainSlotWidth(view, inset: fillInset)
             if isFullScreenPicker {
                 view.heightAnchor.constraint(equalTo: mainScrollView.contentView.heightAnchor).isActive = true
             }
