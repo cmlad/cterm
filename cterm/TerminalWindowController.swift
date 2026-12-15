@@ -3,8 +3,17 @@ import GhosttyKit
 
 @MainActor
 final class TerminalWindow: NSWindow {
+    /// Origin for `--no-activate` (agent/test) windows: off every screen, so they never show on the
+    /// user's desktop or in Mission Control. Control-socket input and `view` screenshots still work.
+    static let offscreenOrigin = NSPoint(x: -20000, y: -20000)
+
     var onHeaderDoubleClick: (() -> Void)?
     var shouldIgnoreHeaderDoubleClick: ((NSPoint) -> Bool)?
+    var keepsOffscreen = false
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        keepsOffscreen ? frameRect : super.constrainFrameRect(frameRect, to: screen)
+    }
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown,
@@ -172,7 +181,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         window.minSize = NSSize(width: 360, height: 240)
         window.contentViewController = rootViewController
         window.setContentSize(initialSize)
-        if let windowOrigin {
+        window.keepsOffscreen = session.appDelegate.noActivate
+        if window.keepsOffscreen {
+            window.setFrameOrigin(TerminalWindow.offscreenOrigin)
+        } else if let windowOrigin {
             window.setFrameOrigin(windowOrigin)
         } else if let visibleFrame = (NSApp.keyWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
             let frameSize = window.frame.size
@@ -185,9 +197,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             window.center()
         }
         window.setFrameAutosaveName("")
-        // `--no-activate` (agent/test) windows sit behind the user's windows: let real clicks and scrolls
-        // pass through so they can never activate the app or land in it. Control-socket input is
-        // delivered with `sendEvent` and is unaffected.
+        // `--no-activate` (agent/test) windows: let real clicks and scrolls pass through so they can
+        // never activate the app or land in it. Control-socket input is delivered with `sendEvent`
+        // and is unaffected.
         window.ignoresMouseEvents = session.appDelegate.noActivate
         let titlebarHeightSpacer = NSTitlebarAccessoryViewController()
         titlebarHeightSpacer.layoutAttribute = .bottom
@@ -1611,7 +1623,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     private func synchronizeSurfaceState() {
         guard let window else { return }
-        let windowOccluded = !window.isVisible || !window.occlusionState.contains(.visible)
+        // Offscreen `--no-activate` windows are never `.visible` to the window server; they exist to
+        // be driven and captured, so render them as if shown.
+        let windowOccluded = !window.isVisible
+            || (!isNoActivateMode && !window.occlusionState.contains(.visible))
         for (index, tab) in tabs.enumerated() {
             guard index != selectedTabIndex else { continue }
             for surface in tab.paneTree.leaves {

@@ -10,9 +10,9 @@
 - Pass env overrides to `xcodebuild test` with the `TEST_RUNNER_` prefix (`TEST_RUNNER_CTERM_SNAPSHOT_DIR=…`); bare variables do not reach the test process.
 
 ## Don't Disturb the User's Desktop
-- NEVER launch `cTerm.app` without `--no-activate` (no `open`, no bare binary). `--no-activate` windows are accessory, ordered behind, ignore real mouse input, and never change the system cursor; drive them only through the control socket.
+- NEVER launch `cTerm.app` without `--no-activate` (no `open`, no bare binary). `--no-activate` windows are accessory, placed off every screen (never visible on the desktop or in Mission Control), render as if shown, ignore real mouse input, and never change the system cursor; drive them only through the control socket.
 - The test bundle (`TestDesktopGuard`) runs with a prohibited activation policy and fails any test that leaves a window on a real screen: keep test windows unordered (no `makeKeyAndOrderFront`/`orderFront`), or offscreen if a test truly needs one ordered in.
-- `screenshot` mode `screencapture` captures the real screen; use `view`/`window`/`content` unless the Ghostty Metal surface itself must be captured.
+- `screenshot` mode `screencapture` captures the real screen, so it cannot see offscreen `--no-activate` windows; use `view`/`window`/`content`.
 
 ## Autonomous Testing & Visual Verification
 
