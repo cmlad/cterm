@@ -97,7 +97,11 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     private var searchDebounceWorkItem: DispatchWorkItem?
     let id = UUID()
     let attentionTracker = AgentAttentionTracker()
-    weak var tspOverlayView: TspSurfaceView?
+    /// Starts with this pane's occlusion: a pane that is not on screen (unshown window, background
+    /// tab) must not lay out its TSP transcript for every restore batch.
+    weak var tspOverlayView: TspSurfaceView? {
+        didSet { tspOverlayView?.setOccluded(occluded) }
+    }
     private(set) var isApplyingCheckpoint = false
     private(set) lazy var tspSession: TspSession = {
         let session = TspSession(role: .mirror) { [weak self] data in

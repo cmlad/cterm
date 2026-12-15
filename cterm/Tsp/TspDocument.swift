@@ -60,6 +60,22 @@ final class TspNode {
         recomputeEstimatedBytes()
     }
 
+    /// An exact copy of `node`'s retained state, without re-deriving age anchors or byte estimates.
+    init(copying node: TspNode) {
+        id = node.id
+        kind = node.kind
+        props = node.props
+        children = node.children
+        parentId = node.parentId
+        settled = node.settled
+        version = node.version
+        subtreeVersion = node.subtreeVersion
+        ageStarts = node.ageStarts
+        ageSent = node.ageSent
+        lastMutationSequence = node.lastMutationSequence
+        estimatedBytes = node.estimatedBytes
+    }
+
     var siblingKey: String? {
         props["key"]?.stringValue
     }
@@ -211,14 +227,16 @@ final class TspDocument {
                 errors.append(TspFrameError(opIndex: idx, message: "malformed op"))
                 continue
             }
-            let snapshot = snapshotState()
+            // Only admission control rolls an applied op back, so only the authority (which
+            // passes `requestRetainedCapacity`) pays for a whole-document snapshot per op.
+            let snapshot = requestRetainedCapacity == nil ? nil : snapshotState()
             let before = totalEstimatedBytes
             if let err = applyOp(opName, args: arr, allowedKinds: allowedKinds, nowMs: nowMs) {
                 errors.append(TspFrameError(opIndex: idx, message: err))
                 continue
             }
             let delta = totalEstimatedBytes - before
-            if delta > 0, let requestRetainedCapacity {
+            if delta > 0, let requestRetainedCapacity, let snapshot {
                 let protection = reclaimProtection(for: arr)
                 // Admission may reclaim settled siblings from this document
                 // and publish their canonical deletes. Restore the staged
@@ -440,22 +458,7 @@ final class TspDocument {
         var copies: [String: TspNode] = [:]
         copies.reserveCapacity(nodes.count)
         for (id, node) in nodes {
-            let copy = TspNode(
-                id: node.id,
-                kind: node.kind,
-                props: node.props,
-                parentId: node.parentId,
-                version: node.version,
-                nowMs: 0
-            )
-            copy.children = node.children
-            copy.settled = node.settled
-            copy.subtreeVersion = node.subtreeVersion
-            copy.ageStarts = node.ageStarts
-            copy.ageSent = node.ageSent
-            copy.lastMutationSequence = node.lastMutationSequence
-            copy.estimatedBytes = node.estimatedBytes
-            copies[id] = copy
+            copies[id] = TspNode(copying: node)
         }
         return DocumentState(
             nodes: copies,
@@ -484,21 +487,6 @@ final class TspDocument {
     }
 
     private func reclaimProtection(for operation: [TspValue]) -> TspReclaimProtection {
-        var nodeIDs = Set<String>()
-        if operation.count > 1, let id = operation[1].stringValue {
-            var current: String? = id
-            while let value = current {
-                nodeIDs.insert(value)
-                current = nodes[value]?.parentId
-            }
-        }
-        if operation.count > 2, let parent = operation[2].stringValue {
-            var current: String? = parent
-            while let value = current {
-                nodeIDs.insert(value)
-                current = nodes[value]?.parentId
-            }
-        }
         var blobIDs = Set<String>()
         func collect(_ value: TspValue) {
             switch value {
@@ -518,14 +506,33 @@ final class TspDocument {
         }
         operation.forEach(collect)
         return TspReclaimProtection(
-            nodeIDsBySurface: [surfaceId: nodeIDs],
+            nodeIDsBySurface: [surfaceId: affectedNodeIDs(for: operation)],
             blobIDs: blobIDs
         )
     }
 
+    /// The operation's target and parent with all their ancestors.
+    private func affectedNodeIDs(for operation: [TspValue]) -> Set<String> {
+        var nodeIDs = Set<String>()
+        if operation.count > 1, let id = operation[1].stringValue {
+            var current: String? = id
+            while let value = current {
+                nodeIDs.insert(value)
+                current = nodes[value]?.parentId
+            }
+        }
+        if operation.count > 2, let parent = operation[2].stringValue {
+            var current: String? = parent
+            while let value = current {
+                nodeIDs.insert(value)
+                current = nodes[value]?.parentId
+            }
+        }
+        return nodeIDs
+    }
+
     private func markMutation(for operation: [TspValue], sequence: Int) {
-        let protection = reclaimProtection(for: operation)
-        for id in protection.nodeIDsBySurface[surfaceId] ?? [] {
+        for id in affectedNodeIDs(for: operation) {
             nodes[id]?.lastMutationSequence = sequence
         }
     }
