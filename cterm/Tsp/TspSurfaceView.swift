@@ -648,7 +648,8 @@ final class TspSurfaceView: NSView {
             }
             if let sf = self.nativeEditorView.activeSurfaceId,
                let nodeId = self.nativeEditorView.activeNodeId,
-               self.session.activeSurface?.document.focusedId != nodeId {
+               let doc = self.session.activeSurface?.document,
+               self.keyboardEditorId(forFocus: doc.focusedId, in: doc) != nodeId {
                 self.session.sendFocus(surfaceId: sf, nodeId: nodeId)
             }
             self.onEditorDidFocus?()
@@ -1341,7 +1342,7 @@ final class TspSurfaceView: NSView {
         // An editor in `main` (the inline ask's text field) swaps between the native editor and its
         // static face when focus enters or leaves it, which bumps no subtree version.
         if lastFocusedId != doc.focusedId {
-            for fid in [lastFocusedId, doc.focusedId].compactMap({ $0 }) {
+            for fid in [lastFocusedId, doc.focusedId].compactMap({ keyboardEditorId(forFocus: $0, in: doc) }) {
                 if let rootId = mainRootChildId(ofEditor: fid, in: doc) {
                     mainItemCache.removeValue(forKey: rootId)
                 }
@@ -1808,6 +1809,21 @@ final class TspSurfaceView: NSView {
         }
         configureSpacing()
         return true
+    }
+
+    /// The editor typing goes to while `id` holds focus: `id` itself when it is an editor, else the
+    /// first visible editor inside it (omp focuses its ask card, which owns the keys, not the card's
+    /// open text field).
+    func keyboardEditorId(forFocus id: String?, in doc: TspDocument) -> String? {
+        guard let id, let focused = doc.node(id) else { return nil }
+        if focused.kind == "editor" || focused.kind == "input" { return id }
+        var stack = Array(focused.children.reversed())
+        while let childId = stack.popLast() {
+            guard let child = doc.node(childId), !child.isHidden else { continue }
+            if child.kind == "editor" || child.kind == "input" { return childId }
+            stack.append(contentsOf: child.children.reversed())
+        }
+        return nil
     }
 
     /// The top-level `main` child holding editor `id`; nil when `id` is no editor or not in `main`.

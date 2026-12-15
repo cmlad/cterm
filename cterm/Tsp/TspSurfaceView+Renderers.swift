@@ -3098,7 +3098,8 @@ extension TspSurfaceView {
         surface: TspSurface,
         sans: Bool
     ) -> NSView {
-        let isFocused = doc.focusedId == node.id
+        let typingEditorId = keyboardEditorId(forFocus: doc.focusedId, in: doc)
+        let isFocused = typingEditorId == node.id
         let text = node.props["text"]?.stringValue ?? ""
         let placeholder = composerPlaceholder(for: node, surface: surface)
         let cursorUtf16 = max(0, min(text.utf16.count, node.props["cursor"]?.intValue ?? text.utf16.count))
@@ -3110,11 +3111,10 @@ extension TspSurfaceView {
         let isDockComposer = doc.isDescendant(node.id, of: "dock")
         let modalOverlayActive = session.hasModalLayerOverlay
         let keepNativeWhileModal = modalOverlayActive && nativeEditorView.activeNodeId == node.id
-        // One native editor exists: a focused editor elsewhere (the inline ask's text field) owns it,
-        // and the dock composer shows its static face meanwhile.
+        // One native editor exists: a focused editor elsewhere (an ask's text field) owns it, and the
+        // dock composer shows its static face meanwhile.
         let otherEditorFocused: Bool = {
-            guard let fid = doc.focusedId, fid != node.id, let focused = doc.node(fid),
-                  focused.kind == "editor" || focused.kind == "input" else { return false }
+            guard let fid = typingEditorId, fid != node.id, let focused = doc.node(fid) else { return false }
             return focused.props["readonly"]?.boolValue != true && focused.props["mode"]?.stringValue == nil
         }()
         let dockComposerOwnsNative = isDockComposer && !otherEditorFocused

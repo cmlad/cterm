@@ -3813,6 +3813,39 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertNotNil(find("u.input", in: view.mainScrollView), "the unfocused inline field keeps its static face")
     }
 
+    /// omp focuses the dock ask card (it owns the keys) rather than its open text field: the field
+    /// still takes the native editor over the composer, and keeps it while the user types.
+    @MainActor
+    func testTypingInFocusedDockAskCardFieldKeepsKeyboardFocus() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],
+        ["add","a","dock",null,{"id":"a","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[{"id":"a.q0","k":"col","p":{"role":"omp.ask.field"},"c":[
+        {"id":"a.label","k":"text","p":{"role":"omp.ask.label","spans":[{"t":"What should a parked frame keep?"}]}},
+        {"id":"a.input","k":"input","p":{"text":"","cursor":0,"sendable":false}}]}]}],
+        ["add","k.input","dock",null,{"id":"k.input","k":"editor","p":{"text":"","cursor":0}}],
+        ["focus","a"]]}
+        """#.utf8))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: true)
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        window.contentView = view
+        view.isActivePaneProvider = { true }
+        view.renderNow()
+        XCTAssertEqual(view.nativeEditorView.activeNodeId, "a.input", "the card's field holds the native editor")
+        XCTAssertTrue(window.firstResponder === view.nativeEditorView, "the focused card routes typing into its field")
+
+        view.nativeEditorView.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["set","a.input",{"text":"x","cursor":1}]]}"#.utf8))
+        view.renderNow()
+        XCTAssertEqual(view.nativeEditorView.activeNodeId, "a.input")
+        XCTAssertTrue(window.firstResponder === view.nativeEditorView, "focus left the field: \(String(describing: window.firstResponder))")
+        XCTAssertEqual(view.nativeEditorView.string, "x")
+    }
+
     @MainActor
     func testCompactionStatusToastCollapsesIntoCompactionLine() throws {
         _ = NSApplication.shared
