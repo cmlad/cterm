@@ -65,7 +65,7 @@ enum TspTextFormatter {
             }
             if let href = obj["href"]?.stringValue, !href.isEmpty {
                 attrs[.link] = href
-                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                attrs[.tspHoverUnderline] = href
             }
             // Icons get a gap from following text, but not a trailing one (rows add their own `gap`).
             var rendered = isIcon && spanIndex < spans.count - 1 ? "\(text) " : text
@@ -915,7 +915,7 @@ enum TspTextFormatter {
                     .font: baseFont,
                     .foregroundColor: TspPalette.accent,
                     .link: link.href,
-                    .underlineStyle: NSUnderlineStyle.single.rawValue,
+                    .tspHoverUnderline: link.href,
                     .paragraphStyle: paraStyle,
                 ]))
                 i = link.end
@@ -1024,7 +1024,7 @@ enum TspTextFormatter {
                             .font: baseFont,
                             .foregroundColor: TspPalette.accent,
                             .link: url,
-                            .underlineStyle: NSUnderlineStyle.single.rawValue,
+                            .tspHoverUnderline: url,
                             .paragraphStyle: paraStyle,
                         ]))
                         i = text.index(after: closeParen)

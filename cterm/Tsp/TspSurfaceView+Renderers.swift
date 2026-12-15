@@ -3158,6 +3158,7 @@ extension TspSurfaceView {
         box.layer?.backgroundColor = TspPalette.editorBg.cgColor
         box.layer?.cornerRadius = 10
         box.layer?.borderWidth = 0
+        box.isTextEntry = true
         box.onFocusTerminal = { [weak self] in self?.onRequestTerminalFirstResponder?() }
         box.onClick = { [weak self] _ in
             guard let self else { return }

@@ -70,7 +70,11 @@ final class TspSurfaceView: NSView {
     var pointerTrackingArea: NSTrackingArea?
     var dynamicToolTipTag: NSView.ToolTipTag?
     weak var hoveredCopyButton: TspCodeCopyButton?
-    var pointerShowsHandCursor = false
+    /// The label whose hovered link is underlined.
+    weak var hoveredLinkLabel: TspSelectableLabel?
+    /// The pointer shows a cursor set here (hand, or I-beam over a static text field) that no cursor
+    /// rect restores on its own.
+    var pointerCursorOverridden = false
 
     var lastMainRenderUptime: TimeInterval = 0
     var lastUserTypingUptime: TimeInterval = 0
@@ -476,9 +480,11 @@ final class TspSurfaceView: NSView {
             prev.setPointerHovered(false)
             hoveredCopyButton = nil
         }
+        hoveredLinkLabel?.clearLinkHover()
+        hoveredLinkLabel = nil
         TspHoverRevealContainer.handlePointerExit(from: self)
-        if pointerShowsHandCursor {
-            pointerShowsHandCursor = false
+        if pointerCursorOverridden {
+            pointerCursorOverridden = false
             setPointerCursor(.arrow)
         }
     }
@@ -501,6 +507,7 @@ final class TspSurfaceView: NSView {
         var hoverContainer: TspHoverRevealContainer?
         var clickableBox: TspInteractiveBox?
         var overTextInput = false
+        var selectableLabel: TspSelectableLabel?
 
         var cur: NSView? = hit
         while let v = cur, v !== self {
@@ -512,9 +519,15 @@ final class TspSurfaceView: NSView {
             }
             if clickableBox == nil, let box = v as? TspInteractiveBox, box.onClick != nil {
                 clickableBox = box
+                if box.isTextEntry {
+                    overTextInput = true
+                }
             }
-            if v is TspEditorTextView || (v as? TspSelectableLabel)?.isSelectable == true {
+            if v is TspEditorTextView {
                 overTextInput = true
+            } else if selectableLabel == nil, let label = v as? TspSelectableLabel, label.isSelectable {
+                overTextInput = true
+                selectableLabel = label
             }
             cur = v.superview
         }
@@ -526,15 +539,19 @@ final class TspSurfaceView: NSView {
         }
         TspHoverRevealContainer.handlePointerHover(container: hoverContainer)
 
-        let wantsHand = (copyButton != nil) || (clickableBox != nil && !overTextInput)
-        if wantsHand {
-            pointerShowsHandCursor = true
-            setPointerCursor(.pointingHand)
-        } else if pointerShowsHandCursor {
-            pointerShowsHandCursor = false
-            if !overTextInput {
-                setPointerCursor(.arrow)
-            }
+        if hoveredLinkLabel !== selectableLabel {
+            hoveredLinkLabel?.clearLinkHover()
+            hoveredLinkLabel = selectableLabel
+        }
+        let overLink = selectableLabel.map { $0.updateLinkHover(at: $0.convert(localPt, from: self)) } ?? false
+        let wantsHand = (copyButton != nil) || overLink || (clickableBox != nil && !overTextInput)
+        if wantsHand || clickableBox?.isTextEntry == true {
+            pointerCursorOverridden = true
+            setPointerCursor(wantsHand ? .pointingHand : .iBeam)
+        } else if pointerCursorOverridden {
+            pointerCursorOverridden = false
+            // Leaving a link inside the same label crosses no cursor rect, so restore the I-beam here.
+            setPointerCursor(overTextInput ? .iBeam : .arrow)
         }
     }
 

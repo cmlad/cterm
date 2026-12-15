@@ -662,4 +662,52 @@ final class TspMarkdownTests: XCTestCase {
         XCTAssertEqual(TspTextFormatter.markdownDiffFiles(path: "info.rs", text: "-a\n+b").first?.path, "info.rs")
         XCTAssertTrue(TspTextFormatter.markdownDiffFiles(path: nil, text: "just context").isEmpty, "no change draws as code")
     }
+
+    func testSelectableLabelFindsLinkUnderPointOnly() throws {
+        _ = NSApplication.shared
+        let font = NSFont.systemFont(ofSize: 13)
+        let text = NSMutableAttributedString(string: "plain words here ", attributes: [.font: font])
+        text.append(NSAttributedString(string: "the link", attributes: [.font: font, .link: "https://fal.ai"]))
+        let label = TspSelectableLabel(labelWithAttributedString: text)
+        label.isSelectable = true
+        label.frame = NSRect(x: 0, y: 0, width: 400, height: 24)
+        let title = try XCTUnwrap(label.cell).titleRect(forBounds: label.bounds)
+        let plainWidth = NSAttributedString(string: "plain words here ", attributes: [.font: font]).size().width
+        let linkWidth = NSAttributedString(string: "the link", attributes: [.font: font]).size().width
+        let midY = title.midY
+        XCTAssertFalse(label.hasLink(at: NSPoint(x: title.minX + 10, y: midY)))
+        XCTAssertTrue(label.hasLink(at: NSPoint(x: title.minX + 2 + plainWidth + linkWidth / 2, y: midY)))
+        XCTAssertFalse(label.hasLink(at: NSPoint(x: title.minX + plainWidth + linkWidth + 60, y: midY)), "past the text end")
+    }
+
+    func testMarkdownLinkUnderlinesOnlyWhileHovered() throws {
+        _ = NSApplication.shared
+        let text = TspTextFormatter.inlineMarkdown("see [docs](https://fal.ai) now", sans: true, size: 13, weight: .regular, color: TspPalette.fg)
+        let linkStart = ("see " as NSString).length
+        XCTAssertNil(text.attribute(.underlineStyle, at: linkStart, effectiveRange: nil), "links rest without underline")
+        let label = TspSelectableLabel(labelWithAttributedString: text)
+        label.isSelectable = true
+        label.frame = NSRect(x: 0, y: 0, width: 400, height: 24)
+        let title = try XCTUnwrap(label.cell).titleRect(forBounds: label.bounds)
+        let font = try XCTUnwrap(text.attribute(.font, at: linkStart, effectiveRange: nil) as? NSFont)
+        let lead = NSAttributedString(string: "see ", attributes: [.font: font]).size().width
+        let onLink = NSPoint(x: title.minX + 2 + lead + 8, y: title.midY)
+
+        XCTAssertTrue(label.updateLinkHover(at: onLink))
+        var range = NSRange()
+        XCTAssertNotNil(label.attributedStringValue.attribute(.underlineStyle, at: linkStart, effectiveRange: &range))
+        XCTAssertEqual(range, NSRange(location: linkStart, length: 4), "only the hovered link")
+
+        XCTAssertFalse(label.updateLinkHover(at: NSPoint(x: title.minX + 4, y: title.midY)))
+        XCTAssertNil(label.attributedStringValue.attribute(.underlineStyle, at: linkStart, effectiveRange: nil))
+    }
+
+    func testInlineCodeKeepsPathsGreenAndMutesCode() {
+        func color(_ md: String) -> NSColor? {
+            TspTextFormatter.inlineMarkdown(md, sans: true, size: 13, weight: .regular, color: TspPalette.fg)
+                .attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        }
+        XCTAssertEqual(color("`cterm/Tsp/`"), TspPalette.success)
+        XCTAssertEqual(color("`let x = 1`"), TspPalette.code)
+    }
 }

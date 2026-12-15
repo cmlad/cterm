@@ -218,6 +218,8 @@ final class TspInteractiveBox: NSView {
     var contextMenuItems: [(id: String, label: String, isSeparator: Bool, isDanger: Bool)] = []
     var onMenuAction: ((String) -> Void)?
     var onFocusTerminal: (() -> Void)?
+    /// A text field's static face: clicking focuses it, so the pointer is the I-beam, not the hand.
+    var isTextEntry = false
 
     override var isFlipped: Bool { true }
 
@@ -680,6 +682,11 @@ enum TspSvgRenderer {
     }
 }
 
+extension NSAttributedString.Key {
+    /// Marks a link run (value: its target) that `TspSelectableLabel` underlines only while hovered.
+    static let tspHoverUnderline = NSAttributedString.Key("tspHoverUnderline")
+}
+
 private final class TspSelectableLabelCell: NSTextFieldCell {
     /// Set while the cell draws itself: AppKit paints `.link` runs in the system link color, which
     /// would cover a link's own styling until a click hands drawing to the field editor.
@@ -715,6 +722,8 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
         guard let editor = textObj as? NSTextView else { return }
         editor.textContainer?.lineFragmentPadding = 2
         editor.textContainerInset = .zero
+        // Links keep their own styling (no system blue + underline) while selected.
+        editor.linkTextAttributes = [:]
     }
 
     private static func resetFieldEditorScroll(_ textObj: NSText) {
@@ -766,14 +775,76 @@ final class TspSelectableLabel: NSTextField, NSTextViewDelegate {
 
     override var attributedStringValue: NSAttributedString {
         didSet {
+            guard !isApplyingHoverUnderline else { return }
             cachedMeasuredHeight = nil
+            hoverUnderlineRange = nil
         }
     }
 
     override var stringValue: String {
         didSet {
             cachedMeasuredHeight = nil
+            hoverUnderlineRange = nil
         }
+    }
+
+    /// The hovered link run currently underlined: baked into `attributedStringValue` when idle,
+    /// a temporary layout attribute of the field editor while selecting.
+    private var hoverUnderlineRange: NSRange?
+    private var isApplyingHoverUnderline = false
+
+    override func becomeFirstResponder() -> Bool {
+        // The field editor copies `attributedStringValue`; never let a baked hover underline leak into it.
+        clearLinkHover()
+        return super.becomeFirstResponder()
+    }
+
+    /// Underlines the `.tspHoverUnderline` run under `point` (label coordinates), clearing any other;
+    /// returns whether any link lies under `point`.
+    func updateLinkHover(at point: NSPoint) -> Bool {
+        guard let hit = linkHit(at: point) else {
+            clearLinkHover()
+            return false
+        }
+        var range = NSRange(location: NSNotFound, length: 0)
+        let marked = hit.storage.attribute(
+            .tspHoverUnderline,
+            at: hit.index,
+            longestEffectiveRange: &range,
+            in: NSRange(location: 0, length: hit.storage.length)
+        ) != nil
+        setHoverUnderline(marked ? range : nil)
+        return true
+    }
+
+    func clearLinkHover() {
+        setHoverUnderline(nil)
+    }
+
+    /// Editing starts and ends with the underline cleared (`becomeFirstResponder`, `textDidEndEditing`),
+    /// so the current mode always owns `hoverUnderlineRange`.
+    private func setHoverUnderline(_ range: NSRange?) {
+        guard range != hoverUnderlineRange else { return }
+        let underline = NSUnderlineStyle.single.rawValue
+        if let editor = currentEditor() as? NSTextView, let layoutManager = editor.layoutManager {
+            let length = editor.textStorage?.length ?? 0
+            layoutManager.removeTemporaryAttribute(.underlineStyle, forCharacterRange: NSRange(location: 0, length: length))
+            if let range, NSMaxRange(range) <= length {
+                layoutManager.addTemporaryAttribute(.underlineStyle, value: underline, forCharacterRange: range)
+            }
+        } else {
+            let attr = NSMutableAttributedString(attributedString: attributedStringValue)
+            if let old = hoverUnderlineRange, NSMaxRange(old) <= attr.length {
+                attr.removeAttribute(.underlineStyle, range: old)
+            }
+            if let range, NSMaxRange(range) <= attr.length {
+                attr.addAttribute(.underlineStyle, value: underline, range: range)
+            }
+            isApplyingHoverUnderline = true
+            attributedStringValue = attr
+            isApplyingHoverUnderline = false
+        }
+        hoverUnderlineRange = range
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -808,6 +879,7 @@ final class TspSelectableLabel: NSTextField, NSTextViewDelegate {
     }
 
     override func textDidEndEditing(_ notification: Notification) {
+        clearLinkHover()
         let scrollView = enclosingScrollView
         let savedOrigin = scrollView?.contentView.bounds.origin
         super.textDidEndEditing(notification)
@@ -874,6 +946,63 @@ final class TspSelectableLabel: NSTextField, NSTextViewDelegate {
         let height = measureMultilineHeight(forWidth: width)
         cachedMeasuredHeight = (width: width, length: len, height: height)
         return NSSize(width: NSView.noIntrinsicMetric, height: height)
+    }
+
+    /// Whether a `.link` run lies under `point` (label coordinates): the live field editor's layout
+    /// when editing, else the cell's title rect laid out like `measureMultilineHeight`.
+    func hasLink(at point: NSPoint) -> Bool {
+        linkHit(at: point) != nil
+    }
+
+    /// The `.link` character under `point` and the text it indexes.
+    private func linkHit(at point: NSPoint) -> (storage: NSAttributedString, index: Int)? {
+        if let editor = currentEditor() as? NSTextView,
+           let layoutManager = editor.layoutManager,
+           let container = editor.textContainer,
+           let storage = editor.textStorage {
+            let p = editor.convert(point, from: self)
+            let origin = editor.textContainerOrigin
+            return Self.linkIndex(
+                in: storage, layoutManager: layoutManager, container: container,
+                at: NSPoint(x: p.x - origin.x, y: p.y - origin.y)
+            ).map { (storage, $0) }
+        }
+        let attr = attributedStringValue
+        guard attr.length > 0, let cell else { return nil }
+        var anyLink = false
+        attr.enumerateAttribute(.link, in: NSRange(location: 0, length: attr.length)) { value, _, stop in
+            if value != nil {
+                anyLink = true
+                stop.pointee = true
+            }
+        }
+        guard anyLink else { return nil }
+        let rect = cell.titleRect(forBounds: bounds)
+        guard rect.width > 0, rect.contains(point) else { return nil }
+        let storage = Self.sharedMeasureStorage
+        let container = Self.sharedMeasureContainer
+        let layoutManager = Self.sharedMeasureLayoutManager
+        container.containerSize = NSSize(width: rect.width, height: .greatestFiniteMagnitude)
+        storage.setAttributedString(attr)
+        let local = NSPoint(x: point.x - rect.minX, y: isFlipped ? point.y - rect.minY : rect.maxY - point.y)
+        return Self.linkIndex(in: storage, layoutManager: layoutManager, container: container, at: local)
+            .map { (attr, $0) }
+    }
+
+    private static func linkIndex(
+        in storage: NSTextStorage,
+        layoutManager: NSLayoutManager,
+        container: NSTextContainer,
+        at point: NSPoint
+    ) -> Int? {
+        guard storage.length > 0 else { return nil }
+        layoutManager.ensureLayout(for: container)
+        let glyph = layoutManager.glyphIndex(for: point, in: container, fractionOfDistanceThroughGlyph: nil)
+        let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+        guard glyphRect.contains(point) else { return nil }
+        let char = layoutManager.characterIndexForGlyph(at: glyph)
+        guard char < storage.length, storage.attribute(.link, at: char, effectiveRange: nil) != nil else { return nil }
+        return char
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
