@@ -429,7 +429,7 @@ final class UiSnapshotTests: XCTestCase {
                 ]}
               ]},
               {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
-                {"id":"input","k":"editor","p":{"text":"Check this layout and spacing","cursor":29}}
+                {"id":"input","k":"editor","p":{"text":"\uF03E #1 Check this layout and\uF03E #2 spacing","cursor":46}}
               ]},
               {"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
                 {"id":"bar/m","k":"row","p":{"role":"omp.composer.model"},"c":[{"id":"bar/m/n","k":"text","p":{"spans":[{"t":"Gemini 4 Neon"}]}}]},

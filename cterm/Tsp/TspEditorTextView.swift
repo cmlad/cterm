@@ -317,7 +317,7 @@ final class TspEditorTextView: NSTextView {
         } else {
             hasAppliedDecorAttributes = false
         }
-
+        reserveInlineSymbolAdvances()
         refreshAttachmentGlyphStyling()
         if let scrollView = enclosingScrollView, let savedClipOrigin,
            abs(scrollView.contentView.bounds.origin.y - savedClipOrigin.y) > 0.5 {
@@ -377,6 +377,45 @@ final class TspEditorTextView: NSTextView {
         needsDisplay = true
     }
 
+    private static let inlineSymbolPadding: CGFloat = 3
+
+    private static func inlineSymbolHeight(isSkill: Bool) -> CGFloat { isSkill ? 14 : 13 }
+
+    private static func inlineSymbolConfiguration(isSkill: Bool) -> NSImage.SymbolConfiguration {
+        NSImage.SymbolConfiguration(pointSize: inlineSymbolHeight(isSkill: isSkill), weight: isSkill ? .medium : .regular)
+    }
+
+    /// Drawn icon width plus `inlineSymbolPadding` on each side.
+    private static func inlineSymbolAdvance(forUtf16 u: unichar) -> CGFloat? {
+        guard let symName = TspTextFormatter.inlineSymbolName(forUtf16: u),
+              let rawSym = NSImage(systemSymbolName: symName, accessibilityDescription: nil) else { return nil }
+        let isSkill = (u == 0xF0EB)
+        let img = rawSym.withSymbolConfiguration(inlineSymbolConfiguration(isSkill: isSkill)) ?? rawSym
+        let h = inlineSymbolHeight(isSkill: isSkill)
+        let w = img.size.height > 0 ? (img.size.width / img.size.height) * h : h
+        return w + inlineSymbolPadding * 2
+    }
+
+    /// Kerns each hidden PUA icon glyph so its advance fits the SF Symbol `draw(_:)` paints over it;
+    /// the fallback glyph is narrower, so the icon otherwise overlaps neighbours or clips at line start.
+    private func reserveInlineSymbolAdvances() {
+        guard let storage = textStorage, storage.length > 0 else { return }
+        let ns = storage.string as NSString
+        storage.beginEditing()
+        storage.removeAttribute(.kern, range: NSRange(location: 0, length: storage.length))
+        for idx in 0..<ns.length {
+            let u = ns.character(at: idx)
+            guard let advance = Self.inlineSymbolAdvance(forUtf16: u) else { continue }
+            let range = NSRange(location: idx, length: 1)
+            let natural = storage.attributedSubstring(from: range).size().width
+            let kern = advance - natural
+            if kern > 0 {
+                storage.addAttribute(.kern, value: kern, range: range)
+            }
+        }
+        storage.endEditing()
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard let lm = layoutManager, let tc = textContainer else { return }
@@ -396,11 +435,10 @@ final class TspEditorTextView: NSTextView {
                 guard let rawSym = NSImage(systemSymbolName: symName, accessibilityDescription: nil) else { continue }
                 let isSkill = (u == 0xF0EB)
                 let tint = decorColor(at: idx) ?? (isSkill ? TspPalette.skill : TspPalette.accent)
-                let pt: CGFloat = isSkill ? 14 : 13
-                let cfg = NSImage.SymbolConfiguration(pointSize: pt, weight: isSkill ? .medium : .regular)
+                let cfg = Self.inlineSymbolConfiguration(isSkill: isSkill)
                     .applying(.init(paletteColors: [tint]))
                 let img = rawSym.withSymbolConfiguration(cfg) ?? rawSym
-                let h: CGFloat = isSkill ? 14 : 13
+                let h = Self.inlineSymbolHeight(isSkill: isSkill)
                 let w = img.size.height > 0 ? (img.size.width / img.size.height) * h : h
                 let drawRect = NSRect(
                     x: rect.midX - w / 2,

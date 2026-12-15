@@ -1074,7 +1074,7 @@ final class TspTests: XCTestCase {
         XCTAssertFalse(labels.contains { $0.stringValue.contains("\u{F03E}") }, "Expected PUA image glyph replaced with SF Symbol attachment")
         // Composer chip should show dimensions `400x119` and NOT duplicate `#1` twice.
         XCTAssertTrue(labels.contains { $0.stringValue == "400x119" })
-        // Chip `#1` header must NOT have an underline, and chip container must keep fixed compact width (140pt).
+        // Chip `#1` header must NOT have an underline, and chip container must keep fixed compact width (176pt).
         if let chipHeader = labels.first(where: { $0.stringValue.contains("#1") && $0.attributedStringValue.length > 0 }) {
             let hasUnderline = chipHeader.attributedStringValue.attribute(.underlineStyle, at: chipHeader.attributedStringValue.length - 1, effectiveRange: nil) != nil
             XCTAssertFalse(hasUnderline, "Composer chip `#1` label must not be underlined")
@@ -1082,7 +1082,7 @@ final class TspTests: XCTestCase {
         view.layoutSubtreeIfNeeded()
         if let dimsLbl = labels.first(where: { $0.stringValue == "400x119" }),
            let chipCard = dimsLbl.superview?.superview {
-            XCTAssertEqual(chipCard.bounds.width, 140, accuracy: 1.0, "Composer image chip must have fixed compact width")
+            XCTAssertEqual(chipCard.bounds.width, 176, accuracy: 1.0, "Composer image chip must have fixed compact width")
         } else {
             XCTFail("Expected composer chip card around 400x119 label")
         }

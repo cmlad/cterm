@@ -2355,7 +2355,7 @@ extension TspSurfaceView {
         return nil
     }
 
-    /// Compact horizontal attachment chip (`40x40` rounded thumbnail left, `#1` + dims right).
+    /// Compact horizontal attachment chip (`60x60` rounded thumbnail left, `#1` + dims right).
     func buildComposerChip(
         _ node: TspNode,
         doc: TspDocument,
@@ -2464,13 +2464,13 @@ extension TspSurfaceView {
         chip.setContentCompressionResistancePriority(.init(240), for: .horizontal)
 
         NSLayoutConstraint.activate([
-            chip.widthAnchor.constraint(equalToConstant: 140),
-            chip.heightAnchor.constraint(equalToConstant: 52),
+            chip.widthAnchor.constraint(equalToConstant: 176),
+            chip.heightAnchor.constraint(equalToConstant: 72),
             thumb.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 6),
             thumb.centerYAnchor.constraint(equalTo: chip.centerYAnchor),
-            thumb.widthAnchor.constraint(equalToConstant: 40),
-            thumb.heightAnchor.constraint(equalToConstant: 40),
-            metaBox.leadingAnchor.constraint(equalTo: thumb.trailingAnchor, constant: 8),
+            thumb.widthAnchor.constraint(equalToConstant: 60),
+            thumb.heightAnchor.constraint(equalToConstant: 60),
+            metaBox.leadingAnchor.constraint(equalTo: thumb.trailingAnchor, constant: 10),
             metaBox.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -10),
             metaBox.centerYAnchor.constraint(equalTo: chip.centerYAnchor),
         ])
