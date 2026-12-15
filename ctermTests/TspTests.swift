@@ -3096,6 +3096,31 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertEqual(forwarded.count, 1, "Ctrl+. must forward to omp for spelling suggestions")
     }
 
+    /// Return goes to omp to submit. The terminal's `interpretKeyEvents` can answer the editor (the
+    /// active input context) with `insertNewline:`; that must not add a line under the prompt first.
+    @MainActor
+    func testForwardedReturnInsertsNoNewlineInNativeEditor() throws {
+        _ = NSApplication.shared
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 40))
+        editor.isEditable = true
+        editor.string = "hello"
+        editor.setSelectedRange(NSRange(location: 5, length: 0))
+        var forwarded: [UInt16] = []
+        editor.onForwardKey = { event in
+            forwarded.append(event.keyCode)
+            editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+            editor.insertText("\r", replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+        let returnKey = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+            characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 0x24
+        ))
+        editor.keyDown(with: returnKey)
+        XCTAssertEqual(forwarded, [0x24])
+        XCTAssertEqual(editor.string, "hello")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 0))
+    }
+
     @MainActor
     func testBlockquoteRendersWithDistinctContainerAndDoesNotShiftVerticallyOnClick() throws {
         _ = NSApplication.shared

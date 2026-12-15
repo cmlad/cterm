@@ -842,6 +842,28 @@ final class TspEditorTextView: NSTextView {
         return NSMaxRange(lineRange) >= lm.numberOfGlyphs
     }
 
+    /// Set while a key is handed to the terminal. Ghostty runs the event through
+    /// `interpretKeyEvents`, and with real keyboard input the system input method answers this
+    /// editor (the first responder's active input context), so Return would also insert a newline
+    /// here and Tab a tab before omp sees the key.
+    private var isForwardingKey = false
+
+    private func forwardKey(_ event: NSEvent) {
+        isForwardingKey = true
+        defer { isForwardingKey = false }
+        onForwardKey?(event)
+    }
+
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        guard !isForwardingKey else { return }
+        super.insertText(string, replacementRange: replacementRange)
+    }
+
+    override func doCommand(by selector: Selector) {
+        guard !isForwardingKey else { return }
+        super.doCommand(by: selector)
+    }
+
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
         // Home (0x73) / End (0x77) with Shift or Cmd+Shift: anchored line/document selection.
@@ -893,7 +915,7 @@ final class TspEditorTextView: NSTextView {
                 let beforeLen = (string as NSString).length
                 onEdit?(sf, id, 0, beforeLen, "/exit", 5, beforeLen)
             }
-            onForwardKey?(event)
+            forwardKey(event)
             return
         }
         if mods == .shift && (event.keyCode == 0x24 || event.keyCode == 0x4C) {
@@ -905,15 +927,15 @@ final class TspEditorTextView: NSTextView {
             if mods.isEmpty && event.keyCode == 0x30 && onAcceptAutocomplete?() == true {
                 return
             }
-            onForwardKey?(event)
+            forwardKey(event)
             return
         }
         if mods.isEmpty && event.keyCode == 0x7C && !ghostText.isEmpty && isCaretAtEndOfLine {
-            onForwardKey?(event)
+            forwardKey(event)
             return
         }
         if mods == .option, event.charactersIgnoringModifiers?.lowercased() == "p" {
-            onForwardKey?(event)
+            forwardKey(event)
             return
         }
         if mods == .control, let ch = event.charactersIgnoringModifiers?.lowercased() {
@@ -925,7 +947,7 @@ final class TspEditorTextView: NSTextView {
             if ch == "c" || ch == "o" || ch == "l" || ch == "r" || ch == "."
                 || (ch == "d" && string.isEmpty)
                 || (ch == "f" && !ghostText.isEmpty && isCaretAtEndOfLine) {
-                onForwardKey?(event)
+                forwardKey(event)
                 return
             }
 
@@ -938,7 +960,7 @@ final class TspEditorTextView: NSTextView {
             }
             let atEdge = isUp ? isOnFirstVisualLine() : isOnLastVisualLine()
             if atEdge {
-                onForwardKey?(event)
+                forwardKey(event)
                 return
             }
         }
