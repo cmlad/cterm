@@ -1035,7 +1035,7 @@ extension TspSurfaceView {
         // while streaming so each new reading does not rebuild the dock.
         if let rateNode {
             let rateAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 13.5, weight: .regular),
+                .font: TspPalette.digitFont(size: 13.5, weight: .regular),
                 .foregroundColor: TspPalette.footerFg,
             ]
             let rateLbl = makeLabel(
@@ -3424,7 +3424,7 @@ extension TspSurfaceView {
     func buildGitStatus(_ text: String, sans: Bool) -> NSView? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        let font = TspPalette.digitFont(size: 12, weight: .regular)
         let row = NSStackView()
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal

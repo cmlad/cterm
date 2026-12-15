@@ -547,7 +547,7 @@ extension TspSurfaceView {
         hoverGroup.spacing = 4
         hoverGroup.setHuggingPriority(.required, for: .horizontal)
 
-        let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        let timeFont = TspPalette.digitFont(size: 11.5, weight: .regular)
         func timeText(_ now: Double) -> String? {
             if isLive {
                 return node.displayedAgeMs(nowMs: now).map { TspTextFormatter.formatDuration($0) }
@@ -831,7 +831,7 @@ extension TspSurfaceView {
 
     /// A plain `meta` string: `+N` tokens in the success color, `-N`/`−N` in the error color.
     static func toolMetaAttributed(_ text: String, sans: Bool) -> NSAttributedString {
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        let font = TspPalette.digitFont(size: 11.5, weight: .regular)
         let out = NSMutableAttributedString()
         let words = text.split(separator: " ", omittingEmptySubsequences: false)
         for (idx, word) in words.enumerated() {
@@ -853,7 +853,7 @@ extension TspSurfaceView {
         let clock = node.props["format"]?.stringValue == "clock"
         let stopped = node.props["stopped"]?.numberValue
         let isRunTime = node.role == "omp.run.time"
-        let font = isRunTime ? NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular) : TspPalette.monoFont(size: 11.5)
+        let font = isRunTime ? TspPalette.digitFont(size: 12, weight: .regular) : TspPalette.monoFont(size: 11.5)
         let color = isRunTime ? TspPalette.dim : TspPalette.muted
         func text(_ now: Double) -> String {
             let ms = stopped ?? node.displayedAgeMs(nowMs: now) ?? max(0, node.props["age"]?.numberValue ?? 0)

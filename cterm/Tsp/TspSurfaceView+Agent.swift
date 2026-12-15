@@ -1405,7 +1405,7 @@ extension TspSurfaceView {
     /// A job's clock (`omp.hud.job.time`): small tabular digits, dim, counting live.
     func buildHudJobTime(_ node: TspNode, nowMs: Double) -> NSView {
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+            .font: TspPalette.digitFont(size: 11, weight: .regular),
             .foregroundColor: TspPalette.dim,
         ]
         let stopped = node.props["stopped"]?.numberValue
@@ -1608,7 +1608,7 @@ extension TspSurfaceView {
             if step.n > 1 {
                 let liveRepeat = streaming && newest
                 let count = makeLabel(NSAttributedString(string: "×\(step.n)", attributes: [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
+                    .font: TspPalette.digitFont(size: 10, weight: .medium),
                     .foregroundColor: liveRepeat ? TspPalette.accent : TspPalette.dim,
                 ]), selectable: false, wraps: false)
                 count.setContentCompressionResistancePriority(.required, for: .horizontal)
