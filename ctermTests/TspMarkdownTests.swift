@@ -702,12 +702,13 @@ final class TspMarkdownTests: XCTestCase {
         XCTAssertNil(label.attributedStringValue.attribute(.underlineStyle, at: linkStart, effectiveRange: nil))
     }
 
-    func testInlineCodeKeepsPathsGreenAndMutesCode() {
+    func testInlineCodeUsesOneColorForPathsAndCode() {
         func color(_ md: String) -> NSColor? {
             TspTextFormatter.inlineMarkdown(md, sans: true, size: 13, weight: .regular, color: TspPalette.fg)
                 .attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
         }
-        XCTAssertEqual(color("`cterm/Tsp/`"), TspPalette.success)
+        XCTAssertEqual(color("`cterm/Tsp/`"), TspPalette.code)
+        XCTAssertEqual(color("`€0.9851/GPU-h`"), TspPalette.code)
         XCTAssertEqual(color("`let x = 1`"), TspPalette.code)
     }
 }
