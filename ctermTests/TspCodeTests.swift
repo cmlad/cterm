@@ -44,6 +44,16 @@ final class TspCodeTests: XCTestCase {
         XCTAssertLessThan(preview.frame.height, lineHeight * 6, "the long first line truncates instead of wrapping")
     }
 
+    func testPastePreviewChipTakesHalfTheChipsRow() {
+        let view = render([
+            ##"["add","chips","main",null,{"id":"chips","k":"row","p":{"role":"omp.composer.chips"},"c":[{"id":"chip","k":"card","p":{"role":"omp.composer.chip","head":[{"t":"#1","s":"strong"}]},"c":[{"id":"chip/p","k":"text","p":{"spans":[{"t":"P1 only one line\r\nP2 another","s":"muted"}],"wrap":"none","lines":4}},{"id":"chip/n","k":"text","p":{"spans":[{"t":"+8 lines","s":"dim"}],"wrap":"none"}}]}]}]"##,
+        ], width: 600)
+        guard let card = all(NSView.self, in: view).first(where: { $0.identifier?.rawValue == "tsp:chip" }) else {
+            return XCTFail("paste chip missing")
+        }
+        XCTAssertGreaterThanOrEqual(card.frame.width, 250, "paste preview chip must not collapse to a sliver")
+    }
+
     // MARK: JSON
 
     func testJsonRowsFoldPastOpenAndKeepShortContainersWhole() {

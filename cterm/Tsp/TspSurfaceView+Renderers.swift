@@ -299,6 +299,14 @@ extension TspSurfaceView {
                     let existingComp = cv.contentCompressionResistancePriority(for: .horizontal).rawValue
                     cv.setContentCompressionResistancePriority(.init(min(existingComp, 200)), for: .horizontal)
                 }
+                if node.role == "omp.composer.chips", child.role == "omp.composer.chip",
+                   !child.children.contains(where: { doc.node($0)?.kind == "image" }) {
+                    // Text paste previews have no intrinsic width; without a floor they collapse to
+                    // a few glyphs. Aim for half the row, yielding when several chips share it.
+                    let half = cv.widthAnchor.constraint(equalTo: stack.widthAnchor, multiplier: 0.5)
+                    half.priority = .init(700)
+                    half.isActive = true
+                }
             }
         }
         if orientation == .horizontal && node.props["justify"]?.stringValue == "end" {
