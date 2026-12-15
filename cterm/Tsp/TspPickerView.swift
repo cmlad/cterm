@@ -68,6 +68,8 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private var rootConstraints: [NSLayoutConstraint] = []
     private var showingSidePreview = false
     private var showingFooter = false
+    /// `TspPalette.sizeBump` at the last `update`, reapplied when the table lazily builds rows.
+    private var sizeBump = TspPalette.sizeBump
 
     private let bottomDivider = NSView()
     private let footerBar = NSStackView()
@@ -448,6 +450,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     ) {
         self.sans = sans
         self.closeAction = closeAction
+        sizeBump = TspPalette.sizeBump
         let newIsScreen = !surface.drawsInline || node.props["size"]?.stringValue == "screen"
         let newIsCaret = node.props["anchor"]?["caret"] != nil
         let newIsSnug = newIsCaret || (node.props["density"]?.stringValue == "snug")
@@ -848,6 +851,10 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        TspPalette.withSizeBump(sizeBump) { rowView(row: row) }
+    }
+
+    private func rowView(row: Int) -> NSView? {
         guard entries.indices.contains(row) else { return nil }
         switch entries[row] {
         case let .group(label, count):

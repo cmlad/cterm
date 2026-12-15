@@ -1267,7 +1267,7 @@ extension TspSurfaceView {
             self.session.sendActivate(surfaceId: surface.id, nodeId: id, item: .string("hud"))
         }
         agentUi.hudPopoverNodeId = node.id
-        let content = checklistPopoverContent(node, doc: doc, sans: sans)
+        let content = TspPalette.withSizeBump(0) { checklistPopoverContent(node, doc: doc, sans: sans) }
         popover.contentViewController = content
         popover.contentSize = content.preferredContentSize
         guard anchor.window != nil else { return }
@@ -1912,7 +1912,7 @@ extension TspSurfaceView {
         let stay = Self.toastStayMs(node)
         guard stay > 0 else { return }
         dismissFloatingToast()
-        let view = buildFloatingToastView(node, surface: surface, sans: sans)
+        let view = TspPalette.withSizeBump(0) { buildFloatingToastView(node, surface: surface, sans: sans) }
         addSubview(view)
         let bottom = view.bottomAnchor.constraint(equalTo: dockSeparator.topAnchor, constant: dockSeparator.isHidden ? -28 : -12)
         let maxToPane = view.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -32)

@@ -238,7 +238,7 @@ private final class TspOptionMenuRowCell: NSView {
         highlightBox.layer?.backgroundColor = (isHighlighted ? TspPalette.selectedBg : .clear).cgColor
         selectionBar.isHidden = !isHighlighted
         currentDot.isHidden = !option.isCurrent
-        labelField.font = TspPalette.bodyFont(sans: sans, size: 13, weight: (isHighlighted || option.isCurrent) ? .medium : .regular)
+        labelField.font = TspPalette.unscaledBodyFont(size: 13, weight: (isHighlighted || option.isCurrent) ? .medium : .regular)
         labelField.textColor = (isHighlighted || option.isCurrent) ? TspPalette.fg : TspPalette.muted
         labelField.stringValue = option.label
         needsLayout = true

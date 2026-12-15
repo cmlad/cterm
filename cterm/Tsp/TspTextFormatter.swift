@@ -177,7 +177,7 @@ enum TspTextFormatter {
                         if nameEnd > nameStart {
                             var skillAttrs = attributes
                             skillAttrs[.foregroundColor] = tint
-                            skillAttrs[.font] = TspPalette.bodyFont(size: font.pointSize, weight: .semibold)
+                            skillAttrs[.font] = TspPalette.unscaledBodyFont(size: font.pointSize, weight: .semibold)
                             out.append(NSAttributedString(string: String(text[next..<nameEnd]), attributes: skillAttrs))
                             next = nameEnd
                         }

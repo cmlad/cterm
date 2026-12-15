@@ -168,7 +168,7 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
               suppressErrorRendering: true,
               theme: 'base',
               fontFamily: 'Geist, -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif',
-              fontSize: 13.5,
+              fontSize: 14.5,
               flowchart: {
                 curve: 'basis',
                 padding: 14,
@@ -185,7 +185,7 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
                 darkMode: true,
                 background: 'transparent',
                 fontFamily: 'Geist, -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif',
-                fontSize: '13.5px',
+                fontSize: '14.5px',
                 primaryColor: '#1b1d23',
                 primaryTextColor: '#e4e4e7',
                 primaryBorderColor: '#3f4451',

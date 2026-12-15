@@ -690,7 +690,7 @@ final class TspSurfaceView: NSView {
         nativeEditorPlaceholder.isSelectable = false
         nativeEditorPlaceholder.lineBreakMode = .byTruncatingTail
         nativeEditorPlaceholder.maximumNumberOfLines = 1
-        nativeEditorPlaceholder.font = TspPalette.bodyFont(size: 14)
+        nativeEditorPlaceholder.font = TspPalette.unscaledBodyFont(size: 14)
         nativeEditorPlaceholder.textColor = TspPalette.dim
         nativeEditorPlaceholder.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
@@ -1216,9 +1216,11 @@ final class TspSurfaceView: NSView {
             return (false, false)
         }
         if !dockTextUpdaters.isEmpty {
-            for (nodeId, updater) in dockTextUpdaters {
-                if let node = doc.node(nodeId) {
-                    updater(node)
+            TspPalette.withSizeBump(0) {
+                for (nodeId, updater) in dockTextUpdaters {
+                    if let node = doc.node(nodeId) {
+                        updater(node)
+                    }
                 }
             }
             dockContainer.layoutSubtreeIfNeeded()
@@ -1549,8 +1551,10 @@ final class TspSurfaceView: NSView {
                     }
                     let nowMs = ProcessInfo.processInfo.systemUptime * 1000
                     if self.dockHasLiveClockNodes && !self.dockLiveClockUpdaters.isEmpty {
-                        for updater in self.dockLiveClockUpdaters {
-                            updater(self.clockPhase, nowMs)
+                        TspPalette.withSizeBump(0) {
+                            for updater in self.dockLiveClockUpdaters {
+                                updater(self.clockPhase, nowMs)
+                            }
                         }
                     } else if self.dockHasLiveClockNodes {
                         self.lastDockSubtreeVersion = 0
@@ -1863,6 +1867,10 @@ final class TspSurfaceView: NSView {
     }
 
     func rebuildDock(surface: TspSurface, doc: TspDocument, sans: Bool) {
+        TspPalette.withSizeBump(0) { rebuildDockContent(surface: surface, doc: doc, sans: sans) }
+    }
+
+    private func rebuildDockContent(surface: TspSurface, doc: TspDocument, sans: Bool) {
         captureAskScrollOffset()
         isUsingNativeEditor = false
         lastMountedDockEditorId = nil
@@ -1932,6 +1940,12 @@ final class TspSurfaceView: NSView {
         )
     }
 
+    /// Caret-anchored layer popups (autocomplete, mention pickers) belong to the composer and keep its
+    /// unbumped font sizes; other overlays read like the body.
+    static func layerSizeBump(_ node: TspNode) -> CGFloat {
+        node.props["anchor"]?["caret"] != nil ? 0 : TspPalette.sizeBump
+    }
+
     @discardableResult
     func rebuildLayer(surface: TspSurface, doc: TspDocument, sans: Bool) -> Bool {
         guard let layer = doc.layerNode else {
@@ -1963,7 +1977,9 @@ final class TspSurfaceView: NSView {
            layerHost.subviews.count == 1,
            layerHost.subviews[0] === existingPicker {
             let nowMs = ProcessInfo.processInfo.systemUptime * 1000
-            _ = buildPicker(visibleChildren[0], doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+            TspPalette.withSizeBump(Self.layerSizeBump(visibleChildren[0])) {
+                _ = buildPicker(visibleChildren[0], doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+            }
             updateLayerOverlayLayouts(forSize: bounds.size)
             return false
         }
@@ -1977,7 +1993,7 @@ final class TspSurfaceView: NSView {
            let existingList = listViewCache[listNode.id],
            layerHost.subviews.count == 1,
            existingList.isDescendant(of: layerHost.subviews[0]) {
-            existingList.update(node: listNode, doc: doc, sans: sans)
+            TspPalette.withSizeBump(0) { existingList.update(node: listNode, doc: doc, sans: sans) }
             return false
         }
 
@@ -2009,7 +2025,9 @@ final class TspSurfaceView: NSView {
         }
 
         for child in visibleChildren {
-            let v = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            let v = TspPalette.withSizeBump(Self.layerSizeBump(child)) {
+                buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            }
             v.translatesAutoresizingMaskIntoConstraints = false
             layerHost.addSubview(v)
 

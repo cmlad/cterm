@@ -113,9 +113,27 @@ enum TspPalette {
         }
     }
 
+    /// Points added to every `bodyFont`/`headingFont`/`monoFont`/`digitFont` size: the conversation
+    /// body reads 1pt larger than the composer dock (editor, status rows, footer), which renders
+    /// inside `withSizeBump(0)`. Only touched from rendering on the main thread.
+    nonisolated(unsafe) private(set) static var sizeBump: CGFloat = 1
+
+    /// Runs `body` with `sizeBump` set to `bump`, restoring the previous value afterwards.
+    static func withSizeBump<T>(_ bump: CGFloat, _ body: () throws -> T) rethrows -> T {
+        let saved = sizeBump
+        sizeBump = bump
+        defer { sizeBump = saved }
+        return try body()
+    }
+
     /// Proportional UI font (`Geist-Light` / SF Pro `.light`),
     /// with airy light weight by default while honoring explicit medium/semibold/bold weights.
     static func bodyFont(sans: Bool = true, size: CGFloat = 13, weight: NSFont.Weight = .light) -> NSFont {
+        unscaledBodyFont(size: size + sizeBump, weight: weight)
+    }
+
+    /// `bodyFont` at exactly `size`, ignoring `sizeBump` (the composer editor, built outside dock renders).
+    static func unscaledBodyFont(size: CGFloat, weight: NSFont.Weight = .light) -> NSFont {
         let preferredNames: [String]
         if weight >= .bold {
             preferredNames = ["Geist-Bold", "Geist-SemiBold"]
@@ -294,6 +312,7 @@ enum TspPalette {
     }
 
     static func headingFont(sans: Bool = true, size: CGFloat = 14) -> NSFont {
+        let size = size + sizeBump
         if let geist = NSFont(name: "Geist-SemiBold", size: size) ?? NSFont(name: "Geist-Bold", size: size) {
             return geist
         }
@@ -301,7 +320,12 @@ enum TspPalette {
     }
 
     static func monoFont(size: CGFloat = 12, weight: NSFont.Weight = .light) -> NSFont {
-        NSFont.monospacedSystemFont(ofSize: size, weight: weight)
+        NSFont.monospacedSystemFont(ofSize: size + sizeBump, weight: weight)
+    }
+
+    /// System font with monospaced digits, for counters and clocks.
+    static func digitFont(size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
+        NSFont.monospacedDigitSystemFont(ofSize: size + sizeBump, weight: weight)
     }
 
     static func bodyParagraphStyle(lineSpacing: CGFloat = 4.5) -> NSParagraphStyle {

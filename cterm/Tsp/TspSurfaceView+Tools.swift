@@ -227,7 +227,7 @@ extension TspSurfaceView {
 
     // MARK: - Tool
 
-    static let toolBodyLineHeight: CGFloat = NSLayoutManager().defaultLineHeight(for: TspPalette.monoFont(size: 11))
+    static var toolBodyLineHeight: CGFloat { NSLayoutManager().defaultLineHeight(for: TspPalette.monoFont(size: 11)) }
 
     static func toolIconName(_ name: String) -> String {
         switch name {

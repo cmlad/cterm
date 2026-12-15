@@ -198,7 +198,7 @@ extension TspSurfaceView {
     /// Inline Markdown `text` (a title) with its prose runs in `font`, code runs kept.
     func markdownTitle(_ text: String, sans: Bool, font: NSFont, color: NSColor) -> NSAttributedString {
         let attr = NSMutableAttributedString(attributedString: TspTextFormatter.inlineMarkdown(
-            text, sans: sans, size: font.pointSize, weight: .regular, color: color
+            text, sans: sans, size: font.pointSize - TspPalette.sizeBump, weight: .regular, color: color
         ))
         attr.enumerateAttribute(.font, in: NSRange(location: 0, length: attr.length)) { value, range, _ in
             if let runFont = value as? NSFont, !runFont.isFixedPitch {

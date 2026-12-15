@@ -257,7 +257,7 @@ final class TspEditorTextView: NSTextView {
     }
 
     func applyDefaultTypingAttributes() {
-        let baseFont = TspPalette.bodyFont(size: 14)
+        let baseFont = TspPalette.unscaledBodyFont(size: 14)
         let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: baseFont,
@@ -283,7 +283,7 @@ final class TspEditorTextView: NSTextView {
                     dAttrs[.foregroundColor] = fg
                 }
                 if d.isStrong || d.isItalic {
-                    var font = TspPalette.bodyFont(size: 14, weight: d.isStrong ? .semibold : .light)
+                    var font = TspPalette.unscaledBodyFont(size: 14, weight: d.isStrong ? .semibold : .light)
                     if d.isItalic {
                         font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
                     }
@@ -403,7 +403,7 @@ final class TspEditorTextView: NSTextView {
             let caret = selectedRange().location
             let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
             let ghostAttrs: [NSAttributedString.Key: Any] = [
-                .font: TspPalette.bodyFont(size: 14),
+                .font: TspPalette.unscaledBodyFont(size: 14),
                 .foregroundColor: TspPalette.dim,
                 .paragraphStyle: para,
             ]
@@ -574,7 +574,7 @@ final class TspEditorTextView: NSTextView {
             applyDefaultTypingAttributes()
         } else {
 
-            let baseFont = TspPalette.bodyFont(size: 14)
+            let baseFont = TspPalette.unscaledBodyFont(size: 14)
             let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
             typingAttributes = [
                 .font: baseFont,

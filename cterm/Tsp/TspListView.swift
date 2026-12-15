@@ -24,6 +24,8 @@ final class TspListView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private var selectedVal: TspValue?
     private var maxLines: Int = 10
     private var sans: Bool = true
+    /// `TspPalette.sizeBump` at the last `update`, reapplied when the table lazily builds rows.
+    private var sizeBump = TspPalette.sizeBump
     private var lastRowsSignature: [RowEntry] = []
     private var lastSans: Bool?
 
@@ -108,6 +110,7 @@ final class TspListView: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     func update(node: TspNode, doc: TspDocument, sans: Bool) {
         self.sans = sans
+        sizeBump = TspPalette.sizeBump
         let newMaxLines = max(1, min(16, node.props["max"]?["lines"]?.intValue ?? 10))
         let maxChanged = (newMaxLines != maxLines)
         maxLines = newMaxLines
@@ -214,7 +217,9 @@ final class TspListView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         let cell = (tableView.makeView(withIdentifier: Self.rowCellId, owner: self) as? TspListRowCell)
             ?? TspListRowCell(identifier: Self.rowCellId)
         let entry = rows[row]
-        cell.configure(entry: entry, sans: sans, isSelected: isRowSelected(entry))
+        TspPalette.withSizeBump(sizeBump) {
+            cell.configure(entry: entry, sans: sans, isSelected: isRowSelected(entry))
+        }
         return cell
     }
 
