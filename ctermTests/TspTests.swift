@@ -545,12 +545,12 @@ final class TspTests: XCTestCase {
         XCTAssertTrue(mdHeading.string.contains("PaneTree"))
         let paneRange = (mdHeading.string as NSString).range(of: "PaneTree")
         XCTAssertNotEqual(paneRange.location, NSNotFound)
-        XCTAssertNotNil(mdHeading.attribute(.backgroundColor, at: paneRange.location, effectiveRange: nil), "Inline code inside bold heading must get code pill background")
+        XCTAssertEqual(mdHeading.attribute(.foregroundColor, at: paneRange.location, effectiveRange: nil) as? NSColor, TspPalette.code, "Inline code inside bold heading must get code styling")
         let tblHeader = TspTextFormatter.inlineMarkdown("Column `foo_bar`", sans: true, size: 12.5, weight: .semibold, color: .white)
         XCTAssertFalse(tblHeader.string.contains("`"), "Table headers must format inline code backticks")
         let colRange = (tblHeader.string as NSString).range(of: "foo_bar")
         XCTAssertNotEqual(colRange.location, NSNotFound)
-        XCTAssertNotNil(tblHeader.attribute(.backgroundColor, at: colRange.location, effectiveRange: nil), "Table header inline code must get code pill background")
+        XCTAssertEqual(tblHeader.attribute(.foregroundColor, at: colRange.location, effectiveRange: nil) as? NSColor, TspPalette.code, "Table header inline code must get code styling")
     }
 
     @MainActor

@@ -364,7 +364,10 @@ final class TspSurfaceView: NSView {
     func setOccluded(_ occluded: Bool, catchUpStaggerIndex: Int = 0) {
         guard isViewOccluded != occluded else { return }
         isViewOccluded = occluded
+        // Drop targets follow occlusion (see `GhosttySurfaceView.setOccluded`).
         if occluded {
+            unregisterDraggedTypes()
+            nativeEditorView.unregisterDraggedTypes()
             stopClockTimer()
             clearHoverState()
             pendingRenderWorkItem?.cancel()
@@ -375,6 +378,9 @@ final class TspSurfaceView: NSView {
             }
             return
         }
+        registerForDraggedTypes([.fileURL, .string])
+        nativeEditorView.updateDragTypeRegistration()
+        nativeEditorView.registerForDraggedTypes([.fileURL, .string])
         if needsRenderWhenVisible {
             needsRenderWhenVisible = false
             if session.activeSurface == nil {

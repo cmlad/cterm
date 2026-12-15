@@ -195,7 +195,6 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
             let transferred = CBridgeTransfer(value: notification)
             MainActor.assumeIsolated { self?.windowDidChangeScreen(transferred.value) }
         }
-        registerForDraggedTypes([.fileURL, .string])
         updateTrackingAreas()
         updateGeometry()
     }
@@ -240,6 +239,13 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     func setOccluded(_ value: Bool, catchUpStaggerIndex: Int = 0) {
         guard occluded != value else { return }
         occluded = value
+        // AppKit picks a drop target by registered types, not `hitTest`, so a background tab's pane
+        // (hidden only by its layer) would take drops meant for the visible tab.
+        if value {
+            unregisterDraggedTypes()
+        } else {
+            registerForDraggedTypes([.fileURL, .string])
+        }
         updateGhosttyOcclusion()
         tspSession.setVisible(!value)
         tspOverlayView?.setOccluded(value, catchUpStaggerIndex: catchUpStaggerIndex)

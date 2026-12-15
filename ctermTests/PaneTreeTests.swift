@@ -627,6 +627,15 @@ final class PaneTreeTests: XCTestCase {
         XCTAssertTrue(TabHostView.isViewInActiveTab(tabA.2[0]))
         let audit = ViewLayoutAudit.audit(container)
         XCTAssertTrue(audit.isClean, "Audit should be clean: \(audit)")
+        // AppKit picks drop targets by registered types, not `hitTest`: only the visible tab may take drops.
+        for (_, v) in tabB.1 {
+            XCTAssertTrue(v.registeredDraggedTypes.isEmpty)
+            XCTAssertTrue(v.nativeEditorView.registeredDraggedTypes.isEmpty)
+        }
+        for (_, v) in tabA.1 {
+            XCTAssertTrue(v.registeredDraggedTypes.contains(.fileURL))
+            XCTAssertTrue(v.nativeEditorView.registeredDraggedTypes.contains(.fileURL))
+        }
 
         // 3. Unchanged composer metadata must NOT dirty occluded panes.
         for (_, v) in tabB.1 {
@@ -665,6 +674,9 @@ final class PaneTreeTests: XCTestCase {
         let warmAvgMs = warmTotal / 6.0
         print(String(format: "PERF_INSTANT_TAB_SWITCH warmAvg=%.3fms", warmAvgMs))
         XCTAssertLessThan(warmAvgMs, 10.0, "Warm multi-omp tab switch should be instant (<10ms), got \(warmAvgMs)ms")
+        // After switching back to A, B's drop targets are gone again and A's restored.
+        XCTAssertTrue(tabB.1.allSatisfy { $0.1.registeredDraggedTypes.isEmpty })
+        XCTAssertTrue(tabA.1.allSatisfy { $0.1.nativeEditorView.registeredDraggedTypes.contains(.fileURL) })
 
         // 5. Dirty switch: background streaming updates arrive on ALL 3 occluded panes in tab B.
         for (i, (sess, v)) in tabB.1.enumerated() {
