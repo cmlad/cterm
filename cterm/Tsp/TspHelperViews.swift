@@ -681,6 +681,36 @@ enum TspSvgRenderer {
 }
 
 private final class TspSelectableLabelCell: NSTextFieldCell {
+    /// Set while the cell draws itself: AppKit paints `.link` runs in the system link color, which
+    /// would cover a link's own styling until a click hands drawing to the field editor.
+    private var isDrawingInterior = false
+
+    override var attributedStringValue: NSAttributedString {
+        get {
+            let value = super.attributedStringValue
+            guard isDrawingInterior else { return value }
+            let full = NSRange(location: 0, length: value.length)
+            var hasLink = false
+            value.enumerateAttribute(.link, in: full) { link, _, stop in
+                if link != nil {
+                    hasLink = true
+                    stop.pointee = true
+                }
+            }
+            guard hasLink else { return value }
+            let plain = NSMutableAttributedString(attributedString: value)
+            plain.removeAttribute(.link, range: full)
+            return plain
+        }
+        set { super.attributedStringValue = newValue }
+    }
+
+    override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
+        isDrawingInterior = true
+        defer { isDrawingInterior = false }
+        super.drawInterior(withFrame: cellFrame, in: controlView)
+    }
+
     private static func configureFieldEditor(_ textObj: NSText) {
         guard let editor = textObj as? NSTextView else { return }
         editor.textContainer?.lineFragmentPadding = 2
