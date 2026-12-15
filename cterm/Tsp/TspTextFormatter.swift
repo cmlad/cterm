@@ -932,16 +932,17 @@ enum TspTextFormatter {
                         plainStart = i
                         continue
                     }
+                    let codeColor = isPathLikeCode(code) ? TspPalette.success : TspPalette.code
                     out.append(Self.attributedStringReplacingAttachmentGlyphs(
                         code,
                         attributes: [
                             .font: codeFont,
-                            .foregroundColor: TspPalette.success,
+                            .foregroundColor: codeColor,
                             .backgroundColor: TspPalette.pillBg,
                             .paragraphStyle: paraStyle,
                         ],
                         font: codeFont,
-                        iconColor: TspPalette.success
+                        iconColor: codeColor
                     ))
                     i = text.index(after: close)
                     plainStart = i
@@ -2029,6 +2030,11 @@ extension TspTextFormatter {
         // `www.example.com/a.html` is a web address.
         if b[firstSegment...].starts(with: Array("www.".utf8)) { return nil }
         return found(pathEnd, line: nil)
+    }
+
+    /// A code span that names a path but is no file location (`src/`, `~/notes`): one word with a separator.
+    static func isPathLikeCode(_ text: String) -> Bool {
+        !text.contains(where: \.isWhitespace) && (text.contains("/") || text.hasPrefix("~"))
     }
 
     /// `text` as a whole, when it is a file location (a code span's text).

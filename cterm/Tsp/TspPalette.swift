@@ -26,6 +26,8 @@ enum TspPalette {
     static let accent = NSColor(srgbRed: 0.72, green: 0.75, blue: 0.79, alpha: 1)
     static let link = NSColor(srgbRed: 0.54, green: 0.70, blue: 0.88, alpha: 1)
     static let success = NSColor(srgbRed: 0.36, green: 0.80, blue: 0.56, alpha: 1)
+    /// Softened green for inline code spans (between sage and `success`); path-like code keeps `success`.
+    static let code = NSColor(srgbRed: 0.50, green: 0.76, blue: 0.60, alpha: 1)
     static let warning = NSColor(srgbRed: 0.84, green: 0.65, blue: 0.36, alpha: 1)
     static let error = NSColor(srgbRed: 0.88, green: 0.38, blue: 0.40, alpha: 1)
     static let info = NSColor(srgbRed: 0.62, green: 0.65, blue: 0.70, alpha: 1)
@@ -79,8 +81,10 @@ enum TspPalette {
              "thinkingMedium", "btwMode", "borderAccent":
             return accent
         case "success", "ins", "statusLineGitClean", "statusLineStaged",
-             "statusLineCost", "mdCode", "syntaxString", "toolDiffAdded":
+             "statusLineCost", "syntaxString", "toolDiffAdded":
             return success
+        case "mdCode":
+            return code
         case "warning", "statusLineGitDirty", "statusLineDirty",
              "bashMode", "thinkingHigh":
             return warning
