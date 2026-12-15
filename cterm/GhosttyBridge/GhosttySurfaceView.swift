@@ -20,6 +20,9 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     private var pendingInitialInput: Data?
 
     private(set) var terminalTitle = ""
+    /// Title from the TSP surface open; shown only while the program has set no OSC title, so a
+    /// restored or late surface open cannot mask the program's own title (omp: the session name).
+    private var tspTitle = ""
     private(set) var workingDirectory: String
     private(set) var executableName: String
     private(set) var hasExited = false
@@ -27,7 +30,8 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     private var bootstrapGeneration: UInt64?
 
     var displayTitle: String {
-        let trimmed = terminalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = (terminalTitle.isEmpty ? tspTitle : terminalTitle)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let dir = Self.formatDirectory(
             workingDirectory,
             home: FileManager.default.homeDirectoryForCurrentUser.path
@@ -110,10 +114,13 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         session.onUpdate = { [weak self] in
             self?.tspOverlayView?.scheduleRender()
         }
-        session.onTitleChange = { [weak self] tspTitle in
+        session.onTitleChange = { [weak self] title in
             guard let self else { return }
-            if let tspTitle, !tspTitle.isEmpty {
-                self.setTerminalTitle(tspTitle)
+            let next = title ?? ""
+            guard next != self.tspTitle else { return }
+            self.tspTitle = next
+            if self.terminalTitle.isEmpty {
+                self.owner?.surfaceTitleDidChange(self)
             }
         }
         session.onUserInteraction = { [weak self] in
