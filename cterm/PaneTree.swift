@@ -957,6 +957,8 @@ final class PaneTree<Leaf: NSView> {
         let splitController: NSSplitViewController
         private var dividerWriteGeneration: UInt = 0
         private var lastValidFirstFraction = 0.5
+        /// A restored ratio waiting for the tree's mount (`PaneTree.applyPendingFractions`).
+        private(set) var pendingFirstFraction: Double?
 
         init(axis: Axis, first: Node, second: Node) {
             self.axis = axis
@@ -1022,6 +1024,8 @@ final class PaneTree<Leaf: NSView> {
         }
 
         var firstFraction: Double {
+            // Not laid out yet: the on-screen ratio is meaningless and must not overwrite the saved one.
+            if let pendingFirstFraction { return pendingFirstFraction }
             let splitView = splitController.splitView
             let total = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
             guard total > 0 else { return lastValidFirstFraction }
@@ -1033,13 +1037,25 @@ final class PaneTree<Leaf: NSView> {
             return measured
         }
 
-        func setFirstFraction(_ fraction: Double) {
+        /// Holds a saved ratio until the tree is mounted at its real size: a size the split view has
+        /// before then is a placeholder that its parent's first layout throws away.
+        func restoreFirstFraction(_ fraction: Double) {
             let normalized = max(0.001, min(0.999, fraction))
             lastValidFirstFraction = normalized
+            pendingFirstFraction = normalized
+        }
+
+        /// Places the divider at the pending ratio once the split view has a size; returns whether it did.
+        func applyPendingFirstFraction() -> Bool {
+            guard let pending = pendingFirstFraction else { return false }
             let splitView = splitController.splitView
+            splitController.view.layoutSubtreeIfNeeded()
             let total = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
-            guard total > 0 else { return }
-            setDividerPosition(CGFloat(normalized) * total)
+            guard total > 0 else { return false }
+            pendingFirstFraction = nil
+            splitView.setPosition(CGFloat(pending) * total, ofDividerAt: 0)
+            splitController.view.layoutSubtreeIfNeeded()
+            return true
         }
 
         func invalidateDividerWrites() {
@@ -1064,6 +1080,8 @@ final class PaneTree<Leaf: NSView> {
         }
 
         private func scheduleDividerWrite(_ write: DividerWrite) {
+            // An explicit divider write supersedes a restored ratio still waiting for layout.
+            pendingFirstFraction = nil
             invalidateDividerWrites()
             let generation = dividerWriteGeneration
             applyDividerWrite(write)
@@ -1183,9 +1201,52 @@ final class PaneTree<Leaf: NSView> {
     private func restoreFractions(_ manifest: MuxPaneNode, node: Node?) {
         guard let node, case .split(_, let fraction, let first, let second) = manifest,
               let branch = node as? BranchNode else { return }
-        branch.setFirstFraction(fraction)
+        branch.restoreFirstFraction(fraction)
         restoreFractions(first, node: branch.first)
         restoreFractions(second, node: branch.second)
+    }
+
+    /// Moves every divider still holding a restored ratio into place, outer splits first so each
+    /// inner split works from its final size. Call once the tree is mounted at its real size; a
+    /// no-op once applied, while zoomed (`restoreZoom` calls it again), or before the views have a size.
+    func applyPendingFractions() {
+        guard zoomedLeaf == nil, let rootBranch = root as? BranchNode, hasPendingFraction(rootBranch) else { return }
+        applyPendingFractions(rootBranch)
+        // NSSplitView may re-resolve positions on the next pass; settle them again unless a newer
+        // divider write (drag, split, equalize) happened in between.
+        var writes: [(BranchNode, UInt, Double)] = []
+        collectBranches(rootBranch) { branch in
+            writes.append((branch, branch.invalidateAndIncrementGeneration(), branch.firstFraction))
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.zoomedLeaf == nil else { return }
+            for (branch, generation, fraction) in writes where branch.matchesGeneration(generation) {
+                let splitView = branch.splitController.splitView
+                branch.splitController.view.layoutSubtreeIfNeeded()
+                let total = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
+                guard total > 0 else { continue }
+                splitView.setPosition(CGFloat(fraction) * total, ofDividerAt: 0)
+            }
+        }
+    }
+
+    private func applyPendingFractions(_ branch: BranchNode) {
+        _ = branch.applyPendingFirstFraction()
+        if let first = branch.first as? BranchNode { applyPendingFractions(first) }
+        if let second = branch.second as? BranchNode { applyPendingFractions(second) }
+    }
+
+    private func hasPendingFraction(_ branch: BranchNode) -> Bool {
+        if branch.pendingFirstFraction != nil { return true }
+        if let first = branch.first as? BranchNode, hasPendingFraction(first) { return true }
+        if let second = branch.second as? BranchNode, hasPendingFraction(second) { return true }
+        return false
+    }
+
+    private func collectBranches(_ branch: BranchNode, _ body: (BranchNode) -> Void) {
+        body(branch)
+        if let first = branch.first as? BranchNode { collectBranches(first, body) }
+        if let second = branch.second as? BranchNode { collectBranches(second, body) }
     }
 
     private func installDividerCallbacks(in node: Node?) {
@@ -1520,13 +1581,18 @@ final class PaneTree<Leaf: NSView> {
     }
 
     private func restoreZoom() {
+        let hadZoom = !zoomCollapses.isEmpty
         for collapse in zoomCollapses.reversed() {
             collapse.item.isCollapsed = false
-            collapse.branch.setDividerPosition(collapse.dividerPosition)
+            // Zoomed before its first layout: the recorded position is meaningless; keep the pending ratio.
+            if collapse.branch.pendingFirstFraction == nil {
+                collapse.branch.setDividerPosition(collapse.dividerPosition)
+            }
         }
         zoomCollapses.removeAll()
         zoomedLeaf = nil
         updateZoomIndicator()
+        if hadZoom { applyPendingFractions() }
     }
     private func leafNode(for leaf: Leaf) -> LeafNode? {
         leafNodes().first { $0.leaf === leaf }

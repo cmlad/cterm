@@ -1451,6 +1451,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 root.view.layoutSubtreeIfNeeded()
             }
         }
+        // Restored split ratios wait for the tab's first real size; this is the first point it has one.
+        tab.paneTree.applyPendingFractions()
         synchronizeSurfaceState()
         if let target = tab.focusedSurface ?? tab.paneTree.leaves.first {
             tab.focusedSurface = target

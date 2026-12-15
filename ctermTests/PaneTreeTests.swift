@@ -429,7 +429,7 @@ final class PaneTreeTests: XCTestCase {
         XCTAssertTrue(scroller.isHidden)
     }
     @MainActor
-    func testMuxManifestRoundTripsNestedPaneOrderAndAxes() {
+    func testMuxManifestRoundTripsNestedPaneOrderAndAxes() throws {
         let first = MuxPaneID()
         let second = MuxPaneID()
         let third = MuxPaneID()
@@ -452,9 +452,29 @@ final class PaneTreeTests: XCTestCase {
         }
         let exported = tree.muxNode { ids[ObjectIdentifier($0)]! }
         XCTAssertEqual(exported?.paneIDs, [first, second, third])
-        guard case .split(.sideBySide, _, .pane(first), .split(.stacked, _, .pane(second), .pane(third))) = exported else {
+        guard case .split(.sideBySide, let outer, .pane(first), .split(.stacked, let inner, .pane(second), .pane(third))) = exported else {
             return XCTFail("unexpected exported split topology")
         }
+        // Before the tree has a size, export must hand back the saved ratios, not the unlaid-out ones.
+        XCTAssertEqual(outer, 0.4, accuracy: 1e-9)
+        XCTAssertEqual(inner, 0.65, accuracy: 1e-9)
+
+        let root = try XCTUnwrap(tree.rootViewController)
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        root.view.frame = host.bounds
+        host.addSubview(root.view)
+        root.view.layoutSubtreeIfNeeded()
+        tree.applyPendingFractions()
+
+        let outerSplit = tree.splitViews[0]
+        let innerSplit = tree.splitViews[1]
+        XCTAssertEqual(outerSplit.arrangedSubviews[0].frame.width / outerSplit.bounds.width, 0.4, accuracy: 0.01)
+        XCTAssertEqual(innerSplit.arrangedSubviews[0].frame.height / innerSplit.bounds.height, 0.65, accuracy: 0.01)
+        guard case .split(_, let laidOuter, _, .split(_, let laidInner, _, _)) = tree.muxNode(paneID: { ids[ObjectIdentifier($0)]! }) else {
+            return XCTFail("unexpected exported split topology after layout")
+        }
+        XCTAssertEqual(laidOuter, 0.4, accuracy: 0.01)
+        XCTAssertEqual(laidInner, 0.65, accuracy: 0.01)
     }
 
     @MainActor

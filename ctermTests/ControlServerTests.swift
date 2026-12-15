@@ -417,6 +417,107 @@ final class ControlServerTests: XCTestCase {
         XCTAssertLessThan(avgSwitchMs, 35.0, "2-pane TSP tab switch took \(String(format: "%.2f", avgSwitchMs))ms avg (expected < 35ms)")
     }
 
+    /// Relaunching `cterm.app` against a live `cterm-mux` must restore each pane's saved size in a
+    /// 3-pane tab with native omp UI, not let the split views redistribute the space.
+    func testRelaunchRestoresSplitSizes() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
+        )
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-e2e-relaunch-mux-\(runID).sock"
+        let muxProc = Process()
+        muxProc.executableURL = muxBin
+        muxProc.arguments = ["serve", "--socket", muxSock]
+        muxProc.standardOutput = FileHandle.nullDevice
+        muxProc.standardError = FileHandle.nullDevice
+        try muxProc.run()
+
+        var cleanEnv = ProcessInfo.processInfo.environment
+        for key in ["CTERM_MUX_SOCKET", "CTERM_CONTROL_SOCKET", "TERN_PANE_SOCKET", "TERN_BLOCK_ID"] {
+            cleanEnv.removeValue(forKey: key)
+        }
+        var apps: [(Process, String)] = []
+        defer {
+            for (app, ctrl) in apps {
+                if app.isRunning { app.terminate() }
+                unlink(ctrl)
+            }
+            if muxProc.isRunning { muxProc.terminate() }
+            unlink(muxSock)
+        }
+        func launchApp(_ generation: Int) throws -> String {
+            let ctrlSock = "/tmp/cterm-e2e-relaunch-ctrl-\(runID)-\(generation).sock"
+            let app = Process()
+            app.executableURL = appBin
+            app.environment = cleanEnv
+            app.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
+            app.standardOutput = FileHandle.nullDevice
+            app.standardError = FileHandle.nullDevice
+            try app.run()
+            apps.append((app, ctrlSock))
+            XCTAssertTrue(Self.waitForFile(ctrlSock, timeoutSeconds: 8.0), "cterm.app failed to bind \(ctrlSock)")
+            let idle = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 6000])
+            XCTAssertEqual(idle["mux_ready"] as? Bool, true, "mux did not attach: \(idle)")
+            return ctrlSock
+        }
+        func paneWidths(_ ctrlSock: String) throws -> [Double] {
+            let state = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"])
+            let window = try XCTUnwrap((state["windows"] as? [[String: Any]])?.first)
+            let tab = try XCTUnwrap((window["tabs"] as? [[String: Any]])?.first)
+            let panes = try XCTUnwrap(tab["panes"] as? [[String: Any]])
+            return panes.compactMap { $0["frame"] as? [String: Double] }
+                .sorted { ($0["x"] ?? 0) < ($1["x"] ?? 0) }
+                .compactMap { $0["w"] }
+        }
+        let turns = (0..<20).map { i in
+            #"["add","m\#(i)","main",null,{"id":"m\#(i)","k":"col","p":{"role":"omp.assistant"},"c":[{"id":"m\#(i)/t","k":"md","p":{"text":"Turn \#(i): a long native omp line with `cterm/Tsp/TspSurfaceView.swift:42` and prose that wants plenty of width to lay out on one line."}}]}]"#
+        }.joined(separator: ",")
+        let tspPayloads = [
+            #"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#,
+            #"o;{"id":"s:relaunch","mode":"inline","title":"Relaunch"}"#,
+            #"f;{"sf":"s:relaunch","s":1,"ops":[["add","main","s:relaunch",null,{"id":"main","k":"col"}],\#(turns),["add","dock","s:relaunch",null,{"id":"dock","k":"col"}],["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask anything..."}}],["focus","ed"]]}"#,
+        ]
+        func injectIntoAllPanes(_ ctrlSock: String) throws {
+            for _ in 0..<3 {
+                XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "inject_tsp", "payloads": tspPayloads])["ok"] as? Bool, true)
+                XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "focus_next"])["ok"] as? Bool, true)
+            }
+            XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 4000])["ok"] as? Bool, true)
+        }
+
+        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
+            return XCTFail("cterm-mux failed to bind \(muxSock)")
+        }
+        let first = try launchApp(0)
+        for _ in 0..<2 {
+            XCTAssertEqual(try Self.sendControl(socketPath: first, command: ["cmd": "action", "name": "split_right"])["ok"] as? Bool, true)
+            XCTAssertEqual(try Self.sendControl(socketPath: first, command: ["cmd": "wait_idle", "timeout_ms": 4000])["ok"] as? Bool, true)
+        }
+        try injectIntoAllPanes(first)
+        let before = try paneWidths(first)
+        XCTAssertEqual(before.count, 3)
+        // Splitting the right pane again leaves 1/2, 1/4, 1/4: unequal, so a redistribution shows.
+        XCTAssertGreaterThan(before[0], before[2] * 1.5, "unexpected pre-quit layout \(before)")
+
+        _ = try Self.sendControl(socketPath: first, command: ["cmd": "action", "name": "quit"])
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) { !apps[0].0.isRunning }, "first cterm.app did not quit")
+
+        let second = try launchApp(1)
+        // Real omp panes repaint their native UI right after reattaching.
+        try injectIntoAllPanes(second)
+        let after = try paneWidths(second)
+        XCTAssertEqual(after.count, 3, "relaunch lost panes: \(after)")
+        for (b, a) in zip(before, after) {
+            XCTAssertEqual(a, b, accuracy: 3, "pane widths before quit \(before), after relaunch \(after)")
+        }
+    }
+
     private nonisolated static func waitForFile(_ path: String, timeoutSeconds: TimeInterval) -> Bool {
         waitForCondition(timeoutSeconds: timeoutSeconds) {
             FileManager.default.fileExists(atPath: path)
