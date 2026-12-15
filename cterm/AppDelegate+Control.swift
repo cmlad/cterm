@@ -688,8 +688,10 @@ extension AppDelegate {
         ) else {
             return ["ok": false, "error": "failed to construct mouse NSEvent"]
         }
+        // Queue the up first: a view that tracks the drag (text selection) pulls it from the queue
+        // inside `sendEvent(down)`, which would otherwise wait for it forever on the main thread.
+        NSApp.postEvent(up, atStart: false)
         window.sendEvent(down)
-        window.sendEvent(up)
         return ["ok": true, "window_point": ["x": Double(pt.x), "y": Double(pt.y)]]
     }
 

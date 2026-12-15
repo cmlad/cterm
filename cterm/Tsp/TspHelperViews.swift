@@ -742,6 +742,21 @@ extension NSAttributedString.Key {
     static let tspHoverUnderline = NSAttributedString.Key("tspHoverUnderline")
 }
 
+/// TextKit 2 paints `.link` runs in the system link color whatever the text view's
+/// `linkTextAttributes` say; as the field editor's layout delegate this leaves a run its own styling.
+private nonisolated final class TspLinkNeutralLayoutDelegate: NSObject, NSTextLayoutManagerDelegate, @unchecked Sendable {
+    static let shared = TspLinkNeutralLayoutDelegate()
+
+    func textLayoutManager(
+        _ textLayoutManager: NSTextLayoutManager,
+        renderingAttributesForLink link: Any,
+        at location: any NSTextLocation,
+        defaultAttributes renderingAttributes: [NSAttributedString.Key: Any]
+    ) -> [NSAttributedString.Key: Any]? {
+        [:]
+    }
+}
+
 private final class TspSelectableLabelCell: NSTextFieldCell {
     /// Set while the cell draws itself: AppKit paints `.link` runs in the system link color, which
     /// would cover a link's own styling until a click hands drawing to the field editor.
@@ -836,8 +851,12 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
         guard let editor = textObj as? NSTextView else { return }
         editor.textContainer?.lineFragmentPadding = 2
         editor.textContainerInset = .zero
-        // Links keep their own styling (no system blue + underline) while selected.
+        // Links keep their own styling (no system blue + underline) while selected: TextKit 1 reads
+        // `linkTextAttributes`, TextKit 2 its layout manager's delegate.
         editor.linkTextAttributes = [:]
+        if let layoutManager = editor.textLayoutManager, layoutManager.delegate == nil {
+            layoutManager.delegate = TspLinkNeutralLayoutDelegate.shared
+        }
     }
 
     private static func resetFieldEditorScroll(_ textObj: NSText) {

@@ -350,6 +350,49 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertGreaterThan(rows[0].frame.width, 300, "each answer fills its row")
     }
 
+    /// Clicking a path chip opens the file and leaves the chip in its own colors: the stock
+    /// TextKit 2 field editor that takes over on click painted the whole link run system blue.
+    func testSnapshotTspClickedPathChipKeepsItsColors() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:p","mode":"inline","title":"omp"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:p","s":1,"ops":[["add","main","s:p",null,{"id":"main","k":"col"}],["add","a1","main",null,{"id":"a1","k":"md","p":{"text":"`/tmp/cterm-none/cterm/Tsp/TspSurfaceView+Ask.swift:12` opens the file."}}]]}
+        """#.utf8))
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 900, height: 200, contentView: view)
+        view.renderNow()
+        func labels(_ root: NSView) -> [TspSelectableLabel] {
+            ((root as? TspSelectableLabel).map { [$0] } ?? []) + root.subviews.flatMap(labels)
+        }
+        let label = try XCTUnwrap(labels(view).first)
+        var opened: [URL] = []
+        view.onOpenURL = { opened.append($0) }
+        let pt = label.convert(NSPoint(x: 60, y: label.isFlipped ? 9 : label.bounds.height - 9), to: nil)
+        func ev(_ type: NSEvent.EventType, _ p: NSPoint) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                               windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        NSApp.postEvent(ev(.leftMouseUp, pt), atStart: false)
+        label.mouseDown(with: ev(.leftMouseDown, pt))
+        XCTAssertEqual(opened.map(\.lastPathComponent), ["TspSurfaceView+Ask.swift"])
+        XCTAssertNotNil(label.currentEditor(), "the click hands the label to its field editor")
+        view.layoutSubtreeIfNeeded()
+        try renderAndAudit(name: "tsp_path_chip_clicked", view: view, window: window)
+
+        let rep = try XCTUnwrap(label.bitmapImageRepForCachingDisplay(in: label.bounds))
+        label.cacheDisplay(in: label.bounds, to: rep)
+        var blue = 0
+        for x in 0..<rep.pixelsWide {
+            for y in 0..<rep.pixelsHigh {
+                guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                if c.blueComponent - c.redComponent > 0.3 { blue += 1 }
+            }
+        }
+        XCTAssertEqual(blue, 0, "the clicked chip keeps its muted folder and bright name")
+    }
+
     // MARK: - Fixture 4: TabBarView States
 
     func testSnapshotTabBarAllStates() throws {
