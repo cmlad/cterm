@@ -768,6 +768,9 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
     }
 
     override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
+        // While selected, the field editor draws the text; drawing it here too doubles it, offset by
+        // the editor's own frame and wrap width.
+        if (controlView as? NSTextField)?.currentEditor() != nil { return }
         isDrawingInterior = true
         defer { isDrawingInterior = false }
         if drawCachedLayout(withFrame: cellFrame, in: controlView) { return }

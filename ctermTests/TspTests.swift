@@ -2886,6 +2886,9 @@ final class TspTests: XCTestCase {
         func inkRowBounds(in view: NSView) -> (first: Int, last: Int, rowCount: Int)? {
             guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
             view.cacheDisplay(in: view.bounds, to: rep)
+            return inkRowBounds(of: rep)
+        }
+        func inkRowBounds(of rep: NSBitmapImageRep) -> (first: Int, last: Int, rowCount: Int)? {
             var first: Int?
             var last: Int?
             var nonEmptyRows = 0
@@ -2914,6 +2917,13 @@ final class TspTests: XCTestCase {
         editor.setSelectedRange(NSRange(location: 0, length: 0))
         window.layoutIfNeeded()
         let inkWhileEditing = inkRowBounds(in: midLabel)
+        // The field editor alone draws the text while selected; the cell drawing it too doubles it.
+        let cellRep = try XCTUnwrap(midLabel.bitmapImageRepForCachingDisplay(in: midLabel.bounds))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: cellRep)
+        midLabel.cell?.drawInterior(withFrame: midLabel.bounds, in: midLabel)
+        NSGraphicsContext.restoreGraphicsState()
+        XCTAssertNil(inkRowBounds(of: cellRep), "Cell must not draw text under an active field editor")
         if let b = inkBefore, let e = inkWhileEditing {
             XCTAssertEqual(b.first, e.first, accuracy: 2, "Top glyph row shifted on click: before=\(b.first) editing=\(e.first)")
             XCTAssertEqual(b.last, e.last, accuracy: 2, "Bottom glyph row shifted on click: before=\(b.last) editing=\(e.last)")
