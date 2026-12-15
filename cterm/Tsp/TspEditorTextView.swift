@@ -111,7 +111,18 @@ final class TspEditorTextView: NSTextView {
     private var lastSyncedProgramGhost: String = ""
     private var lastSyncedNodeId: String?
     private var lastEmittedCursor: Int = 0
+    /// Texts omp will echo for edits sent but not yet acknowledged. Only one edit is in flight at a
+    /// time: omp drops an `ev:edit` that arrives back-to-back with another, then rejects every later
+    /// edit on the `len` mismatch, so the field silently diverges from what omp submits.
     private var pendingLocalExpectedTexts: [String] = []
+    /// Local changes (text or caret) made while an edit is in flight; sent as one edit on the ack.
+    private var hasUnsentLocalEdit = false
+    private var pendingEditRetries = 0
+    private var pendingEditTimeout: DispatchWorkItem?
+    /// Keys and pastes held until omp has applied every earlier edit, so they never overtake text.
+    private var afterAckActions: [() -> Void] = []
+    private static let pendingEditTimeoutSeconds: TimeInterval = 0.5
+    private static let maxPendingEditRetries = 3
     private(set) var needsProgramResync: Bool = false
     private var selectionAnchor: Int?
     private var hasAppliedDecorAttributes = false
@@ -145,7 +156,8 @@ final class TspEditorTextView: NSTextView {
         lastSyncedProgramCursor = 0
         lastSyncedProgramDecor = []
         lastSyncedProgramGhost = ""
-        pendingLocalExpectedTexts.removeAll()
+        dropPendingEdits()
+        afterAckActions.removeAll()
         needsProgramResync = false
         activeDecor = []
         hasAppliedDecorAttributes = false
@@ -172,9 +184,10 @@ final class TspEditorTextView: NSTextView {
         activeNodeId = nodeId
         let clampedCursor = max(0, min((text as NSString).length, cursorUtf16))
 
+        defer { resumeIfAcknowledged() }
         let nodeChanged = (nodeId != lastSyncedNodeId)
         if nodeChanged {
-            pendingLocalExpectedTexts.removeAll()
+            dropPendingEdits()
         }
         let previousProgramText = lastSyncedProgramText
         let decorChanged = (decor != lastSyncedProgramDecor)
@@ -183,9 +196,9 @@ final class TspEditorTextView: NSTextView {
         // never let a stale earlier "" in pendingLocalExpectedTexts suppress the clear.
         let programClearedEditor = text.isEmpty && !string.isEmpty && pendingLocalExpectedTexts.last != ""
         if programClearedEditor {
-            pendingLocalExpectedTexts.removeAll()
+            dropPendingEdits()
         }
-        let localTextDiverged = pendingLocalExpectedTexts.isEmpty && (string != text)
+        let localTextDiverged = !hasUnackedEdits && (string != text)
         let programChanged = nodeChanged
             || (text != previousProgramText)
             || (clampedCursor != lastSyncedProgramCursor)
@@ -201,10 +214,11 @@ final class TspEditorTextView: NSTextView {
 
         // Never clobber newer local keystrokes with an intermediate in-flight echo (or a
         // follow-up ghost/decor frame for an already-acked older text) from omp.
-        if !pendingLocalExpectedTexts.isEmpty {
+        if hasUnackedEdits {
             if let matchIdx = pendingLocalExpectedTexts.firstIndex(of: text) {
                 pendingLocalExpectedTexts.removeFirst(matchIdx + 1)
-                if !pendingLocalExpectedTexts.isEmpty {
+                pendingEditRetries = 0
+                if hasUnackedEdits {
                     lastSyncedNodeId = nodeId
                     lastSyncedProgramText = text
                     lastSyncedProgramCursor = clampedCursor
@@ -240,7 +254,7 @@ final class TspEditorTextView: NSTextView {
         activeDecor = decor
         ghostText = ghost
         if textChanged {
-            pendingLocalExpectedTexts.removeAll()
+            dropPendingEdits()
             string = text
             applyDefaultTypingAttributes()
             onContentHeightChanged?()
@@ -486,15 +500,138 @@ final class TspEditorTextView: NSTextView {
         } else {
             ghostText = ""
         }
-        pendingLocalExpectedTexts.append(updatedText)
-        if pendingLocalExpectedTexts.count > 32 {
-            pendingLocalExpectedTexts.removeFirst(pendingLocalExpectedTexts.count - 32)
-        }
         isApplyingLocalEdit = true
         lastEmittedCursor = newCursor
         onLocalTypingActivity?()
-        onEdit?(sf, id, from, to, replacement, newCursor, beforeLen)
+        if hasUnackedEdits {
+            hasUnsentLocalEdit = true
+        } else {
+            pendingLocalExpectedTexts.append(updatedText)
+            armPendingEditTimeout()
+            onEdit?(sf, id, from, to, replacement, newCursor, beforeLen)
+        }
         return true
+    }
+
+    private var hasUnackedEdits: Bool {
+        !pendingLocalExpectedTexts.isEmpty || hasUnsentLocalEdit
+    }
+
+    /// Forget unacknowledged edits; omp's next text is authoritative.
+    private func dropPendingEdits() {
+        pendingLocalExpectedTexts.removeAll()
+        hasUnsentLocalEdit = false
+        pendingEditRetries = 0
+        pendingEditTimeout?.cancel()
+        pendingEditTimeout = nil
+    }
+
+    /// Runs `action` once omp has applied every earlier local edit.
+    private func whenEditsAcknowledged(_ action: @escaping () -> Void) {
+        if hasUnackedEdits || !afterAckActions.isEmpty {
+            afterAckActions.append(action)
+        } else {
+            action()
+        }
+    }
+
+    /// Called after each program sync. Once the in-flight edit is acknowledged, sends the local
+    /// changes made meanwhile, or runs the held actions. Deferred out of the render pass.
+    private func resumeIfAcknowledged() {
+        guard pendingLocalExpectedTexts.isEmpty else { return }
+        pendingEditTimeout?.cancel()
+        pendingEditTimeout = nil
+        guard hasUnsentLocalEdit || !afterAckActions.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.sendUnsentEditOrRunActions()
+        }
+    }
+
+    private func sendUnsentEditOrRunActions() {
+        guard pendingLocalExpectedTexts.isEmpty else { return }
+        if hasUnsentLocalEdit {
+            sendLocalEditSinceAck()
+            guard pendingLocalExpectedTexts.isEmpty else { return }
+        }
+        let actions = afterAckActions
+        afterAckActions.removeAll()
+        actions.forEach { $0() }
+    }
+
+    /// Sends the difference between omp's last acknowledged text and the local text as one edit.
+    private func sendLocalEditSinceAck() {
+        hasUnsentLocalEdit = false
+        guard let sf = activeSurfaceId, let id = activeNodeId else {
+            dropPendingEdits()
+            return
+        }
+        let base = lastSyncedProgramText as NSString
+        let local = string as NSString
+        let cursor = min(selectedRange().location, local.length)
+        lastEmittedCursor = cursor
+        guard !base.isEqual(to: string) else {
+            dropPendingEdits()
+            if cursor != lastSyncedProgramCursor {
+                onEdit?(sf, id, cursor, cursor, "", cursor, base.length)
+            }
+            return
+        }
+        let span = Self.editSpan(from: base, to: local)
+        if pendingLocalExpectedTexts.last != string {
+            pendingLocalExpectedTexts.append(string)
+        }
+        armPendingEditTimeout()
+        onEdit?(sf, id, span.from, span.to, span.text, cursor, base.length)
+    }
+
+    private func armPendingEditTimeout() {
+        pendingEditTimeout?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingEditTimedOut()
+        }
+        pendingEditTimeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.pendingEditTimeoutSeconds, execute: work)
+    }
+
+    /// No echo for the in-flight edit: omp may have dropped it. Resend everything since the last
+    /// ack; if omp did apply the earlier edit, the stale `len` makes it ignore the resend.
+    private func pendingEditTimedOut() {
+        pendingEditTimeout = nil
+        guard !pendingLocalExpectedTexts.isEmpty else { return }
+        guard pendingEditRetries < Self.maxPendingEditRetries else {
+            dropPendingEdits()
+            needsProgramResync = true
+            sendUnsentEditOrRunActions()
+            return
+        }
+        pendingEditRetries += 1
+        sendLocalEditSinceAck()
+        if pendingLocalExpectedTexts.isEmpty {
+            sendUnsentEditOrRunActions()
+        }
+    }
+
+    /// Smallest UTF-16 replacement turning `old` into `new`, never splitting a surrogate pair.
+    static func editSpan(from old: NSString, to new: NSString) -> (from: Int, to: Int, text: String) {
+        let oldLen = old.length
+        let newLen = new.length
+        var prefix = 0
+        while prefix < min(oldLen, newLen), old.character(at: prefix) == new.character(at: prefix) {
+            prefix += 1
+        }
+        if prefix > 0, CFStringIsSurrogateHighCharacter(old.character(at: prefix - 1)) {
+            prefix -= 1
+        }
+        var suffix = 0
+        while suffix < min(oldLen, newLen) - prefix,
+              old.character(at: oldLen - 1 - suffix) == new.character(at: newLen - 1 - suffix) {
+            suffix += 1
+        }
+        if suffix > 0, CFStringIsSurrogateLowCharacter(old.character(at: oldLen - suffix)) {
+            suffix -= 1
+        }
+        let text = new.substring(with: NSRange(location: prefix, length: newLen - suffix - prefix))
+        return (prefix, oldLen - suffix, text)
     }
 
     override func deleteBackward(_ sender: Any?) {
@@ -618,10 +755,11 @@ final class TspEditorTextView: NSTextView {
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         if let joined = TspSurfaceView.pasteText(from: sender.draggingPasteboard, fileURLsOnly: true) {
-            pendingLocalExpectedTexts.removeAll()
             onDidDrop?()
             DispatchQueue.main.async { [weak self] in
-                self?.onPasteTextToTerminal?(joined)
+                self?.whenEditsAcknowledged { [weak self] in
+                    self?.onPasteTextToTerminal?(joined)
+                }
             }
             return true
         }
@@ -631,10 +769,11 @@ final class TspEditorTextView: NSTextView {
             let normalized = rawText
                 .replacingOccurrences(of: "\r\n", with: "\n")
                 .replacingOccurrences(of: "\r", with: "\n")
-            pendingLocalExpectedTexts.removeAll()
             onDidDrop?()
             DispatchQueue.main.async { [weak self] in
-                self?.onPasteTextToTerminal?(normalized)
+                self?.whenEditsAcknowledged { [weak self] in
+                    self?.onPasteTextToTerminal?(normalized)
+                }
             }
             return true
         }
@@ -644,8 +783,9 @@ final class TspEditorTextView: NSTextView {
     override func paste(_ sender: Any?) {
         let pb = NSPasteboard.general
         if let joined = TspSurfaceView.pasteText(from: pb, fileURLsOnly: true) {
-            pendingLocalExpectedTexts.removeAll()
-            onPasteTextToTerminal?(joined)
+            whenEditsAcknowledged { [weak self] in
+                self?.onPasteTextToTerminal?(joined)
+            }
             return
         }
         if let rawText = pb.string(forType: .string), !rawText.isEmpty {
@@ -659,16 +799,18 @@ final class TspEditorTextView: NSTextView {
                     setSelectedRange(NSRange(location: sel.location, length: 0))
                     didChangeText()
                 }
-                pendingLocalExpectedTexts.removeAll()
-                pasteToTerminal(normalized)
+                whenEditsAcknowledged {
+                    pasteToTerminal(normalized)
+                }
             } else {
                 insertText(normalized, replacementRange: sel)
             }
             return
         }
         if let types = pb.types, types.contains(.png) || types.contains(.tiff) {
-            pendingLocalExpectedTexts.removeAll()
-            onForwardPasteAction?()
+            whenEditsAcknowledged { [weak self] in
+                self?.onForwardPasteAction?()
+            }
             return
         }
         super.paste(sender)
@@ -702,6 +844,10 @@ final class TspEditorTextView: NSTextView {
         let len = (string as NSString).length
         let clamped = max(0, min(len, charRange.location))
         lastEmittedCursor = clamped
+        if hasUnackedEdits {
+            hasUnsentLocalEdit = true
+            return
+        }
         onEdit?(sf, id, clamped, clamped, "", clamped, len)
     }
 
@@ -804,7 +950,9 @@ final class TspEditorTextView: NSTextView {
     }
     @objc func undo(_ sender: Any?) {
         guard canNativeUndo, let sf = activeSurfaceId, let id = activeNodeId else { return }
-        onUndo?(sf, id)
+        whenEditsAcknowledged { [weak self] in
+            self?.onUndo?(sf, id)
+        }
     }
 
     @IBAction func clearTerminal(_ sender: Any?) {
@@ -849,9 +997,12 @@ final class TspEditorTextView: NSTextView {
     private var isForwardingKey = false
 
     private func forwardKey(_ event: NSEvent) {
-        isForwardingKey = true
-        defer { isForwardingKey = false }
-        onForwardKey?(event)
+        whenEditsAcknowledged { [weak self] in
+            guard let self else { return }
+            isForwardingKey = true
+            defer { isForwardingKey = false }
+            onForwardKey?(event)
+        }
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
@@ -903,19 +1054,22 @@ final class TspEditorTextView: NSTextView {
             return
         }
         if mods.isEmpty && (event.keyCode == 0x24 || event.keyCode == 0x4C) {
-            pendingLocalExpectedTexts.removeAll()
-            if onAcceptAutocomplete?() == true {
-                return
+            // Submit only once omp holds every typed character.
+            whenEditsAcknowledged { [weak self] in
+                guard let self else { return }
+                if onAcceptAutocomplete?() == true {
+                    return
+                }
+                if allowBareExitCommand,
+                   hasCaretAnchoredOverlay?() != true,
+                   string.trimmingCharacters(in: .whitespacesAndNewlines) == "exit",
+                   let sf = activeSurfaceId,
+                   let id = activeNodeId {
+                    let beforeLen = (string as NSString).length
+                    onEdit?(sf, id, 0, beforeLen, "/exit", 5, beforeLen)
+                }
+                forwardKey(event)
             }
-            if allowBareExitCommand,
-               hasCaretAnchoredOverlay?() != true,
-               string.trimmingCharacters(in: .whitespacesAndNewlines) == "exit",
-               let sf = activeSurfaceId,
-               let id = activeNodeId {
-                let beforeLen = (string as NSString).length
-                onEdit?(sf, id, 0, beforeLen, "/exit", 5, beforeLen)
-            }
-            forwardKey(event)
             return
         }
         if mods == .shift && (event.keyCode == 0x24 || event.keyCode == 0x4C) {
@@ -923,11 +1077,13 @@ final class TspEditorTextView: NSTextView {
             return
         }
         if event.keyCode == 0x30 || event.keyCode == 0x35 {
-            pendingLocalExpectedTexts.removeAll()
-            if mods.isEmpty && event.keyCode == 0x30 && onAcceptAutocomplete?() == true {
-                return
+            whenEditsAcknowledged { [weak self] in
+                guard let self else { return }
+                if mods.isEmpty && event.keyCode == 0x30 && onAcceptAutocomplete?() == true {
+                    return
+                }
+                forwardKey(event)
             }
-            forwardKey(event)
             return
         }
         if mods.isEmpty && event.keyCode == 0x7C && !ghostText.isEmpty && isCaretAtEndOfLine {

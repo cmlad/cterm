@@ -3001,22 +3001,20 @@ f;{"sf":"s:1","s":1,"ops":[
     }
 
     @MainActor
-    func testSubmittedPromptClearsEditorEvenWithStalePendingTextsAfterMentionEscapeEnter() throws {
+    func testSubmittedPromptClearsEditorEvenWithUnackedEditAfterMentionEscapeEnter() throws {
         let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
         editor.onEdit = { _, _, _, _, _, _, _ in }
         editor.onForwardKey = { _ in }
 
-        // Start with "a", delete to "" (leaving "" in pendingLocalExpectedTexts), then type "check\n@foo".
-        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "a", cursorUtf16: 1)
-        editor.deleteBackward(nil)
-        XCTAssertEqual(editor.string, "")
+        // Type "check\n@foo"; omp has not echoed the edit yet.
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0)
         XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "check\n@foo"))
         editor.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: "check\n@foo")
         editor.didChangeText()
         XCTAssertEqual(editor.string, "check\n@foo")
 
         // Even WITHOUT pressing Return/Escape on editor (e.g. Escape+Enter arrived while focus was on terminal),
-        // omp clearing text to "" after submit MUST clear the editor rather than matching the earlier "" in pendingLocalExpectedTexts.
+        // omp clearing text to "" after submit MUST clear the editor despite the unacknowledged edit.
         editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0)
         XCTAssertEqual(editor.string, "", "Post-submit empty text from omp must always clear the composer box")
 
@@ -3076,6 +3074,7 @@ f;{"sf":"s:1","s":1,"ops":[
         storage.replaceCharacters(in: editRange, with: "")
         editor.didChangeText()
         XCTAssertNil(storage.attribute(.underlineStyle, at: 7, effectiveRange: nil), "Editing a misspelled word must clear stale typo underline immediately")
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: storage.string, cursorUtf16: 12)
 
         // Ctrl+. must forward to omp so spellcheck replacement suggestions open from the native editor.
         var forwarded: [NSEvent] = []
@@ -3094,6 +3093,67 @@ f;{"sf":"s:1","s":1,"ops":[
         ))
         editor.keyDown(with: ctrlDot)
         XCTAssertEqual(forwarded.count, 1, "Ctrl+. must forward to omp for spelling suggestions")
+    }
+
+    /// omp drops an `ev:edit` that arrives back-to-back with another and then rejects every later
+    /// edit on the `len` mismatch, so a fast-typed ask answer was submitted truncated. The editor
+    /// keeps one edit in flight, coalesces keys typed meanwhile, holds Return until omp holds every
+    /// character, and resends from omp's last acknowledged text when an edit goes unanswered.
+    @MainActor
+    func testNativeEditorSendsOneEditAtATimeHoldsReturnAndResendsDroppedEdit() throws {
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+        var events: [String] = []
+        editor.onEdit = { _, _, from, to, text, cursor, len in
+            events.append("edit:\(from)-\(to):\(text):c\(cursor):l\(len)")
+        }
+        editor.onForwardKey = { events.append("key:\($0.keyCode)") }
+        func type(_ s: String) {
+            let at = (editor.string as NSString).length
+            XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: at, length: 0), replacementString: s))
+            editor.textStorage?.replaceCharacters(in: NSRange(location: at, length: 0), with: s)
+            editor.didChangeText()
+            editor.setSelectedRange(NSRange(location: at + (s as NSString).length, length: 0))
+        }
+        func spin(_ seconds: TimeInterval) {
+            RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        }
+        let returnEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+            isARepeat: false, keyCode: 0x24
+        ))
+
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0)
+        type("a")
+        type("b")
+        type("c")
+        editor.keyDown(with: returnEvent)
+        XCTAssertEqual(events, ["edit:0-0:a:c1:l0"], "Only one edit may be in flight; Return waits")
+
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "a", cursorUtf16: 1)
+        spin(0.05)
+        XCTAssertEqual(editor.string, "abc")
+        XCTAssertEqual(events, ["edit:0-0:a:c1:l0", "edit:1-1:bc:c3:l1"], "Keys typed while in flight go as one edit on the ack")
+
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "abc", cursorUtf16: 3)
+        spin(0.05)
+        XCTAssertEqual(events.last, "key:36", "Return reaches omp only after it holds every character")
+
+        // omp drops "x": no echo. The editor resends everything since the last ack.
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0)
+        events.removeAll()
+        type("x")
+        type("y")
+        spin(0.7)
+        XCTAssertEqual(events, ["edit:0-0:x:c1:l0", "edit:0-0:xy:c2:l0"])
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "xy", cursorUtf16: 2)
+        XCTAssertEqual(editor.string, "xy")
+
+        // Span diff never splits a surrogate pair.
+        let span = TspEditorTextView.editSpan(from: "a😀b" as NSString, to: "a😃b" as NSString)
+        XCTAssertEqual(span.from, 1)
+        XCTAssertEqual(span.to, 3)
+        XCTAssertEqual(span.text, "😃")
     }
 
     /// Return goes to omp to submit. The terminal's `interpretKeyEvents` can answer the editor (the
