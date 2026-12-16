@@ -717,6 +717,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         previous.keyEquivalentModifierMask = [.command, .shift]
         let next = windowMenu.addItem(withTitle: "Show Next Tab", action: #selector(TerminalWindowController.selectNextTab(_:)), keyEquivalent: "]")
         next.keyEquivalentModifierMask = [.command, .shift]
+        for number in 1...9 {
+            let item = windowMenu.addItem(
+                withTitle: number == 9 ? "Show Last Tab" : "Show Tab \(number)",
+                action: #selector(TerminalWindowController.selectTabByNumber(_:)),
+                keyEquivalent: String(number)
+            )
+            item.tag = number
+        }
         let renameTab = windowMenu.addItem(withTitle: "Rename Tab…", action: #selector(TerminalWindowController.renameTab(_:)), keyEquivalent: "i")
         renameTab.keyEquivalentModifierMask = [.command, .shift]
         let nextAlert = windowMenu.addItem(withTitle: "Jump to Next Alert", action: #selector(jumpToNextAlert(_:)), keyEquivalent: "u")

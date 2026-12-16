@@ -54,6 +54,13 @@ final class TabBarView: NSView {
     private let dropIndicator: NSView
     private var dropIndicatorIndex: Int?
     private let serverLabel: NSTextField
+    /// Shows each tab's cmd+number shortcut next to its close button.
+    var showsShortcutHints = false {
+        didSet {
+            guard showsShortcutHints != oldValue else { return }
+            applyShortcutHints()
+        }
+    }
     /// X where the first tab starts: past the remote server label when one is shown.
     private var tabsOriginX: CGFloat = TabBarView.leadingPadding
 
@@ -100,6 +107,17 @@ final class TabBarView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
+    /// cmd+1…8 select tabs 1…8; cmd+9 selects the last tab.
+    static func tabIndex(forShortcutNumber number: Int, count: Int) -> Int? {
+        if number == 9 { return count > 0 ? count - 1 : nil }
+        return (1...8).contains(number) && number <= count ? number - 1 : nil
+    }
+
+    static func shortcutNumber(forTabAt index: Int, count: Int) -> Int? {
+        if index < 8 { return index + 1 }
+        return index == count - 1 ? 9 : nil
+    }
+
     static func tabWidth(count: Int, availableWidth: CGFloat) -> CGFloat {
         guard count > 0, availableWidth > 0 else { return 0 }
         return min(maxTabWidth, floor(availableWidth / CGFloat(count)))
@@ -133,6 +151,9 @@ final class TabBarView: NSView {
         for (index, item) in items.enumerated() {
             itemViews[index].configure(item)
         }
+        if countChanged, showsShortcutHints {
+            applyShortcutHints()
+        }
 
         let targetWidth = max(1, tabsOriginX + width * CGFloat(items.count))
         let frameWidthChanged = abs(frame.size.width - targetWidth) > 0.5
@@ -161,6 +182,15 @@ final class TabBarView: NSView {
     func containsTab(atWindowPoint point: NSPoint) -> Bool {
         let local = convert(point, from: nil)
         return itemViews.contains { $0.frame.contains(local) }
+    }
+
+    private func applyShortcutHints() {
+        for (index, itemView) in itemViews.enumerated() {
+            let number = showsShortcutHints
+                ? Self.shortcutNumber(forTabAt: index, count: itemViews.count)
+                : nil
+            itemView.setShortcutHint(number.map(String.init))
+        }
     }
 
     func setDropIndicator(at index: Int?) {
@@ -368,11 +398,15 @@ private final class TabItemView: NSView {
     private let attentionDot: NSView
     private let titleField: NSTextField
     private let maximizeIndicator: NonInteractiveImageView
+    private let shortcutLabel: NSTextField
     private let closeButton: NSButton
     private let rightSeparator: NSView
     private var titleLeadingConstraint: NSLayoutConstraint!
     private var titleToCloseConstraint: NSLayoutConstraint!
     private var titleToMaximizeConstraint: NSLayoutConstraint!
+    private var titleToShortcutConstraint: NSLayoutConstraint!
+    private var maximizeToCloseConstraint: NSLayoutConstraint!
+    private var maximizeToShortcutConstraint: NSLayoutConstraint!
     private var lastItem: TabBarView.Item?
     override var mouseDownCanMoveWindow: Bool { false }
 
@@ -395,6 +429,12 @@ private final class TabItemView: NSView {
         }
         maximizeIndicator.isHidden = true
         maximizeIndicator.translatesAutoresizingMaskIntoConstraints = false
+
+        shortcutLabel = NSTextField(labelWithString: "")
+        shortcutLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        shortcutLabel.isHidden = true
+        shortcutLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        shortcutLabel.translatesAutoresizingMaskIntoConstraints = false
 
         closeButton = NSButton()
         closeButton.isBordered = false
@@ -422,6 +462,7 @@ private final class TabItemView: NSView {
         addSubview(attentionDot)
         addSubview(titleField)
         addSubview(maximizeIndicator)
+        addSubview(shortcutLabel)
         addSubview(closeButton)
         addSubview(rightSeparator)
 
@@ -434,6 +475,18 @@ private final class TabItemView: NSView {
             equalTo: maximizeIndicator.leadingAnchor,
             constant: -4
         )
+        titleToShortcutConstraint = titleField.trailingAnchor.constraint(
+            equalTo: shortcutLabel.leadingAnchor,
+            constant: -4
+        )
+        maximizeToCloseConstraint = maximizeIndicator.trailingAnchor.constraint(
+            equalTo: closeButton.leadingAnchor,
+            constant: -2
+        )
+        maximizeToShortcutConstraint = maximizeIndicator.trailingAnchor.constraint(
+            equalTo: shortcutLabel.leadingAnchor,
+            constant: -2
+        )
 
         NSLayoutConstraint.activate([
             attentionDot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
@@ -443,8 +496,10 @@ private final class TabItemView: NSView {
             titleLeadingConstraint,
             titleToCloseConstraint,
             titleField.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 1),
-            maximizeIndicator.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -2),
+            maximizeToCloseConstraint,
             maximizeIndicator.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 1),
+            shortcutLabel.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -2),
+            shortcutLabel.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 1),
             maximizeIndicator.widthAnchor.constraint(equalToConstant: 12),
             maximizeIndicator.heightAnchor.constraint(equalToConstant: 12),
             closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
@@ -476,13 +531,13 @@ private final class TabItemView: NSView {
             titleField.textColor = item.isSelected ? Self.activeTextColor : Self.inactiveTextColor
             let iconTint = item.isSelected ? Self.activeTextColor.withAlphaComponent(0.7) : Self.inactiveTextColor
             maximizeIndicator.contentTintColor = iconTint
+            shortcutLabel.textColor = iconTint
             closeButton.contentTintColor = iconTint
             layer?.backgroundColor = item.isSelected ? Self.activeBackground : Self.inactiveBackground
         }
         if prev?.isMaximized != item.isMaximized {
             maximizeIndicator.isHidden = !item.isMaximized
-            titleToCloseConstraint.isActive = !item.isMaximized
-            titleToMaximizeConstraint.isActive = item.isMaximized
+            updateTrailingAccessoryConstraints()
         }
         if prev?.attention != item.attention {
             switch item.attention {
@@ -503,6 +558,28 @@ private final class TabItemView: NSView {
                 if titleLeadingConstraint.constant != 10 { titleLeadingConstraint.constant = 10 }
             }
         }
+    }
+
+    func setShortcutHint(_ hint: String?) {
+        let text = hint ?? ""
+        guard shortcutLabel.stringValue != text else { return }
+        shortcutLabel.stringValue = text
+        shortcutLabel.isHidden = text.isEmpty
+        updateTrailingAccessoryConstraints()
+    }
+
+    /// Lays out `title [maximize] [shortcut] x` with only the visible accessories.
+    private func updateTrailingAccessoryConstraints() {
+        let maximized = !maximizeIndicator.isHidden
+        let hinted = !shortcutLabel.isHidden
+        NSLayoutConstraint.deactivate([
+            titleToCloseConstraint, titleToMaximizeConstraint, titleToShortcutConstraint,
+            maximizeToCloseConstraint, maximizeToShortcutConstraint,
+        ])
+        NSLayoutConstraint.activate([
+            maximized ? titleToMaximizeConstraint : hinted ? titleToShortcutConstraint : titleToCloseConstraint,
+            hinted ? maximizeToShortcutConstraint : maximizeToCloseConstraint,
+        ])
     }
 
     @objc private func closeClicked() {

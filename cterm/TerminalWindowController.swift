@@ -104,6 +104,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     var controlPaneContainerView: NSView { paneContainerController.view }
 
 
+    private var shortcutHintMonitor: Any?
+    private var shortcutHintTimer: Timer?
+    private static let shortcutHintDelay: TimeInterval = 0.5
+
     private var focusDwellTimer: Timer?
     private var focusDwellSurfaceID: UUID?
     private static let focusDwellSeconds: TimeInterval = 1.0
@@ -286,8 +290,47 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         window.delegate = self
         window.layoutIfNeeded()
         installTrafficLightObservers()
+        installShortcutHintMonitor()
         adjustTrafficLights()
         refreshTabBar()
+    }
+
+    /// Reveals tab numbers after cmd alone is held for `shortcutHintDelay`; a key chord cancels the pending reveal.
+    private func installShortcutHintMonitor() {
+        shortcutHintMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
+            MainActor.assumeIsolated { self?.handleShortcutHintEvent(event) }
+            return event
+        }
+    }
+
+    private func handleShortcutHintEvent(_ event: NSEvent) {
+        guard event.window === window else {
+            hideShortcutHints()
+            return
+        }
+        if event.type == .keyDown {
+            shortcutHintTimer?.invalidate()
+            shortcutHintTimer = nil
+            return
+        }
+        guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command else {
+            hideShortcutHints()
+            return
+        }
+        guard shortcutHintTimer == nil, !tabBarView.showsShortcutHints else { return }
+        shortcutHintTimer = Timer.scheduledTimer(withTimeInterval: Self.shortcutHintDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.shortcutHintTimer = nil
+                self.tabBarView.showsShortcutHints = true
+            }
+        }
+    }
+
+    private func hideShortcutHints() {
+        shortcutHintTimer?.invalidate()
+        shortcutHintTimer = nil
+        tabBarView.showsShortcutHints = false
     }
 
     required init?(coder: NSCoder) {
@@ -523,6 +566,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     @IBAction func selectNextTab(_ sender: Any?) {
         guard tabs.count > 1 else { return }
         selectTab(at: (selectedTabIndex + 1) % tabs.count)
+    }
+
+    /// Menu items tagged 1…9: cmd+1…8 select that tab, cmd+9 the last tab.
+    @IBAction func selectTabByNumber(_ sender: NSMenuItem) {
+        guard let index = TabBarView.tabIndex(forShortcutNumber: sender.tag, count: tabs.count) else { return }
+        selectTab(at: index)
     }
 
     @IBAction func renameTab(_ sender: Any?) {
@@ -846,6 +895,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     func shutdown() {
         cancelFocusDwell()
+        hideShortcutHints()
+        if let shortcutHintMonitor {
+            NSEvent.removeMonitor(shortcutHintMonitor)
+            self.shortcutHintMonitor = nil
+        }
         for observer in trafficLightObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -1397,6 +1451,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     func windowDidResignKey(_ notification: Notification) {
         synchronizeSurfaceState()
         cancelFocusDwell()
+        hideShortcutHints()
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {

@@ -325,6 +325,25 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tabbar_remote", view: tabBar, window: window)
     }
 
+    func testSnapshotTabBarShortcutHints() throws {
+        let tabBar = TabBarView(frame: NSRect(x: 0, y: 0, width: 1200, height: 28))
+        let items: [TabBarView.Item] = (0..<10).map { index in
+            .init(title: "tab \(index + 1) zsh ~/src", isSelected: index == 0, isMaximized: index == 1)
+        }
+        let window = makeOffscreenWindow(width: 1200, height: 28, contentView: tabBar)
+        tabBar.update(items: items, availableWidth: 1200)
+        tabBar.showsShortcutHints = true
+
+        try renderAndAudit(name: "tabbar_shortcut_hints", view: tabBar, window: window)
+
+        // cmd+1…8 address the first eight tabs; cmd+9 always the last, so tab 9 of 10 has no shortcut.
+        XCTAssertEqual((0..<10).map { TabBarView.shortcutNumber(forTabAt: $0, count: 10) },
+                       [1, 2, 3, 4, 5, 6, 7, 8, nil, 9])
+        XCTAssertEqual(TabBarView.tabIndex(forShortcutNumber: 9, count: 10), 9)
+        XCTAssertEqual(TabBarView.tabIndex(forShortcutNumber: 3, count: 2), nil)
+        XCTAssertEqual(TabBarView.tabIndex(forShortcutNumber: 9, count: 1), 0)
+    }
+
     // MARK: - Fixture 5: Blockquote After Table + Subtle Typo Underline in Editor
 
     func testSnapshotTspBlockquoteAndSubtleTypo() throws {
