@@ -154,10 +154,18 @@ index 938fc4b39cd8d2df87645d611191a656d447bf5d..53ef2b9e2f9bede25b064da5a0c10c24
   * Run the formatter and stream output to a writer.
   *
 diff --git a/include/ghostty/vt/terminal.h b/include/ghostty/vt/terminal.h
-index b5865565971796090e412ad8d02e838b672f08f9..f90c4dda24ffb1245c8ba92970b4d36f14e866f9 100644
+index b5865565971796090e412ad8d02e838b672f08f9..c8f5a6e3e471c8b36a8a49fbf135832e0cf0b55a 100644
 --- a/include/ghostty/vt/terminal.h
 +++ b/include/ghostty/vt/terminal.h
-@@ -1281,6 +1281,44 @@ struct GhosttyClipboardRead {
+@@ -106,6 +106,7 @@ extern "C" {
+  * | `GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT`  | `GhosttyTerminalSemanticPromptFn` | Shell reports a prompt or command step via OSC 133 |
+  * | `GHOSTTY_TERMINAL_OPT_RESET`            | `GhosttyTerminalResetFn`          | Full reset (RIS, ESC c)                   |
+  * | `GHOSTTY_TERMINAL_OPT_RESIZE_WINDOW`    | `GhosttyTerminalResizeWindowFn`   | Window resize request (CSI 8 t)           |
++ * | `GHOSTTY_TERMINAL_OPT_USER_VAR`         | `GhosttyTerminalUserVarFn`        | iTerm2 SetUserVar via OSC 1337            |
+  *
+  * ### Defining a write_pty callback
+  * @snippet c-vt-effects/src/main.c effects-write-pty
+@@ -1281,6 +1282,44 @@ struct GhosttyClipboardRead {
    GhosttyClipboardReadReplyFn reply;
  };
  
@@ -202,7 +210,27 @@ index b5865565971796090e412ad8d02e838b672f08f9..f90c4dda24ffb1245c8ba92970b4d36f
  /**
   * Callback function type for clipboard_read.
   *
-@@ -2780,6 +2818,18 @@ typedef enum GHOSTTY_ENUM_TYPED {
+@@ -2127,6 +2166,19 @@ typedef void (*GhosttyTerminalRenderHoldFn)(GhosttyTerminal terminal,
+ typedef void (*GhosttyTerminalPwdChangedFn)(GhosttyTerminal terminal,
+                                             void* userdata);
+ 
++/**
++ * Callback function type for user_var.
++ *
++ * Called for iTerm2 SetUserVar (OSC 1337;SetUserVar=key=base64value) with
++ * the `key=base64value` payload. The payload is borrowed for the callback
++ * duration.
++ *
++ * @ingroup terminal
++ */
++typedef void (*GhosttyTerminalUserVarFn)(GhosttyTerminal terminal,
++                                         void* userdata,
++                                         GhosttyString payload);
++
+ /**
+  * Callback function type for write_pty.
+  *
+@@ -2780,6 +2832,25 @@ typedef enum GHOSTTY_ENUM_TYPED {
     * Input type: GhosttyTerminalResizeWindowFn
     */
    GHOSTTY_TERMINAL_OPT_RESIZE_WINDOW = 47,
@@ -218,10 +246,17 @@ index b5865565971796090e412ad8d02e838b672f08f9..f90c4dda24ffb1245c8ba92970b4d36f
 +   * callback; copy it and later call ghostty_terminal_clipboard_read_complete.
 +   */
 +  GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ_DEFERRED = 49,
++
++  /**
++   * iTerm2 SetUserVar callback (OSC 1337;SetUserVar).
++   *
++   * Input type: GhosttyTerminalUserVarFn
++   */
++  GHOSTTY_TERMINAL_OPT_USER_VAR = 50,
    GHOSTTY_TERMINAL_OPT_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
  } GhosttyTerminalOption;
  
-@@ -3292,6 +3342,18 @@ GHOSTTY_API GhosttyResult ghostty_terminal_resize(GhosttyTerminal terminal,
+@@ -3292,6 +3363,18 @@ GHOSTTY_API GhosttyResult ghostty_terminal_resize(GhosttyTerminal terminal,
                                        uint32_t cell_width_px,
                                        uint32_t cell_height_px);
  
@@ -240,7 +275,7 @@ index b5865565971796090e412ad8d02e838b672f08f9..f90c4dda24ffb1245c8ba92970b4d36f
  /**
   * Set an option on the terminal.
   *
-@@ -3318,6 +3380,21 @@ GHOSTTY_API GhosttyResult ghostty_terminal_set(GhosttyTerminal terminal,
+@@ -3318,6 +3401,21 @@ GHOSTTY_API GhosttyResult ghostty_terminal_set(GhosttyTerminal terminal,
                                     GhosttyTerminalOption option,
                                     const void* value);
  
@@ -708,7 +743,7 @@ index 369bb2399ec84118545bbd043beac36a039b3417..17455ad56d09a666429862e8631c7a24
          .data = try aw.toOwnedSlice(),
      } }, .unlocked);
 diff --git a/src/apprt/action.zig b/src/apprt/action.zig
-index 708898e768cc080539ee21cac0afcdf5869b105a..24fcb5c9dc3cd033fde4f5a1937103b7edf58fd6 100644
+index 708898e768cc080539ee21cac0afcdf5869b105a..9a794397563d3ebd6b71562f4346bed7a839f3f4 100644
 --- a/src/apprt/action.zig
 +++ b/src/apprt/action.zig
 @@ -363,6 +363,24 @@ pub const Action = union(Key) {
@@ -983,7 +1018,7 @@ index 697f0a786b27676c250d8146959fff483e5d3e8f..e09630ac04f518df45580f506ec6111a
      /// Unlike ghostty_surface_text, this applies paste protection, so
      /// unsafe text (e.g. containing newlines) requests confirmation via
 diff --git a/src/apprt/surface.zig b/src/apprt/surface.zig
-index 3b1a04d8a3c693dfcabd672e7639e2198ec662c9..512b057d80874531f0ad44dcda752c72221d3671 100644
+index 3b1a04d8a3c693dfcabd672e7639e2198ec662c9..d1035bea1174cc5e6ee7bc1454929265cc5a85b9 100644
 --- a/src/apprt/surface.zig
 +++ b/src/apprt/surface.zig
 @@ -159,6 +159,22 @@ pub const Message = union(enum) {
@@ -1035,7 +1070,7 @@ index 06252080a2facbfc7593cd13ace3b16d1f8375b3..ac688eb9ff518cc6958e2ce15c762260
          @export(&c.terminal_vt_write_until, .{ .name = "ghostty_terminal_vt_write_until" });
          @export(&c.terminal_scroll_viewport, .{ .name = "ghostty_terminal_scroll_viewport" });
 diff --git a/src/terminal/apc.zig b/src/terminal/apc.zig
-index 17a8e0fc48b3811744d170c22b3a8e6697c9d40a..c471a305803513e180d1beef303b314d4ae6fe43 100644
+index 17a8e0fc48b3811744d170c22b3a8e6697c9d40a..22e8f69cb035d472481d3423fc26323aca5a79f2 100644
 --- a/src/terminal/apc.zig
 +++ b/src/terminal/apc.zig
 @@ -24,6 +24,7 @@ pub const Handler = struct {
@@ -1816,7 +1851,7 @@ index a0c0dc33cf3485d17db3a6ba1ee7351e2509b458..76607238f735014112244465ef63ab03
  pub const terminal_vt_write_until = terminal.vt_write_until;
  pub const terminal_scroll_viewport = terminal.scroll_viewport;
 diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
-index 5f047f489083060ec33ec2e7471e8d0e1c8db204..9e222911ac5d9f65f7771df2c5ac6a8db3ffe800 100644
+index 5f047f489083060ec33ec2e7471e8d0e1c8db204..3a0b9cdf91a3d3485db6b93dad934bbba5aa0e60 100644
 --- a/src/terminal/c/terminal.zig
 +++ b/src/terminal/c/terminal.zig
 @@ -88,6 +88,8 @@ const TerminalWrapper = struct {
@@ -1867,7 +1902,7 @@ index 5f047f489083060ec33ec2e7471e8d0e1c8db204..9e222911ac5d9f65f7771df2c5ac6a8d
  /// A request to show a desktop notification.
  ///
  /// C: GhosttyTerminalDesktopNotification
-@@ -356,6 +390,8 @@ const Effects = struct {
+@@ -356,9 +390,12 @@ const Effects = struct {
      size_cb: ?SizeFn = null,
      clipboard_write: ?ClipboardWriteFn = null,
      clipboard_read: ?ClipboardReadFn = null,
@@ -1876,7 +1911,11 @@ index 5f047f489083060ec33ec2e7471e8d0e1c8db204..9e222911ac5d9f65f7771df2c5ac6a8d
      unknown_sequence: ?UnknownSequenceFn = null,
      render_hold: ?RenderHoldFn = null,
      resize_window: ?ResizeWindowFn = null,
-@@ -399,6 +435,18 @@ const Effects = struct {
++    user_var: ?UserVarFn = null,
+ 
+     /// Scratch buffer for DA1 feature codes. The device attributes
+     /// trampoline converts C feature codes into this buffer and returns
+@@ -399,6 +436,18 @@ const Effects = struct {
      /// its reply function before the callback returns.
      pub const ClipboardReadFn = *const fn (Terminal, ?*anyopaque, *const ClipboardRead) callconv(lib.calling_conv) void;
  
@@ -1895,7 +1934,18 @@ index 5f047f489083060ec33ec2e7471e8d0e1c8db204..9e222911ac5d9f65f7771df2c5ac6a8d
      /// C function pointer type for the desktop_notification callback. The
      /// request and its strings are borrowed for the callback duration.
      pub const DesktopNotificationFn = *const fn (Terminal, ?*anyopaque, *const DesktopNotification) callconv(lib.calling_conv) void;
-@@ -635,6 +683,97 @@ const Effects = struct {
+@@ -415,6 +464,10 @@ const Effects = struct {
+     /// C function pointer type for the pwd_changed callback.
+     pub const PwdChangedFn = *const fn (Terminal, ?*anyopaque) callconv(lib.calling_conv) void;
+ 
++    /// C function pointer type for the user_var callback. The payload
++    /// (`key=base64value`) is borrowed for the callback duration.
++    pub const UserVarFn = *const fn (Terminal, ?*anyopaque, lib.String) callconv(lib.calling_conv) void;
++
+     /// C function pointer type for the progress_report callback.
+     pub const ProgressReportFn = *const fn (Terminal, ?*anyopaque, *const ProgressReport) callconv(lib.calling_conv) void;
+ 
+@@ -635,6 +688,97 @@ const Effects = struct {
          } });
      }
  
@@ -1993,7 +2043,20 @@ index 5f047f489083060ec33ec2e7471e8d0e1c8db204..9e222911ac5d9f65f7771df2c5ac6a8d
      fn desktopNotificationTrampoline(
          handler: *Handler,
          notification: Action.ShowDesktopNotification,
-@@ -786,6 +925,7 @@ const Effects = struct {
+@@ -721,6 +865,12 @@ const Effects = struct {
+         func(@ptrCast(wrapper), wrapper.effects.userdata);
+     }
+ 
++    fn userVarTrampoline(handler: *Handler, data: []const u8) void {
++        const wrapper = TerminalWrapper.fromHandler(handler);
++        const func = wrapper.effects.user_var orelse return;
++        func(@ptrCast(wrapper), wrapper.effects.userdata, .init(data));
++    }
++
+     fn progressReportTrampoline(
+         handler: *Handler,
+         report: osc.Command.ProgressReport,
+@@ -786,6 +936,7 @@ const Effects = struct {
  
      fn resetTrampoline(handler: *Handler) void {
          const wrapper = TerminalWrapper.fromHandler(handler);
@@ -2001,16 +2064,25 @@ index 5f047f489083060ec33ec2e7471e8d0e1c8db204..9e222911ac5d9f65f7771df2c5ac6a8d
          const func = wrapper.effects.reset orelse return;
          func(@ptrCast(wrapper), wrapper.effects.userdata);
      }
-@@ -1485,6 +1625,8 @@ pub const Option = enum(c_int) {
+@@ -876,6 +1027,7 @@ fn wrap(
+         .size = &Effects.sizeTrampoline,
+         .render_hold = &Effects.renderHoldTrampoline,
+         .resize_window = &Effects.resizeWindowTrampoline,
++        .user_var = &Effects.userVarTrampoline,
+ 
+         // Installed dynamically when the callback is set; see Effects.
+         .clipboard_write = null,
+@@ -1485,6 +1637,9 @@ pub const Option = enum(c_int) {
      xt_checksum_extension = 45,
      program_status = 46,
      resize_window = 47,
 +    clipboard_write_deferred = 48,
 +    clipboard_read_deferred = 49,
++    user_var = 50,
  
      /// Input type expected for setting the option.
      pub fn InType(comptime self: Option) type {
-@@ -1504,6 +1646,8 @@ pub const Option = enum(c_int) {
+@@ -1504,11 +1659,14 @@ pub const Option = enum(c_int) {
              .size_cb => ?Effects.SizeFn,
              .clipboard_write => ?Effects.ClipboardWriteFn,
              .clipboard_read => ?Effects.ClipboardReadFn,
@@ -2019,8 +2091,17 @@ index 5f047f489083060ec33ec2e7471e8d0e1c8db204..9e222911ac5d9f65f7771df2c5ac6a8d
              .unknown_sequence => ?Effects.UnknownSequenceFn,
              .render_hold => ?Effects.RenderHoldFn,
              .semantic_prompt => ?Effects.SemanticPromptFn,
-@@ -1585,14 +1729,40 @@ fn setTyped(
+             .reset => ?Effects.ResetFn,
+             .resize_window => ?Effects.ResizeWindowFn,
++            .user_var => ?Effects.UserVarFn,
+             .title, .pwd, .terminfo_name => ?*const lib.String,
+             .color_foreground, .color_background, .color_cursor => ?*const color.RGB.C,
+             .color_palette => ?*const color.PaletteC,
+@@ -1583,16 +1741,43 @@ fn setTyped(
+         .render_hold => wrapper.effects.render_hold = value,
+         .semantic_prompt => wrapper.effects.semantic_prompt = value,
          .reset => wrapper.effects.reset = value,
++        .user_var => wrapper.effects.user_var = value,
          .clipboard_write => {
              wrapper.effects.clipboard_write = value;
 +            if (value != null) wrapper.effects.clipboard_write_deferred = null;
@@ -2060,7 +2141,7 @@ index 5f047f489083060ec33ec2e7471e8d0e1c8db204..9e222911ac5d9f65f7771df2c5ac6a8d
                  &Effects.clipboardReadTrampoline
              else
                  null;
-@@ -1849,6 +2019,7 @@ pub fn resize(
+@@ -1849,6 +2034,7 @@ pub fn resize(
  
  pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
      const wrapper = terminal_ orelse return;
@@ -2068,7 +2149,7 @@ index 5f047f489083060ec33ec2e7471e8d0e1c8db204..9e222911ac5d9f65f7771df2c5ac6a8d
      const t: *ZigTerminal = wrapper.terminal;
  
      // A reset always turns off synchronized output, ending its hold.
-@@ -1857,6 +2028,54 @@ pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
+@@ -1857,6 +2043,54 @@ pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
      if (sync) Effects.renderHoldTrampoline(&wrapper.stream.handler, false);
  }
  
@@ -2123,7 +2204,7 @@ index 5f047f489083060ec33ec2e7471e8d0e1c8db204..9e222911ac5d9f65f7771df2c5ac6a8d
  /// C: GhosttyKittyGraphics
  pub const KittyGraphics = kitty_gfx_c.KittyGraphics;
  
-@@ -2239,6 +2458,76 @@ pub fn point_from_grid_ref(
+@@ -2239,6 +2473,76 @@ pub fn point_from_grid_ref(
      return .success;
  }
  
@@ -2200,7 +2281,7 @@ index 5f047f489083060ec33ec2e7471e8d0e1c8db204..9e222911ac5d9f65f7771df2c5ac6a8d
  pub fn free(terminal_: Terminal) callconv(lib.calling_conv) void {
      const wrapper = terminal_ orelse return;
      const t = wrapper.terminal;
-@@ -2248,6 +2537,8 @@ pub fn free(terminal_: Terminal) callconv(lib.calling_conv) void {
+@@ -2248,6 +2552,8 @@ pub fn free(terminal_: Terminal) callconv(lib.calling_conv) void {
      wrapper.tracked_grid_refs.deinit(alloc);
      for (wrapper.searches.keys()) |search| search.terminal = null;
      wrapper.searches.deinit(alloc);
@@ -2209,7 +2290,7 @@ index 5f047f489083060ec33ec2e7471e8d0e1c8db204..9e222911ac5d9f65f7771df2c5ac6a8d
      wrapper.stream.deinit();
      t.deinit(alloc);
      if (wrapper.tmp_dir_path) |path| alloc.free(path);
-@@ -6112,6 +6403,243 @@ test "set unknown_sequence callback" {
+@@ -6112,6 +6418,243 @@ test "set unknown_sequence callback" {
      try testing.expectEqual(@as(usize, 4), S.count);
  }
  
@@ -2680,18 +2761,50 @@ index 250685b8ae75fdb90ff162c731be4da4c15d6e48..28f080de5e12fabab6ddfcb643da3f15
                      @branchHint(.unlikely);
                      self.handler.vt(.osc_unknown, v);
 diff --git a/src/terminal/stream_terminal.zig b/src/terminal/stream_terminal.zig
-index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb61a54bd71 100644
+index aa61fb9eb954b3933d73fa298d2f76289e16d05c..f68481bc7436bea231b4cce6039e0d8f6c42d044 100644
 --- a/src/terminal/stream_terminal.zig
 +++ b/src/terminal/stream_terminal.zig
-@@ -810,6 +810,7 @@ pub const Handler = struct {
-             // Have no terminal-modifying effect
-             .title_push,
-             .title_pop,
-+            .user_var,
-             => {},
-         }
+@@ -332,6 +332,11 @@ pub const Handler = struct {
+         /// releases its hold can't freeze the screen.
+         render_hold: ?*const fn (*Handler, bool) void,
+ 
++        /// Called for iTerm2 SetUserVar (OSC 1337;SetUserVar=key=base64value)
++        /// with the bytes after `SetUserVar=`. They are only valid until
++        /// this returns, so copy what you keep.
++        user_var: ?*const fn (*Handler, []const u8) void = null,
++
+         /// No effects means that the stream effectively becomes readonly
+         /// that only affects pure terminal state and ignores all side
+         /// effects beyond that.
+@@ -351,6 +356,7 @@ pub const Handler = struct {
+             .resize_window = null,
+             .size = null,
+             .render_hold = null,
++            .user_var = null,
+             .title_changed = null,
+             .pwd_changed = null,
+             .write_pty = null,
+@@ -785,6 +791,7 @@ pub const Handler = struct {
+             .report_pwd => try self.reportPwd(value.url),
+             .progress_report => self.progressReport(value),
+             .program_status => self.programStatus(value),
++            .user_var => self.userVar(value.data),
+             .resize_window => self.resizeWindow(value),
+             .xtversion => self.reportXtversion(),
+             .request_xt_checksum => self.reportXtChecksum(value),
+@@ -1000,6 +1007,11 @@ pub const Handler = struct {
+         func(self, report);
      }
-@@ -1027,15 +1028,26 @@ pub const Handler = struct {
+ 
++    fn userVar(self: *Handler, data: []const u8) void {
++        const func = self.effects.user_var orelse return;
++        func(self, data);
++    }
++
+     fn resizeWindow(self: *Handler, size: Action.ResizeWindow) void {
+         const func = self.effects.resize_window orelse return;
+         func(self, .{ .grid = size });
+@@ -1027,15 +1039,26 @@ pub const Handler = struct {
  
          // OSC 52 uses an empty payload to clear the selected clipboard.
          if (data.len == 0) {
@@ -2720,7 +2833,7 @@ index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb6
              return;
          }
  
-@@ -1059,21 +1071,46 @@ pub const Handler = struct {
+@@ -1059,21 +1082,46 @@ pub const Handler = struct {
              .mime = "text/plain",
              .data = decoded,
          }};
@@ -2773,7 +2886,7 @@ index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb6
  
      fn clipboardRead(
          self: *Handler,
-@@ -1082,7 +1119,9 @@ pub const Handler = struct {
+@@ -1082,7 +1130,9 @@ pub const Handler = struct {
      ) void {
          const func = self.effects.clipboard_read orelse return;
  
@@ -2784,7 +2897,7 @@ index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb6
              .handler = self,
              .location = location,
              .terminator = terminator,
-@@ -1094,10 +1133,17 @@ pub const Handler = struct {
+@@ -1094,10 +1144,17 @@ pub const Handler = struct {
              .name = "",
              .granted = false,
              .can_remember = false,
@@ -2804,7 +2917,7 @@ index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb6
          // The program is waiting on us, so a callback that returned
          // without a (successful) reply gets an empty clipboard rather
          // than silence.
-@@ -1106,16 +1152,26 @@ pub const Handler = struct {
+@@ -1106,16 +1163,26 @@ pub const Handler = struct {
          };
      }
  
@@ -2833,7 +2946,7 @@ index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb6
              if (self.replied) {
                  log.warn("clipboard read replied more than once, ignoring", .{});
                  return;
-@@ -1262,15 +1318,25 @@ pub const Handler = struct {
+@@ -1262,15 +1329,25 @@ pub const Handler = struct {
          const granted = !kitty_clipboard.readPromptExempt(mimes.len) and
              self.kitty_clipboard_grants.use(alloc, pw, .read);
  
@@ -2863,7 +2976,7 @@ index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb6
          func(self, .{
              .location = meta.loc,
              .mimes = mimes,
-@@ -1278,20 +1344,27 @@ pub const Handler = struct {
+@@ -1278,20 +1355,27 @@ pub const Handler = struct {
              .name = meta.name,
              .granted = granted,
              .can_remember = pw.len > 0,
@@ -2896,7 +3009,7 @@ index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb6
          primary: bool,
          id: []const u8,
  
-@@ -1303,9 +1376,24 @@ pub const Handler = struct {
+@@ -1303,9 +1387,24 @@ pub const Handler = struct {
          list: bool,
          terminator: osc.Terminator,
          replied: bool = false,
@@ -2921,7 +3034,7 @@ index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb6
              if (self.replied) {
                  log.warn("clipboard read replied more than once, ignoring", .{});
                  return;
-@@ -1547,9 +1635,13 @@ pub const Handler = struct {
+@@ -1547,9 +1646,13 @@ pub const Handler = struct {
          const pw: []const u8 = if (committed.name.len > 0) committed.pw else "";
          const granted = self.kitty_clipboard_grants.use(alloc, pw, .write);
  
@@ -2937,7 +3050,7 @@ index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb6
          };
          func(self, .{
              .location = committed.loc,
-@@ -1557,10 +1649,17 @@ pub const Handler = struct {
+@@ -1557,10 +1660,17 @@ pub const Handler = struct {
              .name = committed.name,
              .granted = granted,
              .can_remember = pw.len > 0,
@@ -2957,7 +3070,7 @@ index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb6
          // The program is waiting on the commit status, so a callback
          // that returned without a reply is answered as a denial rather
          // than silence.
-@@ -1571,18 +1670,25 @@ pub const Handler = struct {
+@@ -1571,18 +1681,25 @@ pub const Handler = struct {
          );
      }
  
@@ -2989,7 +3102,7 @@ index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb6
  
          fn reply(ctx: *anyopaque, result: clipboard.Write.Result) void {
              const self: *KittyClipboardWriteReplyState = @ptrCast(@alignCast(ctx));
-@@ -1612,6 +1718,18 @@ pub const Handler = struct {
+@@ -1612,6 +1729,18 @@ pub const Handler = struct {
                      break :status .DONE;
                  },
              };
@@ -3008,7 +3121,7 @@ index aa61fb9eb954b3933d73fa298d2f76289e16d05c..fde5026f6c791eb893a931b6a7498fb6
          }
      };
  
-@@ -2330,6 +2448,10 @@ pub const Handler = struct {
+@@ -2330,6 +2459,10 @@ pub const Handler = struct {
                      self.writePty(final[0 .. final.len - 1 :0]);
                  }
              },

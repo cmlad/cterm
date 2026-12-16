@@ -142,6 +142,16 @@ nonisolated private func muxPanePwdChanged(
     box.pane?.refreshRetainedStrings()
 }
 
+nonisolated private func muxPaneUserVar(
+    _ terminal: GhosttyTerminal?,
+    _ userdata: UnsafeMutableRawPointer?,
+    _ payload: GhosttyString
+) {
+    guard let userdata else { return }
+    let box = Unmanaged<MuxPaneCallbackBox>.fromOpaque(userdata).takeUnretainedValue()
+    box.pane?.handleUserVar(copiedString(payload))
+}
+
 nonisolated private func muxPaneUnknownSequence(
     _ terminal: GhosttyTerminal?,
     _ userdata: UnsafeMutableRawPointer?,
@@ -240,6 +250,9 @@ nonisolated final class MuxPane: @unchecked Sendable {
     private(set) var retainedPWD = ""
     private var retainedProgress = ""
     private var retainedProgramStatuses: [String: String] = [:]
+    /// Latest OSC 1337 SetUserVar per key (e.g. omp's `omp_session_file`), replayed into
+    /// checkpoints so a reattached mirror keeps state the program reports only once.
+    private var retainedUserVars: [String: String] = [:]
     private var titleOwnerPID: pid_t?
 
     private let queue: DispatchQueue
@@ -411,6 +424,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
         setCallback(GHOSTTY_TERMINAL_OPT_PWD_CHANGED, muxPanePwdChanged as GhosttyTerminalPwdChangedFn)
         setCallback(GHOSTTY_TERMINAL_OPT_UNKNOWN_SEQUENCE, muxPaneUnknownSequence as GhosttyTerminalUnknownSequenceFn)
         setCallback(GHOSTTY_TERMINAL_OPT_RESET, muxPaneReset as GhosttyTerminalResetFn)
+        setCallback(GHOSTTY_TERMINAL_OPT_USER_VAR, muxPaneUserVar as GhosttyTerminalUserVarFn)
         setCallback(
             GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
             muxPaneSemanticPrompt as GhosttyTerminalSemanticPromptFn
@@ -700,6 +714,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
                 retainedProgress,
             ]
             prefixes.append(contentsOf: retainedProgramStatuses.values.sorted())
+            prefixes.append(contentsOf: retainedUserVars.values.sorted())
             for prefix in prefixes where !prefix.isEmpty {
                 guard prefix.utf8.withContiguousStorageIfAvailable({
                     muxCheckpointWrite(
@@ -772,6 +787,18 @@ nonisolated final class MuxPane: @unchecked Sendable {
         let message = copiedString(report.message)
         if !message.isEmpty { fields.append("msg=\(Data(message.utf8).base64EncodedString())") }
         retainedProgramStatuses[id] = "\u{1b}]7501;\(fields.joined(separator: ":"))\u{1b}\\"
+    }
+
+    /// `payload` is `key=base64value`; a bare `key` (or empty value) clears it.
+    func handleUserVar(_ payload: String) {
+        let parts = payload.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        let key = String(parts[0])
+        guard !key.isEmpty else { return }
+        if parts.count < 2 || parts[1].isEmpty {
+            retainedUserVars.removeValue(forKey: key)
+        } else {
+            retainedUserVars[key] = "\u{1b}]1337;SetUserVar=\(payload)\u{1b}\\"
+        }
     }
 
     private func programStatusState(_ state: GhosttyProgramStatusState) -> String {
@@ -996,10 +1023,13 @@ nonisolated final class MuxPane: @unchecked Sendable {
     func handleTerminalReset() {
         retainedTitle = ""
         retainedPWD = ""
+        retainedUserVars.removeAll()
         tspSession.handleFullReset()
     }
 
     func handlePromptStart() {
+        // Mirrors clear omp's session file on prompt start; keep the replay consistent.
+        retainedUserVars.removeAll()
         tspSession.handlePromptStart()
     }
 
