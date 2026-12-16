@@ -8,9 +8,34 @@ struct TspFindHit: Equatable {
 
 /// Searchable text and matching for in-surface find.
 enum TspFindText {
-    /// Leftmost-first, non-overlapping, case-insensitive occurrences of `query` in `text`.
+    /// Leftmost-first, non-overlapping, case-insensitive occurrences of `query` in `text`, matched
+    /// as if `text` had no word joiners (drawn paths carry them; see `TspTextFormatter.locationChip`).
     static func ranges(of query: String, in text: NSString) -> [NSRange] {
         guard !query.isEmpty, text.length > 0 else { return [] }
+        guard text.range(of: TspTextFormatter.wordJoiner, options: .literal).location != NSNotFound else {
+            return plainRanges(of: query, in: text)
+        }
+        // Match in the text without joiners, then map each match back onto `text`.
+        let joiner = (TspTextFormatter.wordJoiner as NSString).character(at: 0)
+        var units: [unichar] = []
+        var origin: [Int] = []
+        units.reserveCapacity(text.length)
+        origin.reserveCapacity(text.length)
+        for i in 0..<text.length {
+            let unit = text.character(at: i)
+            if unit != joiner {
+                units.append(unit)
+                origin.append(i)
+            }
+        }
+        let stripped = NSString(characters: units, length: units.count)
+        return plainRanges(of: query, in: stripped).map { range in
+            let start = origin[range.location]
+            return NSRange(location: start, length: origin[NSMaxRange(range) - 1] + 1 - start)
+        }
+    }
+
+    private static func plainRanges(of query: String, in text: NSString) -> [NSRange] {
         var result: [NSRange] = []
         var searchStart = 0
         while searchStart < text.length {

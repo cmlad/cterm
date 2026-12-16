@@ -757,10 +757,38 @@ private nonisolated final class TspLinkNeutralLayoutDelegate: NSObject, NSTextLa
     }
 }
 
+/// Field editor of selectable labels: copies and drags leave out the invisible joiners that keep a
+/// file path on one line (`TspTextFormatter.locationChip`).
+final class TspSelectableFieldEditor: NSTextView {
+    override func writeSelection(to pboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
+        guard super.writeSelection(to: pboard, types: types) else { return false }
+        if let text = pboard.string(forType: .string), text.contains(TspTextFormatter.wordJoiner) {
+            pboard.setString(TspTextFormatter.removingJoiners(text), forType: .string)
+        }
+        return true
+    }
+}
+
+private nonisolated(unsafe) var tspSelectableFieldEditorKey: UInt8 = 0
+
 private final class TspSelectableLabelCell: NSTextFieldCell {
     /// Set while the cell draws itself: AppKit paints `.link` runs in the system link color, which
     /// would cover a link's own styling until a click hands drawing to the field editor.
     private var isDrawingInterior = false
+
+    /// One `TspSelectableFieldEditor` per window, shared by its selectable labels.
+    override func fieldEditor(for controlView: NSView) -> NSTextView? {
+        guard let window = controlView.window else { return super.fieldEditor(for: controlView) }
+        if let editor = objc_getAssociatedObject(window, &tspSelectableFieldEditorKey) as? TspSelectableFieldEditor {
+            return editor
+        }
+        let editor = TspSelectableFieldEditor()
+        editor.isFieldEditor = true
+        // Like the window's own field editor and the cell's drawing: no font leading, so lines stay put.
+        editor.textLayoutManager?.usesFontLeading = false
+        objc_setAssociatedObject(window, &tspSelectableFieldEditorKey, editor, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        return editor
+    }
 
     override var attributedStringValue: NSAttributedString {
         get {

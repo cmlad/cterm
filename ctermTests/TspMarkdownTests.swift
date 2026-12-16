@@ -555,7 +555,7 @@ final class TspMarkdownTests: XCTestCase {
         let chip = TspTextFormatter.withMarkdownContext(.init(cwd: "/tmp/proj")) {
             TspTextFormatter.inlineMarkdown("open `src/a.rs:12` now", sans: true, size: 13, weight: .regular, color: .white)
         }
-        XCTAssertEqual(chip.string, "open src/a.rs:12 now")
+        XCTAssertEqual(TspTextFormatter.removingJoiners(chip.string), "open src/a.rs:12 now")
         let link = chip.attribute(.link, at: (chip.string as NSString).range(of: "a.rs").location, effectiveRange: nil) as? URL
         XCTAssertEqual(link?.absoluteString, "file:///tmp/proj/src/a.rs#L12")
         XCTAssertEqual(TspSurfaceView.fragmentPosition("L12C4").line, 12)
@@ -570,11 +570,64 @@ final class TspMarkdownTests: XCTestCase {
         view.onOpenURL = { opened.append($0) }
         view.frame = NSRect(x: 0, y: 0, width: 700, height: 300)
         view.renderNow()
-        let label = try XCTUnwrap(labels(in: view).first { $0.stringValue.contains("src/a.rs:9") } as? TspSelectableLabel)
+        let label = try XCTUnwrap(labels(in: view).first {
+            TspTextFormatter.removingJoiners($0.stringValue).contains("src/a.rs:9")
+        } as? TspSelectableLabel)
         let attr = label.attributedStringValue
         let link = try XCTUnwrap(attr.attribute(.link, at: (attr.string as NSString).range(of: "a.rs").location, effectiveRange: nil))
         XCTAssertTrue(label.textView(NSTextView(), clickedOnLink: link, at: 0))
         XCTAssertEqual(opened.map(\.absoluteString), ["file:///tmp/proj/src/a.rs#L9"])
+    }
+
+    func testAPathWrapsAsOneWordAndCopiesAndFindsWithoutJoiners() throws {
+        let path = "cterm/Tsp/TspSurfaceView+Ask.swift:12"
+        let source = "Plain words before it, then `\(path)` after it."
+        let text = TspTextFormatter.withMarkdownContext(.init(cwd: "/tmp/proj")) {
+            TspTextFormatter.inlineMarkdown(source, sans: true, size: 13, weight: .regular, color: .white)
+        }
+        /// Line index of each UTF-16 offset when `string` wraps at `width`, laid out with TextKit 2
+        /// as selectable labels draw.
+        func lines(_ string: NSAttributedString, width: CGFloat) -> (Int) -> Int {
+            let content = NSTextContentStorage()
+            let manager = NSTextLayoutManager()
+            content.addTextLayoutManager(manager)
+            manager.textContainer = NSTextContainer(size: NSSize(width: width, height: 0))
+            content.attributedString = string
+            var starts: [Int] = []
+            manager.enumerateTextLayoutFragments(from: manager.documentRange.location, options: [.ensuresLayout]) { fragment in
+                let base = manager.offset(from: manager.documentRange.location, to: fragment.rangeInElement.location)
+                starts += fragment.textLineFragments.map { base + $0.characterRange.location }
+                return true
+            }
+            return { offset in starts.lastIndex { $0 <= offset } ?? 0 }
+        }
+        // A width the path fits in, where the same text without joiners breaks inside the path.
+        let plain = NSMutableAttributedString(attributedString: text)
+        while case let joiner = (plain.string as NSString).range(of: TspTextFormatter.wordJoiner, options: .literal),
+              joiner.location != NSNotFound {
+            plain.deleteCharacters(in: joiner)
+        }
+        let plainPath = (plain.string as NSString).range(of: path)
+        // Room for the path plus line fragment padding, so it can fit on a line of its own.
+        let pathWidth = Int(plain.attributedSubstring(from: plainPath).size().width.rounded(.up)) + 30
+        let width = try XCTUnwrap((pathWidth...900).map(CGFloat.init).first { width in
+            let line = lines(plain, width: width)
+            return line(plainPath.location) != line(NSMaxRange(plainPath) - 1)
+        })
+
+        let joined = text.string as NSString
+        let drawnPath = try XCTUnwrap(TspFindText.ranges(of: path, in: joined).first, "find matches the drawn path")
+        XCTAssertEqual(TspTextFormatter.removingJoiners(joined.substring(with: drawnPath)), path)
+        let line = lines(text, width: width)
+        XCTAssertEqual(line(drawnPath.location), line(NSMaxRange(drawnPath) - 1), "the path wraps as one word at width \(width)")
+
+        let editor = TspSelectableFieldEditor()
+        editor.string = text.string
+        editor.setSelectedRange(drawnPath)
+        let board = NSPasteboard(name: NSPasteboard.Name("cterm-test-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        XCTAssertTrue(editor.writeSelection(to: board, types: editor.writablePasteboardTypes))
+        XCTAssertEqual(board.string(forType: .string), path, "a copied path has no hidden characters")
     }
 
     // MARK: Marks

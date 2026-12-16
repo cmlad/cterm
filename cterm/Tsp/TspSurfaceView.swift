@@ -295,7 +295,7 @@ final class TspSurfaceView: NSView {
         }
         let nsString = textView.string as NSString
         guard range.location + range.length <= nsString.length else { return }
-        let selected = nsString.substring(with: range)
+        let selected = TspTextFormatter.removingJoiners(nsString.substring(with: range))
         guard !selected.isEmpty, selected != lastCopiedSelection else { return }
         lastCopiedSelection = selected
         NSPasteboard.general.clearContents()

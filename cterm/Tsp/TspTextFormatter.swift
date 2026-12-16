@@ -2164,9 +2164,24 @@ extension TspTextFormatter {
         return components.url
     }
 
+    /// U+2060 WORD JOINER: forbids a line break where it stands and draws nothing.
+    static let wordJoiner = "\u{2060}"
+
+    static func removingJoiners(_ text: String) -> String {
+        text.replacingOccurrences(of: wordJoiner, with: "")
+    }
+
     /// A file location: inline code font in light link blue, one run; a link opening the file.
+    /// A joiner after each `/` and `-` (where lines may break) keeps the path on one line; a path
+    /// wider than the line still breaks, at the edge.
     static func locationChip(_ text: String, location: MarkdownLocation, size: CGFloat) -> NSAttributedString {
-        let out = NSMutableAttributedString(string: text, attributes: [
+        var joined = ""
+        joined.reserveCapacity(text.utf8.count + 8)
+        for (i, ch) in zip(text.indices, text) {
+            joined.append(ch)
+            if (ch == "/" || ch == "-"), text.index(after: i) != text.endIndex { joined += wordJoiner }
+        }
+        let out = NSMutableAttributedString(string: joined, attributes: [
             .font: TspPalette.monoFont(size: max(10.5, size - 0.5), weight: .light),
             .foregroundColor: TspPalette.link,
             .paragraphStyle: TspPalette.bodyParagraphStyle(),
