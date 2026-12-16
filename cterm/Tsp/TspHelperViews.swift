@@ -1037,6 +1037,61 @@ final class TspSelectableLabel: NSTextField, NSTextViewDelegate {
             scrollView.contentView.scroll(to: savedOrigin)
             scrollView.reflectScrolledClipView(scrollView.contentView)
         }
+        if UserDefaults.standard.bool(forKey: "TspDebugClickWrap") {
+            logClickWrap("click")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.logClickWrap("+300ms") }
+        }
+    }
+
+    /// Opt-in (`defaults write <bundle-id> TspDebugClickWrap -bool true`): logs how the idle label and
+    /// the field editor that took over wrap, to ~/Library/Logs/cterm-click-wrap.log.
+    private func logClickWrap(_ phase: String) {
+        guard let editor = currentEditor() as? NSTextView, let cell else { return }
+        func tk2Lines(_ m: NSTextLayoutManager) -> [String] {
+            var out: [String] = []
+            m.enumerateTextLayoutFragments(from: m.documentRange.location, options: [.ensuresLayout]) { f in
+                for l in f.textLineFragments { out.append(l.attributedString.attributedSubstring(from: l.characterRange).string) }
+                return true
+            }
+            return out
+        }
+        let title = cell.titleRect(forBounds: bounds)
+        let content = NSTextContentStorage()
+        let idleManager = NSTextLayoutManager()
+        idleManager.usesFontLeading = false
+        content.addTextLayoutManager(idleManager)
+        let container = NSTextContainer(size: NSSize(width: title.width, height: 0))
+        container.lineFragmentPadding = 2
+        idleManager.textContainer = container
+        content.attributedString = attributedStringValue
+        let idle = tk2Lines(idleManager)
+        var edited: [String] = []
+        if let m = editor.textLayoutManager {
+            edited = tk2Lines(m)
+        } else if let lm = editor.layoutManager, let tc = editor.textContainer {
+            lm.enumerateLineFragments(forGlyphRange: lm.glyphRange(for: tc)) { _, _, _, glyphs, _ in
+                edited.append((editor.string as NSString).substring(with: lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)))
+            }
+        }
+        let tc = editor.textContainer
+        var report = """
+        [\(Date())] \(phase) key=\(window?.isKeyWindow ?? false) scale=\(window?.backingScaleFactor ?? 0) bounds=\(bounds) title=\(title)
+          editor=\(type(of: editor)) tk2=\(editor.textLayoutManager != nil) frame=\(editor.frame) superview=\(editor.superview.map { "\(type(of: $0)) \($0.frame)" } ?? "nil")
+          container=\(tc?.size ?? .zero) pad=\(tc?.lineFragmentPadding ?? -1) tracksWidth=\(tc?.widthTracksTextView ?? false) inset=\(editor.textContainerInset) hResizable=\(editor.isHorizontallyResizable) leading=\(editor.textLayoutManager?.usesFontLeading ?? false)
+          same=\(idle.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } == edited.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+
+        """
+        for (i, line) in idle.enumerated() where i >= edited.count || line.trimmingCharacters(in: .whitespacesAndNewlines) != edited[i].trimmingCharacters(in: .whitespacesAndNewlines) {
+            report += "  line \(i): idle=\(line.debugDescription)\n          edit=\((i < edited.count ? edited[i] : "<none>").debugDescription)\n"
+        }
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/cterm-click-wrap.log")
+        if let handle = try? FileHandle(forWritingTo: url) {
+            handle.seekToEndOfFile()
+            handle.write(Data(report.utf8))
+            try? handle.close()
+        } else {
+            try? Data(report.utf8).write(to: url)
+        }
     }
 
     override func textDidEndEditing(_ notification: Notification) {
