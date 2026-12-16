@@ -54,7 +54,7 @@ final class TabBarView: NSView {
     private let dropIndicator: NSView
     private var dropIndicatorIndex: Int?
     private let serverLabel: NSTextField
-    /// Shows each tab's cmd+number shortcut next to its close button.
+    /// Shows each tab's cmd+option+number shortcut next to its close button.
     var showsShortcutHints = false {
         didSet {
             guard showsShortcutHints != oldValue else { return }
@@ -107,7 +107,7 @@ final class TabBarView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    /// cmd+1…8 select tabs 1…8; cmd+9 selects the last tab.
+    /// cmd+option+1…8 select tabs 1…8; cmd+option+9 selects the last tab. Window numbers (cmd+1…9) reuse this mapping.
     static func tabIndex(forShortcutNumber number: Int, count: Int) -> Int? {
         if number == 9 { return count > 0 ? count - 1 : nil }
         return (1...8).contains(number) && number <= count ? number - 1 : nil

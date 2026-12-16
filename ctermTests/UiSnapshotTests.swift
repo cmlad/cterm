@@ -440,7 +440,7 @@ final class UiSnapshotTests: XCTestCase {
 
         try renderAndAudit(name: "tabbar_shortcut_hints", view: tabBar, window: window)
 
-        // cmd+1…8 address the first eight tabs; cmd+9 always the last, so tab 9 of 10 has no shortcut.
+        // cmd+option+1…8 address the first eight tabs; cmd+option+9 always the last, so tab 9 of 10 has no shortcut.
         XCTAssertEqual((0..<10).map { TabBarView.shortcutNumber(forTabAt: $0, count: 10) },
                        [1, 2, 3, 4, 5, 6, 7, 8, nil, 9])
         XCTAssertEqual(TabBarView.tabIndex(forShortcutNumber: 9, count: 10), 9)

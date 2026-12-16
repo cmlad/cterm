@@ -104,6 +104,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     var controlPaneContainerView: NSView { paneContainerController.view }
 
 
+    private static var nextCreationOrder = 0
+    /// Stable window number source for cmd+1…9.
+    let creationOrder: Int
+
     private var shortcutHintMonitor: Any?
     private var shortcutHintTimer: Timer?
     private static let shortcutHintDelay: TimeInterval = 0.5
@@ -154,6 +158,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         self.runtime = runtime
         self.session = session
         self.muxWindowID = muxWindowID
+        Self.nextCreationOrder += 1
+        creationOrder = Self.nextCreationOrder
         tabs = [initialTab]
 
         let initialSize = NSSize(width: 920, height: 620)
@@ -295,7 +301,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         refreshTabBar()
     }
 
-    /// Reveals tab numbers after cmd alone is held for `shortcutHintDelay`; a key chord cancels the pending reveal.
+    /// Reveals tab numbers after cmd+option alone is held for `shortcutHintDelay`; a key chord cancels the pending reveal.
     private func installShortcutHintMonitor() {
         shortcutHintMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
             MainActor.assumeIsolated { self?.handleShortcutHintEvent(event) }
@@ -313,7 +319,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             shortcutHintTimer = nil
             return
         }
-        guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command else {
+        guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .option] else {
             hideShortcutHints()
             return
         }
@@ -568,7 +574,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         selectTab(at: (selectedTabIndex + 1) % tabs.count)
     }
 
-    /// Menu items tagged 1…9: cmd+1…8 select that tab, cmd+9 the last tab.
+    /// Menu items tagged 1…9: cmd+option+1…8 select that tab, cmd+option+9 the last tab.
     @IBAction func selectTabByNumber(_ sender: NSMenuItem) {
         guard let index = TabBarView.tabIndex(forShortcutNumber: sender.tag, count: tabs.count) else { return }
         selectTab(at: index)

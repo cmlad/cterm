@@ -803,8 +803,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 action: #selector(TerminalWindowController.selectTabByNumber(_:)),
                 keyEquivalent: String(number)
             )
+            item.keyEquivalentModifierMask = [.command, .option]
             item.tag = number
         }
+        windowMenu.addItem(.separator())
+        for number in 1...9 {
+            let item = windowMenu.addItem(
+                withTitle: number == 9 ? "Show Last Window" : "Show Window \(number)",
+                action: #selector(selectWindowByNumber(_:)),
+                keyEquivalent: String(number)
+            )
+            item.target = self
+            item.tag = number
+        }
+        windowMenu.addItem(.separator())
         let renameTab = windowMenu.addItem(withTitle: "Rename Tab…", action: #selector(TerminalWindowController.renameTab(_:)), keyEquivalent: "i")
         renameTab.keyEquivalentModifierMask = [.command, .shift]
         let nextAlert = windowMenu.addItem(withTitle: "Jump to Next Alert", action: #selector(jumpToNextAlert(_:)), keyEquivalent: "u")
@@ -812,6 +824,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         nextAlert.keyEquivalentModifierMask = [.command, .shift]
         windowMenu.addItem(.separator())
         windowMenu.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+    }
+
+    /// Menu items tagged 1…9: cmd+1…8 select that window in creation order, cmd+9 the last window.
+    @objc func selectWindowByNumber(_ sender: NSMenuItem) {
+        let controllers = allWindowControllers.sorted { $0.creationOrder < $1.creationOrder }
+        guard let index = TabBarView.tabIndex(forShortcutNumber: sender.tag, count: controllers.count) else { return }
+        controllers[index].window?.makeKeyAndOrderFront(nil)
     }
 
     private func addPaneFocusItem(
