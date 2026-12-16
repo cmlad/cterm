@@ -112,19 +112,21 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
         wv.navigationDelegate = self
         wv.setValue(false, forKey: "drawsBackground")
 
-        let win = NSWindow(
+        let win = OffscreenRenderWindow(
             contentRect: initialRect,
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
         win.isReleasedWhenClosed = false
+        win.ignoresMouseEvents = true
+        win.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
         win.hasShadow = false
         win.isOpaque = false
         win.backgroundColor = .clear
         win.contentView = wv
         // Keep completely offscreen and non-activating while maintaining a live WebKit layer tree.
-        win.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+        win.setFrameOrigin(OffscreenRenderWindow.origin)
         win.orderBack(nil)
 
         self.offscreenWindow = win
@@ -341,6 +343,16 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
         }
     }
 
+    /// Resizes while keeping the window parked off every screen (re-pins the origin, which
+    /// `setContentSize` would otherwise shift).
+    private func resizeOffscreenWindow(to size: NSSize) {
+        guard let win = offscreenWindow else { return }
+        win.setFrame(
+            NSRect(origin: OffscreenRenderWindow.origin, size: win.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size),
+            display: false
+        )
+    }
+
     private func renderInWebView(
         _ webView: WKWebView,
         source: String,
@@ -348,7 +360,7 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
     ) async -> RenderResult? {
         // Give Mermaid a wide layout viewport first so horizontal flowcharts never clip during measurement.
         let measureSize = NSSize(width: 2200, height: 1400)
-        offscreenWindow?.setContentSize(measureSize)
+        resizeOffscreenWindow(to: measureSize)
         webView.frame = NSRect(origin: .zero, size: measureSize)
 
         let rawObj: Any?
@@ -375,7 +387,7 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
         let targetH = max(32, min(2400, CGFloat(heightNum.doubleValue)))
         let targetSize = NSSize(width: ceil(targetW), height: ceil(targetH))
 
-        offscreenWindow?.setContentSize(targetSize)
+        resizeOffscreenWindow(to: targetSize)
         webView.frame = NSRect(origin: .zero, size: targetSize)
 
         _ = try? await webView.callAsyncJavaScript(
@@ -422,6 +434,20 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
             let evicted = cacheOrder.removeFirst()
             cache.removeValue(forKey: evicted)
         }
+    }
+}
+
+/// Hidden host for the renderer's `WKWebView`. It must stay ordered in (so WebKit keeps a live layer
+/// tree for snapshots) but never onscreen: a plain `NSWindow` is pulled back onto a display by
+/// `constrainFrameRect` on screen changes, where its transparent content would float over other apps.
+private final class OffscreenRenderWindow: NSWindow {
+    static let origin = NSPoint(x: -20000, y: -20000)
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
     }
 }
 
