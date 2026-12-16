@@ -214,7 +214,6 @@ final class TspDocument {
     /// leave the document byte-for-byte unchanged while later operations continue.
     func applyFrame(
         ops: [TspValue],
-        allowedKinds: Set<String>,
         nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000,
         producerSequence: Int? = nil,
         requestRetainedCapacity: ((Int, TspReclaimProtection) -> Bool)? = nil
@@ -231,7 +230,7 @@ final class TspDocument {
             // passes `requestRetainedCapacity`) pays for a whole-document snapshot per op.
             let snapshot = requestRetainedCapacity == nil ? nil : snapshotState()
             let before = totalEstimatedBytes
-            if let err = applyOp(opName, args: arr, allowedKinds: allowedKinds, nowMs: nowMs) {
+            if let err = applyOp(opName, args: arr, nowMs: nowMs) {
                 errors.append(TspFrameError(opIndex: idx, message: err))
                 continue
             }
@@ -250,12 +249,7 @@ final class TspDocument {
                     ))
                     continue
                 }
-                if let err = applyOp(
-                    opName,
-                    args: arr,
-                    allowedKinds: allowedKinds,
-                    nowMs: nowMs
-                ) {
+                if let err = applyOp(opName, args: arr, nowMs: nowMs) {
                     errors.append(TspFrameError(opIndex: idx, message: err))
                     continue
                 }
@@ -564,12 +558,11 @@ final class TspDocument {
     private func applyOp(
         _ name: String,
         args: [TspValue],
-        allowedKinds: Set<String>,
         nowMs: Double
     ) -> String? {
         switch name {
         case "add":
-            return applyAdd(args: args, allowedKinds: allowedKinds, nowMs: nowMs)
+            return applyAdd(args: args, nowMs: nowMs)
         case "set":
             return applySet(args: args, nowMs: nowMs)
         case "text":
@@ -609,7 +602,7 @@ final class TspDocument {
         let children: [ValidatedSubtreeNode]
     }
 
-    private func applyAdd(args: [TspValue], allowedKinds: Set<String>, nowMs: Double) -> String? {
+    private func applyAdd(args: [TspValue], nowMs: Double) -> String? {
         guard args.count >= 5,
               let id = args[1].stringValue, !id.isEmpty,
               let parentId = args[2].stringValue,
@@ -649,8 +642,10 @@ final class TspDocument {
             guard nodes[nid] == nil, !seenIds.contains(nid) else {
                 return .failure(ValidationError(message: "duplicate node id '\(nid)'"))
             }
-            guard let kind = obj["k"]?.stringValue, allowedKinds.contains(kind) else {
-                return .failure(ValidationError(message: "unknown kind '\(obj["k"]?.stringValue ?? "")'"))
+            // Kinds cterm cannot draw are kept and shown as a placeholder: rejecting one drops the
+            // whole subtree, and omp's later frames that reference it then fail as well.
+            guard let kind = obj["k"]?.stringValue, !kind.isEmpty else {
+                return .failure(ValidationError(message: "node '\(nid)' missing kind"))
             }
             addedCount += 1
             guard nodes.count + addedCount <= Self.maxNodes else {

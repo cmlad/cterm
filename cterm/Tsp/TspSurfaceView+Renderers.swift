@@ -11,7 +11,9 @@ extension TspSurfaceView {
         nowMs: Double
     ) -> NSView {
         let content: NSView
-        if node.role == "omp.welcome" {
+        if !TspCapabilities.supportedKindsSet.contains(node.kind) {
+            content = buildUnsupportedKind(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        } else if node.role == "omp.welcome" {
             content = buildWelcome(node, doc: doc, sans: sans)
         } else if node.role?.hasPrefix("omp.notice.") == true {
             content = buildNotice(node, doc: doc, sans: sans)
@@ -3060,6 +3062,37 @@ extension TspSurfaceView {
             ]), selectable: false, wraps: false))
         }
         return row
+    }
+
+    /// Stands in for a kind cterm cannot draw yet, naming it so a new omp block gets noticed;
+    /// its children still draw below the name.
+    func buildUnsupportedKind(
+        _ node: TspNode,
+        doc: TspDocument,
+        surface: TspSurface,
+        sans: Bool,
+        nowMs: Double
+    ) -> NSView {
+        let name = makeLabel(NSAttributedString(string: "⚠︎ unsupported block: \(node.kind)", attributes: [
+            .font: TspPalette.monoFont(size: 11),
+            .foregroundColor: TspPalette.warning,
+        ]), selectable: true, wraps: false)
+        let stack = NSStackView(views: [name])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        if !node.children.isEmpty {
+            stack.addArrangedSubview(buildStack(node, orientation: .vertical, doc: doc, surface: surface, sans: sans, nowMs: nowMs))
+        }
+        let box = askPadded(stack, NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8))
+        box.wantsLayer = true
+        box.layer?.backgroundColor = TspPalette.warning.withAlphaComponent(0.08).cgColor
+        box.layer?.borderColor = TspPalette.warning.withAlphaComponent(0.45).cgColor
+        box.layer?.borderWidth = 1
+        box.layer?.cornerRadius = 6
+        box.setContentHuggingPriority(.required, for: .horizontal)
+        return box
     }
 
     /// A `chart` with its `summary` (a string or spans) below it.

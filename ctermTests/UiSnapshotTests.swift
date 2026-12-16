@@ -394,6 +394,27 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertEqual(blue, 0, "the clicked path keeps its own color")
     }
 
+    func testSnapshotTspChartsAndUnsupportedBlock() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:c","mode":"inline","title":"omp"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:c","s":1,"ops":[["add","main","s:c",null,{"id":"main","k":"col","p":{"gap":"md"},"c":[
+          {"id":"spark","k":"chart","p":{"kind":"spark","token":"accent","series":[{"value":2},{"value":5},{"value":3},{"value":8},{"value":1},{"value":6}],"summary":"6 days · 25 requests"}},
+          {"id":"bars","k":"chart","p":{"kind":"bars","size":"md","series":[{"value":3},{"value":7,"tone":"error"},{"value":5},{"value":9,"tone":"success"}],"marks":[{"value":6}],"summary":[{"t":"stalls per bucket","s":"muted"}]}},
+          {"id":"heat","k":"chart","p":{"kind":"heatmap","token":"accent","cells":[[0,0.3,0.6,1],[null,0.9,0.1,0.5]],"rows":["Mon","Tue"],"cols":[{"at":0,"label":"00h"}]}},
+          {"id":"future","k":"hologram","p":{"text":"from a newer omp"},"c":[
+            {"id":"future/md","k":"md","p":{"text":"Children of an unknown block still draw."}}
+          ]}
+        ]}]]}
+        """#.utf8))
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 700, height: 420, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_charts_and_unsupported_block", view: view, window: window)
+    }
+
     // MARK: - Fixture 4: TabBarView States
 
     func testSnapshotTabBarAllStates() throws {

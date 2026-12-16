@@ -310,6 +310,22 @@ final class TspAgentTests: XCTestCase {
         XCTAssertNotNil(label("next frame", in: view), "frames after a chart keep applying")
     }
 
+    /// A kind cterm does not know is kept (so omp's later frames still find its nodes) and drawn
+    /// as a named placeholder with its children inside.
+    @MainActor
+    func testUnknownKindShowsPlaceholderAndKeepsLaterFramesApplying() throws {
+        let (view, session) = makeView(#"""
+        ["add","future","main",null,{"id":"future","k":"hologram","c":[
+          {"id":"future/md","k":"md","p":{"text":"inside the new block"}}
+        ]}]
+        """#)
+        XCTAssertNotNil(label("unsupported block: hologram", in: view))
+        XCTAssertNotNil(label("inside the new block", in: view), "children of an unknown block still draw")
+
+        send(session, view, seq: 2, #"["add","future/next","future",null,{"id":"future/next","k":"text","p":{"text":"later frame"}}]"#)
+        XCTAssertNotNil(label("later frame", in: view), "frames referencing the unknown block keep applying")
+    }
+
     // MARK: - jobs
 
     @MainActor

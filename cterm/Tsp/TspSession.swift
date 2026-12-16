@@ -1291,7 +1291,6 @@ final class TspSession {
         }
         let result = surface.document.applyFrame(
             ops: ops,
-            allowedKinds: TspCapabilities.supportedKindsSet,
             nowMs: nowMsProvider(),
             producerSequence: seq,
             requestRetainedCapacity: requestRetainedCapacity
