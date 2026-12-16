@@ -1522,6 +1522,27 @@ final class TspTests: XCTestCase {
     }
 
     @MainActor
+    func testAltPSendsMetaPToOpenSessionModelPicker() throws {
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+        var forwardedKeyCodes: [UInt16] = []
+        var rawWrites: [Data] = []
+        editor.onForwardKey = { event in forwardedKeyCodes.append(event.keyCode) }
+        editor.onSendRawPty = { rawWrites.append($0) }
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0, decor: [], ghost: "")
+
+        // Option+P types `π`; omp's Alt+P binding needs the meta encoding (ESC p).
+        let altP = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.option], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "π", charactersIgnoringModifiers: "p",
+            isARepeat: false, keyCode: 0x23
+        ))
+        editor.keyDown(with: altP)
+        XCTAssertEqual(rawWrites, [Data([0x1B, 0x70])])
+        XCTAssertTrue(forwardedKeyCodes.isEmpty)
+        XCTAssertEqual(editor.string, "")
+    }
+
+    @MainActor
     func testPredictiveGhostTextPrefixStrippingAndRightArrowCtrlFAcceptance() throws {
         let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
         var forwardedKeyCodes: [UInt16] = []

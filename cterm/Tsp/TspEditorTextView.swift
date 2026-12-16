@@ -94,6 +94,7 @@ final class TspEditorTextView: NSTextView {
     var onEdit: ((_ sf: String, _ id: String, _ from: Int, _ to: Int, _ text: String, _ cursor: Int, _ len: Int) -> Void)?
     var onUndo: ((_ sf: String, _ id: String) -> Void)?
     var onForwardKey: ((NSEvent) -> Void)?
+    var onSendRawPty: ((Data) -> Void)?
     var onForwardTerminalAction: ((TspTerminalMenuAction) -> Void)?
     var onPasteTextToTerminal: ((String) -> Void)?
     var onForwardPasteAction: (() -> Void)?
@@ -1129,7 +1130,11 @@ final class TspEditorTextView: NSTextView {
             return
         }
         if mods == .option, event.charactersIgnoringModifiers?.lowercased() == "p" {
-            forwardKey(event)
+            // Alt+P opens omp's session model picker. Ghostty encodes Option+P as `π` unless
+            // option-as-alt is set, so send the meta sequence (ESC p) straight to the PTY.
+            whenEditsAcknowledged { [weak self] in
+                self?.onSendRawPty?(Data([0x1B, 0x70]))
+            }
             return
         }
         if mods == .control, let ch = event.charactersIgnoringModifiers?.lowercased() {

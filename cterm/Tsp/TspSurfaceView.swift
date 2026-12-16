@@ -636,6 +636,9 @@ final class TspSurfaceView: NSView {
         nativeEditorView.onForwardKey = { [weak self] event in
             self?.onForwardKeyToTerminal?(event)
         }
+        nativeEditorView.onSendRawPty = { [weak self] data in
+            self?.session.sendRawPty(data)
+        }
         nativeEditorView.onForwardTerminalAction = { [weak self] action in
             self?.onForwardTerminalAction?(action)
         }
