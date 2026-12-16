@@ -393,12 +393,15 @@ private final class TabItemView: NSView {
 
     private static let waitingDotColor = NSColor(srgbRed: 0xe5 / 255.0, green: 0xa9 / 255.0, blue: 0x3c / 255.0, alpha: 1.0).cgColor
     private static let failedDotColor = NSColor(srgbRed: 0xe0 / 255.0, green: 0x5a / 255.0, blue: 0x5a / 255.0, alpha: 1.0).cgColor
-    private static let finishedDotColor = NSColor(srgbRed: 0x4e / 255.0, green: 0xcb / 255.0, blue: 0x71 / 255.0, alpha: 1.0).cgColor
+    private static let shortcutHintColor = NSColor(srgbRed: 0x4e / 255.0, green: 0xcb / 255.0, blue: 0x71 / 255.0, alpha: 1.0)
+    private static let finishedDotColor = shortcutHintColor.cgColor
 
     private let attentionDot: NSView
     private let titleField: NSTextField
     private let maximizeIndicator: NonInteractiveImageView
     private let shortcutLabel: NSTextField
+    /// Bordered square around `shortcutLabel`; owns visibility and layout of the cmd+N hint.
+    private let shortcutBadge: NSView
     private let closeButton: NSButton
     private let rightSeparator: NSView
     private var titleLeadingConstraint: NSLayoutConstraint!
@@ -431,10 +434,22 @@ private final class TabItemView: NSView {
         maximizeIndicator.translatesAutoresizingMaskIntoConstraints = false
 
         shortcutLabel = NSTextField(labelWithString: "")
-        shortcutLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        shortcutLabel.isHidden = true
+        shortcutLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        shortcutLabel.textColor = Self.shortcutHintColor
+        shortcutLabel.alignment = .center
         shortcutLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         shortcutLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        shortcutBadge = NSView()
+        shortcutBadge.wantsLayer = true
+        shortcutBadge.layer?.cornerRadius = 3
+        shortcutBadge.layer?.borderWidth = 1
+        shortcutBadge.layer?.borderColor = Self.shortcutHintColor.cgColor
+        shortcutBadge.layer?.backgroundColor = Self.shortcutHintColor.withAlphaComponent(0.14).cgColor
+        shortcutBadge.isHidden = true
+        shortcutBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+        shortcutBadge.translatesAutoresizingMaskIntoConstraints = false
+        shortcutBadge.addSubview(shortcutLabel)
 
         closeButton = NSButton()
         closeButton.isBordered = false
@@ -462,7 +477,7 @@ private final class TabItemView: NSView {
         addSubview(attentionDot)
         addSubview(titleField)
         addSubview(maximizeIndicator)
-        addSubview(shortcutLabel)
+        addSubview(shortcutBadge)
         addSubview(closeButton)
         addSubview(rightSeparator)
 
@@ -476,7 +491,7 @@ private final class TabItemView: NSView {
             constant: -4
         )
         titleToShortcutConstraint = titleField.trailingAnchor.constraint(
-            equalTo: shortcutLabel.leadingAnchor,
+            equalTo: shortcutBadge.leadingAnchor,
             constant: -4
         )
         maximizeToCloseConstraint = maximizeIndicator.trailingAnchor.constraint(
@@ -484,7 +499,7 @@ private final class TabItemView: NSView {
             constant: -2
         )
         maximizeToShortcutConstraint = maximizeIndicator.trailingAnchor.constraint(
-            equalTo: shortcutLabel.leadingAnchor,
+            equalTo: shortcutBadge.leadingAnchor,
             constant: -2
         )
 
@@ -498,8 +513,14 @@ private final class TabItemView: NSView {
             titleField.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 1),
             maximizeToCloseConstraint,
             maximizeIndicator.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 1),
-            shortcutLabel.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -2),
-            shortcutLabel.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 1),
+            shortcutBadge.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -2),
+            shortcutBadge.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 1),
+            shortcutBadge.heightAnchor.constraint(equalToConstant: 15),
+            shortcutBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: 15),
+            shortcutLabel.centerXAnchor.constraint(equalTo: shortcutBadge.centerXAnchor),
+            shortcutLabel.centerYAnchor.constraint(equalTo: shortcutBadge.centerYAnchor),
+            shortcutLabel.leadingAnchor.constraint(greaterThanOrEqualTo: shortcutBadge.leadingAnchor, constant: 3),
+            shortcutLabel.trailingAnchor.constraint(lessThanOrEqualTo: shortcutBadge.trailingAnchor, constant: -3),
             maximizeIndicator.widthAnchor.constraint(equalToConstant: 12),
             maximizeIndicator.heightAnchor.constraint(equalToConstant: 12),
             closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
@@ -531,7 +552,6 @@ private final class TabItemView: NSView {
             titleField.textColor = item.isSelected ? Self.activeTextColor : Self.inactiveTextColor
             let iconTint = item.isSelected ? Self.activeTextColor.withAlphaComponent(0.7) : Self.inactiveTextColor
             maximizeIndicator.contentTintColor = iconTint
-            shortcutLabel.textColor = iconTint
             closeButton.contentTintColor = iconTint
             layer?.backgroundColor = item.isSelected ? Self.activeBackground : Self.inactiveBackground
         }
@@ -564,14 +584,14 @@ private final class TabItemView: NSView {
         let text = hint ?? ""
         guard shortcutLabel.stringValue != text else { return }
         shortcutLabel.stringValue = text
-        shortcutLabel.isHidden = text.isEmpty
+        shortcutBadge.isHidden = text.isEmpty
         updateTrailingAccessoryConstraints()
     }
 
     /// Lays out `title [maximize] [shortcut] x` with only the visible accessories.
     private func updateTrailingAccessoryConstraints() {
         let maximized = !maximizeIndicator.isHidden
-        let hinted = !shortcutLabel.isHidden
+        let hinted = !shortcutBadge.isHidden
         NSLayoutConstraint.deactivate([
             titleToCloseConstraint, titleToMaximizeConstraint, titleToShortcutConstraint,
             maximizeToCloseConstraint, maximizeToShortcutConstraint,
