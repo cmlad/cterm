@@ -654,6 +654,10 @@ final class TspSurfaceView: NSView {
         nativeEditorView.onPageScroll = { [weak self] up in
             self?.scrollMainPage(up: up)
         }
+        nativeEditorView.onSubmit = { [weak self] in
+            guard let self, self.session.activeSurface?.drawsInline == true else { return }
+            self.scrollMainToBottom()
+        }
         nativeEditorView.onContentHeightChanged = { [weak self] in
             guard let self else { return }
             let wasNearBottom = (self.session.activeSurface?.drawsInline == true) && self.mainFollowsBottom

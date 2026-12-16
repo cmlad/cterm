@@ -100,6 +100,8 @@ final class TspEditorTextView: NSTextView {
     var onForwardPasteAction: (() -> Void)?
     var onLocalTypingActivity: (() -> Void)?
     var onPageScroll: ((Bool) -> Void)?
+    /// Enter is about to submit a non-empty prompt (no caret-anchored popup open).
+    var onSubmit: (() -> Void)?
     var onContentHeightChanged: (() -> Void)?
     var onDidBecomeFirstResponder: (() -> Void)?
     var onDidDrop: (() -> Void)?
@@ -1106,6 +1108,10 @@ final class TspEditorTextView: NSTextView {
                    let id = activeNodeId {
                     let beforeLen = (string as NSString).length
                     onEdit?(sf, id, 0, beforeLen, "/exit", 5, beforeLen)
+                }
+                if hasCaretAnchoredOverlay?() != true,
+                   !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    onSubmit?()
                 }
                 forwardKey(event)
             }
