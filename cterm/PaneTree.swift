@@ -156,12 +156,6 @@ private final class MaximizedBadgeView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-/// Remote server name in a pane's top-right corner; click-through like the maximized badge.
-@MainActor
-private final class PaneServerLabel: NSTextField {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
 @MainActor
 private final class LinkPreviewView: NSView {
     private static let fillColor = NSColor(
@@ -799,8 +793,6 @@ final class PaneTree<Leaf: NSView> {
         let dimmingView: DimmingView
         private let maximizedBadge: MaximizedBadgeView
         private let attentionDot: NSView
-        private let serverLabel: PaneServerLabel
-        private let serverLabelTrailingConstraint: NSLayoutConstraint
         private let linkPreview: LinkPreviewView
         let searchBar: SearchBarView
         let progressBar: ProgressBarView
@@ -814,22 +806,7 @@ final class PaneTree<Leaf: NSView> {
             set {
                 maximizedBadge.isHidden = !newValue
                 searchBarTrailingConstraint.constant = newValue ? -36 : -8
-                updateServerLabelInset()
             }
-        }
-
-        var serverName: String? {
-            didSet {
-                guard serverName != oldValue else { return }
-                serverLabel.stringValue = serverName ?? ""
-                serverLabel.isHidden = serverName == nil
-            }
-        }
-
-        /// Keeps the server name left of the maximized badge or attention dot when either shows.
-        private func updateServerLabelInset() {
-            serverLabelTrailingConstraint.constant = !maximizedBadge.isHidden ? -36
-                : !attentionDot.isHidden ? -22 : -8
         }
 
         func setLinkPreview(_ url: String?) {
@@ -852,7 +829,6 @@ final class PaneTree<Leaf: NSView> {
             case .working, .idle, nil:
                 attentionDot.isHidden = true
             }
-            updateServerLabelInset()
         }
 
         func installTspOverlay(_ overlay: NSView) {
@@ -908,17 +884,6 @@ final class PaneTree<Leaf: NSView> {
             paneDot.isHidden = true
             container.addSubview(paneDot)
 
-            let server = PaneServerLabel(labelWithString: "")
-            server.font = .boldSystemFont(ofSize: 11)
-            server.textColor = .systemRed
-            server.lineBreakMode = .byTruncatingTail
-            server.maximumNumberOfLines = 1
-            server.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            server.translatesAutoresizingMaskIntoConstraints = false
-            server.isHidden = true
-            container.addSubview(server)
-            let serverTrailing = server.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8)
-
             let preview = LinkPreviewView()
             preview.translatesAutoresizingMaskIntoConstraints = false
             preview.isHidden = true
@@ -959,9 +924,6 @@ final class PaneTree<Leaf: NSView> {
                 paneDot.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
                 paneDot.widthAnchor.constraint(equalToConstant: 7),
                 paneDot.heightAnchor.constraint(equalToConstant: 7),
-                serverTrailing,
-                server.centerYAnchor.constraint(equalTo: container.topAnchor, constant: 19),
-                server.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 8),
                 preview.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
                 preview.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
                 preview.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -6),
@@ -972,8 +934,6 @@ final class PaneTree<Leaf: NSView> {
             dimmingView = overlay
             maximizedBadge = badge
             attentionDot = paneDot
-            serverLabel = server
-            serverLabelTrailingConstraint = serverTrailing
             linkPreview = preview
             searchBar = search
             progressBar = progress
@@ -1192,13 +1152,6 @@ final class PaneTree<Leaf: NSView> {
     var rootViewController: NSViewController? { root?.viewController }
     private(set) var zoomedLeaf: Leaf?
     private var zoomCollapses: [ZoomCollapse] = []
-    /// Remote server shown in red at each pane's top-right; `nil` for the local server.
-    var serverName: String? {
-        didSet {
-            guard serverName != oldValue else { return }
-            for node in leafNodes() { node.serverName = serverName }
-        }
-    }
     var onDividerTrackingEnded: (() -> Void)? {
         didSet { installDividerCallbacks(in: root) }
     }
@@ -1334,12 +1287,10 @@ final class PaneTree<Leaf: NSView> {
         guard let existing = leafNode(for: leaf) else { return .notFound }
         let oldParent = existing.parent
         let oldDividerPosition = oldParent?.dividerPosition
-        let newNode = LeafNode(leaf: newLeaf)
-        newNode.serverName = serverName
         let replacement = BranchNode(
             axis: axis,
             first: existing,
-            second: newNode
+            second: LeafNode(leaf: newLeaf)
         )
         installDividerCallbacks(in: replacement)
 

@@ -70,6 +70,8 @@ final class TabBarView: NSView {
             guard serverName != oldValue else { return }
             serverLabel.stringValue = serverName ?? ""
             serverLabel.isHidden = serverName == nil
+            for itemView in itemViews { itemView.isRemote = serverName != nil }
+            layer?.backgroundColor = serverName == nil ? nil : TabBarPalette.barBackground(remote: true)
             tabsOriginX = serverName == nil
                 ? Self.leadingPadding
                 : Self.leadingPadding + ceil(serverLabel.fittingSize.width) + 8
@@ -135,6 +137,7 @@ final class TabBarView: NSView {
         while itemViews.count < items.count {
             let index = itemViews.count
             let itemView = TabItemView()
+            itemView.isRemote = serverName != nil
             itemView.onMouseDown = { [weak self] event in
                 self?.trackDrag(from: index, downEvent: event)
             }
@@ -355,20 +358,32 @@ private final class NonInteractiveImageView: NSImageView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+/// Title-bar colors; remote-server windows use a red-tinted set so they are recognizable at a glance.
+@MainActor
+enum TabBarPalette {
+    static func barBackground(remote: Bool) -> CGColor {
+        remote ? rgb(0x24, 0x0c, 0x0c) : rgb(0x00, 0x00, 0x00)
+    }
+
+    static func activeTab(remote: Bool) -> CGColor {
+        remote ? rgb(0x4d, 0x1c, 0x1c) : rgb(0x26, 0x26, 0x26)
+    }
+
+    static func tabSeparator(remote: Bool) -> CGColor {
+        remote ? rgb(0x3d, 0x18, 0x18) : rgb(0x22, 0x22, 0x22)
+    }
+
+    static func contentSeparator(remote: Bool) -> CGColor {
+        remote ? rgb(0x5c, 0x24, 0x24) : rgb(0x33, 0x33, 0x33)
+    }
+
+    private static func rgb(_ r: Int, _ g: Int, _ b: Int) -> CGColor {
+        NSColor(srgbRed: CGFloat(r) / 255.0, green: CGFloat(g) / 255.0, blue: CGFloat(b) / 255.0, alpha: 1.0).cgColor
+    }
+}
+
 @MainActor
 private final class TabItemView: NSView {
-    private static let activeBackground = NSColor(
-        srgbRed: 0x26 / 255.0,
-        green: 0x26 / 255.0,
-        blue: 0x26 / 255.0,
-        alpha: 1.0
-    ).cgColor
-    private static let inactiveBackground = NSColor(
-        srgbRed: 0x00 / 255.0,
-        green: 0x00 / 255.0,
-        blue: 0x00 / 255.0,
-        alpha: 1.0
-    ).cgColor
     private static let activeTextColor = NSColor(
         srgbRed: 0xf2 / 255.0,
         green: 0xf2 / 255.0,
@@ -381,12 +396,13 @@ private final class TabItemView: NSView {
         blue: 0x88 / 255.0,
         alpha: 1.0
     )
-    private static let separatorColor = NSColor(
-        srgbRed: 0x22 / 255.0,
-        green: 0x22 / 255.0,
-        blue: 0x22 / 255.0,
-        alpha: 1.0
-    ).cgColor
+
+    var isRemote = false {
+        didSet {
+            guard isRemote != oldValue else { return }
+            applyBackgroundColors()
+        }
+    }
 
     var onMouseDown: ((NSEvent) -> Void)?
     var onClose: (() -> Void)?
@@ -467,7 +483,7 @@ private final class TabItemView: NSView {
 
         rightSeparator = NSView()
         rightSeparator.wantsLayer = true
-        rightSeparator.layer?.backgroundColor = Self.separatorColor
+        rightSeparator.layer?.backgroundColor = TabBarPalette.tabSeparator(remote: false)
         rightSeparator.translatesAutoresizingMaskIntoConstraints = false
 
         super.init(frame: frameRect)
@@ -551,7 +567,7 @@ private final class TabItemView: NSView {
             let iconTint = item.isSelected ? Self.activeTextColor.withAlphaComponent(0.7) : Self.inactiveTextColor
             maximizeIndicator.contentTintColor = iconTint
             closeButton.contentTintColor = iconTint
-            layer?.backgroundColor = item.isSelected ? Self.activeBackground : Self.inactiveBackground
+            applyBackgroundColors()
         }
         if prev?.isMaximized != item.isMaximized {
             maximizeIndicator.isHidden = !item.isMaximized
@@ -576,6 +592,13 @@ private final class TabItemView: NSView {
                 if titleLeadingConstraint.constant != 10 { titleLeadingConstraint.constant = 10 }
             }
         }
+    }
+
+    private func applyBackgroundColors() {
+        layer?.backgroundColor = lastItem?.isSelected == true
+            ? TabBarPalette.activeTab(remote: isRemote)
+            : TabBarPalette.barBackground(remote: isRemote)
+        rightSeparator.layer?.backgroundColor = TabBarPalette.tabSeparator(remote: isRemote)
     }
 
     func setShortcutHint(_ hint: String?) {

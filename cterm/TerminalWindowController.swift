@@ -93,12 +93,20 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     private let tabContainerView: TabContainerView
     private let tabBarView: TabBarView
     private let tabBarAccessory: TabBarAccessoryViewController
+    private let topSeparator: NSView
 
     func refreshServerLabel() {
         let serverLabel = session.serverLabel
         tabBarView.serverName = serverLabel?.text
         tabBarView.serverToolTip = serverLabel?.toolTip
-        for tab in tabs { tab.paneTree.serverName = serverLabel?.text }
+        applyServerTint()
+    }
+
+    /// Red-tints the title strip (behind and between tabs) for remote-server windows.
+    private func applyServerTint() {
+        let remote = session.serverLabel != nil
+        rootViewController.view.layer?.backgroundColor = TabBarPalette.barBackground(remote: remote)
+        topSeparator.layer?.backgroundColor = TabBarPalette.contentSeparator(remote: remote)
     }
 
     var controlTabBarView: TabBarView { tabBarView }
@@ -228,13 +236,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         window.addTitlebarAccessoryViewController(tabBarAccessory)
         let topSeparator = NSView()
         topSeparator.wantsLayer = true
-        topSeparator.layer?.backgroundColor = NSColor(
-            srgbRed: 0x33 / 255.0,
-            green: 0x33 / 255.0,
-            blue: 0x33 / 255.0,
-            alpha: 1.0
-        ).cgColor
         topSeparator.translatesAutoresizingMaskIntoConstraints = false
+        self.topSeparator = topSeparator
         rootView.addSubview(topSeparator)
 
         rootViewController.addChild(paneContainerController)
@@ -266,6 +269,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
 
         super.init(window: window)
+        applyServerTint()
         window.shouldIgnoreHeaderDoubleClick = { [weak tabBarView] point in
             tabBarView?.containsTab(atWindowPoint: point) == true
         }
@@ -1521,7 +1525,6 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let previousTab = lastActiveTab
         let tab = selectedTab
         lastActiveTab = tab
-        tab.paneTree.serverName = session.serverLabel?.text
         isMountingTab = true
         installPaneRoot()
         if let root = tab.paneTree.rootViewController,
