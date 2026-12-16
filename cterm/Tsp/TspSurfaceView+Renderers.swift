@@ -116,6 +116,8 @@ extension TspSurfaceView {
             content = buildMeter(node, sans: sans)
         case "effort":
             content = buildEffort(node)
+        case "chart":
+            content = buildChart(node, sans: sans)
         case "editor", "input":
             content = buildEditor(node, doc: doc, surface: surface, sans: sans)
         case "button":
@@ -3060,6 +3062,30 @@ extension TspSurfaceView {
         return row
     }
 
+    /// A `chart` with its `summary` (a string or spans) below it.
+    func buildChart(_ node: TspNode, sans: Bool) -> NSView {
+        let chart = TspChartView(props: node.props)
+        let summary: NSAttributedString?
+        switch node.props["summary"] {
+        case let .string(text)?:
+            summary = NSAttributedString(string: text, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 11.5),
+                .foregroundColor: TspPalette.muted,
+            ])
+        case let .array(spans)?:
+            summary = TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: 11.5, baseColor: TspPalette.muted)
+        default:
+            summary = nil
+        }
+        guard let summary, summary.length > 0 else { return chart }
+        let stack = NSStackView(views: [chart, makeLabel(summary, selectable: false)])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        return stack
+    }
+
     /// Hard-coded effort menu when the `effort` node carries no `levels`.
     static let defaultEffortLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 
@@ -3589,7 +3615,8 @@ extension TspSurfaceView {
         let anchorRect = convert(anchor.bounds, from: anchor)
         let menuW: CGFloat = 152
         let clampedX = max(8, min(anchorRect.minX, max(8, bounds.width - menuW - 8)))
-        let bottomOffset = max(8, bounds.height - anchorRect.minY + 6)
+        // This view is not flipped: `maxY` is the anchor's top edge measured from the bottom.
+        let bottomOffset = max(8, anchorRect.maxY + 6)
 
         NSLayoutConstraint.activate([
             backdrop.leadingAnchor.constraint(equalTo: leadingAnchor),

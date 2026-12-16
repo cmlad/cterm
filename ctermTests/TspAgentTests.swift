@@ -256,6 +256,12 @@ final class TspAgentTests: XCTestCase {
         XCTAssertEqual(menu.options.map(\.id), ["auto", "low", "high", "max", "persistent"])
         XCTAssertEqual(menu.options.filter(\.isCurrent).map(\.id), ["persistent"])
         XCTAssertEqual(menu.options.last?.label, "∞ persistent")
+        view.layoutSubtreeIfNeeded()
+        let chip = try XCTUnwrap(label("∞", in: view.dockContainer))
+        let chipRect = view.convert(chip.bounds, from: chip)
+        XCTAssertGreaterThanOrEqual(menu.frame.minY, chipRect.maxY, "the menu opens above its chip")
+        XCTAssertLessThan(menu.frame.minY, chipRect.maxY + 20, "the menu sits right above its chip")
+        XCTAssertLessThanOrEqual(menu.frame.maxY, view.bounds.maxY, "the menu stays inside the surface")
 
         events.removeAll()
         menu.onSelect?("auto")
@@ -280,6 +286,28 @@ final class TspAgentTests: XCTestCase {
         XCTAssertEqual(menu.options.map(\.id), TspSurfaceView.defaultEffortLevels)
         XCTAssertTrue(menu.options.allSatisfy { !$0.isCurrent }, "auto is off the fixed ladder")
         view.dismissActiveOptionMenu()
+    }
+
+    // MARK: - chart
+
+    /// omp sends `chart` (the alt+p model picker's usage spark among others). Rejecting the kind
+    /// dropped the whole frame, so every later frame referencing its nodes failed too: the
+    /// picker never drew and `/` autocomplete stopped appearing.
+    @MainActor
+    func testChartFrameAppliesSoLaterFramesStillLand() throws {
+        let (view, session) = makeView(#"""
+        ["add","pick","main",null,{"id":"pick","k":"col","c":[
+          {"id":"pick/spark","k":"chart","p":{"kind":"spark","token":"accent","series":[{"value":1},{"value":3},{"value":2}],"summary":"3 requests"}},
+          {"id":"pick/bars","k":"chart","p":{"kind":"bars","size":"sm","series":[{"value":1,"tone":"error"},{"value":4}],"marks":[{"value":2}]}},
+          {"id":"pick/heat","k":"chart","p":{"kind":"heatmap","cells":[[0,0.5,null],[1,0.25,0.75]],"rows":["Mon","Tue"],"cols":[{"at":0,"label":"00"}]}}
+        ]}]
+        """#)
+        XCTAssertNotNil(session.activeSurface?.document.node("pick/heat"), "a chart frame applies")
+        XCTAssertEqual(views(TspChartView.self, in: view).count, 3)
+        XCTAssertNotNil(label("3 requests", in: view), "the summary reads below the chart")
+
+        send(session, view, seq: 2, #"["add","pick/after","pick",null,{"id":"pick/after","k":"text","p":{"text":"next frame"}}]"#)
+        XCTAssertNotNil(label("next frame", in: view), "frames after a chart keep applying")
     }
 
     // MARK: - jobs

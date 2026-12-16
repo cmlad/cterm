@@ -1189,6 +1189,225 @@ extension NSView {
     }
 }
 
+/// A `chart` node drawn natively: `spark` (one-line bars), `bars` (columns; `size` sets the
+/// height), `heatmap` (`cells` grid with `rows`/`cols` labels) and `scatter` (`points`). Bars
+/// beyond the width collapse into buckets holding their largest value, as omp's TUI painter does.
+final class TspChartView: NSView {
+    private struct Bar {
+        let value: Double
+        let color: NSColor?
+    }
+
+    private enum Style {
+        case spark, bars, heatmap, scatter
+    }
+
+    private let style: Style
+    private let bars: [Bar]
+    private let marks: [Double]
+    private let minValue: Double?
+    private let maxValue: Double?
+    private let cells: [[Double?]]
+    private let rowLabels: [String]
+    private let colLabels: [(at: Int, label: String)]
+    private let points: [NSPoint]
+    private let color: NSColor
+    private let plotHeight: CGFloat
+
+    private static let labelFont = TspPalette.monoFont(size: 10)
+    private static let barWidth: CGFloat = 4
+    private static let barGap: CGFloat = 2
+    private static let sparkWidth: CGFloat = 3
+    private static let sparkGap: CGFloat = 1
+    private static let cellSize: CGFloat = 9
+    private static let cellGap: CGFloat = 2
+    private static let labelGap: CGFloat = 6
+    private static let headerHeight: CGFloat = 13
+
+    private static func color(_ token: String?) -> NSColor? {
+        token.flatMap { TspPalette.tokenColor($0) }
+    }
+
+    init(props: [String: TspValue]) {
+        switch props["kind"]?.stringValue {
+        case "spark": style = .spark
+        case "heatmap": style = .heatmap
+        case "scatter": style = .scatter
+        default: style = .bars
+        }
+        bars = (props["series"]?.arrayValue ?? []).compactMap { item in
+            guard let value = item["value"]?.numberValue ?? item.numberValue, value.isFinite else { return nil }
+            return Bar(value: value, color: Self.color(item["tone"]?.stringValue))
+        }
+        marks = (props["marks"]?.arrayValue ?? []).compactMap { $0["value"]?.numberValue ?? $0.numberValue }
+        minValue = props["min"]?.numberValue
+        maxValue = props["max"]?.numberValue
+        cells = (props["cells"]?.arrayValue ?? []).map { row in
+            (row.arrayValue ?? []).map { $0.numberValue.map { max(0, min(1, $0)) } }
+        }
+        rowLabels = (props["rows"]?.arrayValue ?? []).map { $0.stringValue ?? "" }
+        colLabels = (props["cols"]?.arrayValue ?? []).compactMap { col in
+            guard let at = col["at"]?.intValue, let label = col["label"]?.stringValue else { return nil }
+            return (at, label)
+        }
+        points = (props["points"]?.arrayValue ?? []).compactMap { point in
+            guard let x = point["x"]?.numberValue, let y = point["y"]?.numberValue,
+                  x.isFinite, y.isFinite else { return nil }
+            return NSPoint(x: x, y: y)
+        }
+        color = Self.color(props["token"]?.stringValue) ?? TspPalette.accent
+        let rows: CGFloat
+        switch props["size"]?.stringValue {
+        case "sm": rows = 3
+        case "lg": rows = 8
+        default: rows = 5
+        }
+        plotHeight = style == .spark ? 14 : rows * 9
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isFlipped: Bool { true }
+
+    private var labelColumnWidth: CGFloat {
+        let widest = rowLabels.map { ($0 as NSString).size(withAttributes: [.font: Self.labelFont]).width }.max() ?? 0
+        return widest > 0 ? ceil(widest) + Self.labelGap : 0
+    }
+
+    private var heatColumns: Int { cells.map(\.count).max() ?? 0 }
+
+    override var intrinsicContentSize: NSSize {
+        switch style {
+        case .spark:
+            return NSSize(width: CGFloat(bars.count) * (Self.sparkWidth + Self.sparkGap), height: plotHeight)
+        case .bars:
+            return NSSize(width: CGFloat(bars.count) * (Self.barWidth + Self.barGap), height: plotHeight)
+        case .heatmap:
+            let pitch = Self.cellSize + Self.cellGap
+            let header = colLabels.isEmpty ? 0 : Self.headerHeight
+            return NSSize(width: labelColumnWidth + CGFloat(heatColumns) * pitch, height: header + CGFloat(cells.count) * pitch)
+        case .scatter:
+            return NSSize(width: 320, height: plotHeight)
+        }
+    }
+
+    /// Fraction of `value` between `lo` and `hi`; 0 when the range is empty.
+    private static func fraction(_ value: Double, _ lo: Double, _ hi: Double) -> CGFloat {
+        guard hi > lo else { return 0 }
+        return CGFloat(max(0, min(1, (value - lo) / (hi - lo))))
+    }
+
+    /// At most `limit` bars: each bucket keeps its largest bar.
+    private func bucketed(_ limit: Int) -> [Bar] {
+        guard bars.count > limit, limit > 0 else { return bars }
+        return (0..<limit).map { i in
+            let start = i * bars.count / limit
+            let end = max(start + 1, (i + 1) * bars.count / limit)
+            return bars[start..<end].max { $0.value < $1.value }!
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        switch style {
+        case .spark:
+            drawBars(width: Self.sparkWidth, gap: Self.sparkGap, floor: 1.0 / 8)
+        case .bars:
+            drawBars(width: Self.barWidth, gap: Self.barGap, floor: 0)
+        case .heatmap:
+            drawHeatmap()
+        case .scatter:
+            drawScatter()
+        }
+    }
+
+    private func drawBars(width: CGFloat, gap: CGFloat, floor minFraction: CGFloat) {
+        let shown = bucketed(Int((bounds.width + gap) / (width + gap)))
+        let lo = minValue ?? 0
+        let hi = maxValue ?? max(lo, (shown.map(\.value) + marks).max() ?? lo)
+        let h = bounds.height
+        for mark in marks {
+            let y = (h - Self.fraction(mark, lo, hi) * h).rounded() + 0.5
+            let line = NSBezierPath()
+            line.move(to: NSPoint(x: 0, y: y))
+            line.line(to: NSPoint(x: bounds.width, y: y))
+            line.lineWidth = 1
+            line.setLineDash([2, 2], count: 2, phase: 0)
+            TspPalette.muted.setStroke()
+            line.stroke()
+        }
+        for (i, bar) in shown.enumerated() {
+            let barHeight = max(minFraction, Self.fraction(bar.value, lo, hi)) * h
+            guard barHeight > 0 else { continue }
+            (bar.color ?? color).setFill()
+            NSRect(x: CGFloat(i) * (width + gap), y: h - barHeight, width: width, height: barHeight).fill()
+        }
+    }
+
+    private func drawHeatmap() {
+        let pitch = Self.cellSize + Self.cellGap
+        let labelWidth = labelColumnWidth
+        let top: CGFloat = colLabels.isEmpty ? 0 : Self.headerHeight
+        let labelAttrs: [NSAttributedString.Key: Any] = [.font: Self.labelFont, .foregroundColor: TspPalette.muted]
+        var nextLabelX: CGFloat = 0
+        for col in colLabels {
+            let x = labelWidth + CGFloat(col.at) * pitch
+            let size = (col.label as NSString).size(withAttributes: labelAttrs)
+            guard x >= nextLabelX, x + size.width <= bounds.width else { continue }
+            (col.label as NSString).draw(at: NSPoint(x: x, y: 0), withAttributes: labelAttrs)
+            nextLabelX = x + size.width + 4
+        }
+        for (r, row) in cells.enumerated() {
+            let y = top + CGFloat(r) * pitch
+            if r < rowLabels.count {
+                let size = (rowLabels[r] as NSString).size(withAttributes: labelAttrs)
+                (rowLabels[r] as NSString).draw(
+                    at: NSPoint(x: 0, y: y + (Self.cellSize - size.height) / 2),
+                    withAttributes: labelAttrs
+                )
+            }
+            for (c, value) in row.enumerated() {
+                let rect = NSRect(x: labelWidth + CGFloat(c) * pitch, y: y, width: Self.cellSize, height: Self.cellSize)
+                guard rect.maxX <= bounds.width else { break }
+                let path = NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2)
+                if let value {
+                    // omp's painter shades four steps (░▒▓█).
+                    let step = min(3, Int(value * 4))
+                    color.withAlphaComponent(CGFloat(step + 1) / 4).setFill()
+                } else {
+                    TspPalette.borderMuted.setFill()
+                }
+                path.fill()
+            }
+        }
+    }
+
+    private func drawScatter() {
+        TspPalette.borderMuted.setStroke()
+        let axes = NSBezierPath()
+        axes.move(to: NSPoint(x: 0.5, y: 0))
+        axes.line(to: NSPoint(x: 0.5, y: bounds.height - 0.5))
+        axes.line(to: NSPoint(x: bounds.width, y: bounds.height - 0.5))
+        axes.lineWidth = 1
+        axes.stroke()
+        guard !points.isEmpty else { return }
+        let xs = points.map(\.x), ys = points.map(\.y)
+        let x0 = Double(xs.min()!), x1 = Double(xs.max()!)
+        let y0 = Double(ys.min()!), y1 = Double(ys.max()!)
+        let radius: CGFloat = 2.5
+        let w = bounds.width - 2 * radius - 1, h = bounds.height - 2 * radius - 1
+        color.setFill()
+        for p in points {
+            let cx = 1 + radius + Self.fraction(Double(p.x), x0, x1) * w
+            let cy = radius + (1 - Self.fraction(Double(p.y), y0, y1)) * h
+            NSBezierPath(ovalIn: NSRect(x: cx - radius, y: cy - radius, width: radius * 2, height: radius * 2)).fill()
+        }
+    }
+}
+
 enum TspTerminalMenuAction {
     case clearTerminal
     case increaseFontSize

@@ -22,8 +22,7 @@ nonisolated enum TspCapabilities {
         // Lists & Nav
         "list", "item", "tabs", "picker",
         // Progress & Motion
-        "spinner", "shimmer", "elapsed", "rate", "progress", "meter", "effort",
-
+        "spinner", "shimmer", "elapsed", "rate", "progress", "meter", "effort", "chart",
         // Inputs & Controls
         "editor", "input", "button", "buttons",
         // Chrome & Overlays
