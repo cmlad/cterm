@@ -224,11 +224,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let hosts = recent + SshConfigParser.hostAliases().filter { !recent.contains($0) }
         let alert = NSAlert()
         alert.messageText = "Connect to Remote Server"
-        alert.informativeText = "Pick a recent host or one from ~/.ssh/config, or enter a hostname / user@host. cTerm will connect over SSH and install or update cterm-mux on the host automatically."
+        alert.informativeText = recent.isEmpty
+            ? "Pick a host from ~/.ssh/config, or enter a hostname / user@host. cTerm will connect over SSH and install or update cterm-mux on the host automatically."
+            : "Pick a recent host (⌘1–⌘9, or arrows then Return), choose one from ~/.ssh/config, or enter a hostname / user@host. cTerm will connect over SSH and install or update cterm-mux on the host automatically."
         alert.addButton(withTitle: "Connect")
         alert.addButton(withTitle: "Cancel")
 
-        let combo = NSComboBox(frame: NSRect(x: 0, y: 0, width: 320, height: 26))
+        let width: CGFloat = 320
+        let combo = NSComboBox(frame: NSRect(x: 0, y: 0, width: width, height: 26))
         combo.isEditable = true
         combo.completes = true
         combo.usesDataSource = false
@@ -238,8 +241,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if let last = recent.first {
             combo.stringValue = last
         }
-        alert.accessoryView = combo
-        alert.window.initialFirstResponder = combo
+
+        let hostButtons = recent.prefix(9).enumerated().map { index, host in
+            let button = RecentHostButton(host: host, shortcut: index + 1)
+            button.onFocus = { [weak combo] host in combo?.stringValue = host }
+            button.onPress = { [weak alert, weak combo] host in
+                combo?.stringValue = host
+                alert?.buttons.first?.performClick(nil)
+            }
+            return button
+        }
+        if hostButtons.isEmpty {
+            alert.accessoryView = combo
+            alert.window.initialFirstResponder = combo
+        } else {
+            let stack = NSStackView(views: hostButtons + [combo])
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 6
+            stack.setCustomSpacing(12, after: hostButtons[hostButtons.count - 1])
+            for view in stack.arrangedSubviews {
+                view.widthAnchor.constraint(equalToConstant: width).isActive = true
+            }
+            stack.frame = NSRect(origin: .zero, size: NSSize(width: width, height: stack.fittingSize.height))
+            alert.accessoryView = stack
+            alert.layout()
+            // Tab / arrows cycle recent hosts → host field → first recent host.
+            for (button, next) in zip(hostButtons, hostButtons.dropFirst()) {
+                button.nextKeyView = next
+            }
+            hostButtons[hostButtons.count - 1].nextKeyView = combo
+            combo.nextKeyView = hostButtons[0]
+            alert.window.initialFirstResponder = hostButtons[0]
+        }
 
         NSApp.activate(ignoringOtherApps: true)
         let response = alert.runModal()
@@ -247,6 +281,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let host = combo.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty else { return }
         connectToRemoteServer(host: host)
+    }
+
+    /// Recent-host quick pick in the Connect dialog: focusable without Full Keyboard Access,
+    /// arrow keys move between hosts, focus mirrors the host into the text field (so Return
+    /// connects to it), and ⌘<shortcut> connects directly.
+    private final class RecentHostButton: NSButton {
+        let host: String
+        var onFocus: ((String) -> Void)?
+        var onPress: ((String) -> Void)?
+
+        init(host: String, shortcut: Int) {
+            self.host = host
+            super.init(frame: .zero)
+            setButtonType(.momentaryPushIn)
+            bezelStyle = .rounded
+            title = "⌘\(shortcut)   \(host)"
+            alignment = .left
+            lineBreakMode = .byTruncatingMiddle
+            keyEquivalent = "\(shortcut)"
+            keyEquivalentModifierMask = .command
+            toolTip = host
+            target = self
+            action = #selector(press)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+        override var acceptsFirstResponder: Bool { isEnabled }
+        override var canBecomeKeyView: Bool { isEnabled }
+
+        override func becomeFirstResponder() -> Bool {
+            guard super.becomeFirstResponder() else { return false }
+            onFocus?(host)
+            return true
+        }
+
+        override func keyDown(with event: NSEvent) {
+            switch event.keyCode {
+            case 124, 125: window?.selectNextKeyView(self) // right, down
+            case 123, 126: window?.selectPreviousKeyView(self) // left, up
+            default: super.keyDown(with: event)
+            }
+        }
+
+        @objc private func press() { onPress?(host) }
     }
 
     private static let recentRemoteHostsKey = "RecentRemoteHosts"
