@@ -2138,8 +2138,8 @@ extension TspTextFormatter {
         }
     }
 
-    /// Where `location` opens: an absolute file URL (relative paths under `cwd`) whose fragment
-    /// carries the position (`#L12`, `#L12C4`, `#L10-L20`); `nil` for a relative path without `cwd`.
+    /// Where `location` opens: an absolute file URL of its path (relative paths under `cwd`), without
+    /// the position; `nil` for a relative path without `cwd`.
     static func locationURL(_ location: MarkdownLocation, cwd: String?) -> URL? {
         var path = location.path
         if path.hasPrefix("~/") {
@@ -2152,15 +2152,6 @@ extension TspTextFormatter {
         components.scheme = "file"
         components.host = ""
         components.path = (path as NSString).standardizingPath
-        if let line = location.line {
-            var fragment = "L\(line)"
-            if let column = location.column {
-                fragment += "C\(column)"
-            } else if let endLine = location.endLine {
-                fragment += "-L\(endLine)"
-            }
-            components.fragment = fragment
-        }
         return components.url
     }
 
@@ -2171,8 +2162,9 @@ extension TspTextFormatter {
         text.replacingOccurrences(of: wordJoiner, with: "")
     }
 
-    /// A file location: inline code font in light link blue, one run; a link to the file, or to
-    /// `cterm-md://copy` when no folder resolves a relative path.
+    /// A file location: inline code font in light link blue, one run, its path (without the
+    /// position) as tooltip; a link to the file, or to `cterm-md://copy` when no folder resolves a
+    /// relative path.
     /// A joiner after each `/` and `-` (where lines may break) keeps the path on one line; a path
     /// wider than the line still breaks, at the edge.
     static func locationChip(_ text: String, location: MarkdownLocation, size: CGFloat) -> NSAttributedString {
@@ -2188,7 +2180,7 @@ extension TspTextFormatter {
             .paragraphStyle: TspPalette.bodyParagraphStyle(),
         ])
         let range = NSRange(location: 0, length: out.length)
-        out.addAttribute(.toolTip, value: text, range: range)
+        out.addAttribute(.toolTip, value: location.path, range: range)
         out.addAttribute(.link, value: locationURL(location, cwd: markdownContext.cwd) ?? copyLinkURL, range: range)
         return out
     }

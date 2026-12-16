@@ -613,9 +613,10 @@ extension TspSurfaceView {
     // MARK: Links (file locations, fleet chips, pasted text)
 
     /// Handles a link clicked in a markdown label: `cterm-md://fleet` sends `fleet.thread`,
-    /// `cterm-md://expand` opens a mark's full text, a file location opens when the file exists on
-    /// this Mac (at its `#L…` line) and is copied as written otherwise (`cterm-md://copy` marks one
-    /// with no folder to resolve under). Other links fall back to the system (returns `false`).
+    /// `cterm-md://expand` opens a mark's full text, a file location opens when it is a plain text
+    /// document (`openableExtensions`) on this Mac and its path is copied otherwise
+    /// (`cterm-md://copy` marks one with no folder to resolve under). Other links fall back to the
+    /// system (returns `false`).
     func handleMarkdownLink(_ link: Any, in textView: NSTextView?, at charIndex: Int) -> Bool {
         guard let url = (link as? URL) ?? (link as? String).flatMap({ URL(string: $0) }) else { return false }
         if url.scheme == "cterm-md" {
@@ -640,10 +641,12 @@ extension TspSurfaceView {
             return true
         }
         if url.isFileURL {
-            if FileManager.default.fileExists(atPath: url.path) {
+            if Self.openableExtensions.contains(url.pathExtension.lowercased()),
+               FileManager.default.fileExists(atPath: url.path) {
                 openFileLocation(url)
             } else {
-                // Not on this Mac (a remote host's path): copy it for use where it lives.
+                // Another type (a script could run) or not on this Mac (a remote host's path):
+                // copy it for use where it lives.
                 copyLocationChip(in: textView, at: charIndex, fallback: url.path)
             }
             return true
@@ -651,8 +654,11 @@ extension TspSurfaceView {
         return false
     }
 
-    /// Copies the location chip at `charIndex` as written (its tooltip) and flashes it green, as a
-    /// copied selection does.
+    /// Plain text documents a location click opens; any other path is copied.
+    static let openableExtensions: Set<String> = ["md", "csv", "txt", "log"]
+
+    /// Copies the path of the location chip at `charIndex` (its tooltip, without the position) and
+    /// flashes the chip green, as a copied selection does.
     func copyLocationChip(in textView: NSTextView?, at charIndex: Int, fallback: String?) {
         var range = NSRange(location: NSNotFound, length: 0)
         var text = fallback
@@ -690,65 +696,19 @@ extension TspSurfaceView {
         return marks[mark]["expansion"]?.stringValue
     }
 
-    /// Opens file URL `url`, at the line its `#L12` / `#L12C4` / `#L10-L20` fragment names when it
-    /// has one: in the file's editor through its line URL scheme when it has one, else in the
-    /// default editor.
+    /// Opens file URL `url` in its default app, else in the default text editor.
     func openFileLocation(_ url: URL) {
         if let hook = onOpenURL {
             hook(url)
             return
         }
-        let fileURL = URL(fileURLWithPath: url.path)
-        let position = Self.fragmentPosition(url.fragment ?? "")
         let workspace = NSWorkspace.shared
-        let app = workspace.urlForApplication(toOpen: fileURL)
-            ?? workspace.urlForApplication(toOpen: URL(fileURLWithPath: "/tmp/cterm.txt"))
-        if let app, let bundleId = Bundle(url: app)?.bundleIdentifier, let line = position.line,
-           let lineURL = Self.editorLineURL(bundleId: bundleId, path: fileURL.path, line: line, column: position.column) {
-            workspace.open(lineURL)
-            return
-        }
-        if let app {
-            workspace.open([fileURL], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+        if let app = workspace.urlForApplication(toOpen: url)
+            ?? workspace.urlForApplication(toOpen: URL(fileURLWithPath: "/tmp/cterm.txt")) {
+            workspace.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
         } else {
-            workspace.open(fileURL)
+            workspace.open(url)
         }
-    }
-
-    /// `L12`, `L12C4`, `L10-L20` → line and column.
-    static func fragmentPosition(_ fragment: String) -> (line: Int?, column: Int?) {
-        guard fragment.hasPrefix("L") else { return (nil, nil) }
-        let digits = fragment.dropFirst().prefix { $0.isNumber }
-        let rest = fragment.dropFirst(1 + digits.count)
-        let column = rest.hasPrefix("C") ? Int(rest.dropFirst().prefix { $0.isNumber }) : nil
-        return (Int(digits), column)
-    }
-
-    /// The URL opening `path` at `line` in the editor `bundleId`, when it has a line scheme.
-    static func editorLineURL(bundleId: String, path: String, line: Int, column: Int?) -> URL? {
-        var components = URLComponents()
-        switch bundleId {
-        case "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium":
-            components.scheme = bundleId == "com.microsoft.VSCodeInsiders" ? "vscode-insiders" : (bundleId == "com.vscodium" ? "vscodium" : "vscode")
-        case "com.todesktop.230313mzl4w4u92":
-            components.scheme = "cursor"
-        case "dev.zed.Zed", "dev.zed.Zed-Preview":
-            components.scheme = "zed"
-        case "com.sublimetext.4", "com.sublimetext.3":
-            components.scheme = "subl"
-            components.host = "open"
-            components.queryItems = [
-                URLQueryItem(name: "url", value: URL(fileURLWithPath: path).absoluteString),
-                URLQueryItem(name: "line", value: String(line)),
-                URLQueryItem(name: "column", value: String(column ?? 1)),
-            ]
-            return components.url
-        default:
-            return nil
-        }
-        components.host = "file"
-        components.path = "\(path):\(line):\(column ?? 1)"
-        return components.url
     }
 
     /// Shows a mark's full pasted text read-only in a popover by the clicked chip.

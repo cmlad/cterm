@@ -354,7 +354,7 @@ final class UiSnapshotTests: XCTestCase {
     /// TextKit 2 field editor that takes over on click painted the whole link run system blue.
     func testSnapshotTspClickedPathChipKeepsItsColors() throws {
         // The click opens only a file that exists on this Mac.
-        let file = URL(fileURLWithPath: "/tmp/cterm-none/cterm/Tsp/TspSurfaceView+Ask.swift")
+        let file = URL(fileURLWithPath: "/tmp/cterm-none/cterm/Tsp/TspSurfaceView+Ask.md")
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data().write(to: file)
         defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: "/tmp/cterm-none")) }
@@ -362,7 +362,7 @@ final class UiSnapshotTests: XCTestCase {
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
         session.handleApcPayload(Data(#"o;{"id":"s:p","mode":"inline","title":"omp"}"#.utf8))
         session.handleApcPayload(Data(#"""
-        f;{"sf":"s:p","s":1,"ops":[["add","main","s:p",null,{"id":"main","k":"col"}],["add","a1","main",null,{"id":"a1","k":"md","p":{"text":"`/tmp/cterm-none/cterm/Tsp/TspSurfaceView+Ask.swift:12` opens the file."}}]]}
+        f;{"sf":"s:p","s":1,"ops":[["add","main","s:p",null,{"id":"main","k":"col"}],["add","a1","main",null,{"id":"a1","k":"md","p":{"text":"`/tmp/cterm-none/cterm/Tsp/TspSurfaceView+Ask.md:12` opens the file."}}]]}
         """#.utf8))
         let view = TspSurfaceView(session: session)
         view.isActivePaneProvider = { true }
@@ -381,7 +381,7 @@ final class UiSnapshotTests: XCTestCase {
         }
         NSApp.postEvent(ev(.leftMouseUp, pt), atStart: false)
         label.mouseDown(with: ev(.leftMouseDown, pt))
-        XCTAssertEqual(opened.map(\.lastPathComponent), ["TspSurfaceView+Ask.swift"])
+        XCTAssertEqual(opened.map(\.lastPathComponent), ["TspSurfaceView+Ask.md"])
         XCTAssertNotNil(label.currentEditor(), "the click hands the label to its field editor")
         view.layoutSubtreeIfNeeded()
         try renderAndAudit(name: "tsp_path_chip_clicked", view: view, window: window)

@@ -690,50 +690,54 @@ final class TspMarkdownTests: XCTestCase {
         XCTAssertNil(TspTextFormatter.markdownLocation("foo.ts:0"))
 
         let url = TspTextFormatter.locationURL(.init(path: "src/a.rs", line: 3, column: 7), cwd: "/tmp/proj")
-        XCTAssertEqual(url?.absoluteString, "file:///tmp/proj/src/a.rs#L3C7")
+        XCTAssertEqual(url?.absoluteString, "file:///tmp/proj/src/a.rs")
         XCTAssertNil(TspTextFormatter.locationURL(.init(path: "src/a.rs"), cwd: nil), "a relative path needs a folder")
 
-        // A whole code span is a chip linking to the file at the line, resolved under the md `cwd`.
+        // A whole code span is a chip linking to the file, resolved under the md `cwd`.
         let chip = TspTextFormatter.withMarkdownContext(.init(cwd: "/tmp/proj")) {
             TspTextFormatter.inlineMarkdown("open `src/a.rs:12` now", sans: true, size: 13, weight: .regular, color: .white)
         }
         XCTAssertEqual(TspTextFormatter.removingJoiners(chip.string), "open src/a.rs:12 now")
         let link = chip.attribute(.link, at: (chip.string as NSString).range(of: "a.rs").location, effectiveRange: nil) as? URL
-        XCTAssertEqual(link?.absoluteString, "file:///tmp/proj/src/a.rs#L12")
-        XCTAssertEqual(TspSurfaceView.fragmentPosition("L12C4").line, 12)
-        XCTAssertEqual(TspSurfaceView.fragmentPosition("L12C4").column, 4)
+        XCTAssertEqual(link?.absoluteString, "file:///tmp/proj/src/a.rs")
     }
 
-    func testClickingALocationChipOpensTheFileAtTheLineUnderTheNodeCwd() throws {
+    func testClickingALocationChipOpensTheFileUnderTheNodeCwd() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cterm-open-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("src"), withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        try Data().write(to: dir.appendingPathComponent("src/a.rs"))
+        try Data().write(to: dir.appendingPathComponent("src/a.md"))
         let cwd = dir.standardizedFileURL.path
         let session = makeSession()
-        send(session, seq: 1, ops: roots() + #",["add","m","main",null,{"id":"m","k":"md","p":{"text":"Fix src/a.rs:9 first","cwd":"\#(cwd)"}}]"#)
+        send(session, seq: 1, ops: roots() + #",["add","m","main",null,{"id":"m","k":"md","p":{"text":"Fix src/a.md:9 first","cwd":"\#(cwd)"}}]"#)
         let view = TspSurfaceView(session: session)
         var opened: [URL] = []
         view.onOpenURL = { opened.append($0) }
         view.frame = NSRect(x: 0, y: 0, width: 700, height: 300)
         view.renderNow()
         let label = try XCTUnwrap(labels(in: view).first {
-            TspTextFormatter.removingJoiners($0.stringValue).contains("src/a.rs:9")
+            TspTextFormatter.removingJoiners($0.stringValue).contains("src/a.md:9")
         } as? TspSelectableLabel)
         let attr = label.attributedStringValue
-        let link = try XCTUnwrap(attr.attribute(.link, at: (attr.string as NSString).range(of: "a.rs").location, effectiveRange: nil))
+        let link = try XCTUnwrap(attr.attribute(.link, at: (attr.string as NSString).range(of: "a.md").location, effectiveRange: nil))
         XCTAssertTrue(label.textView(NSTextView(), clickedOnLink: link, at: 0))
-        XCTAssertEqual(opened.map(\.absoluteString), ["file://\(cwd)/src/a.rs#L9"])
+        XCTAssertEqual(opened.map(\.absoluteString), ["file://\(cwd)/src/a.md"])
     }
 
-    /// A path missing on this Mac (another host's, or relative with no folder) is copied as
-    /// written and flashes green; nothing opens.
-    func testClickingALocationChipMissingLocallyCopiesThePathAsWritten() throws {
-        let missing = "~/.cterm-missing-\(UUID().uuidString)/gpg-agent.conf:3"
+    /// A path that is not a local plain text document (another host's, relative with no folder,
+    /// or an existing file of another type, e.g. a script) copies its path as written, without the
+    /// position, and flashes green; nothing opens.
+    func testClickingALocationChipNotALocalTextDocumentCopiesItsPath() throws {
+        let missing = "~/.cterm-missing-\(UUID().uuidString)/notes.md"
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cterm-copy-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data().write(to: dir.appendingPathComponent("run.sh"))
         let session = makeSession()
         send(session, seq: 1, ops: roots() + #"""
-        ,["add","m","main",null,{"id":"m","k":"md","p":{"text":"Edit \#(missing) now","cwd":"/tmp/proj"}}]
+        ,["add","m","main",null,{"id":"m","k":"md","p":{"text":"Edit \#(missing):3 now","cwd":"/tmp/proj"}}]
         ,["add","r","main",null,{"id":"r","k":"md","p":{"text":"Then src/b.rs:4 too"}}]
+        ,["add","s","main",null,{"id":"s","k":"md","p":{"text":"Never ./run.sh:1 here","cwd":"\#(dir.path)"}}]
         """#)
         let view = TspSurfaceView(session: session)
         var opened: [URL] = []
@@ -746,7 +750,7 @@ final class TspMarkdownTests: XCTestCase {
             NSPasteboard.general.clearContents()
             if let saved { NSPasteboard.general.setString(saved, forType: .string) }
         }
-        for (needle, expected) in [("agent.conf", missing), ("b.rs", "src/b.rs:4")] {
+        for (needle, expected) in [("notes.md", missing), ("b.rs", "src/b.rs"), ("run.sh", "./run.sh")] {
             let label = try XCTUnwrap(labels(in: view).first {
                 TspTextFormatter.removingJoiners($0.stringValue).contains(needle)
             } as? TspSelectableLabel)
