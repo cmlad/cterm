@@ -17,6 +17,9 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     weak var owner: TerminalWindowController?
     let paneNumber: Int
     private(set) var ompSessionFile: String?
+    /// Git remote URL a shell wrapper reports (`OSC 1337;SetUserVar=git_remote=<base64>`) before
+    /// launching omp; resolves footer PR links when the repo is not on this Mac (ssh panes).
+    private(set) var gitRemoteURL: String?
     private var pendingInitialInput: Data?
 
     private(set) var terminalTitle = ""
@@ -1006,8 +1009,13 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     func handleUserVar(_ data: Data) {
         guard let parsed = OmpUserVar.parse(data) else { return }
-        if parsed.key == "omp_session_file" {
+        switch parsed.key {
+        case "omp_session_file":
             ompSessionFile = parsed.value.isEmpty ? nil : parsed.value
+        case "git_remote":
+            gitRemoteURL = parsed.value.isEmpty ? nil : parsed.value
+        default:
+            break
         }
     }
 
@@ -1028,6 +1036,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     func handleTspPromptStart() {
         ompSessionFile = nil
+        gitRemoteURL = nil
         owner?.surfacePromptDidStart(self)
     }
 

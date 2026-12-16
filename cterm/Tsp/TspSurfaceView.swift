@@ -153,8 +153,9 @@ final class TspSurfaceView: NSView {
     var sessionNameProvider: (() -> String)?
     /// Raw unformatted working directory path (e.g. `/Users/chris/src/cterm`) used to resolve git remote for PR links.
     var rawWorkingDirectoryProvider: (() -> String)?
-    /// Optional override for resolving a PR number to a clickable URL (defaults to reading local `.git/config`).
-    var pullRequestURLProvider: ((Int) -> URL?)?
+    /// Git remote URL reported by the shell (`git_remote` user var); preferred over reading the
+    /// local `.git/config`, which cannot see a remote host's checkout.
+    var gitRemoteURLProvider: (() -> String?)?
     /// Optional URL open hook (defaults to `NSWorkspace.shared.open`).
     var onOpenURL: ((URL) -> Void)?
     /// Notifies the owning `GhosttySurfaceView` when the opaque TSP overlay shows/hides.

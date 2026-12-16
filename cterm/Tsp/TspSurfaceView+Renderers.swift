@@ -1252,8 +1252,8 @@ extension TspSurfaceView {
     }
 
     func resolvePullRequestURL(prNumber: Int) -> URL? {
-        if let custom = pullRequestURLProvider {
-            return custom(prNumber)
+        if let reported = gitRemoteURLProvider?() {
+            return TspGitPrHelper.pullRequestURL(prNumber: prNumber, remoteURL: reported)
         }
         let rawCwd = rawWorkingDirectoryProvider?() ?? ""
         guard !rawCwd.isEmpty else { return nil }

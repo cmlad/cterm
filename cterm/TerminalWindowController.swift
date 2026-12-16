@@ -1358,6 +1358,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         overlay.rawWorkingDirectoryProvider = { [weak surface] in
             surface?.workingDirectory ?? ""
         }
+        overlay.gitRemoteURLProvider = { [weak surface] in
+            surface?.gitRemoteURL
+        }
         overlay.sessionNameProvider = { [weak surface] in
             surface?.tspSessionName ?? ""
         }
