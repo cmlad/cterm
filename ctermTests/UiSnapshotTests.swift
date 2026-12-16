@@ -1293,3 +1293,164 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "panetree_chrome_zoomed", view: host, window: window)
     }
 }
+
+/// Clicks selectable labels the way a user does and measures whether any text moves.
+@MainActor
+enum ClickShiftProbe {
+    struct Report {
+        var clicked = 0
+        var failures: [String] = []
+    }
+
+    static func labels(in root: NSView) -> [TspSelectableLabel] {
+        guard !root.isHidden else { return [] }
+        if let label = root as? TspSelectableLabel { return label.isSelectable ? [label] : [] }
+        return root.subviews.flatMap(labels(in:))
+    }
+
+    /// Vertical midpoints (pixels, top-down) of each run of rows holding glyph ink.
+    static func inkLines(_ view: NSView) -> [Double] {
+        guard view.bounds.width >= 1, view.bounds.height >= 1,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return [] }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        guard rep.bitsPerSample == 8, let base = rep.bitmapData else { return [] }
+        let spp = rep.samplesPerPixel, bpr = rep.bytesPerRow, w = rep.pixelsWide, h = rep.pixelsHigh
+        var mids: [Double] = []
+        var runStart: Int?
+        for y in 0...h {
+            var inked = false
+            if y < h {
+                let row = base + y * bpr
+                for x in 0..<w {
+                    let p = row + x * spp
+                    if max(p[0], p[1], p[2]) > 77 { inked = true; break }
+                }
+            }
+            if inked, runStart == nil { runStart = y }
+            if !inked, let s = runStart {
+                mids.append(Double(s + y - 1) / 2)
+                runStart = nil
+            }
+        }
+        return mids
+    }
+
+    /// Runs scheduled renders and layout passes the way the live run loop would.
+    static func settle(_ view: TspSurfaceView) {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+        view.layoutSubtreeIfNeeded()
+    }
+
+    static func describe(_ label: TspSelectableLabel) -> String {
+        var ids: [String] = []
+        var v: NSView? = label
+        while let cur = v, ids.count < 3 {
+            if let id = cur.identifier?.rawValue, id.hasPrefix("tsp:") { ids.append(String(id.dropFirst(4))) }
+            v = cur.superview
+        }
+        let text = label.stringValue.prefix(50).replacingOccurrences(of: "\n", with: "⏎")
+        return "[\(ids.joined(separator: "<"))] \"\(text)\""
+    }
+
+    static func run(view: TspSurfaceView, window: NSWindow, name: String) -> Report {
+        var report = Report()
+        let limit = Int(ProcessInfo.processInfo.environment["CTERM_CLICK_LIMIT"] ?? "") ?? 100_000
+        let entries = view.mainStack.arrangedSubviews + (view.dockContainer.subviews)
+        let clip = view.mainScrollView.contentView
+        for entry in entries {
+            let entryLabels = labels(in: entry)
+            for label in entryLabels {
+                guard report.clicked < limit else { return report }
+                guard label.bounds.width > 4, label.bounds.height > 4 else { continue }
+                // The user was typing in the composer, then clicks text in the conversation.
+                window.makeFirstResponder(view.nativeEditorView)
+                settle(view)
+                // Bring the label into view like a user would before clicking it.
+                label.scrollToVisible(label.bounds)
+                settle(view)
+                let scrollBefore = clip.bounds.origin
+                let entryFrames = entries.map { $0.convert($0.bounds, to: nil) }
+                let siblingFrames = entryLabels.map { $0.convert($0.bounds, to: nil) }
+                let linesBefore = inkLines(label)
+                guard !linesBefore.isEmpty else { continue }
+
+                let local = NSPoint(x: min(30, label.bounds.width / 2), y: label.isFlipped ? 6 : label.bounds.height - 6)
+                let pt = label.convert(local, to: nil)
+                func ev(_ type: NSEvent.EventType) -> NSEvent {
+                    NSEvent.mouseEvent(with: type, location: pt, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                       windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+                }
+                report.clicked += 1
+                var pressLines: [Double]?
+                var pressScroll = scrollBefore
+                // Measure while the button is held: AppKit's tracking loop runs in `.eventTracking`.
+                let timer = Timer(timeInterval: 0.02, repeats: false) { _ in
+                    MainActor.assumeIsolated {
+                        pressLines = inkLines(label)
+                        pressScroll = clip.bounds.origin
+                        NSApp.postEvent(ev(.leftMouseUp), atStart: false)
+                    }
+                }
+                RunLoop.current.add(timer, forMode: .common)
+                label.mouseDown(with: ev(.leftMouseDown))
+                timer.invalidate()
+                if pressLines == nil {
+                    // `mouseDown` returned without tracking (no field editor); nothing was pressed.
+                    pressLines = linesBefore
+                }
+                settle(view)
+                if let lines = pressLines {
+                    var problems: [String] = []
+                    if abs(pressScroll.y - scrollBefore.y) > 0.5 { problems.append("scroll \(scrollBefore.y)→\(pressScroll.y)") }
+                    if lines.count != linesBefore.count {
+                        problems.append("lines \(linesBefore.count)→\(lines.count)")
+                    } else if let worst = zip(linesBefore, lines).map({ $1 - $0 }).max(by: { abs($0) < abs($1) }), abs(worst) > 0.75 {
+                        problems.append("ink moved \(worst)px")
+                    }
+                    if !problems.isEmpty {
+                        report.failures.append("\(name) press \(describe(label)): " + problems.joined(separator: "; "))
+                    }
+                }
+
+                func check(_ phase: String) {
+                    var problems: [String] = []
+                    if abs(clip.bounds.origin.y - scrollBefore.y) > 0.5 {
+                        problems.append("scroll \(scrollBefore.y)→\(clip.bounds.origin.y)")
+                    }
+                    let lines = inkLines(label)
+                    if lines.count != linesBefore.count {
+                        problems.append("lines \(linesBefore.count)→\(lines.count)")
+                    } else {
+                        let deltas = zip(linesBefore, lines).map { $1 - $0 }
+                        if let worst = deltas.max(by: { abs($0) < abs($1) }), abs(worst) > 0.75 {
+                            let first = deltas.firstIndex { abs($0) > 0.75 } ?? 0
+                            problems.append("ink line \(first) of \(lines.count) moved \(worst)px")
+                        }
+                    }
+                    for (i, e) in entries.enumerated() where i < entryFrames.count {
+                        let f = e.convert(e.bounds, to: nil)
+                        if abs(f.minY - entryFrames[i].minY) > 0.5 || abs(f.height - entryFrames[i].height) > 0.5 {
+                            problems.append("entry \(i) frame \(entryFrames[i])→\(f)")
+                            break
+                        }
+                    }
+                    for (i, l) in entryLabels.enumerated() {
+                        let f = l.convert(l.bounds, to: nil)
+                        if abs(f.minY - siblingFrames[i].minY) > 0.5 || abs(f.height - siblingFrames[i].height) > 0.5 {
+                            problems.append("label \(describe(l)) frame \(siblingFrames[i])→\(f)")
+                            break
+                        }
+                    }
+                    if !problems.isEmpty {
+                        report.failures.append("\(name) \(phase) \(describe(label)): " + problems.joined(separator: "; "))
+                    }
+                }
+                check("click")
+                window.makeFirstResponder(view.nativeEditorView)
+                settle(view)
+                check("refocus composer")
+            }
+        }
+        return report
+    }
+}
