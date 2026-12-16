@@ -3645,8 +3645,39 @@ extension TspSurfaceView {
                 imageView?.contentTintColor = origTint
             }
         } else {
+            // Icon-less copy targets (e.g. omp's MCP auth `Copy URL:` rows) flash their text green,
+            // like an auto-copied selection, so the click reads as a copy rather than a failed open.
+            flashCopiedText(inside: sourceView)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
                 self?.copiedIconNodeIds.remove(nodeId)
+            }
+        }
+    }
+
+    /// Tints every label under `root` with the selection-copy green for a moment, then restores it.
+    func flashCopiedText(inside root: NSView?) {
+        func labels(_ view: NSView) -> [NSTextField] {
+            if let field = view as? NSTextField { return [field] }
+            return view.subviews.flatMap(labels)
+        }
+        guard let root else { return }
+        for label in labels(root) {
+            // Drop a baked hover underline first so the restored text never keeps it.
+            (label as? TspSelectableLabel)?.clearLinkHover()
+            let original = label.attributedStringValue
+            guard original.length > 0 else { continue }
+            let flashed = NSMutableAttributedString(attributedString: original)
+            let full = NSRange(location: 0, length: flashed.length)
+            flashed.addAttributes([
+                .foregroundColor: TspPalette.success,
+                .backgroundColor: TspPalette.success.withAlphaComponent(0.28),
+            ], range: full)
+            label.attributedStringValue = flashed
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak label] in
+                // Hover may have re-underlined the flashed text meanwhile; only skip text replaced since.
+                guard let label, label.stringValue == original.string else { return }
+                (label as? TspSelectableLabel)?.clearLinkHover()
+                label.attributedStringValue = original
             }
         }
     }
