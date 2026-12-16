@@ -688,9 +688,14 @@ extension AppDelegate {
         ) else {
             return ["ok": false, "error": "failed to construct mouse NSEvent"]
         }
-        // Queue the up first: a view that tracks the drag (text selection) pulls it from the queue
-        // inside `sendEvent(down)`, which would otherwise wait for it forever on the main thread.
-        NSApp.postEvent(up, atStart: false)
+        // A view that tracks the drag (text selection) waits for the up inside `sendEvent(down)`; an
+        // up queued beforehand never reaches that loop from a control command, so post it from a timer
+        // that fires inside the tracking run loop (or right after, for views that do not track).
+        let upEvent = CBridgeTransfer(value: up)
+        let postUp = Timer(timeInterval: 0.02, repeats: false) { _ in
+            MainActor.assumeIsolated { NSApp.postEvent(upEvent.value, atStart: false) }
+        }
+        RunLoop.main.add(postUp, forMode: .common)
         window.sendEvent(down)
         return ["ok": true, "window_point": ["x": Double(pt.x), "y": Double(pt.y)]]
     }

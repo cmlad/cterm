@@ -910,6 +910,39 @@ final class UiSnapshotTests: XCTestCase {
 
     // MARK: - Recorded Dumps (`dump_tsp` control command)
 
+    /// Clicks every selectable label in real `dump_tsp` documents (`CTERM_TSP_DUMPS`) and requires
+    /// that no text moves: the clicked label's ink lines, and every label's frame across the view,
+    /// both while selected and after deselecting.
+    func testClickingLabelsInRecordedDumpsMovesNoText() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let list = env["CTERM_TSP_DUMPS"], !list.isEmpty else {
+            throw XCTSkip("CTERM_TSP_DUMPS not set")
+        }
+        let width = CGFloat(Double(env["CTERM_TSP_DUMP_WIDTH"] ?? "") ?? 1000)
+        var failures: [String] = []
+        var clicked = 0
+        for path in list.split(separator: ":").map(String.init) {
+            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            let payloads = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String])
+            let session = TspSession(role: .authoritative) { _ in }
+            session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+            for payload in payloads { session.handleApcPayload(Data(payload.utf8)) }
+            let view = TspSurfaceView(session: session)
+            view.isActivePaneProvider = { true }
+            view.onOpenURL = { _ in }
+            let window = makeOffscreenWindow(width: width, height: 900, contentView: view)
+            view.renderNow()
+            view.layoutSubtreeIfNeeded()
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            let report = ClickShiftProbe.run(view: view, window: window, name: name)
+            clicked += report.clicked
+            failures += report.failures
+        }
+        print("[click-shift] clicked \(clicked) labels, \(failures.count) moved")
+        for f in failures.prefix(80) { print("[click-shift] \(f)") }
+        XCTAssertTrue(failures.isEmpty, "\(failures.count) of \(clicked) labels moved text on click:\n" + failures.prefix(30).joined(separator: "\n"))
+    }
+
     /// Renders real documents captured with the `dump_tsp` control command, page by page, into
     /// `<snapshots>/dump-<name>/NNN.png`. Opt-in: set `CTERM_TSP_DUMPS` (colon-separated JSON paths;
     /// pass as `TEST_RUNNER_CTERM_TSP_DUMPS` through `xcodebuild`). Optional `CTERM_TSP_DUMP_WIDTH`.

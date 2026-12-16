@@ -107,6 +107,148 @@ final class TspMarkdownTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(lineCount, 8)
     }
 
+    /// The field editor that takes over on click must wrap exactly where the label drew: at any
+    /// width, a word that fit at a line's end must not re-wrap (rtp-ut moved to the next line).
+    func testClickingLabelNeverRewrapsAtAnyWidth() throws {
+        let md = "- For each base name it counts only names of the exact form `<base>-<number>`. So `rtp-ut-2-01` and `rtp-ut-us-01` don't count toward `rtp-ut`."
+        let session: TspSession
+        if let dump = ProcessInfo.processInfo.environment["CTERM_PROBE_DUMP"] {
+            session = TspSession(role: .authoritative) { _ in }
+            session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+            let payloads = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: dump))) as? [String])
+            for p in payloads { session.handleApcPayload(Data(p.utf8)) }
+        } else {
+            session = makeSession()
+            let json = try String(data: JSONSerialization.data(withJSONObject: md, options: [.fragmentsAllowed]), encoding: .utf8)!
+            send(session, seq: 1, ops: roots() + #",["add","m1","main",null,{"id":"m1","k":"md","p":{"text":\#(json)}}]"#)
+        }
+        final class KeyWindow: NSWindow {
+            override var isKeyWindow: Bool { true }
+            override var canBecomeKey: Bool { true }
+        }
+        let window: NSWindow = ProcessInfo.processInfo.environment["CTERM_PROBE_KEY"] != nil
+            ? KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+            : NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        let view = TspSurfaceView(session: session)
+        window.contentView = view
+        var mismatches: [String] = []
+        var tried = 0
+        if ProcessInfo.processInfo.environment["CTERM_PROBE_LAYER"] != nil {
+            window.setContentSize(NSSize(width: 700, height: 400))
+            view.frame = NSRect(x: 0, y: 0, width: 700, height: 400)
+            view.renderNow()
+            window.layoutIfNeeded()
+            window.display()
+            if let label = labels(in: view).compactMap({ $0 as? TspSelectableLabel }).first(where: { $0.stringValue.contains("rtp-ut") }) {
+                let layer = label.layer
+                print("[layer] wantsLayer=\(label.wantsLayer) wantsUpdateLayer=\(label.wantsUpdateLayer) layer=\(layer.map { String(describing: type(of: $0)) } ?? "nil") contents=\(layer?.contents.map { String(describing: type(of: $0)) } ?? "nil") sublayers=\(layer?.sublayers?.map { String(describing: type(of: $0)) } ?? []) policy=\(label.layerContentsRedrawPolicy.rawValue) canDrawSubviewsIntoLayer=\(label.canDrawSubviewsIntoLayer)")
+                var anc: NSView? = label.superview
+                while let a = anc, !(a is TspSurfaceView) {
+                    if a.canDrawSubviewsIntoLayer || a.layer?.drawsAsynchronously == true { print("[layer] ancestor \(type(of: a)) canDrawSubviewsIntoLayer=\(a.canDrawSubviewsIntoLayer)") }
+                    anc = a.superview
+                }
+            }
+        }
+        if ProcessInfo.processInfo.environment["CTERM_PROBE_TK1"] != nil,
+           let fieldEditor = window.fieldEditor(true, for: nil) as? NSTextView {
+            _ = fieldEditor.layoutManager
+        }
+        let maxWidth = CGFloat(Double(ProcessInfo.processInfo.environment["CTERM_PROBE_MAXW"] ?? "") ?? 900)
+        for width in stride(from: CGFloat(420), through: maxWidth, by: 1) {
+            window.setContentSize(NSSize(width: width, height: 400))
+            view.frame = NSRect(x: 0, y: 0, width: width, height: 400)
+            view.renderNow()
+            window.layoutIfNeeded()
+            func target() -> TspSelectableLabel? {
+                labels(in: view).compactMap({ $0 as? TspSelectableLabel }).first(where: { $0.isSelectable && $0.stringValue.contains("rtp-ut-2-01 and") })
+            }
+            var found = target()
+            var y: CGFloat = 0
+            while found == nil, y < 200_000 {
+                view.scrollMain(toY: y)
+                view.renderNow()
+                window.layoutIfNeeded()
+                found = target()
+                y += 300
+            }
+            guard let label = found else { continue }
+            label.scrollToVisible(label.bounds)
+            window.layoutIfNeeded()
+            tried += 1
+            if ProcessInfo.processInfo.environment["CTERM_PROBE_SINGLE"] != nil {
+                // Like the find bar or a one-line label: edit a single-line field in the same window first.
+                let single = NSTextField(string: "find me")
+                single.usesSingleLineMode = true
+                single.cell?.wraps = false
+                single.cell?.isScrollable = true
+                single.frame = NSRect(x: 0, y: 0, width: 160, height: 22)
+                view.addSubview(single)
+                window.makeFirstResponder(single)
+                window.makeFirstResponder(nil)
+                single.removeFromSuperview()
+            }
+            let before = ClickShiftProbe.inkLines(label)
+            let pt = label.convert(NSPoint(x: 40, y: label.isFlipped ? 6 : label.bounds.height - 6), to: nil)
+            func ev(_ type: NSEvent.EventType) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: pt, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                   windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+            }
+            let up = Timer(timeInterval: 0.01, repeats: false) { _ in
+                MainActor.assumeIsolated { NSApp.postEvent(ev(.leftMouseUp), atStart: false) }
+            }
+            RunLoop.current.add(up, forMode: .common)
+            label.mouseDown(with: ev(.leftMouseDown))
+            up.invalidate()
+            let editor = label.currentEditor() as? NSTextView
+            if ProcessInfo.processInfo.environment["CTERM_PROBE_TK1"] != nil {
+                // What hovering a link while text is selected does (`setHoverUnderline`/`linkHit`).
+                _ = label.updateLinkHover(at: NSPoint(x: 40, y: 6))
+            }
+            window.layoutIfNeeded()
+            let during = ClickShiftProbe.inkLines(label)
+            if ProcessInfo.processInfo.environment["CTERM_PROBE_LINES"] != nil, let editor {
+                func lines(_ m: NSTextLayoutManager) -> [String] {
+                    var out: [String] = []
+                    m.enumerateTextLayoutFragments(from: m.documentRange.location, options: [.ensuresLayout]) { f in
+                        for l in f.textLineFragments { out.append(l.attributedString.attributedSubstring(from: l.characterRange).string) }
+                        return true
+                    }
+                    return out
+                }
+                let attr = label.attributedStringValue
+                let title = label.cell!.titleRect(forBounds: label.bounds)
+                let cs = NSTextContentStorage(); let m = NSTextLayoutManager(); m.usesFontLeading = false
+                cs.addTextLayoutManager(m); let tc = NSTextContainer(size: NSSize(width: title.width, height: 0)); tc.lineFragmentPadding = 2
+                m.textContainer = tc; cs.attributedString = attr
+                let idle = lines(m)
+                var ed = editor.textLayoutManager.map(lines) ?? []
+                if editor.textLayoutManager == nil, let lm = editor.layoutManager, let tc = editor.textContainer {
+                    ed = ["<TK1>"]
+                    lm.enumerateLineFragments(forGlyphRange: lm.glyphRange(for: tc)) { _, _, _, glyphs, _ in
+                        ed.append((editor.string as NSString).substring(with: lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)))
+                    }
+                }
+                let ts = NSTextStorage(attributedString: attr); let lm = NSLayoutManager(); ts.addLayoutManager(lm)
+                let tc1 = NSTextContainer(size: NSSize(width: title.width, height: .greatestFiniteMagnitude)); tc1.lineFragmentPadding = 2; lm.addTextContainer(tc1)
+                var tk1: [String] = []
+                lm.enumerateLineFragments(forGlyphRange: lm.glyphRange(for: tc1)) { _, _, _, glyphs, _ in
+                    tk1.append((attr.string as NSString).substring(with: lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)))
+                }
+                let norm: ([String]) -> [String] = { $0.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } }
+                if norm(idle) != norm(ed) || norm(idle) != norm(tk1) || idle.contains(where: { $0.hasSuffix("rtp-") }) || width == 420 {
+                    print("[lines] w=\(width) tk2=\(idle.map { String($0.suffix(12)) }) editor=\(ed.map { String($0.suffix(12)) }) tk1=\(tk1.map { String($0.suffix(12)) })")
+                }
+            }
+            if during.count != before.count {
+                let cell = label.cell!.titleRect(forBounds: label.bounds).width
+                mismatches.append("width \(width): lines \(before.count)→\(during.count) cellTitle=\(cell) editorFrame=\(editor?.frame.width ?? -1) container=\(editor?.textContainer?.size.width ?? -1) pad=\(editor?.textContainer?.lineFragmentPadding ?? -1) inset=\(editor?.textContainerInset.width ?? -1)")
+            }
+            window.makeFirstResponder(nil)
+        }
+        XCTAssertGreaterThan(tried, 400)
+        XCTAssertTrue(mismatches.isEmpty, "\(mismatches.count) widths re-wrap on click:\n" + mismatches.prefix(8).joined(separator: "\n"))
+    }
+
     // MARK: Icons
 
     /// Every icon name omp sends (SpecFindMisc §6.1/§6.2 plus tool-head names) must resolve to an
