@@ -1337,9 +1337,12 @@ final class TspSurfaceView: NSView {
         }
 
         let isFullScreenPicker = singleScreenPickerNode(in: doc, surface: surface) != nil
+        // A trailing user prompt's hover-tools strip already pads below its card.
+        let endsWithUserPrompt = doc.mainNode?.children.last(where: { doc.node($0).map { !$0.isHidden } ?? false })
+            .flatMap { doc.node($0)?.role } == "omp.user"
         mainStack.edgeInsets = isFullScreenPicker
             ? NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-            : NSEdgeInsets(top: 10, left: 12, bottom: 24, right: 12)
+            : NSEdgeInsets(top: 10, left: 12, bottom: endsWithUserPrompt ? 0 : 24, right: 12)
         let savedScrollOrigin = mainScrollView.contentView.bounds.origin
         let foldChanged = (session.localFoldVersion != lastRenderedFoldVersion)
         lastRenderedFoldVersion = session.localFoldVersion

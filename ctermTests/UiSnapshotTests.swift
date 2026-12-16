@@ -518,6 +518,72 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertEqual(gapAbove, gapBelow, accuracy: 1.5, "above \(gapAbove) below \(gapBelow)")
     }
 
+    /// A freshly submitted prompt sits at the bottom of `main` right above the dock's working row.
+    func testSubmittedPromptToWorkingRowGap() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:sub","mode":"inline","title":"Submit","font":"sans"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:sub","s":1,"ops":[
+          ["add","main","s:sub",null,{"id":"main","k":"col","c":[
+            {"id":"a0","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"a0/m","k":"md","p":{"text":"Run the login.\n\nIt prints a URL.\n\nOpen it.\n\nApprove the device code.\n\nThen log in with the OIDC page in your browser."}}
+            ]},
+            {"id":"u1","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"u1/m","k":"md","p":{"text":"check now"}},
+              {"id":"u1/tools","k":"row","p":{"role":"omp.user.tools"},"c":[{"id":"u1/tools/t","k":"text","p":{"text":"18:54"}}]}
+            ]}
+          ]}],
+          ["add","dock","s:sub",null,{"id":"dock","k":"col","c":[
+            {"id":"status","k":"col","c":[
+              {"id":"wk","k":"row","p":{"role":"omp.working","align":"center","gap":"sm"},"c":[
+                {"id":"wk/spin","k":"spinner","p":{"style":"starburst","tone":"accent"}},
+                {"id":"wk/age","k":"elapsed","p":{"age":19400,"format":"short"}},
+                {"id":"wk/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+                {"id":"wk/lbl","k":"shimmer","p":{"spans":[{"t":"Checking vault-ops env invocation semantics"}],"role":"omp.working.label"}},
+                {"id":"wk/fill","k":"row","p":{"grow":1}},
+                {"id":"wk/stop","k":"row","p":{"role":"omp.working.stop","gap":"xs","align":"center"},"c":[
+                  {"id":"wk/stop/k","k":"kbd","p":{"keys":["esc"]}},
+                  {"id":"wk/stop/t","k":"text","p":{"text":"Stop"}}
+                ]}
+              ]}
+            ]},
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        view.sessionNameProvider = { "HYDRA: Review Hydrahost Brokkr machine onboarding" }
+        let window = makeOffscreenWindow(width: 820, height: 260, contentView: view)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+        view.scrollMainToBottom()
+        try renderAndAudit(name: "tsp_submitted_prompt_gap", view: view, window: window)
+
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == "tsp:\(id)" { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        func rect(_ v: NSView) -> NSRect { v.convert(v.bounds, to: nil) }
+        let card = try XCTUnwrap(find("u1/m", in: view)?.superview?.superview, "u1 card")
+        let working = try XCTUnwrap(find("wk", in: view), "working row")
+        let state = view.debugInspectionState
+        let docHeight = try XCTUnwrap(state["document_height"] as? Double)
+        let viewport = try XCTUnwrap(state["viewport_height"] as? Double)
+        XCTAssertGreaterThan(docHeight, viewport, "fixture must scroll so the prompt sits flush above the dock")
+        // Hover-tools strip (18) + dock top inset (6); no extra main bottom inset.
+        let gap = rect(card).minY - rect(working).maxY
+        XCTAssertEqual(gap, 24, accuracy: 1, "card→working gap \(gap)")
+    }
+
     // MARK: - Fixture 7: Autocomplete Dropdown (`TspListView`) + Option Menu Popover
 
     func testSnapshotTspAutocompleteAndOptionMenuPopover() throws {
