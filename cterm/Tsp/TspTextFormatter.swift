@@ -2164,11 +2164,11 @@ extension TspTextFormatter {
         return components.url
     }
 
-    /// A file location: styled like inline code, one color and weight; a link opening the file.
+    /// A file location: inline code font in light link blue, one run; a link opening the file.
     static func locationChip(_ text: String, location: MarkdownLocation, size: CGFloat) -> NSAttributedString {
         let out = NSMutableAttributedString(string: text, attributes: [
             .font: TspPalette.monoFont(size: max(10.5, size - 0.5), weight: .light),
-            .foregroundColor: TspPalette.code,
+            .foregroundColor: TspPalette.link,
             .paragraphStyle: TspPalette.bodyParagraphStyle(),
         ])
         let range = NSRange(location: 0, length: out.length)

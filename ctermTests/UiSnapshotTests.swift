@@ -383,14 +383,15 @@ final class UiSnapshotTests: XCTestCase {
 
         let rep = try XCTUnwrap(label.bitmapImageRepForCachingDisplay(in: label.bounds))
         label.cacheDisplay(in: label.bounds, to: rep)
+        // System link blue (red near 0, blue near 1), not the path's own light blue (`TspPalette.link`).
         var blue = 0
         for x in 0..<rep.pixelsWide {
             for y in 0..<rep.pixelsHigh {
                 guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
-                if c.blueComponent - c.redComponent > 0.3 { blue += 1 }
+                if c.blueComponent - c.redComponent > 0.5 { blue += 1 }
             }
         }
-        XCTAssertEqual(blue, 0, "the clicked path keeps its inline-code color")
+        XCTAssertEqual(blue, 0, "the clicked path keeps its own color")
     }
 
     // MARK: - Fixture 4: TabBarView States
