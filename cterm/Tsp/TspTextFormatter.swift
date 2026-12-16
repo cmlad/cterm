@@ -2171,7 +2171,8 @@ extension TspTextFormatter {
         text.replacingOccurrences(of: wordJoiner, with: "")
     }
 
-    /// A file location: inline code font in light link blue, one run; a link opening the file.
+    /// A file location: inline code font in light link blue, one run; a link to the file, or to
+    /// `cterm-md://copy` when no folder resolves a relative path.
     /// A joiner after each `/` and `-` (where lines may break) keeps the path on one line; a path
     /// wider than the line still breaks, at the edge.
     static func locationChip(_ text: String, location: MarkdownLocation, size: CGFloat) -> NSAttributedString {
@@ -2188,11 +2189,12 @@ extension TspTextFormatter {
         ])
         let range = NSRange(location: 0, length: out.length)
         out.addAttribute(.toolTip, value: text, range: range)
-        if let url = locationURL(location, cwd: markdownContext.cwd) {
-            out.addAttribute(.link, value: url, range: range)
-        }
+        out.addAttribute(.link, value: locationURL(location, cwd: markdownContext.cwd) ?? copyLinkURL, range: range)
         return out
     }
+
+    /// The link of a location chip that can only be copied.
+    static let copyLinkURL = URL(string: "cterm-md://copy")!
 }
 
 // MARK: - `md` marks, inline tags and node context

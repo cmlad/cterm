@@ -613,8 +613,9 @@ extension TspSurfaceView {
     // MARK: Links (file locations, fleet chips, pasted text)
 
     /// Handles a link clicked in a markdown label: `cterm-md://fleet` sends `fleet.thread`,
-    /// `cterm-md://expand` opens a mark's full text, a file URL with a `#L…` position opens the file
-    /// at the line. Other links fall back to the system (returns `false`).
+    /// `cterm-md://expand` opens a mark's full text, a file location opens when the file exists on
+    /// this Mac (at its `#L…` line) and is copied as written otherwise (`cterm-md://copy` marks one
+    /// with no folder to resolve under). Other links fall back to the system (returns `false`).
     func handleMarkdownLink(_ link: Any, in textView: NSTextView?, at charIndex: Int) -> Bool {
         guard let url = (link as? URL) ?? (link as? String).flatMap({ URL(string: $0) }) else { return false }
         if url.scheme == "cterm-md" {
@@ -626,6 +627,8 @@ extension TspSurfaceView {
                 if let id = query["id"], let nodeId = query["node"], let surfaceId {
                     session.sendAction(surfaceId: surfaceId, nodeId: nodeId, rawAction: "fleet.thread=\(id)")
                 }
+            case "copy":
+                copyLocationChip(in: textView, at: charIndex, fallback: nil)
             case "expand":
                 if let nodeId = query["node"], let mark = query["mark"].flatMap({ Int($0) }),
                    let text = markdownExpansion(nodeId: nodeId, mark: mark) {
@@ -636,11 +639,48 @@ extension TspSurfaceView {
             }
             return true
         }
-        if url.isFileURL, url.fragment?.hasPrefix("L") == true {
-            openFileLocation(url)
+        if url.isFileURL {
+            if FileManager.default.fileExists(atPath: url.path) {
+                openFileLocation(url)
+            } else {
+                // Not on this Mac (a remote host's path): copy it for use where it lives.
+                copyLocationChip(in: textView, at: charIndex, fallback: url.path)
+            }
             return true
         }
         return false
+    }
+
+    /// Copies the location chip at `charIndex` as written (its tooltip) and flashes it green, as a
+    /// copied selection does.
+    func copyLocationChip(in textView: NSTextView?, at charIndex: Int, fallback: String?) {
+        var range = NSRange(location: NSNotFound, length: 0)
+        var text = fallback
+        if let storage = textView?.textStorage, charIndex < storage.length {
+            let whole = NSRange(location: 0, length: storage.length)
+            if storage.attribute(.link, at: charIndex, longestEffectiveRange: &range, in: whole) == nil {
+                range.location = NSNotFound
+            }
+            if let tip = storage.attribute(.toolTip, at: charIndex, effectiveRange: nil) as? String {
+                text = tip
+            } else if range.location != NSNotFound {
+                text = TspTextFormatter.removingJoiners((storage.string as NSString).substring(with: range))
+            }
+        }
+        guard let text, !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        guard range.location != NSNotFound, let textView, let layoutManager = textView.layoutManager else { return }
+        layoutManager.addTemporaryAttributes([
+            .backgroundColor: TspPalette.success.withAlphaComponent(0.28),
+            .foregroundColor: TspPalette.success,
+        ], forCharacterRange: range)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak textView] in
+            guard let textView, let layoutManager = textView.layoutManager,
+                  NSMaxRange(range) <= (textView.textStorage?.length ?? 0) else { return }
+            layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
+            layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
+        }
     }
 
     /// The `expansion` of mark `mark` on `md` node `nodeId` in the active surface.
@@ -650,8 +690,9 @@ extension TspSurfaceView {
         return marks[mark]["expansion"]?.stringValue
     }
 
-    /// Opens file URL `url` at the line its `#L12` / `#L12C4` / `#L10-L20` fragment names: in the
-    /// file's editor through its line URL scheme when it has one, else in the default editor.
+    /// Opens file URL `url`, at the line its `#L12` / `#L12C4` / `#L10-L20` fragment names when it
+    /// has one: in the file's editor through its line URL scheme when it has one, else in the
+    /// default editor.
     func openFileLocation(_ url: URL) {
         if let hook = onOpenURL {
             hook(url)

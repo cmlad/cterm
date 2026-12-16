@@ -353,6 +353,11 @@ final class UiSnapshotTests: XCTestCase {
     /// Clicking a path chip opens the file and leaves the chip in its own colors: the stock
     /// TextKit 2 field editor that takes over on click painted the whole link run system blue.
     func testSnapshotTspClickedPathChipKeepsItsColors() throws {
+        // The click opens only a file that exists on this Mac.
+        let file = URL(fileURLWithPath: "/tmp/cterm-none/cterm/Tsp/TspSurfaceView+Ask.swift")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: file)
+        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: "/tmp/cterm-none")) }
         let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
         session.handleApcPayload(Data(#"o;{"id":"s:p","mode":"inline","title":"omp"}"#.utf8))

@@ -705,8 +705,13 @@ final class TspMarkdownTests: XCTestCase {
     }
 
     func testClickingALocationChipOpensTheFileAtTheLineUnderTheNodeCwd() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cterm-open-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("src"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data().write(to: dir.appendingPathComponent("src/a.rs"))
+        let cwd = dir.standardizedFileURL.path
         let session = makeSession()
-        send(session, seq: 1, ops: roots() + #",["add","m","main",null,{"id":"m","k":"md","p":{"text":"Fix src/a.rs:9 first","cwd":"/tmp/proj"}}]"#)
+        send(session, seq: 1, ops: roots() + #",["add","m","main",null,{"id":"m","k":"md","p":{"text":"Fix src/a.rs:9 first","cwd":"\#(cwd)"}}]"#)
         let view = TspSurfaceView(session: session)
         var opened: [URL] = []
         view.onOpenURL = { opened.append($0) }
@@ -718,7 +723,44 @@ final class TspMarkdownTests: XCTestCase {
         let attr = label.attributedStringValue
         let link = try XCTUnwrap(attr.attribute(.link, at: (attr.string as NSString).range(of: "a.rs").location, effectiveRange: nil))
         XCTAssertTrue(label.textView(NSTextView(), clickedOnLink: link, at: 0))
-        XCTAssertEqual(opened.map(\.absoluteString), ["file:///tmp/proj/src/a.rs#L9"])
+        XCTAssertEqual(opened.map(\.absoluteString), ["file://\(cwd)/src/a.rs#L9"])
+    }
+
+    /// A path missing on this Mac (another host's, or relative with no folder) is copied as
+    /// written and flashes green; nothing opens.
+    func testClickingALocationChipMissingLocallyCopiesThePathAsWritten() throws {
+        let missing = "~/.cterm-missing-\(UUID().uuidString)/gpg-agent.conf:3"
+        let session = makeSession()
+        send(session, seq: 1, ops: roots() + #"""
+        ,["add","m","main",null,{"id":"m","k":"md","p":{"text":"Edit \#(missing) now","cwd":"/tmp/proj"}}]
+        ,["add","r","main",null,{"id":"r","k":"md","p":{"text":"Then src/b.rs:4 too"}}]
+        """#)
+        let view = TspSurfaceView(session: session)
+        var opened: [URL] = []
+        view.onOpenURL = { opened.append($0) }
+        view.frame = NSRect(x: 0, y: 0, width: 700, height: 300)
+        view.renderNow()
+
+        let saved = NSPasteboard.general.string(forType: .string)
+        defer {
+            NSPasteboard.general.clearContents()
+            if let saved { NSPasteboard.general.setString(saved, forType: .string) }
+        }
+        for (needle, expected) in [("agent.conf", missing), ("b.rs", "src/b.rs:4")] {
+            let label = try XCTUnwrap(labels(in: view).first {
+                TspTextFormatter.removingJoiners($0.stringValue).contains(needle)
+            } as? TspSelectableLabel)
+            let attr = label.attributedStringValue
+            let index = (attr.string as NSString).range(of: needle).location
+            let link = try XCTUnwrap(attr.attribute(.link, at: index, effectiveRange: nil))
+            let textView = NSTextView()
+            textView.textStorage?.setAttributedString(attr)
+            XCTAssertTrue(label.textView(textView, clickedOnLink: link, at: index))
+            XCTAssertEqual(NSPasteboard.general.string(forType: .string), expected)
+            let flash = textView.layoutManager?.temporaryAttribute(.foregroundColor, atCharacterIndex: index, effectiveRange: nil)
+            XCTAssertEqual(flash as? NSColor, TspPalette.success, "the copied chip flashes green")
+        }
+        XCTAssertEqual(opened, [])
     }
 
     func testAPathWrapsAsOneWordAndCopiesAndFindsWithoutJoiners() throws {
