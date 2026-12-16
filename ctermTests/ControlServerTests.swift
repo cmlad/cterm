@@ -518,6 +518,117 @@ final class ControlServerTests: XCTestCase {
         }
     }
 
+    /// The quick omp window: one pane that refuses new tabs and splits, History swaps its pane,
+    /// Escape hides it (session kept), the toggle brings it back, and a relaunch drops it.
+    func testQuickOmpWindowStaysSinglePaneAndIsNotRestored() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
+        )
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-e2e-quick-mux-\(runID).sock"
+        let muxProc = Process()
+        muxProc.executableURL = muxBin
+        muxProc.arguments = ["serve", "--socket", muxSock]
+        muxProc.standardOutput = FileHandle.nullDevice
+        muxProc.standardError = FileHandle.nullDevice
+        try muxProc.run()
+
+        var cleanEnv = ProcessInfo.processInfo.environment
+        for key in ["CTERM_MUX_SOCKET", "CTERM_CONTROL_SOCKET", "TERN_PANE_SOCKET", "TERN_BLOCK_ID"] {
+            cleanEnv.removeValue(forKey: key)
+        }
+        var apps: [(Process, String)] = []
+        defer {
+            for (app, ctrl) in apps {
+                if app.isRunning { app.terminate() }
+                unlink(ctrl)
+            }
+            if muxProc.isRunning { muxProc.terminate() }
+            unlink(muxSock)
+        }
+        func launchApp(_ generation: Int) throws -> String {
+            let ctrlSock = "/tmp/cterm-e2e-quick-ctrl-\(runID)-\(generation).sock"
+            let app = Process()
+            app.executableURL = appBin
+            app.environment = cleanEnv
+            app.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
+            app.standardOutput = FileHandle.nullDevice
+            app.standardError = FileHandle.nullDevice
+            try app.run()
+            apps.append((app, ctrlSock))
+            XCTAssertTrue(Self.waitForFile(ctrlSock, timeoutSeconds: 8.0), "cterm.app failed to bind \(ctrlSock)")
+            let idle = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 6000])
+            XCTAssertEqual(idle["mux_ready"] as? Bool, true, "mux did not attach: \(idle)")
+            return ctrlSock
+        }
+        func windows(_ ctrlSock: String) throws -> [[String: Any]] {
+            let state = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"])
+            return try XCTUnwrap(state["windows"] as? [[String: Any]])
+        }
+        func quickWindow(_ ctrlSock: String) throws -> (index: Int, window: [String: Any])? {
+            try windows(ctrlSock).first { $0["is_quick_omp"] as? Bool == true }
+                .map { (try XCTUnwrap($0["index"] as? Int), $0) }
+        }
+        func paneIDs(_ window: [String: Any]) -> [String] {
+            ((window["tabs"] as? [[String: Any]]) ?? [])
+                .flatMap { ($0["panes"] as? [[String: Any]]) ?? [] }
+                .compactMap { $0["pane_id"] as? String }
+        }
+        func act(_ ctrlSock: String, _ command: [String: Any]) throws {
+            XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: command)["ok"] as? Bool, true, "\(command)")
+            XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 4000])["ok"] as? Bool, true)
+        }
+
+        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
+            return XCTFail("cterm-mux failed to bind \(muxSock)")
+        }
+        let first = try launchApp(0)
+        try act(first, ["cmd": "action", "name": "toggle_quick_omp"])
+        let created = try XCTUnwrap(try quickWindow(first), "toggle_quick_omp created no quick window")
+        XCTAssertEqual(created.window["is_visible"] as? Bool, true)
+        let originalPanes = paneIDs(created.window)
+        XCTAssertEqual(originalPanes.count, 1)
+
+        for name in ["new_tab", "split_right", "split_down"] {
+            try act(first, ["cmd": "action", "name": name, "window": created.index])
+        }
+        let afterMutations = try XCTUnwrap(try quickWindow(first))
+        XCTAssertEqual((afterMutations.window["tabs"] as? [Any])?.count, 1)
+        XCTAssertEqual(paneIDs(afterMutations.window), originalPanes)
+
+        try act(first, ["cmd": "action", "name": "quick_omp_history", "window": created.index])
+        let afterHistory = try XCTUnwrap(try quickWindow(first))
+        let historyPanes = paneIDs(afterHistory.window)
+        XCTAssertEqual(historyPanes.count, 1)
+        XCTAssertNotEqual(historyPanes, originalPanes, "History did not start a new pane")
+
+        try act(first, ["cmd": "key", "key_code": 0x35, "chars": "\u{1b}", "window": afterHistory.index])
+        let hidden = try XCTUnwrap(try quickWindow(first), "Escape closed instead of hiding")
+        XCTAssertEqual(hidden.window["is_visible"] as? Bool, false)
+        XCTAssertEqual(paneIDs(hidden.window), historyPanes)
+
+        try act(first, ["cmd": "action", "name": "toggle_quick_omp"])
+        let shown = try XCTUnwrap(try quickWindow(first))
+        XCTAssertEqual(shown.window["is_visible"] as? Bool, true)
+        XCTAssertEqual(shown.window["mux_id"] as? String, created.window["mux_id"] as? String)
+
+        _ = try Self.sendControl(socketPath: first, command: ["cmd": "action", "name": "quit"])
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) { !apps[0].0.isRunning }, "first cterm.app did not quit")
+
+        let second = try launchApp(1)
+        XCTAssertTrue(
+            Self.waitForCondition(timeoutSeconds: 5.0) { ((try? windows(second)) ?? []).count == 1 },
+            "quick window was restored: \((try? windows(second)) ?? [])"
+        )
+        XCTAssertNil(try quickWindow(second))
+    }
+
     private nonisolated static func waitForFile(_ path: String, timeoutSeconds: TimeInterval) -> Bool {
         waitForCondition(timeoutSeconds: timeoutSeconds) {
             FileManager.default.fileExists(atPath: path)

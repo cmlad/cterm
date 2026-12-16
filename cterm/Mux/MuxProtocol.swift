@@ -443,6 +443,8 @@ nonisolated struct MuxWindowManifest: Codable, Equatable, Sendable {
     var frame: MuxRect
     var tabs: [MuxTabManifest]
     var selectedTabID: MuxTabID
+    /// Global-hotkey quick omp window; never restored on reattach.
+    var isQuickOmp: Bool? = nil
 }
 
 nonisolated struct MuxWorkspaceManifest: Codable, Equatable, Sendable {

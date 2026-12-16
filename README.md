@@ -16,6 +16,7 @@ A minimal, native macOS terminal emulator built in Swift/AppKit on top of [Ghost
 
 | Shortcut | Action |
 |---|---|
+| `⌃⌥O` (global) | Show / hide the quick omp window: a floating panel running `omp` in `~/tmp/adhoc`, with **History** (`omp -r`); `Esc` hides it when the composer is empty and omp is idle |
 | `⌘N` | New Window |
 | `⌘T` | New Tab |
 | `⌘W` | Close Pane (closes tab/window on last pane) |

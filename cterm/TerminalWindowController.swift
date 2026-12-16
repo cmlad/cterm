@@ -83,6 +83,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     let muxWindowID: MuxWindowID
+    /// Global-hotkey quick omp window: one omp pane, no tab bar, no new tabs, splits, or forks.
+    let isQuickOmp: Bool
     unowned let session: MuxWorkspaceSession
     let runtime: GhosttyRuntime
     private(set) var tabs: [TerminalTab]
@@ -144,7 +146,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     convenience init(
         runtime: GhosttyRuntime,
         session: MuxWorkspaceSession,
-        initialContext: ghostty_surface_context_e
+        initialContext: ghostty_surface_context_e,
+        isQuickOmp: Bool = false
     ) throws {
         let surface = try GhosttySurfaceView(
             runtime: runtime,
@@ -153,7 +156,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         )
         self.init(
             runtime: runtime, session: session,
-            existingTab: TerminalTab(surface: surface), windowOrigin: nil
+            existingTab: TerminalTab(surface: surface), windowOrigin: nil,
+            isQuickOmp: isQuickOmp
         )
     }
 
@@ -162,16 +166,18 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         session: MuxWorkspaceSession,
         existingTab initialTab: TerminalTab,
         windowOrigin: NSPoint?,
-        muxWindowID: MuxWindowID = MuxWindowID()
+        muxWindowID: MuxWindowID = MuxWindowID(),
+        isQuickOmp: Bool = false
     ) {
         self.runtime = runtime
         self.session = session
         self.muxWindowID = muxWindowID
+        self.isQuickOmp = isQuickOmp
         Self.nextCreationOrder += 1
         creationOrder = Self.nextCreationOrder
         tabs = [initialTab]
 
-        let initialSize = NSSize(width: 920, height: 620)
+        let initialSize = isQuickOmp ? QuickOmp.windowSize : NSSize(width: 920, height: 620)
         let rootViewController = NSViewController()
         let rootView = NSView(frame: NSRect(origin: .zero, size: initialSize))
         rootView.wantsLayer = true
@@ -192,12 +198,31 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         self.tabBarView = tabBarView
         self.tabBarAccessory = TabBarAccessoryViewController(tabBarView: tabBarView)
 
-        let window = TerminalWindow(
-            contentRect: NSRect(origin: .zero, size: initialSize),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
+        let noActivate = session.appDelegate.noActivate
+        let window: NSWindow
+        if isQuickOmp {
+            let panel = QuickOmpPanel(
+                contentRect: NSRect(origin: .zero, size: initialSize),
+                styleMask: [.titled, .closable, .resizable, .fullSizeContentView, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.isFloatingPanel = true
+            panel.hidesOnDeactivate = false
+            panel.becomesKeyOnlyIfNeeded = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            panel.keepsOffscreen = noActivate
+            window = panel
+        } else {
+            let terminalWindow = TerminalWindow(
+                contentRect: NSRect(origin: .zero, size: initialSize),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            terminalWindow.keepsOffscreen = noActivate
+            window = terminalWindow
+        }
         window.appearance = NSAppearance(named: .darkAqua)
         window.title = initialTab.title
         window.titleVisibility = .hidden
@@ -208,8 +233,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         window.minSize = NSSize(width: 360, height: 240)
         window.contentViewController = rootViewController
         window.setContentSize(initialSize)
-        window.keepsOffscreen = session.appDelegate.noActivate
-        if window.keepsOffscreen {
+        if noActivate {
             window.setFrameOrigin(TerminalWindow.offscreenOrigin)
         } else if let windowOrigin {
             window.setFrameOrigin(windowOrigin)
@@ -233,7 +257,22 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         titlebarHeightSpacer.automaticallyAdjustsSize = false
         titlebarHeightSpacer.view = NSView(frame: NSRect(x: 0, y: 0, width: initialSize.width, height: 1))
         window.addTitlebarAccessoryViewController(titlebarHeightSpacer)
-        window.addTitlebarAccessoryViewController(tabBarAccessory)
+        let historyButton = isQuickOmp ? Self.makeHistoryButton() : nil
+        if let historyButton {
+            let accessory = NSTitlebarAccessoryViewController()
+            accessory.layoutAttribute = .trailing
+            let container = NSView(frame: NSRect(
+                x: 0, y: 0,
+                width: historyButton.frame.width + 12,
+                height: max(28, historyButton.frame.height)
+            ))
+            historyButton.setFrameOrigin(NSPoint(x: 0, y: floor((container.frame.height - historyButton.frame.height) / 2)))
+            container.addSubview(historyButton)
+            accessory.view = container
+            window.addTitlebarAccessoryViewController(accessory)
+        } else {
+            window.addTitlebarAccessoryViewController(tabBarAccessory)
+        }
         let topSeparator = NSView()
         topSeparator.wantsLayer = true
         topSeparator.translatesAutoresizingMaskIntoConstraints = false
@@ -270,12 +309,19 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
         super.init(window: window)
         applyServerTint()
-        window.shouldIgnoreHeaderDoubleClick = { [weak tabBarView] point in
-            tabBarView?.containsTab(atWindowPoint: point) == true
+        if let terminalWindow = window as? TerminalWindow {
+            terminalWindow.shouldIgnoreHeaderDoubleClick = { [weak tabBarView] point in
+                tabBarView?.containsTab(atWindowPoint: point) == true
+            }
+            terminalWindow.onHeaderDoubleClick = { [weak self] in
+                self?.toggleMaximizeWindowToVisibleFrame()
+            }
         }
-        window.onHeaderDoubleClick = { [weak self] in
-            self?.toggleMaximizeWindowToVisibleFrame()
+        if let panel = window as? QuickOmpPanel {
+            panel.onEscape = { [weak self] in self?.hideQuickOmpOnEscape() ?? false }
         }
+        historyButton?.target = self
+        historyButton?.action = #selector(showQuickOmpHistory(_:))
         tabBarView.onSelectTab = { [weak self] index in
             self?.selectTab(at: index)
         }
@@ -348,6 +394,105 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         fatalError("init(coder:) is not supported")
     }
 
+    // MARK: - Quick omp window
+
+    private static func makeHistoryButton() -> NSButton {
+        let button = NSButton(title: "History", target: nil, action: nil)
+        button.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: "History")
+        button.imagePosition = .imageLeading
+        button.isBordered = false
+        button.contentTintColor = .secondaryLabelColor
+        button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        button.toolTip = "Resume a previous omp session"
+        button.sizeToFit()
+        return button
+    }
+
+    @objc func showQuickOmpHistory(_ sender: Any?) {
+        replaceQuickOmpSession(resume: true)
+    }
+
+    /// Replaces the quick window's pane (ending its omp) with a fresh one running `omp`, or
+    /// `omp -r` (the session picker) when `resume` is true.
+    func replaceQuickOmpSession(resume: Bool) {
+        guard isQuickOmp, session.structuralMutationEnabled,
+              let oldTabID = tabs.first?.id,
+              var (workspace, windowIndex) = structuralProposal() else { return }
+        let paneID = MuxPaneID()
+        let tabID = MuxTabID()
+        do {
+            let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_WINDOW, paneID: paneID)
+            surface.queueInitialInput(QuickOmp.launchCommand(resume: resume))
+            workspace.windows[windowIndex].tabs = [MuxTabManifest(
+                id: tabID,
+                customTitle: nil,
+                root: .pane(paneID),
+                focusedPaneID: paneID,
+                zoomedPaneID: nil
+            )]
+            workspace.windows[windowIndex].selectedTabID = tabID
+            session.proposeStructuralChange(workspace) { [weak self, surface] _ in
+                guard let self else {
+                    surface.shutdown()
+                    return
+                }
+                let tab = TerminalTab(id: tabID, surface: surface)
+                self.attachTspOverlay(to: surface, in: tab.paneTree)
+                self.tabs.append(tab)
+                self.selectTab(at: self.tabs.count - 1)
+                self.applyCloseTab(id: oldTabID)
+                self.focusInitialSurface()
+            } reject: { [surface] in
+                surface.owner = nil
+                surface.shutdown()
+            }
+        } catch {
+            presentSurfaceError(error)
+        }
+    }
+
+    /// Hotkey: hides the quick window when it is showing and focused, else shows and focuses it.
+    func toggleQuickOmpVisibility() {
+        guard let window else { return }
+        if window.isVisible && isEffectivelyActiveWindow {
+            hideQuickOmp()
+        } else {
+            showQuickOmp()
+        }
+    }
+
+    func showQuickOmp() {
+        orderWindowRespectingNoActivate()
+        focusInitialSurface()
+    }
+
+    private func hideQuickOmp() {
+        window?.orderOut(nil)
+        synchronizeSurfaceState()
+    }
+
+    /// Escape hides the quick window only when omp would ignore it: empty composer, nothing
+    /// open on top (pickers, menus, find), and no running or blocked agent turn.
+    private func hideQuickOmpOnEscape() -> Bool {
+        guard !tabs.isEmpty else { return false }
+        let tab = selectedTab
+        if let surface = tab.focusedSurface {
+            if tab.paneTree.isSearchVisible(for: surface) { return false }
+            switch surface.attentionTracker.currentState {
+            case .working, .waiting: return false
+            case .idle, .finished, .failed: break
+            }
+            let tspSession = surface.tspSession
+            if tspSession.hasCaretAnchoredOverlay || tspSession.hasModalLayerOverlay { return false }
+            if let editor = surface.tspOverlayView?.nativeEditorView,
+               !editor.string.isEmpty || editor.hasMarkedText() {
+                return false
+            }
+        }
+        hideQuickOmp()
+        return true
+    }
+
     private func makeSurface(
         context: ghostty_surface_context_e,
         paneID: MuxPaneID = MuxPaneID()
@@ -391,7 +536,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         self.init(
             runtime: runtime, session: session, existingTab: first,
             windowOrigin: NSPoint(x: manifest.frame.x, y: manifest.frame.y),
-            muxWindowID: manifest.id
+            muxWindowID: manifest.id,
+            isQuickOmp: manifest.isQuickOmp == true
         )
         self.tabs = tabs
         self.selectedTabIndex = max(0, tabs.firstIndex { $0.id == manifest.selectedTabID } ?? 0)
@@ -416,7 +562,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func addNewTab() {
-        guard session.structuralMutationEnabled,
+        guard !isQuickOmp, session.structuralMutationEnabled,
               var (workspace, windowIndex) = structuralProposal() else { return }
         let paneID = MuxPaneID()
         let tabID = MuxTabID()
@@ -625,7 +771,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     private func splitFocusedPane(axis: PaneTree<GhosttySurfaceView>.Axis) {
         let targetTab = selectedTab
         let targetTabID = targetTab.id
-        guard canMutatePanes,
+        guard !isQuickOmp, canMutatePanes,
               let focused = targetTab.focusedSurface,
               var (workspace, windowIndex) = structuralProposal(),
               let tabIndex = workspace.windows[windowIndex].tabs.firstIndex(where: { $0.id == targetTabID })
@@ -685,6 +831,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }),
               let source = tabs[tabIndex].paneTree.leaves.first(where: { $0.paneNumber == paneNumber }) else {
             return nil
+        }
+        guard !isQuickOmp else {
+            return .error(kind: "unsupported", message: "Fork is disabled in the quick omp window")
         }
         guard session.structuralMutationEnabled else {
             return .error(kind: "busy", message: "cTerm is applying another workspace change")
@@ -1735,7 +1884,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let tab = selectedTab
         switch menuItem.action {
         case #selector(splitRight(_:)), #selector(splitDown(_:)):
-            return canMutatePanes
+            return canMutatePanes && !isQuickOmp
         case #selector(toggleMaximizePane(_:)):
             return tab.paneTree.leaves.count > 1 || tab.paneTree.zoomedLeaf != nil
         case #selector(equalizePanes(_:)):
@@ -1777,7 +1926,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             id: muxWindowID,
             frame: MuxRect(x: frame.minX, y: frame.minY, width: frame.width, height: frame.height),
             tabs: tabManifests,
-            selectedTabID: tabs[selectedTabIndex].id
+            selectedTabID: tabs[selectedTabIndex].id,
+            isQuickOmp: isQuickOmp ? true : nil
         )
     }
 

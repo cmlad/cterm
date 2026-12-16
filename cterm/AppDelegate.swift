@@ -93,6 +93,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 try startLocalSession(runtime: runtime)
             }
             if !noActivate {
+                // Test/agent instances never take the user's system-wide hotkey.
+                QuickOmpHotKey.register { [weak self] in self?.toggleQuickOmp() }
                 NSApp.activate(ignoringOtherApps: true)
             }
         } catch {
@@ -168,6 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        QuickOmpHotKey.unregister()
         dismissConnectingPanel()
         for session in allSessions {
             session.shutdownAllWindows()
@@ -204,6 +207,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         guard let localSession, localSession.structuralMutationEnabled else { return }
         localSession.createTerminalWindow(context: GHOSTTY_SURFACE_CONTEXT_WINDOW)
+    }
+
+    /// ⌃⌥O: toggles the quick omp window, which always lives on the local server.
+    func toggleQuickOmp() {
+        guard let localSession, localSession.muxAttachReady else {
+            NSSound.beep()
+            return
+        }
+        localSession.toggleQuickOmpWindow()
     }
 
     @IBAction func newTab(_ sender: Any?) {
@@ -828,7 +840,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Menu items tagged 1…9: cmd+1…8 select that window in creation order, cmd+9 the last window.
     @objc func selectWindowByNumber(_ sender: NSMenuItem) {
-        let controllers = allWindowControllers.sorted { $0.creationOrder < $1.creationOrder }
+        let controllers = allWindowControllers.filter { !$0.isQuickOmp }
+            .sorted { $0.creationOrder < $1.creationOrder }
         guard let index = TabBarView.tabIndex(forShortcutNumber: sender.tag, count: controllers.count) else { return }
         controllers[index].window?.makeKeyAndOrderFront(nil)
     }

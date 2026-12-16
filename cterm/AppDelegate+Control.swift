@@ -179,6 +179,7 @@ extension AppDelegate {
                 "title": win?.title ?? "",
                 "is_key": win?.isKeyWindow ?? false,
                 "is_visible": win?.isVisible ?? false,
+                "is_quick_omp": controller.isQuickOmp,
                 "first_responder": firstResponderDesc,
                 "frame": [
                     "x": Double(wf.origin.x),
@@ -346,6 +347,10 @@ extension AppDelegate {
             newWindow(nil)
             return ["ok": true]
         }
+        if name == "toggle_quick_omp" {
+            toggleQuickOmp()
+            return ["ok": true]
+        }
         if name == "restart_server" {
             guard localSession?.muxClient.isDefaultLocal == true else {
                 return ["ok": false, "error": "restart_server needs the default local endpoint"]
@@ -360,6 +365,8 @@ extension AppDelegate {
         switch name {
         case "new_tab":
             controller.addNewTab()
+        case "quick_omp_history":
+            controller.replaceQuickOmpSession(resume: true)
         case "close_pane":
             controller.closeFocusedPane(nil)
         case "split_right":

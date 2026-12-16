@@ -158,6 +158,53 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         }
     }
 
+    /// The live quick omp window; one left over from a previous launch (awaiting cleanup) is ignored.
+    var quickOmpController: TerminalWindowController? {
+        windowControllers.values.first { controller in
+            controller.isQuickOmp && !controller.allSurfaces.contains { exitedPaneIDs.contains($0.paneID) }
+        }
+    }
+
+    /// Global hotkey: toggles the quick omp window, creating it (running `omp` in
+    /// `QuickOmp.directory`) when none exists.
+    func toggleQuickOmpWindow() {
+        if let existing = quickOmpController {
+            existing.toggleQuickOmpVisibility()
+            return
+        }
+        guard structuralMutationEnabled else {
+            NSSound.beep()
+            return
+        }
+        do {
+            let controller = try TerminalWindowController(
+                runtime: runtime,
+                session: self,
+                initialContext: GHOSTTY_SURFACE_CONTEXT_WINDOW,
+                isQuickOmp: true
+            )
+            controller.allSurfaces.first?.queueInitialInput(QuickOmp.launchCommand(resume: false))
+            guard controller.window != nil, let windowManifest = controller.manifest() else {
+                controller.shutdown()
+                controller.close()
+                return
+            }
+            var proposed = authoritativeWorkspaceManifest
+            proposed.windows.append(windowManifest)
+            proposeStructuralChange(proposed) { [weak self, controller] _ in
+                guard let self else { return }
+                self.windowControllers[ObjectIdentifier(controller)] = controller
+                controller.showQuickOmp()
+            } reject: { [controller] in
+                controller.shutdown()
+                controller.close()
+            }
+        } catch {
+            NSLog("cterm: could not create quick omp window: %@", error.localizedDescription)
+            NSSound.beep()
+        }
+    }
+
     func detachAndClose() {
         guard !isDetaching else { return }
         isDetaching = true
@@ -544,6 +591,15 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         pendingStructuralCommit = nil
         let displayManifest = normalizedManifestForDisplay(manifest)
         let local = workspaceManifest()
+        // A fresh attach (app launch) never restores quick omp windows. They still get hidden
+        // mirrors (bootstrap needs one per pane); the exited-pane cleanup ends them once ready.
+        let prunesQuickOmp = local.windows.isEmpty
+        if prunesQuickOmp {
+            exitedPaneIDs.formUnion(
+                manifest.windows.filter { $0.isQuickOmp == true }
+                    .flatMap(\.tabs).flatMap { $0.root.paneIDs }
+            )
+        }
         let canReuseMirrors = !client.replacedServerInstance
             && !local.windows.isEmpty
             && local == displayManifest
@@ -552,7 +608,8 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         } else {
             rebuildWorkspace(displayManifest)
         }
-        if displayManifest.windows.isEmpty {
+        let keepsWindow = displayManifest.windows.contains { !prunesQuickOmp || $0.isQuickOmp != true }
+        if !keepsWindow {
             createTerminalWindow(context: GHOSTTY_SURFACE_CONTEXT_WINDOW)
         } else if isSingleWindow, manifest.windows.count > 1 {
             muxClient.updateLayout(displayManifest)
@@ -581,13 +638,14 @@ final class MuxWorkspaceSession: MuxClientDelegate {
     func muxClientReady(_ client: MuxClient) {
         muxAttachReady = true
         onAttachReady?()
-        for controller in windowControllers.values {
+        // A quick omp window that survived a reconnect stays hidden until its hotkey.
+        for controller in windowControllers.values where !controller.isQuickOmp {
             controller.refreshServerLabel()
             presentWindow(controller, makeKey: false)
         }
-        let preferred = client.manifest.windows.first.flatMap { window in
+        let preferred = client.manifest.windows.first(where: { $0.isQuickOmp != true }).flatMap { window in
             windowControllers.values.first { $0.muxWindowID == window.id }
-        } ?? windowControllers.values.first
+        } ?? windowControllers.values.first { !$0.isQuickOmp }
         if let preferred {
             presentWindow(preferred, makeKey: true)
             preferred.focusInitialSurface()
