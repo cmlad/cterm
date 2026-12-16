@@ -390,7 +390,7 @@ final class UiSnapshotTests: XCTestCase {
                 if c.blueComponent - c.redComponent > 0.3 { blue += 1 }
             }
         }
-        XCTAssertEqual(blue, 0, "the clicked chip keeps its muted folder and bright name")
+        XCTAssertEqual(blue, 0, "the clicked path keeps its inline-code color")
     }
 
     // MARK: - Fixture 4: TabBarView States

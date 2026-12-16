@@ -2164,27 +2164,14 @@ extension TspTextFormatter {
         return components.url
     }
 
-    /// A compact path chip: directory muted, name strong, position quiet; a link opening the file.
+    /// A file location: styled like inline code, one color and weight; a link opening the file.
     static func locationChip(_ text: String, location: MarkdownLocation, size: CGFloat) -> NSAttributedString {
-        let pointSize = max(10.5, size - 0.5)
-        let font = TspPalette.monoFont(size: pointSize)
-        let path = location.path
-        let cut = path.lastIndex(of: "/").map { path.index(after: $0) } ?? path.startIndex
-        let paragraph = TspPalette.bodyParagraphStyle()
-        let out = NSMutableAttributedString()
-        out.append(NSAttributedString(string: String(path[..<cut]), attributes: [
-            .font: font, .foregroundColor: TspPalette.muted, .paragraphStyle: paragraph,
-        ]))
-        out.append(NSAttributedString(string: String(path[cut...]), attributes: [
-            .font: TspPalette.monoFont(size: pointSize, weight: .medium),
-            .foregroundColor: TspPalette.fg,
-            .paragraphStyle: paragraph,
-        ]))
-        out.append(NSAttributedString(string: String(text.dropFirst(path.count)), attributes: [
-            .font: font, .foregroundColor: TspPalette.dim, .paragraphStyle: paragraph,
-        ]))
+        let out = NSMutableAttributedString(string: text, attributes: [
+            .font: TspPalette.monoFont(size: max(10.5, size - 0.5), weight: .light),
+            .foregroundColor: TspPalette.code,
+            .paragraphStyle: TspPalette.bodyParagraphStyle(),
+        ])
         let range = NSRange(location: 0, length: out.length)
-        out.addAttribute(.backgroundColor, value: TspPalette.pillBg, range: range)
         out.addAttribute(.toolTip, value: text, range: range)
         if let url = locationURL(location, cwd: markdownContext.cwd) {
             out.addAttribute(.link, value: url, range: range)
