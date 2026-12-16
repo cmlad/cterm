@@ -85,7 +85,7 @@ final class TabBarView: NSView {
     override init(frame frameRect: NSRect) {
         serverLabel = NSTextField(labelWithString: "")
         serverLabel.font = .boldSystemFont(ofSize: 12)
-        serverLabel.textColor = .labelColor
+        serverLabel.textColor = .systemRed
         serverLabel.lineBreakMode = .byClipping
         serverLabel.isHidden = true
         dropIndicator = NSView()

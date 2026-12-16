@@ -98,6 +98,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let serverLabel = session.serverLabel
         tabBarView.serverName = serverLabel?.text
         tabBarView.serverToolTip = serverLabel?.toolTip
+        for tab in tabs { tab.paneTree.serverName = serverLabel?.text }
     }
 
     var controlTabBarView: TabBarView { tabBarView }
@@ -1520,6 +1521,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let previousTab = lastActiveTab
         let tab = selectedTab
         lastActiveTab = tab
+        tab.paneTree.serverName = session.serverLabel?.text
         isMountingTab = true
         installPaneRoot()
         if let root = tab.paneTree.rootViewController,
