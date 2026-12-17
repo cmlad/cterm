@@ -64,14 +64,21 @@ final class TabBarView: NSView {
     /// X where the first tab starts: past the remote server label when one is shown.
     private var tabsOriginX: CGFloat = TabBarView.leadingPadding
 
+    /// Remote-server tint from `TabBarPalette.tint(forHost:)`; `nil` for the local server.
+    var serverTint: Int? {
+        didSet {
+            guard serverTint != oldValue else { return }
+            for itemView in itemViews { itemView.tint = serverTint }
+            layer?.backgroundColor = serverTint.map { TabBarPalette.barBackground(tint: $0) }
+        }
+    }
+
     /// Remote server shown in bold before the first tab; `nil` for the local server.
     var serverName: String? {
         didSet {
             guard serverName != oldValue else { return }
             serverLabel.stringValue = serverName ?? ""
             serverLabel.isHidden = serverName == nil
-            for itemView in itemViews { itemView.isRemote = serverName != nil }
-            layer?.backgroundColor = serverName == nil ? nil : TabBarPalette.barBackground(remote: true)
             tabsOriginX = serverName == nil
                 ? Self.leadingPadding
                 : Self.leadingPadding + ceil(serverLabel.fittingSize.width) + 8
@@ -137,7 +144,7 @@ final class TabBarView: NSView {
         while itemViews.count < items.count {
             let index = itemViews.count
             let itemView = TabItemView()
-            itemView.isRemote = serverName != nil
+            itemView.tint = serverTint
             itemView.onMouseDown = { [weak self] event in
                 self?.trackDrag(from: index, downEvent: event)
             }
@@ -358,27 +365,106 @@ private final class NonInteractiveImageView: NSImageView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-/// Title-bar colors; remote-server windows use a red-tinted set so they are recognizable at a glance.
+/// Title-bar colors. Remote-server windows are tinted so they are recognizable at a glance; the tint's
+/// hue is hashed from the host name, so different servers get different colors. A `nil` tint is the
+/// neutral local palette.
 @MainActor
 enum TabBarPalette {
-    static func barBackground(remote: Bool) -> CGColor {
-        remote ? rgb(0x24, 0x0c, 0x0c) : rgb(0x00, 0x00, 0x00)
+    static let tintCount = 8
+
+    /// Stable across launches (FNV-1a, not `hashValue`, which is seeded per process).
+    static func tint(forHost host: String) -> Int {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in host.lowercased().utf8 {
+            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+        }
+        return Int(hash % UInt64(tintCount))
     }
 
-    static func activeTab(remote: Bool) -> CGColor {
-        remote ? rgb(0x4d, 0x1c, 0x1c) : rgb(0x26, 0x26, 0x26)
+    static func barBackground(tint: Int?) -> CGColor { color(.bar, tint) }
+    static func activeTab(tint: Int?) -> CGColor { color(.activeTab, tint) }
+    static func tabSeparator(tint: Int?) -> CGColor { color(.tabSeparator, tint) }
+    static func contentSeparator(tint: Int?) -> CGColor { color(.contentSeparator, tint) }
+
+    private enum Role: Int { case bar, activeTab, tabSeparator, contentSeparator }
+
+    private static let local: [CGColor] = [
+        rgb(0x00, 0x00, 0x00), rgb(0x26, 0x26, 0x26), rgb(0x22, 0x22, 0x22), rgb(0x33, 0x33, 0x33),
+    ]
+
+    /// Tint 0 is this red set; tint n keeps each color's OKLCH lightness and chroma and rotates its
+    /// hue by n/tintCount of a turn, so every tint reads equally bright.
+    private static let red: [(Int, Int, Int)] = [
+        (0x24, 0x0c, 0x0c), (0x4d, 0x1c, 0x1c), (0x3d, 0x18, 0x18), (0x5c, 0x24, 0x24),
+    ]
+
+    private static let tinted: [[CGColor]] = (0..<tintCount).map { tint in
+        let rotation = Double(tint) * 2 * .pi / Double(tintCount)
+        return red.map { hueRotated($0, by: rotation) }
     }
 
-    static func tabSeparator(remote: Bool) -> CGColor {
-        remote ? rgb(0x3d, 0x18, 0x18) : rgb(0x22, 0x22, 0x22)
-    }
-
-    static func contentSeparator(remote: Bool) -> CGColor {
-        remote ? rgb(0x5c, 0x24, 0x24) : rgb(0x33, 0x33, 0x33)
+    private static func color(_ role: Role, _ tint: Int?) -> CGColor {
+        guard let tint else { return local[role.rawValue] }
+        return tinted[tint % tintCount][role.rawValue]
     }
 
     private static func rgb(_ r: Int, _ g: Int, _ b: Int) -> CGColor {
         NSColor(srgbRed: CGFloat(r) / 255.0, green: CGFloat(g) / 255.0, blue: CGFloat(b) / 255.0, alpha: 1.0).cgColor
+    }
+
+    /// Rotates an sRGB color's OKLCH hue, lowering chroma only as far as needed to stay inside sRGB.
+    private static func hueRotated(_ srgb: (Int, Int, Int), by rotation: Double) -> CGColor {
+        let (l, a, b) = oklab(fromLinear: (linear(srgb.0), linear(srgb.1), linear(srgb.2)))
+        let chroma = (a * a + b * b).squareRoot()
+        let hue = atan2(b, a) + rotation
+        func atChroma(_ c: Double) -> (Double, Double, Double) {
+            linearRGB(fromOklab: (l, c * cos(hue), c * sin(hue)))
+        }
+        func inGamut(_ rgb: (Double, Double, Double)) -> Bool {
+            [rgb.0, rgb.1, rgb.2].allSatisfy { $0 >= -1e-6 && $0 <= 1 + 1e-6 }
+        }
+        var rgb = atChroma(chroma)
+        if !inGamut(rgb) {
+            var low = 0.0, high = chroma
+            for _ in 0..<24 {
+                let mid = (low + high) / 2
+                if inGamut(atChroma(mid)) { low = mid } else { high = mid }
+            }
+            rgb = atChroma(low)
+        }
+        return NSColor(srgbRed: gamma(rgb.0), green: gamma(rgb.1), blue: gamma(rgb.2), alpha: 1.0).cgColor
+    }
+
+    private static func linear(_ component: Int) -> Double {
+        let c = Double(component) / 255.0
+        return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    private static func gamma(_ c: Double) -> CGFloat {
+        let c = min(max(c, 0), 1)
+        return CGFloat(c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055)
+    }
+
+    private static func oklab(fromLinear rgb: (Double, Double, Double)) -> (Double, Double, Double) {
+        let l = cbrt(0.4122214708 * rgb.0 + 0.5363325363 * rgb.1 + 0.0514459929 * rgb.2)
+        let m = cbrt(0.2119034982 * rgb.0 + 0.6806995451 * rgb.1 + 0.1073969566 * rgb.2)
+        let s = cbrt(0.0883024619 * rgb.0 + 0.2817188376 * rgb.1 + 0.6299787005 * rgb.2)
+        return (
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+        )
+    }
+
+    private static func linearRGB(fromOklab lab: (Double, Double, Double)) -> (Double, Double, Double) {
+        let l = pow(lab.0 + 0.3963377774 * lab.1 + 0.2158037573 * lab.2, 3)
+        let m = pow(lab.0 - 0.1055613458 * lab.1 - 0.0638541728 * lab.2, 3)
+        let s = pow(lab.0 - 0.0894841775 * lab.1 - 1.2914855480 * lab.2, 3)
+        return (
+            4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+        )
     }
 }
 
@@ -397,9 +483,9 @@ private final class TabItemView: NSView {
         alpha: 1.0
     )
 
-    var isRemote = false {
+    var tint: Int? {
         didSet {
-            guard isRemote != oldValue else { return }
+            guard tint != oldValue else { return }
             applyBackgroundColors()
         }
     }
@@ -483,7 +569,7 @@ private final class TabItemView: NSView {
 
         rightSeparator = NSView()
         rightSeparator.wantsLayer = true
-        rightSeparator.layer?.backgroundColor = TabBarPalette.tabSeparator(remote: false)
+        rightSeparator.layer?.backgroundColor = TabBarPalette.tabSeparator(tint: nil)
         rightSeparator.translatesAutoresizingMaskIntoConstraints = false
 
         super.init(frame: frameRect)
@@ -596,9 +682,9 @@ private final class TabItemView: NSView {
 
     private func applyBackgroundColors() {
         layer?.backgroundColor = lastItem?.isSelected == true
-            ? TabBarPalette.activeTab(remote: isRemote)
-            : TabBarPalette.barBackground(remote: isRemote)
-        rightSeparator.layer?.backgroundColor = TabBarPalette.tabSeparator(remote: isRemote)
+            ? TabBarPalette.activeTab(tint: tint)
+            : TabBarPalette.barBackground(tint: tint)
+        rightSeparator.layer?.backgroundColor = TabBarPalette.tabSeparator(tint: tint)
     }
 
     func setShortcutHint(_ hint: String?) {

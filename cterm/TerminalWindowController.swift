@@ -104,11 +104,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         applyServerTint()
     }
 
-    /// Red-tints the title strip (behind and between tabs) for remote-server windows.
+    /// Tints the tab bar and title strip (behind and between tabs) with the remote host's color.
     private func applyServerTint() {
-        let remote = session.serverLabel != nil
-        rootViewController.view.layer?.backgroundColor = TabBarPalette.barBackground(remote: remote)
-        topSeparator.layer?.backgroundColor = TabBarPalette.contentSeparator(remote: remote)
+        let tint = session.remoteHost.map(TabBarPalette.tint(forHost:))
+        tabBarView.serverTint = tint
+        rootViewController.view.layer?.backgroundColor = TabBarPalette.barBackground(tint: tint)
+        topSeparator.layer?.backgroundColor = TabBarPalette.contentSeparator(tint: tint)
     }
 
     var controlTabBarView: TabBarView { tabBarView }
@@ -204,6 +205,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let serverLabel = session.serverLabel
         tabBarView.serverName = serverLabel?.text
         tabBarView.serverToolTip = serverLabel?.toolTip
+        tabBarView.serverTint = session.remoteHost.map(TabBarPalette.tint(forHost:))
         self.tabBarView = tabBarView
         self.tabBarAccessory = TabBarAccessoryViewController(tabBarView: tabBarView)
 

@@ -479,16 +479,19 @@ final class UiSnapshotTests: XCTestCase {
     }
 
     func testSnapshotTabBarRemoteServer() throws {
-        let tabBar = TabBarView(frame: NSRect(x: 0, y: 0, width: 600, height: 28))
-        tabBar.serverName = "gpu-node-04"
-        let items: [TabBarView.Item] = [
-            .init(title: "zsh ~", isSelected: true, isMaximized: false),
-            .init(title: "htop", isSelected: false, isMaximized: false),
-        ]
-        let window = makeOffscreenWindow(width: 600, height: 28, contentView: tabBar)
-        tabBar.update(items: items, availableWidth: 600)
+        for tint in 0..<TabBarPalette.tintCount {
+            let tabBar = TabBarView(frame: NSRect(x: 0, y: 0, width: 600, height: 28))
+            tabBar.serverName = "gpu-node-04"
+            tabBar.serverTint = tint
+            let items: [TabBarView.Item] = [
+                .init(title: "zsh ~", isSelected: true, isMaximized: false),
+                .init(title: "htop", isSelected: false, isMaximized: false),
+            ]
+            let window = makeOffscreenWindow(width: 600, height: 28, contentView: tabBar)
+            tabBar.update(items: items, availableWidth: 600)
 
-        try renderAndAudit(name: "tabbar_remote", view: tabBar, window: window)
+            try renderAndAudit(name: "tabbar_remote_tint\(tint)", view: tabBar, window: window)
+        }
     }
 
     func testSnapshotTabBarShortcutHints() throws {
