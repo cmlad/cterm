@@ -903,12 +903,16 @@ extension NSTextView {
             }) else { return nil }
             let inLine = NSPoint(x: local.x - line.typographicBounds.minX, y: local.y - line.typographicBounds.minY)
             let paragraph = content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location)
-            nearest = paragraph + line.characterIndex(for: inLine)
+            // Either lookup reports NSNotFound (Int.max) for a point outside the text; adding it traps.
+            let inLineIndex = line.characterIndex(for: inLine)
+            guard paragraph != NSNotFound, inLineIndex != NSNotFound else { return nil }
+            nearest = paragraph + inLineIndex
         } else {
             guard let lm = layoutManager, let container = textContainer else { return nil }
             let p = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
             nearest = lm.characterIndexForGlyph(at: lm.glyphIndex(for: p, in: container))
         }
+        guard nearest != NSNotFound else { return nil }
         // `nearest` is the closest caret position: the hit glyph is the one before or after it.
         for index in [nearest, nearest - 1] where index >= 0 && index < length {
             if let rect = tspRect(forCharacterRange: NSRange(location: index, length: 1)), rect.contains(point) {
