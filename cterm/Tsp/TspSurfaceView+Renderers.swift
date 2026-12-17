@@ -182,6 +182,30 @@ extension TspSurfaceView {
         sans: Bool,
         nowMs: Double
     ) -> NSView {
+        if node.role == "omp.secret-paste.value" {
+            // head · censor · tail are one masked token split into mono runs: separate labels would
+            // read as three words (row gap plus each field's padding), so draw them as one label.
+            // The censor is random filler for the hidden middle; dim it and set each part off with a
+            // dimmed `…` so the filler never reads as part of the secret.
+            let attr = NSMutableAttributedString()
+            let size: CGFloat = isBuildingDock ? 14 : 13
+            for child in node.children.compactMap({ doc.node($0) }) {
+                guard let spans = child.props["spans"]?.arrayValue else { continue }
+                if attr.length > 0 {
+                    attr.append(NSAttributedString(string: "…", attributes: [
+                        .font: TspPalette.monoFont(size: size),
+                        .foregroundColor: TspPalette.muted,
+                    ]))
+                }
+                attr.append(TspTextFormatter.attributedString(
+                    forSpans: spans,
+                    sans: sans,
+                    baseSize: size,
+                    baseColor: child.role == "omp.secret-paste.censor" ? TspPalette.muted : TspPalette.color(forTone: nil)
+                ))
+            }
+            return makeLabel(attr, selectable: true, wraps: false)
+        }
         let isWorkingRow = (orientation == .horizontal && node.role == "omp.working")
         var visibleChildren = node.children.compactMap { doc.node($0) }.filter { child in
             if orientation == .vertical {

@@ -228,6 +228,44 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tsp_picker_overlay", view: view, window: window)
     }
 
+    /// omp's secret-paste prompt: the masked value (head · censor · tail mono runs in a gapless row)
+    /// reads as one token, not three words split by the row's default gap.
+    func testSnapshotTspSecretPasteValueIsOneToken() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:sec","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:sec","s":1,"ops":[
+          ["add","main","s:sec",null,{"id":"main","k":"col"}],
+          ["add","dock","s:sec",null,{"id":"dock","k":"col"}],
+          ["add","o","dock",null,{"id":"o","k":"col","p":{"role":"omp.overlay.hook-select"},"c":[
+            {"id":"o/head","k":"col","p":{"role":"omp.hook-select.head","gap":"xs"},"c":[
+              {"id":"o/line","k":"row","p":{"role":"omp.secret-paste.line","align":"center","gap":"md"},"c":[
+                {"id":"o/title","k":"text","p":{"role":"omp.hook-select.title","spans":[{"t":"Looks like a secret"}]}},
+                {"id":"o/value","k":"row","p":{"role":"omp.secret-paste.value","align":"center"},"c":[
+                  {"id":"o/value/head","k":"text","p":{"spans":[{"t":"ghp_","s":"mono"}]}},
+                  {"id":"o/value/censor","k":"text","p":{"role":"omp.secret-paste.censor","spans":[{"t":"xK3mQ9pLw2","s":"mono"}]}},
+                  {"id":"o/value/tail","k":"text","p":{"spans":[{"t":"a1B9","s":"mono"}]}}]},
+                {"id":"o/facts","k":"text","p":{"role":"omp.secret-paste.facts","spans":[{"t":"GitHub token · 40 chars","s":"muted"}]}}]}]}]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 760, height: 320, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_secret_paste_value", view: view, window: window)
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        let value = try XCTUnwrap(find("tsp:o/value", in: view) as? NSTextField)
+        XCTAssertEqual(value.stringValue, "ghp_…xK3mQ9pLw2…a1B9")
+    }
+
     /// omp's docked ask in a short pane: question tabs that outgrow the line (a sideways strip), radio
     /// and check rows with a tag and details, the countdown ring, and the footer kept in the pane while
     /// the options scroll.
