@@ -93,7 +93,6 @@ final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDele
 
     private func setupViews() {
         TspOptionMenuStyle.configureTableView(tableView, dataSource: self, delegate: self, target: self)
-        tableView.action = #selector(handleClick)
 
         tableScroll.translatesAutoresizingMaskIntoConstraints = false
         tableScroll.drawsBackground = false
@@ -127,11 +126,28 @@ final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDele
     }
 
     override func mouseMoved(with event: NSEvent) {
-        let pt = tableView.convert(event.locationInWindow, from: nil)
-        let row = tableView.row(at: pt)
-        if options.indices.contains(row), row != highlightedIndex {
-            setHighlightedIndex(row)
+        let idx = rowIndex(at: event)
+        if options.indices.contains(idx), idx != highlightedIndex {
+            setHighlightedIndex(idx)
         }
+    }
+
+    /// The popover owns its clicks: a row picks on mouse-down, first click included, without the
+    /// table's tracking loop (which drops the first click in a window that is not key).
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        let idx = rowIndex(at: event)
+        guard options.indices.contains(idx) else { return }
+        onSelect?(options[idx].id)
+    }
+
+    private func rowIndex(at event: NSEvent) -> Int {
+        tableView.row(at: tableView.convert(event.locationInWindow, from: nil))
     }
 
     override func layout() {
@@ -180,12 +196,6 @@ final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDele
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
         false
-    }
-
-    @objc private func handleClick() {
-        let row = tableView.clickedRow
-        guard options.indices.contains(row) else { return }
-        onSelect?(options[row].id)
     }
 }
 

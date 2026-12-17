@@ -1384,6 +1384,7 @@ extension TspSurfaceView {
         for effortNode in effortNodes {
             let v = buildEffort(effortNode)
             let chip = attachActionsIfNeeded(v, node: effortNode, surface: surface)
+            chip.identifier = NSUserInterfaceItemIdentifier("tsp:\(effortNode.id)")
             if let tooltip = effortNode.props["title"]?.stringValue, !tooltip.isEmpty {
                 chip.toolTip = tooltip
             }
@@ -3749,6 +3750,8 @@ extension TspSurfaceView {
                 popover.confirmSelection()
                 return nil
             default:
+                // Any other key (typing, Alt+P opening the model picker) closes the menu first.
+                self.dismissActiveOptionMenu()
                 return event
             }
         }

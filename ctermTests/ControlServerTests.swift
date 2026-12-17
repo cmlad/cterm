@@ -629,6 +629,154 @@ final class ControlServerTests: XCTestCase {
         XCTAssertNil(try quickWindow(second))
     }
 
+    /// The session model switch, full stack (`cterm-mux` PTY + `cterm.app` + control socket) on omp
+    /// 19.7.1's real composer: the model chip (clicked at its center, the gap that used to be dead)
+    /// and Alt+P reach omp's PTY, the effort menu opens above its chip and sends the level picked,
+    /// and omp's model picker — with its `chart` preview — is drawn instead of rejected.
+    func testLiveModelSwitchControlsReachThePty() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
+        )
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures")
+        func fixture(_ name: String) throws -> String {
+            let value = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtures.appendingPathComponent(name)))
+            return String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
+        }
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-e2e-model-mux-\(runID).sock"
+        let ctrlSock = "/tmp/cterm-e2e-model-ctrl-\(runID).sock"
+        let readyPath = "/tmp/cterm-e2e-model-ready-\(runID)"
+        let goPath = "/tmp/cterm-e2e-model-go-\(runID)"
+        let inputLog = "/tmp/cterm-e2e-model-input-\(runID).bin"
+        let composerPath = "/tmp/cterm-e2e-model-composer-\(runID).apc"
+        let pickerPath = "/tmp/cterm-e2e-model-picker-\(runID).apc"
+        let scriptPath = "/tmp/cterm-e2e-model-omp-\(runID).sh"
+        let muxProc = Process()
+        muxProc.executableURL = muxBin
+        muxProc.arguments = ["serve", "--socket", muxSock]
+        muxProc.standardOutput = FileHandle.nullDevice
+        muxProc.standardError = FileHandle.nullDevice
+        try muxProc.run()
+        var cleanEnv = ProcessInfo.processInfo.environment
+        for key in ["CTERM_MUX_SOCKET", "CTERM_CONTROL_SOCKET", "TERN_PANE_SOCKET", "TERN_BLOCK_ID"] {
+            cleanEnv.removeValue(forKey: key)
+        }
+        let appProc = Process()
+        appProc.executableURL = appBin
+        appProc.environment = cleanEnv
+        appProc.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
+        appProc.standardOutput = FileHandle.nullDevice
+        appProc.standardError = FileHandle.nullDevice
+        defer {
+            if appProc.isRunning { appProc.terminate() }
+            if muxProc.isRunning { muxProc.terminate() }
+            for path in [muxSock, ctrlSock, readyPath, goPath, inputLog, composerPath, pickerPath, scriptPath] { unlink(path) }
+        }
+        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else { return XCTFail("cterm-mux failed to bind \(muxSock)") }
+        try appProc.run()
+        guard Self.waitForFile(ctrlSock, timeoutSeconds: 8.0) else { return XCTFail("cterm.app failed to bind \(ctrlSock)") }
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 6000])["mux_ready"] as? Bool, true)
+
+        func control(_ command: [String: Any]) throws -> [String: Any] {
+            let reply = try Self.sendControl(socketPath: ctrlSock, command: command)
+            XCTAssertEqual(reply["ok"] as? Bool, true, "\(command) → \(reply)")
+            return reply
+        }
+        func ptyInput() -> String {
+            String(decoding: (try? Data(contentsOf: URL(fileURLWithPath: inputLog))) ?? Data(), as: UTF8.self)
+        }
+        func waitForInput(_ needle: String, _ what: String) {
+            XCTAssertTrue(
+                Self.waitForCondition(timeoutSeconds: 5.0) { ptyInput().contains(needle) },
+                "\(what): omp's PTY never got \(needle.debugDescription); got \(ptyInput().debugDescription)"
+            )
+        }
+        func tree() throws -> [String: Any] {
+            try XCTUnwrap(try control(["cmd": "view_tree", "target": "tsp", "max_depth": 80])["tree"] as? [String: Any])
+        }
+        func nodes(_ root: [String: Any], _ match: ([String: Any]) -> Bool) -> [[String: Any]] {
+            let kids = (root["children"] as? [[String: Any]]) ?? []
+            return (match(root) ? [root] : []) + kids.flatMap { nodes($0, match) }
+        }
+        func frame(_ node: [String: Any]) throws -> NSRect {
+            let f = try XCTUnwrap(node["frame"] as? [String: Any])
+            func n(_ k: String) throws -> CGFloat { CGFloat(try XCTUnwrap(f[k] as? NSNumber).doubleValue) }
+            return NSRect(x: try n("x"), y: try n("y"), width: try n("w"), height: try n("h"))
+        }
+
+        // The pane plays omp over the real PTY (mux authority → app mirror → back): it prints omp's
+        // frames as APCs and logs everything cterm writes back in `inputLog`. The model picker frame
+        // follows once the test creates `goPath`, as omp answers `status.model` / Alt+P.
+        func apc(_ payloads: [String]) -> Data {
+            Data(payloads.map { "\u{1B}_tsp;\($0)\u{1B}\\" }.joined().utf8)
+        }
+        let composer = try fixture("omp-19.7.1-composer.json")
+        try apc([
+            #"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"],"ver":"19.7.1"}"#,
+            #"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session","chat":true}"#,
+            #"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","dock/composer","dock",null,{"id":"dock/composer","k":"col","c":[\#(composer)]}],["add","layer","s:1",null,{"id":"layer","k":"col"}],["focus","dock/composer/composer/line/input"]]}"#,
+        ]).write(to: URL(fileURLWithPath: composerPath))
+        try apc([
+            #"f;{"sf":"s:1","s":2,"ops":[["add","layer/0","layer",null,\#(try fixture("omp-19.7.1-model-picker.json"))]]}"#,
+        ]).write(to: URL(fileURLWithPath: pickerPath))
+        // The capturing `cat` stays in the foreground: a background job of `sh` reads /dev/null.
+        try """
+        stty raw -echo
+        (cat '\(composerPath)'; touch '\(readyPath)'
+         while [ ! -e '\(goPath)' ]; do sleep 0.05; done
+         cat '\(pickerPath)') &
+        cat > '\(inputLog)'
+        """.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+        _ = try control(["cmd": "send_pty", "text": "sh '\(scriptPath)'\n"])
+        XCTAssertTrue(Self.waitForFile(readyPath, timeoutSeconds: 5.0), "fake omp did not start")
+        waitForInput(#""ev":"ack""#, "omp's composer frame")
+        _ = try control(["cmd": "wait_idle", "timeout_ms": 3000])
+
+        // 1. Model chip: `click-node` aims at the chip's center, between the name and the effort.
+        _ = try control(["cmd": "click", "target": "tsp", "node_id": "dock/composer/composer/bar/model"])
+        waitForInput(#""act":"status.model""#, "model chip click")
+
+        // 2. Alt+P from the composer: the meta sequence, not `π`.
+        _ = try control(["cmd": "key", "chars": "π", "chars_ignoring_mods": "p", "key_code": 0x23, "modifiers": ["option"]])
+        waitForInput("\u{1B}p", "Alt+P")
+        XCTAssertFalse(ptyInput().contains("π"), "Alt+P must not type π")
+
+        // 3. Effort chip: the menu opens inside the pane, right above the chip; a click picks a level.
+        let effortId = "dock/composer/composer/bar/model/effort"
+        _ = try control(["cmd": "click", "target": "tsp", "node_id": effortId])
+        _ = try control(["cmd": "wait_idle", "timeout_ms": 2000])
+        let opened = try tree()
+        let pane = try frame(opened)
+        let chip = try frame(try XCTUnwrap(nodes(opened) { $0["id"] as? String == "tsp:\(effortId)" }.first, "effort chip"))
+        let menuNode = try XCTUnwrap(nodes(opened) { $0["class"] as? String == "TspOptionMenuPopover" }.first, "effort menu did not open")
+        let menu = try frame(menuNode)
+        XCTAssertTrue(pane.contains(menu), "effort menu \(menu) must sit inside the pane \(pane)")
+        XCTAssertLessThanOrEqual(menu.maxY, chip.minY, "effort menu \(menu) opens above its chip \(chip)")
+        XCTAssertLessThan(chip.minY - menu.maxY, 20, "effort menu stays next to its chip")
+        let high = try frame(try XCTUnwrap(nodes(menuNode) { $0["text"] as? String == "high" }.first, "no `high` row"))
+        _ = try control(["cmd": "click", "target": "tsp", "x": high.midX, "y": high.midY])
+        waitForInput(#""act":"thinking.set""#, "effort pick")
+        waitForInput(#""value":"high""#, "effort pick")
+        _ = try control(["cmd": "wait_idle", "timeout_ms": 2000])
+        XCTAssertTrue(nodes(try tree()) { $0["class"] as? String == "TspOptionMenuPopover" }.isEmpty, "picking closes the menu")
+
+        // 4. omp's answer to the model chip / Alt+P: its model picker, `chart` preview and all.
+        FileManager.default.createFile(atPath: goPath, contents: nil)
+        waitForInput(#""s":2"#, "omp's model picker frame acknowledged")
+        _ = try control(["cmd": "wait_idle", "timeout_ms": 3000])
+        let withPicker = try tree()
+        let picker = try XCTUnwrap(nodes(withPicker) { $0["class"] as? String == "TspPickerView" }.first, "model picker not drawn")
+        XCTAssertGreaterThan(try frame(picker).height, 100)
+        XCTAssertFalse(nodes(picker) { $0["text"] as? String == "Gemini 4 Neon" }.isEmpty, "model rows not drawn")
+        XCTAssertFalse(ptyInput().contains(#""ev":"error""#), "cterm rejected omp's frame: \(ptyInput().debugDescription)")
+    }
+
     private nonisolated static func waitForFile(_ path: String, timeoutSeconds: TimeInterval) -> Bool {
         waitForCondition(timeoutSeconds: timeoutSeconds) {
             FileManager.default.fileExists(atPath: path)

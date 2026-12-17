@@ -50,14 +50,13 @@ final class TspTests: XCTestCase {
 
     func testUtf16SpliceHandlesEmojiAndRejectsSplitSurrogatePair() {
         let doc = TspDocument(surfaceId: "s:1", nowMs: 1000)
-        let allowed = TspCapabilities.supportedKindsSet
         let addErrors = doc.applyFrame(ops: [
             .array([.string("add"), .string("ed"), .string("s:1"), .null, .object([
                 "id": .string("ed"),
                 "k": .string("editor"),
                 "p": .object(["text": .string("a😀b")]),
             ])]),
-        ], allowedKinds: allowed, nowMs: 1000)
+        ], nowMs: 1000)
         XCTAssertTrue(addErrors.isEmpty)
         XCTAssertEqual(doc.node("ed")?.props["text"]?.stringValue, "a😀b")
 
@@ -65,14 +64,14 @@ final class TspTests: XCTestCase {
         // Splitting inside the surrogate pair at offset 2 MUST fail without mutating text.
         let badStart = doc.applyFrame(ops: [
             .array([.string("splice"), .string("ed"), .number(2), .number(1), .string("X")]),
-        ], allowedKinds: allowed, nowMs: 1001)
+        ], nowMs: 1001)
         XCTAssertEqual(badStart.count, 1)
         XCTAssertEqual(doc.node("ed")?.props["text"]?.stringValue, "a😀b")
 
         // Replacing the whole emoji at UTF-16 range 1..<3 succeeds.
         let good = doc.applyFrame(ops: [
             .array([.string("splice"), .string("ed"), .number(1), .number(2), .string("OK")]),
-        ], allowedKinds: allowed, nowMs: 1002)
+        ], nowMs: 1002)
         XCTAssertTrue(good.isEmpty)
         XCTAssertEqual(doc.node("ed")?.props["text"]?.stringValue, "aOKb")
     }
@@ -104,7 +103,7 @@ final class TspTests: XCTestCase {
                 "c": .array([.object(["id": .string("run"), "k": .string("col"), "c": .array([shell])])]),
             ])]),
             .array([.string("add"), .string("u"), .string("main"), .string("t"), .object(["id": .string("u"), "k": .string("card")])]),
-        ], allowedKinds: TspCapabilities.supportedKindsSet, nowMs: 1000)
+        ], nowMs: 1000)
         XCTAssertTrue(errs.isEmpty)
         XCTAssertEqual(doc.node("main")?.children, ["u", "t"])
         let node = try XCTUnwrap(doc.node("run/input"))
@@ -116,18 +115,18 @@ final class TspTests: XCTestCase {
 
     func testAtomicAddValidationAndDirtySubtreeStamps() {
         let doc = TspDocument(surfaceId: "s:1", nowMs: 1000)
-        let allowed = TspCapabilities.supportedKindsSet
 
-        // Subtree contains an invalid child kind → entire `add` must be rejected atomically.
+        // Subtree contains an invalid child (duplicate id) → entire `add` must be rejected atomically.
         let errs = doc.applyFrame(ops: [
             .array([.string("add"), .string("box"), .string("s:1"), .null, .object([
                 "id": .string("box"),
                 "k": .string("col"),
                 "c": .array([
-                    .object(["id": .string("bad"), "k": .string("not_a_real_kind")]),
+                    .object(["id": .string("bad"), "k": .string("text")]),
+                    .object(["id": .string("bad"), "k": .string("text")]),
                 ]),
             ])]),
-        ], allowedKinds: allowed, nowMs: 1000)
+        ], nowMs: 1000)
         XCTAssertEqual(errs.count, 1)
         XCTAssertNil(doc.node("box"))
         XCTAssertNil(doc.node("bad"))
@@ -136,13 +135,13 @@ final class TspTests: XCTestCase {
         let ok = doc.applyFrame(ops: [
             .array([.string("add"), .string("main"), .string("s:1"), .null, .object(["id": .string("main"), "k": .string("col")])]),
             .array([.string("add"), .string("m1"), .string("main"), .null, .object(["id": .string("m1"), "k": .string("md"), "p": .object(["text": .string("hi")])])]),
-        ], allowedKinds: allowed, nowMs: 1000)
+        ], nowMs: 1000)
         XCTAssertTrue(ok.isEmpty)
         let beforeRootSubtree = doc.root.subtreeVersion
 
         _ = doc.applyFrame(ops: [
             .array([.string("text"), .string("m1"), .string("append"), .string(" there")]),
-        ], allowedKinds: allowed, nowMs: 1005)
+        ], nowMs: 1005)
         XCTAssertEqual(doc.node("m1")?.props["text"]?.stringValue, "hi there")
         XCTAssertGreaterThan(doc.root.subtreeVersion, beforeRootSubtree)
     }
@@ -593,10 +592,12 @@ final class TspTests: XCTestCase {
             return nil
         }
 
-        // 1. Non-selectable model label must pass hitTest through to its interactive box parent.
+        // 1. Non-selectable model label must pass hitTest through to the model chip's interactive box.
         let modelLabel = try XCTUnwrap(findModelLabel(view))
         XCTAssertNil(modelLabel.hitTest(NSPoint(x: 4, y: 4)))
-        let interactiveParent = try XCTUnwrap(modelLabel.superview)
+        var ancestor = modelLabel.superview
+        while let current = ancestor, !(current is TspInteractiveBox) { ancestor = current.superview }
+        let interactiveParent = try XCTUnwrap(ancestor)
         let hit = view.hitTest(view.convert(NSPoint(x: interactiveParent.bounds.midX, y: interactiveParent.bounds.midY), from: interactiveParent))
         XCTAssertTrue(hit === interactiveParent)
         emitted.removeAll()
@@ -1869,7 +1870,6 @@ final class TspTests: XCTestCase {
                 .string("add"), .string("main"), .string("s:large"), .null,
                 .object(["id": .string("main"), "k": .string("col")]),
             ])],
-            allowedKinds: TspCapabilities.supportedKindsSet,
             nowMs: 0
         )
         let text = String(repeating: "x", count: 1_000_000)
@@ -1883,7 +1883,6 @@ final class TspTests: XCTestCase {
                         "p": .object(["text": .string(text)]),
                     ]),
                 ])],
-                allowedKinds: TspCapabilities.supportedKindsSet,
                 nowMs: 0
             )
             XCTAssertTrue(result.errors.isEmpty)
@@ -1900,7 +1899,6 @@ final class TspTests: XCTestCase {
             XCTAssertLessThan(encoded.count, TspWire.maxMessageReassembledBytes)
             let result = mirror.applyFrame(
                 ops: group,
-                allowedKinds: TspCapabilities.supportedKindsSet,
                 nowMs: 0
             )
             XCTAssertTrue(result.errors.isEmpty)
@@ -1942,7 +1940,6 @@ final class TspTests: XCTestCase {
                 ]),
                 .array([.string("focus"), .string("s:pool")]),
             ],
-            allowedKinds: TspCapabilities.supportedKindsSet,
             nowMs: 0,
             producerSequence: 1,
             requestRetainedCapacity: { _, _ in false }
