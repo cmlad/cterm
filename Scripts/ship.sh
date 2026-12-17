@@ -51,8 +51,13 @@ else
 fi
 
 echo "==> Building Release"
+log="$ROOT/.build/ship-build.log"
 xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Release \
-  -derivedDataPath "$DERIVED" build >/dev/null
+  -derivedDataPath "$DERIVED" build >"$log" 2>&1 || {
+  grep -E "error:" "$log" | tail -20 >&2
+  echo "Build failed; full log: $log" >&2
+  exit 1
+}
 
 echo "==> Installing to $INSTALL"
 rsync -a --delete "$APP/" "$INSTALL/"
