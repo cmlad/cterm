@@ -168,9 +168,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return
         }
         guard windowNumberHintTimer == nil else { return }
+        // A global hotkey or event tap (Shorty's cmd+tab switcher) can take a cmd chord's key before
+        // it reaches us, so cmd looks held alone. The HID counter still counts that key press.
+        let keyDownsAtCommand = Self.hidKeyDownCount
         windowNumberHintTimer = Timer.scheduledTimer(withTimeInterval: Self.windowNumberHintDelay, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.showWindowNumberHints() }
+            MainActor.assumeIsolated {
+                guard Self.hidKeyDownCount == keyDownsAtCommand else { return }
+                self?.showWindowNumberHints()
+            }
         }
+    }
+
+    private static var hidKeyDownCount: UInt32 {
+        CGEventSource.counterForEventType(.hidSystemState, eventType: .keyDown)
     }
 
     private func showWindowNumberHints() {
