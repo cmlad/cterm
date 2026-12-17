@@ -178,6 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         for (index, controller) in controllers.enumerated() {
             controller.windowNumberHint = TabBarView.shortcutNumber(forTabAt: index, count: controllers.count)
         }
+        localSession?.quickOmpController?.windowNumberHint = 0
     }
 
     private func hideWindowNumberHints() {
@@ -276,6 +277,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return
         }
         localSession.toggleQuickOmpWindow()
+    }
+
+    /// cmd+0: shows the quick omp window, which always lives on the local server.
+    @objc func showQuickOmp(_ sender: Any?) {
+        guard let localSession, localSession.muxAttachReady else {
+            NSSound.beep()
+            return
+        }
+        localSession.showQuickOmpWindow()
     }
 
     @IBAction func newTab(_ sender: Any?) {
@@ -888,6 +898,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             item.target = self
             item.tag = number
         }
+        let quickOmp = windowMenu.addItem(withTitle: "Show Quick omp Window", action: #selector(showQuickOmp(_:)), keyEquivalent: "0")
+        quickOmp.target = self
         windowMenu.addItem(.separator())
         let renameTab = windowMenu.addItem(withTitle: "Rename Tab…", action: #selector(TerminalWindowController.renameTab(_:)), keyEquivalent: "i")
         renameTab.keyEquivalentModifierMask = [.command, .shift]

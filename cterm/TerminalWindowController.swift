@@ -210,18 +210,14 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let noActivate = session.appDelegate.noActivate
         let window: NSWindow
         if isQuickOmp {
-            let panel = QuickOmpPanel(
+            let quickWindow = QuickOmpWindow(
                 contentRect: NSRect(origin: .zero, size: initialSize),
-                styleMask: [.titled, .closable, .resizable, .fullSizeContentView, .nonactivatingPanel],
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
             )
-            panel.isFloatingPanel = true
-            panel.hidesOnDeactivate = false
-            panel.becomesKeyOnlyIfNeeded = false
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            panel.keepsOffscreen = noActivate
-            window = panel
+            quickWindow.keepsOffscreen = noActivate
+            window = quickWindow
         } else {
             let terminalWindow = TerminalWindow(
                 contentRect: NSRect(origin: .zero, size: initialSize),
@@ -333,8 +329,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 self?.toggleMaximizeWindowToVisibleFrame()
             }
         }
-        if let panel = window as? QuickOmpPanel {
-            panel.onEscape = { [weak self] in self?.hideQuickOmpOnEscape() ?? false }
+        if let quickWindow = window as? QuickOmpWindow {
+            quickWindow.onEscape = { [weak self] in self?.hideQuickOmpOnEscape() ?? false }
         }
         for button in quickOmpButtons {
             button.target = self
@@ -496,7 +492,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func showQuickOmp() {
-        orderWindowRespectingNoActivate()
+        orderWindowRespectingNoActivate(activateApp: true)
         focusInitialSurface()
     }
 

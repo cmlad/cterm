@@ -165,13 +165,26 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         }
     }
 
-    /// Global hotkey: toggles the quick omp window, creating it (running `omp` in
-    /// `QuickOmp.directory`) when none exists.
+    /// Global hotkey: toggles the quick omp window, creating it when none exists.
     func toggleQuickOmpWindow() {
         if let existing = quickOmpController {
             existing.toggleQuickOmpVisibility()
             return
         }
+        createQuickOmpWindow()
+    }
+
+    /// cmd+0: shows and focuses the quick omp window, creating it when none exists.
+    func showQuickOmpWindow() {
+        if let existing = quickOmpController {
+            existing.showQuickOmp()
+            return
+        }
+        createQuickOmpWindow()
+    }
+
+    /// Creates the quick omp window, running `omp` in `QuickOmp.directory`.
+    private func createQuickOmpWindow() {
         guard structuralMutationEnabled else {
             NSSound.beep()
             return

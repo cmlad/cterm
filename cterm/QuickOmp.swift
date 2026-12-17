@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 
 /// The global-hotkey quick omp window: one omp pane in a fixed directory, no tabs, splits, or forks.
 enum QuickOmp {
-    static let windowSize = NSSize(width: 720, height: 520)
+    static let windowSize = NSSize(width: 720, height: 780)
 
     static var directory: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -21,15 +21,12 @@ enum QuickOmp {
     }
 }
 
-/// Non-activating floating panel hosting the quick omp window: it takes key focus without
-/// activating cTerm, so cTerm's other windows stay where they are.
-final class QuickOmpPanel: NSPanel {
+/// Regular window hosting the quick omp pane: it stays open when focus moves elsewhere and takes
+/// part in app/window switching like any other cTerm window.
+final class QuickOmpWindow: NSWindow {
     var keepsOffscreen = false
-    /// Escape without modifiers; return true when it was handled (the panel was hidden).
+    /// Escape without modifiers; return true when it was handled (the window was hidden).
     var onEscape: (() -> Bool)?
-
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
 
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         keepsOffscreen ? frameRect : super.constrainFrameRect(frameRect, to: screen)
@@ -43,13 +40,6 @@ final class QuickOmpPanel: NSPanel {
             return
         }
         super.sendEvent(event)
-    }
-
-    /// cTerm is not the active app while this panel is key, so route menu shortcuts
-    /// (copy, paste, close) through the main menu explicitly.
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if super.performKeyEquivalent(with: event) { return true }
-        return NSApp.mainMenu?.performKeyEquivalent(with: event) ?? false
     }
 }
 
