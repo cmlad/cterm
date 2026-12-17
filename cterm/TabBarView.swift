@@ -631,3 +631,43 @@ private final class TabItemView: NSView {
         onMouseDown?(event)
     }
 }
+
+/// Large white window-number square (the tab shortcut badge, scaled up) overlaid on a window's center; never takes mouse input.
+final class WindowNumberBadgeView: NSView {
+    private static let side: CGFloat = 132
+    private let label = NSTextField(labelWithString: "")
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 18
+        layer?.borderWidth = 4
+        layer?.borderColor = NSColor.white.cgColor
+        layer?.backgroundColor = NSColor(white: 0.08, alpha: 0.85).cgColor
+        isHidden = true
+        translatesAutoresizingMaskIntoConstraints = false
+        label.font = .monospacedDigitSystemFont(ofSize: 80, weight: .semibold)
+        label.textColor = .white
+        label.alignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: Self.side),
+            heightAnchor.constraint(equalToConstant: Self.side),
+            label.centerXAnchor.constraint(equalTo: centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func setNumber(_ number: Int?) {
+        label.stringValue = number.map(String.init) ?? ""
+        isHidden = number == nil
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
