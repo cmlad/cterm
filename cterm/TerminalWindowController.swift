@@ -1657,10 +1657,6 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        // Clicking outside the quick window dismisses it, like Spotlight.
-        if isQuickOmp, !isNoActivateMode, window?.isVisible == true {
-            hideQuickOmp()
-        }
         synchronizeSurfaceState()
         cancelFocusDwell()
         hideShortcutHints()
