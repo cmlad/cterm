@@ -471,11 +471,16 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         synchronizeSurfaceState()
     }
 
-    /// Escape hides the quick window only when omp would ignore it: empty composer, nothing
-    /// open on top (pickers, menus, find), and no running or blocked agent turn.
+    /// Escape first closes an enlarged image; otherwise it hides the quick window only when omp
+    /// would ignore it: empty composer, nothing open on top (pickers, menus, find), and no running
+    /// or blocked agent turn.
     private func hideQuickOmpOnEscape() -> Bool {
         guard !tabs.isEmpty else { return false }
         let tab = selectedTab
+        if let viewer = tab.focusedSurface?.tspOverlayView?.imageViewer {
+            viewer.onDismiss?()
+            return true
+        }
         if let surface = tab.focusedSurface {
             if tab.paneTree.isSearchVisible(for: surface) { return false }
             switch surface.attentionTracker.currentState {
