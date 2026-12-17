@@ -249,6 +249,30 @@ final class TspMarkdownTests: XCTestCase {
         XCTAssertTrue(mismatches.isEmpty, "\(mismatches.count) widths re-wrap on click:\n" + mismatches.prefix(8).joined(separator: "\n"))
     }
 
+    /// Hovering a link while a label is selected must leave the shared field editor on TextKit 2:
+    /// on TextKit 1 it wraps and spaces lines unlike the label, so every later click re-wraps text.
+    func testLinkHoverWhileSelectedKeepsFieldEditorOnTextKit2() throws {
+        let text = TspTextFormatter.inlineMarkdown("see [docs](https://fal.ai) now", sans: true, size: 13, weight: .regular, color: TspPalette.fg)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+        let label = TspSelectableLabel(labelWithAttributedString: text)
+        label.isSelectable = true
+        label.allowsEditingTextAttributes = true // as `makeLabel`: the field editor keeps `.link` runs
+        label.frame = NSRect(x: 0, y: 0, width: 400, height: 24)
+        window.contentView?.addSubview(label)
+        label.selectText(nil)
+        let editor = try XCTUnwrap(label.currentEditor() as? NSTextView)
+        XCTAssertNotNil(editor.textLayoutManager)
+
+        let linkStart = ("see " as NSString).length
+        let linkRect = try XCTUnwrap(editor.tspRect(forCharacterRange: NSRange(location: linkStart, length: 4)))
+        let onLink = label.convert(NSPoint(x: linkRect.midX, y: linkRect.midY), from: editor)
+        XCTAssertTrue(label.updateLinkHover(at: onLink))
+        XCTAssertNotNil(editor.tspDrawingAttribute(.underlineStyle, at: linkStart + 1), "the hovered link underlines")
+        XCTAssertFalse(label.updateLinkHover(at: label.convert(NSPoint(x: linkRect.minX - 20, y: linkRect.midY), from: editor)))
+        XCTAssertNil(editor.tspDrawingAttribute(.underlineStyle, at: linkStart + 1))
+        XCTAssertNotNil(editor.textLayoutManager, "hover must not switch the field editor to TextKit 1")
+    }
+
     // MARK: Icons
 
     /// Every icon name omp sends (SpecFindMisc §6.1/§6.2 plus tool-head names) must resolve to an
@@ -761,8 +785,9 @@ final class TspMarkdownTests: XCTestCase {
             textView.textStorage?.setAttributedString(attr)
             XCTAssertTrue(label.textView(textView, clickedOnLink: link, at: index))
             XCTAssertEqual(NSPasteboard.general.string(forType: .string), expected)
-            let flash = textView.layoutManager?.temporaryAttribute(.foregroundColor, atCharacterIndex: index, effectiveRange: nil)
+            let flash = textView.tspDrawingAttribute(.foregroundColor, at: index)
             XCTAssertEqual(flash as? NSColor, TspPalette.success, "the copied chip flashes green")
+            XCTAssertNotNil(textView.textLayoutManager, "the flash keeps the text view on TextKit 2")
         }
         XCTAssertEqual(opened, [])
     }

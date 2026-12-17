@@ -769,6 +769,101 @@ final class TspSelectableFieldEditor: NSTextView {
     }
 }
 
+/// TextKit 2 stand-ins for `NSLayoutManager` calls. Reading `layoutManager` on a TextKit 2 text view
+/// switches it to TextKit 1 for good; a selectable label's field editor then wraps lines and places
+/// line spacing unlike the label's own TextKit 2 drawing, so text shifts and re-wraps on every click.
+/// Each helper falls back to TextKit 1 only for a view already on it.
+extension NSTextView {
+    func tspTextRange(_ range: NSRange) -> NSTextRange? {
+        guard let manager = textLayoutManager?.textContentManager,
+              let start = manager.location(manager.documentRange.location, offsetBy: range.location),
+              let end = manager.location(start, offsetBy: range.length) else { return nil }
+        return NSTextRange(location: start, end: end)
+    }
+
+    /// Draw-only attributes over `range` (`addTemporaryAttributes` / rendering attributes).
+    func tspAddDrawingAttributes(_ attributes: [NSAttributedString.Key: Any], for range: NSRange) {
+        if let tlm = textLayoutManager {
+            guard let textRange = tspTextRange(range) else { return }
+            for (key, value) in attributes { tlm.addRenderingAttribute(key, value: value, for: textRange) }
+        } else {
+            layoutManager?.addTemporaryAttributes(attributes, forCharacterRange: range)
+        }
+    }
+
+    func tspRemoveDrawingAttribute(_ key: NSAttributedString.Key, for range: NSRange) {
+        if let tlm = textLayoutManager {
+            guard let textRange = tspTextRange(range) else { return }
+            tlm.removeRenderingAttribute(key, for: textRange)
+        } else {
+            layoutManager?.removeTemporaryAttribute(key, forCharacterRange: range)
+        }
+    }
+
+    /// The draw-only value of `key` at character `index`, if any.
+    func tspDrawingAttribute(_ key: NSAttributedString.Key, at index: Int) -> Any? {
+        guard let tlm = textLayoutManager else {
+            return layoutManager?.temporaryAttribute(key, atCharacterIndex: index, effectiveRange: nil)
+        }
+        guard let location = tspTextRange(NSRange(location: index, length: 0))?.location else { return nil }
+        var value: Any?
+        tlm.enumerateRenderingAttributes(from: location, reverse: false) { _, attributes, range in
+            if range.contains(location) { value = attributes[key] }
+            return false
+        }
+        return value
+    }
+
+    /// Bounding rect of the glyphs of `range`, in this view's coordinates.
+    func tspRect(forCharacterRange range: NSRange) -> NSRect? {
+        let origin = textContainerOrigin
+        if let tlm = textLayoutManager {
+            guard let textRange = tspTextRange(range) else { return nil }
+            tlm.ensureLayout(for: textRange)
+            var rect = NSRect.null
+            tlm.enumerateTextSegments(in: textRange, type: .standard, options: []) { _, frame, _, _ in
+                rect = rect.union(frame)
+                return true
+            }
+            return rect.isNull ? nil : rect.offsetBy(dx: origin.x, dy: origin.y)
+        }
+        guard let lm = layoutManager, let container = textContainer else { return nil }
+        let glyphs = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+        return lm.boundingRect(forGlyphRange: glyphs, in: container).offsetBy(dx: origin.x, dy: origin.y)
+    }
+
+    /// The character whose glyph lies under `point` (this view's coordinates), if any.
+    func tspCharacterIndex(at point: NSPoint) -> Int? {
+        let length = (string as NSString).length
+        guard length > 0 else { return nil }
+        let nearest: Int
+        if let tlm = textLayoutManager, let content = tlm.textContentManager {
+            let p = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+            tlm.ensureLayout(for: NSRect(x: 0, y: p.y - 1, width: 1, height: 2))
+            guard let fragment = tlm.textLayoutFragment(for: p) else { return nil }
+            let frame = fragment.layoutFragmentFrame
+            let local = NSPoint(x: p.x - frame.minX, y: p.y - frame.minY)
+            guard let line = fragment.textLineFragments.first(where: {
+                local.y >= $0.typographicBounds.minY && local.y < $0.typographicBounds.maxY
+            }) else { return nil }
+            let inLine = NSPoint(x: local.x - line.typographicBounds.minX, y: local.y - line.typographicBounds.minY)
+            let paragraph = content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location)
+            nearest = paragraph + line.characterIndex(for: inLine)
+        } else {
+            guard let lm = layoutManager, let container = textContainer else { return nil }
+            let p = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+            nearest = lm.characterIndexForGlyph(at: lm.glyphIndex(for: p, in: container))
+        }
+        // `nearest` is the closest caret position: the hit glyph is the one before or after it.
+        for index in [nearest, nearest - 1] where index >= 0 && index < length {
+            if let rect = tspRect(forCharacterRange: NSRange(location: index, length: 1)), rect.contains(point) {
+                return index
+            }
+        }
+        return nil
+    }
+}
+
 private nonisolated(unsafe) var tspSelectableFieldEditorKey: UInt8 = 0
 
 private final class TspSelectableLabelCell: NSTextFieldCell {
@@ -779,7 +874,9 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
     /// One `TspSelectableFieldEditor` per window, shared by its selectable labels.
     override func fieldEditor(for controlView: NSView) -> NSTextView? {
         guard let window = controlView.window else { return super.fieldEditor(for: controlView) }
-        if let editor = objc_getAssociatedObject(window, &tspSelectableFieldEditorKey) as? TspSelectableFieldEditor {
+        // An editor something switched to TextKit 1 (see `tspTextRange`) is replaced, not reused.
+        if let editor = objc_getAssociatedObject(window, &tspSelectableFieldEditorKey) as? TspSelectableFieldEditor,
+           editor.textLayoutManager != nil {
             return editor
         }
         let editor = TspSelectableFieldEditor()
@@ -987,11 +1084,11 @@ final class TspSelectableLabel: NSTextField, NSTextViewDelegate {
     private func setHoverUnderline(_ range: NSRange?) {
         guard range != hoverUnderlineRange else { return }
         let underline = NSUnderlineStyle.single.rawValue
-        if let editor = currentEditor() as? NSTextView, let layoutManager = editor.layoutManager {
-            let length = editor.textStorage?.length ?? 0
-            layoutManager.removeTemporaryAttribute(.underlineStyle, forCharacterRange: NSRange(location: 0, length: length))
+        if let editor = currentEditor() as? NSTextView {
+            let length = (editor.string as NSString).length
+            editor.tspRemoveDrawingAttribute(.underlineStyle, for: NSRange(location: 0, length: length))
             if let range, NSMaxRange(range) <= length {
-                layoutManager.addTemporaryAttribute(.underlineStyle, value: underline, forCharacterRange: range)
+                editor.tspAddDrawingAttributes([.underlineStyle: underline], for: range)
             }
         } else {
             let attr = NSMutableAttributedString(attributedString: attributedStringValue)
@@ -1172,16 +1269,10 @@ final class TspSelectableLabel: NSTextField, NSTextViewDelegate {
 
     /// The `.link` character under `point` and the text it indexes.
     private func linkHit(at point: NSPoint) -> (storage: NSAttributedString, index: Int)? {
-        if let editor = currentEditor() as? NSTextView,
-           let layoutManager = editor.layoutManager,
-           let container = editor.textContainer,
-           let storage = editor.textStorage {
-            let p = editor.convert(point, from: self)
-            let origin = editor.textContainerOrigin
-            return Self.linkIndex(
-                in: storage, layoutManager: layoutManager, container: container,
-                at: NSPoint(x: p.x - origin.x, y: p.y - origin.y)
-            ).map { (storage, $0) }
+        if let editor = currentEditor() as? NSTextView, let storage = editor.textStorage {
+            guard let index = editor.tspCharacterIndex(at: editor.convert(point, from: self)),
+                  storage.attribute(.link, at: index, effectiveRange: nil) != nil else { return nil }
+            return (storage, index)
         }
         let attr = attributedStringValue
         guard attr.length > 0, let cell else { return nil }

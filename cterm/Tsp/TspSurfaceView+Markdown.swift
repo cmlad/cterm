@@ -676,16 +676,15 @@ extension TspSurfaceView {
         guard let text, !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        guard range.location != NSNotFound, let textView, let layoutManager = textView.layoutManager else { return }
-        layoutManager.addTemporaryAttributes([
+        guard range.location != NSNotFound, let textView else { return }
+        textView.tspAddDrawingAttributes([
             .backgroundColor: TspPalette.success.withAlphaComponent(0.28),
             .foregroundColor: TspPalette.success,
-        ], forCharacterRange: range)
+        ], for: range)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak textView] in
-            guard let textView, let layoutManager = textView.layoutManager,
-                  NSMaxRange(range) <= (textView.textStorage?.length ?? 0) else { return }
-            layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
-            layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
+            guard let textView, NSMaxRange(range) <= (textView.string as NSString).length else { return }
+            textView.tspRemoveDrawingAttribute(.backgroundColor, for: range)
+            textView.tspRemoveDrawingAttribute(.foregroundColor, for: range)
         }
     }
 
@@ -715,11 +714,9 @@ extension TspSurfaceView {
     func showMarkdownExpansion(_ text: String, from textView: NSTextView?, at charIndex: Int) {
         let anchor: NSView = textView ?? self
         var rect = anchor.bounds
-        if let textView, let layoutManager = textView.layoutManager, let container = textView.textContainer,
-           charIndex < (textView.textStorage?.length ?? 0) {
-            let glyphs = layoutManager.glyphRange(forCharacterRange: NSRange(location: charIndex, length: 1), actualCharacterRange: nil)
-            rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: container)
-                .offsetBy(dx: textView.textContainerOrigin.x, dy: textView.textContainerOrigin.y)
+        if let textView, charIndex < (textView.string as NSString).length,
+           let charRect = textView.tspRect(forCharacterRange: NSRange(location: charIndex, length: 1)) {
+            rect = charRect
         }
         let width: CGFloat = 560
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: 340))
