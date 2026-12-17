@@ -9,8 +9,9 @@ import Foundation
 
 nonisolated enum MuxProtocolVersion {
     static let major = 1
-    /// `cterm-mux <major>.<build>`. Bump the build whenever cterm-mux changes: connecting installs
-    /// the new binary on remote hosts, and a server still running an older build shows `*`.
+    /// `cterm-mux <major>.<build>`. `Scripts/ship.sh` bumps the build whenever cterm-mux sources
+    /// change: connecting installs the new binary on remote hosts, and a remote server still running
+    /// an older build shows `*`.
     static let daemonBuildTag = "cterm-mux 1.1"
 }
 

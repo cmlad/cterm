@@ -135,7 +135,7 @@ extension TspSurfaceView {
         case "agent":
             content = buildAgent(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
             default:
-                content = buildText(node, in: doc, sans: sans)
+                content = buildUnknownKind(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
             }
         }
         // A tool's `title` is its head verb, not a tooltip.
@@ -1353,7 +1353,8 @@ extension TspSurfaceView {
         return lbl
     }
 
-    /// Model selector chip: model name first, inline effort after (clicking effort opens dropdown; no stray chevron).
+    /// Model selector chip: model name first, inline effort after (no stray chevron). The whole chip,
+    /// gap included, opens omp's model picker; the inline effort chip keeps its own click (dropdown).
     func buildComposerModel(
         _ node: TspNode,
         doc: TspDocument,
@@ -1378,11 +1379,7 @@ extension TspSurfaceView {
                 .font: TspPalette.bodyFont(sans: sans, size: 13),
                 .foregroundColor: TspPalette.fg,
             ]), selectable: false, wraps: false)
-            let chip = attachActionsIfNeeded(lbl, node: node, surface: surface)
-            if let tooltip = node.props["title"]?.stringValue, !tooltip.isEmpty {
-                chip.toolTip = tooltip
-            }
-            row.addArrangedSubview(chip)
+            row.addArrangedSubview(lbl)
         }
         for effortNode in effortNodes {
             let v = buildEffort(effortNode)
@@ -1392,7 +1389,11 @@ extension TspSurfaceView {
             }
             row.addArrangedSubview(chip)
         }
-        return row
+        let chip = attachActionsIfNeeded(row, node: node, surface: surface)
+        if let tooltip = node.props["title"]?.stringValue, !tooltip.isEmpty {
+            chip.toolTip = tooltip
+        }
+        return chip
     }
 
     /// Effort chip in composer bar: understated non-bold level text (no loud colored dot).
@@ -1771,6 +1772,34 @@ extension TspSurfaceView {
         scroll.documentView = inner
         scroll.heightAnchor.constraint(lessThanOrEqualToConstant: 260).isActive = true
         return scroll
+    }
+
+    /// A kind cterm does not draw (the document keeps it, see `applyAdd`): its children as a column,
+    /// else its `text`/`spans`/`label`/`title`/`alt` as dim text, else nothing.
+    func buildUnknownKind(
+        _ node: TspNode,
+        doc: TspDocument,
+        surface: TspSurface,
+        sans: Bool,
+        nowMs: Double
+    ) -> NSView {
+        if !node.children.isEmpty {
+            return buildStack(node, orientation: .vertical, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        }
+        let text = [plainText(of: node), node.props["label"]?.stringValue, node.props["title"]?.stringValue,
+                    node.props["alt"]?.stringValue]
+            .compactMap { $0 }
+            .first { !$0.isEmpty }
+        guard let text else {
+            let nothing = NSView()
+            nothing.translatesAutoresizingMaskIntoConstraints = false
+            nothing.isHidden = true
+            return nothing
+        }
+        return makeLabel(NSAttributedString(string: text, attributes: [
+            .font: TspPalette.bodyFont(sans: sans, size: 12),
+            .foregroundColor: TspPalette.dim,
+        ]))
     }
 
     func buildEmpty(_ node: TspNode, sans: Bool) -> NSView {
@@ -3686,7 +3715,9 @@ extension TspSurfaceView {
         let anchorRect = convert(anchor.bounds, from: anchor)
         let menuW: CGFloat = 152
         let clampedX = max(8, min(anchorRect.minX, max(8, bounds.width - menuW - 8)))
-        let bottomOffset = max(8, bounds.height - anchorRect.minY + 6)
+        // The menu opens upward from the chip: its bottom sits 6pt above the chip's visual top.
+        let anchorTopFromBottom = isFlipped ? bounds.height - anchorRect.minY : anchorRect.maxY
+        let bottomOffset = max(8, anchorTopFromBottom + 6)
 
         NSLayoutConstraint.activate([
             backdrop.leadingAnchor.constraint(equalTo: leadingAnchor),

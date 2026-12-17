@@ -32,8 +32,6 @@ nonisolated enum TspCapabilities {
         "tool", "checklist", "agent",
     ]
 
-    static let supportedKindsSet: Set<String> = Set(supportedKinds)
-
     static let supportedFeatures: [String] = [
         "blobs",
         "dock",
@@ -1292,7 +1290,6 @@ final class TspSession {
         }
         let result = surface.document.applyFrame(
             ops: ops,
-            allowedKinds: TspCapabilities.supportedKindsSet,
             nowMs: nowMsProvider(),
             producerSequence: seq,
             requestRetainedCapacity: requestRetainedCapacity

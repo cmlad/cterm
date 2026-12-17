@@ -9,6 +9,10 @@ set -euo pipefail
 #   .build/linux-mux/cterm-mux-linux-x86_64
 #   .build/linux-mux/cterm-mux-linux-arm64
 #   .build/linux-mux/cterm-mux-linux-<arch>.version  (daemonBuildTag; checked when bundling)
+#   .build/linux-mux/cterm-mux-linux-<arch>.source   (hash of the sources it was built from)
+#
+# Usage: Scripts/build-linux-mux.sh [arch...]
+#        Scripts/build-linux-mux.sh --source-hash   (print the hash of the current sources)
 
 root_dir="$(cd "$(dirname "$0")/.." && pwd)"
 ghostty_commit="83fb95624b0439ee660c2679b43b38c8b63769cd"
@@ -22,7 +26,30 @@ sdk_version="swift-6.1-RELEASE_static-linux-0.0.1"
 sdk_url="https://download.swift.org/swift-6.1-release/static-sdk/swift-6.1-RELEASE/${sdk_version}.artifactbundle.tar.gz"
 sdk_checksum="111c6f7d280a651208b8c74c0521dd99365d785c1976a6e23162f55f65379ac6"
 
+mux_swift_sources=(
+  ctermMux/main.swift
+  ctermMux/MuxServer.swift
+  ctermMux/MuxPane.swift
+  ctermMux/MuxWorkspaceTransaction.swift
+  cterm/Mux/MuxProtocol.swift
+  cterm/Mux/MuxTerminalProfile.swift
+  cterm/Tsp/TspWire.swift
+  cterm/Tsp/TspDocument.swift
+  cterm/Tsp/TspSession.swift
+)
+
+source_hash() {
+  (cd "$root_dir" && cat Scripts/build-linux-mux.sh cterm/Mux/MuxProcess.h cterm/Mux/MuxProcess.c "${mux_swift_sources[@]}") \
+    | shasum -a 256 | cut -d' ' -f1
+}
+
+if [[ "${1:-}" == "--source-hash" ]]; then
+  source_hash
+  exit 0
+fi
+
 mux_version="$(grep 'static let daemonBuildTag = ' "$root_dir/cterm/Mux/MuxProtocol.swift" | cut -d'"' -f2)"
+mux_source_hash="$(source_hash)"
 
 archs=("x86_64" "arm64")
 if [[ $# -gt 0 ]]; then
@@ -100,17 +127,7 @@ cat > "$pkg_dir/Sources/GhosttyVt/shim.h" <<'EOF'
 #include <ghostty/vt.h>
 EOF
 
-for f in \
-  ctermMux/main.swift \
-  ctermMux/MuxServer.swift \
-  ctermMux/MuxPane.swift \
-  ctermMux/MuxWorkspaceTransaction.swift \
-  cterm/Mux/MuxProtocol.swift \
-  cterm/Mux/MuxTerminalProfile.swift \
-  cterm/Tsp/TspWire.swift \
-  cterm/Tsp/TspDocument.swift \
-  cterm/Tsp/TspSession.swift
-do
+for f in "${mux_swift_sources[@]}"; do
   cp "$root_dir/$f" "$pkg_dir/Sources/cterm-mux/$(basename "$f")"
 done
 
@@ -188,6 +205,7 @@ for arch in "${archs[@]}"; do
   file "$out_dir/cterm-mux-linux-${norm_arch}"
   ls -lh "$out_dir/cterm-mux-linux-${norm_arch}"
   echo "$mux_version" > "$out_dir/cterm-mux-linux-${norm_arch}.version"
+  echo "$mux_source_hash" > "$out_dir/cterm-mux-linux-${norm_arch}.source"
 done
 
 echo "==> Done. Built Linux binaries in $out_dir"

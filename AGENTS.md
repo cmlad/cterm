@@ -10,7 +10,15 @@
 - Pass env overrides to `xcodebuild test` with the `TEST_RUNNER_` prefix (`TEST_RUNNER_CTERM_SNAPSHOT_DIR=…`); bare variables do not reach the test process.
 
 ## "Push to prod" / "I want to see it" / "Show me" / "Commit"
-Any of these phrases (including a bare "commit") means: run `Scripts/ship.sh -m "<commit message>"` (commits all changes, rebases onto `origin/<branch>` and, on a feature branch, `origin/main`, pushes, builds Release, installs into `/Applications/cTerm.app`). In a shared checkout, commit only your own changes first and run it without `-m`. On a rebase conflict, resolve it, `git rebase --continue`, and rerun. It never quits or relaunches the running cTerm; tell the user to relaunch it.
+Any of these phrases (including a bare "commit") means: run `Scripts/ship.sh -m "<commit message>"` (commits all changes, rebases onto `origin/<branch>` and, on a feature branch, `origin/main`, pushes, rebuilds the Linux `cterm-mux` and bumps `daemonBuildTag` when mux sources changed (needs Docker and Zig), builds Release, installs into `/Applications/cTerm.app`). In a shared checkout, commit only your own changes first and run it without `-m`. On a rebase conflict, resolve it, `git rebase --continue`, and rerun. It never quits or relaunches the running cTerm; tell the user to relaunch it.
+
+## Mux Restarts (MUST report)
+Relaunching cTerm never restarts a running `cterm-mux`: the local daemon (`cterm-mux serve --auto-started`) and every remote one keep running their old code until restarted, and restarting ends every terminal on that server.
+- Whenever a shipped change touches code that runs in `cterm-mux` (`ctermMux/`, `cterm/Mux/MuxProcess.*`, `MuxProtocol.swift`, `MuxTerminalProfile.swift`, `cterm/Tsp/Tsp{Wire,Document,Session}.swift`; `ship.sh` prints a `RESTART REQUIRED` banner then), the final reply MUST state in its own clearly marked callout, not buried in prose:
+  - **Local server:** restart needed or not, and why (which behavior stays old until then).
+  - **Remote servers:** restart needed or not, the hosts affected (connected ones show `host *` in the tab bar), and why.
+  - **How:** File > Restart Server, once in a local window and once per remote host's window; it closes every terminal and process on that server.
+- When no mux code changed, say so explicitly ("no mux restart needed; relaunch cTerm only").
 
 ## Don't Disturb the User's Desktop
 - NEVER launch `cTerm.app` without `--no-activate` (no `open`, no bare binary). `--no-activate` windows are accessory, placed off every screen (never visible on the desktop or in Mission Control), render as if shown, ignore real mouse input, and never change the system cursor; drive them only through the control socket.

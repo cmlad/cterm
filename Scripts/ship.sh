@@ -7,6 +7,8 @@ set -euo pipefail
 #       Without -m the working tree must already be clean.
 # Rebases onto origin/<branch> when it exists; on a feature branch also onto origin/main
 # (feature branches are then force-pushed with lease). Never quits or relaunches the running cTerm.
+# Rebuilds the bundled Linux cterm-mux when its sources changed since the last build; if
+# daemonBuildTag was not bumped since then, bumps it in its own commit so remote hosts update.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -43,6 +45,30 @@ if [ "$branch" != main ]; then
   git rebase origin/main
 fi
 
+mux_out="$ROOT/.build/linux-mux"
+mux_hash="$(Scripts/build-linux-mux.sh --source-hash)"
+mux_stale=0
+for arch in x86_64 arm64; do
+  [ "$(cat "$mux_out/cterm-mux-linux-$arch.source" 2>/dev/null)" = "$mux_hash" ] || mux_stale=1
+done
+if [ "$mux_stale" = 1 ]; then
+  protocol="cterm/Mux/MuxProtocol.swift"
+  tag="$(grep 'static let daemonBuildTag = ' "$protocol" | cut -d'"' -f2)"
+  if [ "$(cat "$mux_out/cterm-mux-linux-x86_64.version" 2>/dev/null)" = "$tag" ]; then
+    build="${tag##*.}"
+    new_tag="${tag%.*}.$((build + 1))"
+    echo "==> Bumping $tag → $new_tag"
+    sed -i '' "s/static let daemonBuildTag = \"$tag\"/static let daemonBuildTag = \"$new_tag\"/" "$protocol"
+    git commit -m "chore(mux): bump to $new_tag" -- "$protocol"
+  fi
+  echo "==> Building Linux cterm-mux"
+  Scripts/build-linux-mux.sh >"$ROOT/.build/ship-linux-mux.log" 2>&1 || {
+    tail -20 "$ROOT/.build/ship-linux-mux.log" >&2
+    echo "Linux cterm-mux build failed; full log: $ROOT/.build/ship-linux-mux.log" >&2
+    exit 1
+  }
+fi
+
 echo "==> Pushing $branch"
 if [ "$branch" = main ]; then
   git push origin main
@@ -63,3 +89,14 @@ echo "==> Installing to $INSTALL"
 rsync -a --delete "$APP/" "$INSTALL/"
 codesign --verify --deep "$INSTALL"
 echo "==> Installed $(git rev-parse --short HEAD) ($branch); relaunch cTerm to use it"
+if [ "$mux_stale" = 1 ]; then
+  cat <<EOF
+
+!!! RESTART REQUIRED: cterm-mux changed ($(grep 'static let daemonBuildTag = ' cterm/Mux/MuxProtocol.swift | cut -d'"' -f2)).
+!!! Relaunching cTerm does NOT update running servers; they keep the old mux code.
+!!! Local: File > Restart Server in a local window (ends all local terminals).
+!!! Remote: File > Restart Server in each remote host's window (tab bar shows "host *").
+EOF
+else
+  echo "==> No cterm-mux change; no server restart needed"
+fi
