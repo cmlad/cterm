@@ -267,11 +267,13 @@ pid_t cterm_pty_foreground_pid(int master_fd) {
     return pid < 0 ? 0 : pid;
 }
 
-int cterm_pty_echo_enabled(int master_fd, bool *out_enabled) {
-    if (!out_enabled) return EINVAL;
+// A password prompt reads a line with echo off; raw-mode TUIs also clear
+// ECHO but clear ICANON too, and must not trigger secure input.
+int cterm_pty_password_input(int master_fd, bool *out_password) {
+    if (!out_password) return EINVAL;
     struct termios value;
     if (tcgetattr(master_fd, &value) < 0) return errno;
-    *out_enabled = (value.c_lflag & ECHO) != 0;
+    *out_password = (value.c_lflag & ICANON) != 0 && (value.c_lflag & ECHO) == 0;
     return 0;
 }
 

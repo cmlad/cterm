@@ -1052,14 +1052,14 @@ nonisolated final class MuxPane: @unchecked Sendable {
             let cwdString = decodeCStringBuffer(cwdBuffer)
             if !cwdString.isEmpty { cwd = cwdString }
         }
-        var echo = true
-        _ = cterm_pty_echo_enabled(masterFD, &echo)
+        var passwordInput = false
+        _ = cterm_pty_password_input(masterFD, &passwordInput)
         let newForeground: pid_t? = foreground > 0 ? foreground : nil
         metadata = MuxProcessMetadata(
             foregroundPID: newForeground,
             executableBasename: executable ?? metadata.executableBasename,
             workingDirectory: (cwd?.isEmpty == false ? cwd : nil) ?? metadata.workingDirectory,
-            echoEnabled: echo
+            echoEnabled: !passwordInput
         )
         if oldForeground != newForeground,
            let titleOwnerPID,
