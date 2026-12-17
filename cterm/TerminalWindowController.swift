@@ -40,6 +40,19 @@ final class TerminalWindow: NSWindow {
     }
 }
 
+/// Translucent black wash over the pane area of a non-key window. Ignores hits so clicks still
+/// reach (and focus) the panes underneath.
+@MainActor
+private final class InactiveWindowDimmingView: NSView {
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        layer?.backgroundColor = NSColor(white: 0, alpha: 0.22).cgColor
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// Hosts mounted tab root views inside `TabHostView`s using manual frame sizing for
 /// the active tab only, so switching tabs is an O(1) `CALayer.isHidden` flip and
 /// resizing the window never lays out inactive tabs.
@@ -128,6 +141,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
     }
     private let windowNumberBadge = WindowNumberBadgeView()
+    /// Dims the pane area while the window is not key, so the focused window stands out.
+    private let inactiveWindowDimmingView = InactiveWindowDimmingView()
 
     private var shortcutHintMonitor: Any?
     private var shortcutHintTimer: Timer?
@@ -291,8 +306,16 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         rootViewController.addChild(paneContainerController)
         paneContainerController.view.translatesAutoresizingMaskIntoConstraints = false
         rootView.addSubview(paneContainerController.view)
+        inactiveWindowDimmingView.translatesAutoresizingMaskIntoConstraints = false
+        inactiveWindowDimmingView.wantsLayer = true
+        inactiveWindowDimmingView.isHidden = session.appDelegate.noActivate
+        rootView.addSubview(inactiveWindowDimmingView)
         rootView.addSubview(windowNumberBadge)
         NSLayoutConstraint.activate([
+            inactiveWindowDimmingView.topAnchor.constraint(equalTo: paneContainerController.view.topAnchor),
+            inactiveWindowDimmingView.leadingAnchor.constraint(equalTo: paneContainerController.view.leadingAnchor),
+            inactiveWindowDimmingView.trailingAnchor.constraint(equalTo: paneContainerController.view.trailingAnchor),
+            inactiveWindowDimmingView.bottomAnchor.constraint(equalTo: paneContainerController.view.bottomAnchor),
             windowNumberBadge.centerXAnchor.constraint(equalTo: paneContainerController.view.centerXAnchor),
             windowNumberBadge.centerYAnchor.constraint(equalTo: paneContainerController.view.centerYAnchor),
         ])
@@ -1650,6 +1673,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        inactiveWindowDimmingView.isHidden = true
         adjustTrafficLights()
         synchronizeSurfaceState()
         if !tabs.isEmpty, let focused = selectedTab.focusedSurface {
@@ -1659,6 +1683,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        inactiveWindowDimmingView.isHidden = isEffectivelyActiveWindow
         synchronizeSurfaceState()
         cancelFocusDwell()
         hideShortcutHints()
