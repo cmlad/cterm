@@ -629,15 +629,15 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         }
     }
 
-    /// The attached remote daemon runs an older build than this cTerm ships; restarting it updates it.
-    var remoteServerOutdated: Bool {
-        remoteHost != nil && muxAttachReady && muxClient.serverBuild != MuxProtocolVersion.daemonBuildTag
+    /// The attached daemon runs a different build than this cTerm ships; restarting it updates it.
+    var serverOutdated: Bool {
+        muxAttachReady && muxClient.serverBuild != MuxProtocolVersion.daemonBuildTag
     }
 
     /// Tab-bar server label; a trailing `*` marks a remote server that needs a restart to update.
     var serverLabel: (text: String, toolTip: String?)? {
         guard let remoteHost else { return nil }
-        guard remoteServerOutdated else { return (remoteHost, nil) }
+        guard serverOutdated else { return (remoteHost, nil) }
         return (
             "\(remoteHost) *",
             """

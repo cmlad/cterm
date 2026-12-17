@@ -623,12 +623,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         if menuItem.action == #selector(restartServer(_:)) {
             if let session = keyTerminalWindowController?.session, let host = session.remoteHost {
-                menuItem.title = session.remoteServerOutdated
+                menuItem.title = session.serverOutdated
                     ? "Restart Server on \(host) to Update…"
                     : "Restart Server on \(host)…"
                 return session.muxAttachReady
             }
-            menuItem.title = "Restart Local Server…"
+            menuItem.title = localSession?.serverOutdated == true
+                ? "Restart to Update Local Server…"
+                : "Restart Local Server…"
             return localSession?.muxClient.isDefaultLocal == true
         }
         if menuItem.action == #selector(disconnectFromServer(_:)) {
