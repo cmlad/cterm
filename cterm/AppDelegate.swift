@@ -22,6 +22,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var connectingLabel: NSTextField?
     private var connectingHost: String?
 
+    private var windowNumberHintMonitor: Any?
+    private var windowNumberHintTimer: Timer?
+    private static let windowNumberHintDelay: TimeInterval = 0.5
+
     var allSessions: [MuxWorkspaceSession] {
         var result: [MuxWorkspaceSession] = []
         if let localSession { result.append(localSession) }
@@ -58,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if !noActivate {
             configureNotifications()
         }
+        installWindowNumberHintMonitor()
         do {
             let runtime = try GhosttyRuntime()
             self.runtime = runtime
@@ -139,6 +144,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         keyTerminalWindowController?.handleApplicationDidBecomeActive()
     }
 
+    func applicationDidResignActive(_ notification: Notification) {
+        hideWindowNumberHints()
+    }
+
+    /// Overlays each window's cmd+1…9 number after cmd alone is held for `windowNumberHintDelay`;
+    /// a key chord cancels the pending reveal, any other modifier state hides it.
+    private func installWindowNumberHintMonitor() {
+        windowNumberHintMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
+            MainActor.assumeIsolated { self?.handleWindowNumberHintEvent(event) }
+            return event
+        }
+    }
+
+    private func handleWindowNumberHintEvent(_ event: NSEvent) {
+        if event.type == .keyDown {
+            windowNumberHintTimer?.invalidate()
+            windowNumberHintTimer = nil
+            return
+        }
+        guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command else {
+            hideWindowNumberHints()
+            return
+        }
+        guard windowNumberHintTimer == nil else { return }
+        windowNumberHintTimer = Timer.scheduledTimer(withTimeInterval: Self.windowNumberHintDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.showWindowNumberHints() }
+        }
+    }
+
+    private func showWindowNumberHints() {
+        let controllers = numberedWindowControllers
+        for (index, controller) in controllers.enumerated() {
+            controller.windowNumberHint = TabBarView.shortcutNumber(forTabAt: index, count: controllers.count)
+        }
+    }
+
+    private func hideWindowNumberHints() {
+        windowNumberHintTimer?.invalidate()
+        windowNumberHintTimer = nil
+        for controller in allWindowControllers {
+            controller.windowNumberHint = nil
+        }
+    }
+
+    /// Windows reachable by cmd+1…9, in creation order.
+    private var numberedWindowControllers: [TerminalWindowController] {
+        allWindowControllers.filter { !$0.isQuickOmp }
+            .sorted { $0.creationOrder < $1.creationOrder }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminationReplyPending else { return .terminateLater }
         terminationReplyPending = true
@@ -171,6 +226,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func applicationWillTerminate(_ notification: Notification) {
         QuickOmpHotKey.unregister()
+        hideWindowNumberHints()
+        if let windowNumberHintMonitor {
+            NSEvent.removeMonitor(windowNumberHintMonitor)
+            self.windowNumberHintMonitor = nil
+        }
         dismissConnectingPanel()
         for session in allSessions {
             session.shutdownAllWindows()
@@ -840,8 +900,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Menu items tagged 1…9: cmd+1…8 select that window in creation order, cmd+9 the last window.
     @objc func selectWindowByNumber(_ sender: NSMenuItem) {
-        let controllers = allWindowControllers.filter { !$0.isQuickOmp }
-            .sorted { $0.creationOrder < $1.creationOrder }
+        let controllers = numberedWindowControllers
         guard let index = TabBarView.tabIndex(forShortcutNumber: sender.tag, count: controllers.count) else { return }
         controllers[index].window?.makeKeyAndOrderFront(nil)
     }

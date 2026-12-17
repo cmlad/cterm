@@ -119,6 +119,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// Stable window number source for cmd+1…9.
     let creationOrder: Int
 
+    /// cmd+1…9 window number overlaid large in the window center while cmd alone is held; `nil` hides it.
+    var windowNumberHint: Int? {
+        didSet {
+            guard windowNumberHint != oldValue else { return }
+            windowNumberBadge.setNumber(windowNumberHint)
+        }
+    }
+    private let windowNumberBadge = WindowNumberBadgeView()
+
     private var shortcutHintMonitor: Any?
     private var shortcutHintTimer: Timer?
     private static let shortcutHintDelay: TimeInterval = 0.5
@@ -284,6 +293,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         rootViewController.addChild(paneContainerController)
         paneContainerController.view.translatesAutoresizingMaskIntoConstraints = false
         rootView.addSubview(paneContainerController.view)
+        rootView.addSubview(windowNumberBadge)
+        NSLayoutConstraint.activate([
+            windowNumberBadge.centerXAnchor.constraint(equalTo: paneContainerController.view.centerXAnchor),
+            windowNumberBadge.centerYAnchor.constraint(equalTo: paneContainerController.view.centerYAnchor),
+        ])
 
         if let contentGuide = window.contentLayoutGuide as? NSLayoutGuide {
             NSLayoutConstraint.activate([

@@ -231,7 +231,8 @@ final class UiSnapshotTests: XCTestCase {
     /// omp's secret-paste prompt: the masked value (head · censor · tail mono runs in a gapless row)
     /// reads as one token, not three words split by the row's default gap.
     func testSnapshotTspSecretPasteValueIsOneToken() throws {
-        let session = TspSession(role: .authoritative) { _ in }
+        var writes: [String] = []
+        let session = TspSession(role: .authoritative) { writes.append(String(decoding: $0, as: UTF8.self)) }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
         session.handleApcPayload(Data(#"o;{"id":"s:sec","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
         let frame = #"""
@@ -246,7 +247,17 @@ final class UiSnapshotTests: XCTestCase {
                   {"id":"o/value/head","k":"text","p":{"spans":[{"t":"ghp_","s":"mono"}]}},
                   {"id":"o/value/censor","k":"text","p":{"role":"omp.secret-paste.censor","spans":[{"t":"xK3mQ9pLw2","s":"mono"}]}},
                   {"id":"o/value/tail","k":"text","p":{"spans":[{"t":"a1B9","s":"mono"}]}}]},
-                {"id":"o/facts","k":"text","p":{"role":"omp.secret-paste.facts","spans":[{"t":"GitHub token · 40 chars","s":"muted"}]}}]}]}]}]
+                {"id":"o/facts","k":"text","p":{"role":"omp.secret-paste.facts","spans":[{"t":"GitHub token · 40 chars","s":"muted"}]}}]}]},
+            {"id":"o/field","k":"row","p":{"role":"omp.hook-select.field","align":"center","tone":"accent"},"c":[
+              {"id":"o/field/icon","k":"icon","p":{"name":"lock"}},
+              {"id":"o/field/name","k":"input","p":{"placeholder":"ephemeral","sendable":false,"text":"","cursor":0}},
+              {"id":"o/field/detail","k":"text","p":{"role":"omp.hook-select.field-detail","spans":[{"t":"Session only · type to save","s":"muted"}],"truncate":"end","lines":1}}]},
+            {"id":"o/list","k":"list","p":{"role":"omp.hook-select.options","selected":null},"c":[
+              {"id":"o/list/plain","k":"item","p":{"icon":"eye","label":"Not a secret","detail":[{"t":"Paste it as ordinary text the model can read","s":"muted"}]}}]},
+            {"id":"o/actions","k":"row","p":{"role":"omp.actions","align":"center","gap":"sm"},"c":[
+              {"id":"o/actions/help","k":"text","p":{"spans":[{"t":"Esc pastes it as text","s":"muted"}],"truncate":"end","lines":1}},
+              {"id":"o/actions/sp","k":"spacer","p":{"grow":1}},
+              {"id":"o/actions/confirm","k":"button","p":{"role":"omp.btn","text":"Protect","tone":"accent","actions":{"click":"confirm"},"keys":["enter"]}}]}]}]
         ]}
         """#
         session.handleApcPayload(Data(frame.utf8))
@@ -264,6 +275,19 @@ final class UiSnapshotTests: XCTestCase {
         }
         let value = try XCTUnwrap(find("tsp:o/value", in: view) as? NSTextField)
         XCTAssertEqual(value.stringValue, "ghp_…xK3mQ9pLw2…a1B9")
+
+        // "Not a secret" is a button: one click selects it, which omp answers by pasting as text.
+        let plain = try XCTUnwrap(find("tsp:o/list/plain", in: view) as? TspInteractiveBox)
+        XCTAssertEqual(plain.layer?.borderWidth, 1)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        writes.removeAll()
+        plain.onClick?(click)
+        let select = try XCTUnwrap(writes.first { $0.contains(#""ev":"select""#) })
+        XCTAssertTrue(select.contains(#""id":"o/list""#), select)
+        XCTAssertTrue(select.contains(#""item":"o/list/plain""#), select)
     }
 
     /// omp's docked ask in a short pane: question tabs that outgrow the line (a sideways strip), radio

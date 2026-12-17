@@ -2277,8 +2277,11 @@ extension TspSurfaceView {
     }
 
     func buildKbd(_ node: TspNode) -> NSView {
-        let keys = node.props["keys"]?.arrayValue?.compactMap(\.stringValue)
-            ?? (node.props["text"]?.stringValue.map { [$0] } ?? [])
+        buildKbd(keys: node.props["keys"]?.arrayValue?.compactMap(\.stringValue)
+            ?? (node.props["text"]?.stringValue.map { [$0] } ?? []))
+    }
+
+    func buildKbd(keys: [String]) -> NSView {
         let labelText = keys.map { key -> String in
             switch key.lowercased() {
             case "enter", "return": return "⏎"
@@ -2855,6 +2858,17 @@ extension TspSurfaceView {
         box.layer?.backgroundColor = (selected ? TspPalette.selectedBg : .clear).cgColor
         box.onFocusTerminal = { [weak self] in self?.onRequestTerminalFirstResponder?() }
 
+        // The secret-paste prompt's "Not a secret" option reads as a button with its key, not a
+        // passive row under the name field: clicking it (or Esc) pastes the value as plain text.
+        let isPasteAsTextButton = parentNode?.role == "omp.hook-select.options"
+            && parentNode?.parentId.flatMap { doc.node($0) }.map { Self.isSecretPastePrompt($0, in: doc) } == true
+        if isPasteAsTextButton {
+            box.layer?.cornerRadius = 7
+            box.layer?.borderWidth = 1
+            box.layer?.borderColor = (selected ? TspPalette.accent : TspPalette.borderAccent).cgColor
+            box.layer?.backgroundColor = (selected ? TspPalette.selectedBg : TspPalette.pillBg).cgColor
+        }
+
         let parentId = parentNode?.kind == "list" ? parentNode!.id : node.id
         let isDisabled = node.props["disabled"]?.boolValue == true
         if !isDisabled && node.props["actions"]?["click"] == nil {
@@ -2919,6 +2933,16 @@ extension TspSurfaceView {
                 detailLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                 row.addArrangedSubview(detailLbl)
             }
+            if isPasteAsTextButton {
+                let spacer = NSView()
+                spacer.translatesAutoresizingMaskIntoConstraints = false
+                spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+                row.addArrangedSubview(spacer)
+                // omp's default `tui.select.cancel` key; its footer names the bound key too.
+                let kbd = buildKbd(keys: ["esc"])
+                kbd.setContentCompressionResistancePriority(.required, for: .horizontal)
+                row.addArrangedSubview(kbd)
+            }
 
             content = row
         }
@@ -2930,6 +2954,13 @@ extension TspSurfaceView {
             content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -4),
         ])
         return box
+    }
+
+    /// omp's secret-paste prompt: a hook-select overlay whose head carries the masked value line.
+    static func isSecretPastePrompt(_ overlay: TspNode, in doc: TspDocument) -> Bool {
+        overlay.children.contains { headId in
+            doc.node(headId)?.children.contains { doc.node($0)?.role == "omp.secret-paste.line" } == true
+        }
     }
 
     /// A tab strip. Labels may be spans (the ask's answered tabs lead with a success `✓`). The ask's
