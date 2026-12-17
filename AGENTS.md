@@ -9,8 +9,8 @@
 - NEVER share a `-derivedDataPath`, `CTERM_SNAPSHOT_DIR`, or `CTERM_E2E_SHOTS_DIR` with another agent (lock fights on `build.db`; binaries and PNGs overwritten mid-run). In a shared checkout, suffix each with a unique agent/task name (`.build/DerivedData-<task>`).
 - Pass env overrides to `xcodebuild test` with the `TEST_RUNNER_` prefix (`TEST_RUNNER_CTERM_SNAPSHOT_DIR=…`); bare variables do not reach the test process.
 
-## "Push to prod" / "I want to see it" / "Show me"
-Any of these phrases means: run `Scripts/ship.sh -m "<commit message>"` (commits all changes, rebases onto `origin/<branch>` and, on a feature branch, `origin/main`, pushes, builds Release, installs into `/Applications/cTerm.app`). In a shared checkout, commit only your own changes first and run it without `-m`. On a rebase conflict, resolve it, `git rebase --continue`, and rerun. It never quits or relaunches the running cTerm; tell the user to relaunch it.
+## "Push to prod" / "I want to see it" / "Show me" / "Commit"
+Any of these phrases (including a bare "commit") means: run `Scripts/ship.sh -m "<commit message>"` (commits all changes, rebases onto `origin/<branch>` and, on a feature branch, `origin/main`, pushes, builds Release, installs into `/Applications/cTerm.app`). In a shared checkout, commit only your own changes first and run it without `-m`. On a rebase conflict, resolve it, `git rebase --continue`, and rerun. It never quits or relaunches the running cTerm; tell the user to relaunch it.
 
 ## Don't Disturb the User's Desktop
 - NEVER launch `cTerm.app` without `--no-activate` (no `open`, no bare binary). `--no-activate` windows are accessory, placed off every screen (never visible on the desktop or in Mission Control), render as if shown, ignore real mouse input, and never change the system cursor; drive them only through the control socket.
