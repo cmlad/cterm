@@ -9,8 +9,8 @@
 - NEVER share a `-derivedDataPath`, `CTERM_SNAPSHOT_DIR`, or `CTERM_E2E_SHOTS_DIR` with another agent (lock fights on `build.db`; binaries and PNGs overwritten mid-run). In a shared checkout, suffix each with a unique agent/task name (`.build/DerivedData-<task>`).
 - Pass env overrides to `xcodebuild test` with the `TEST_RUNNER_` prefix (`TEST_RUNNER_CTERM_SNAPSHOT_DIR=…`); bare variables do not reach the test process.
 
-## "Push to prod" / "I want to see it"
-Either phrase means, in order:
+## "Push to prod" / "I want to see it" / "Show me"
+Any of these phrases means, in order:
 1. Commit your changes and `git push`.
 2. Release build: `xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Release -derivedDataPath .build/DerivedData-release build`.
 3. Install: `rsync -a --delete .build/DerivedData-release/Build/Products/Release/cTerm.app/ /Applications/cTerm.app/`.
