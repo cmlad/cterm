@@ -1011,6 +1011,93 @@ final class TspTests: XCTestCase {
         XCTAssertGreaterThan(decoded.size.height, 164)
     }
 
+    /// A transcript whose prompt carries a 640x300 PNG blob image (`omp.user.images`) and whose
+    /// composer holds the same image as an `omp.composer.chip` thumbnail.
+    @MainActor
+    static func makeImageAttachmentSession() throws -> TspSession {
+        let size = NSSize(width: 640, height: 300)
+        let image = NSImage(size: size, flipped: false) { rect in
+            NSColor.systemTeal.setFill()
+            rect.fill()
+            NSColor.systemOrange.setFill()
+            NSBezierPath(ovalIn: rect.insetBy(dx: 220, dy: 60)).fill()
+            return true
+        }
+        let tiff = try XCTUnwrap(image.tiffRepresentation)
+        let png = try XCTUnwrap(NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]))
+        let blobID = SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined()
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","blobs"]}"#.utf8))
+        session.handleApcPayload(Data("b;mime=image/png;\(png.base64EncodedString())".utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:img","mode":"inline","title":"Images"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:img","s":1,"ops":[
+          ["add","main","s:img",null,{"id":"main","k":"col","c":[
+            {"id":"u1","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"u1/imgs","k":"row","p":{"role":"omp.user.images"},"c":[
+                {"id":"u1/img","k":"image","p":{"blob":"\#(blobID)","w":640,"h":300,"alt":"#1"}}
+              ]},
+              {"id":"u1/m","k":"md","p":{"text":"What is in this picture?"}}
+            ]}
+          ]}],
+          ["add","dock","s:img",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"chips","k":"row","p":{"role":"omp.composer.chips","gap":"sm"},"c":[
+                {"id":"chip1","k":"card","p":{"role":"omp.composer.chip","head":[{"t":"#1","s":"strong"}]},"c":[
+                  {"id":"chip1/img","k":"image","p":{"blob":"\#(blobID)","w":640,"h":300,"alt":"#1"}},
+                  {"id":"chip1/dim","k":"text","p":{"text":"640x300"}}
+                ]}
+              ]},
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"","cursor":0}}
+              ]}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#.utf8))
+        return session
+    }
+
+    /// Clicking the prompt image or the composer chip thumbnail (on the picture itself) opens the
+    /// image enlarged over the surface; a click closes it again.
+    @MainActor
+    func testClickingPromptImageAndComposerThumbnailOpensLightbox() throws {
+        _ = NSApplication.shared
+        let session = try Self.makeImageAttachmentSession()
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func descendants(_ root: NSView) -> [NSView] {
+            root.subviews + root.subviews.flatMap(descendants)
+        }
+        let boxes = descendants(view).compactMap { $0 as? TspInteractiveBox }
+            .filter { box in descendants(box).contains { ($0 as? NSImageView)?.image?.isValid == true } && box.onClick != nil }
+        XCTAssertEqual(boxes.count, 2, "Expected the prompt image and the composer chip thumbnail to be clickable")
+        let click = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        for box in boxes {
+            let picture = try XCTUnwrap(descendants(box).compactMap { $0 as? NSImageView }.first)
+            let center = box.convert(NSPoint(x: box.bounds.midX, y: box.bounds.midY), to: box.superview)
+            XCTAssertTrue(box.hitTest(center) === box, "A click on the picture must reach its box")
+
+            box.mouseDown(with: click)
+            let viewer = try XCTUnwrap(view.imageViewer, "Click did not open the lightbox")
+            XCTAssertTrue(viewer.superview === view)
+            XCTAssertTrue(viewer.image === picture.image)
+            view.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(viewer.imageFrame.width, box.bounds.width, "Lightbox must show the image larger")
+
+            viewer.mouseDown(with: click)
+            XCTAssertNil(view.imageViewer)
+            XCTAssertNil(viewer.superview)
+        }
+    }
+
     @MainActor
     func testBlobUploadQueryComposerChipAndInlinePromptImage() throws {
         _ = NSApplication.shared

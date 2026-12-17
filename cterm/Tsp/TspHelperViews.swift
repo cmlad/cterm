@@ -290,7 +290,7 @@ final class TspInteractiveBox: NSView {
         var cursor: NSView? = hit
         while let view = cursor, view !== self {
             if view is TspInteractiveBox || view is TspCodeCopyButton
-                || (view is NSControl && !(view is NSTextField)) {
+                || (view is NSControl && !(view is NSTextField) && !(view is NSImageView)) {
                 return hit
             }
             cursor = view.superview
@@ -336,6 +336,61 @@ final class TspInteractiveBox: NSView {
     @objc private func handleMenuItem(_ sender: NSMenuItem) {
         guard let actId = sender.representedObject as? String else { return }
         onMenuAction?(actId)
+    }
+}
+
+/// Click-to-enlarge lightbox over the whole TSP surface: the image fit to the view (never past
+/// its own size) on a dim backdrop. Any click dismisses it; scrolling stays inside it.
+final class TspImageViewerView: NSView {
+    let image: NSImage
+    var onDismiss: (() -> Void)?
+    private let imageLayer = CALayer()
+    private static let inset: CGFloat = 24
+
+    init(image: NSImage) {
+        self.image = image
+        super.init(frame: .zero)
+        identifier = NSUserInterfaceItemIdentifier("tsp:image-viewer")
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.82).cgColor
+        imageLayer.contents = image
+        imageLayer.contentsGravity = .resizeAspect
+        imageLayer.cornerRadius = 6
+        imageLayer.masksToBounds = true
+        layer?.addSublayer(imageLayer)
+        setAccessibilityRole(.image)
+        setAccessibilityLabel("Enlarged image")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { onDismiss?() }
+    override func rightMouseDown(with event: NSEvent) { onDismiss?() }
+    override func scrollWheel(with event: NSEvent) {}
+
+    /// Where the image draws: centered, scaled down to fit inside the inset bounds.
+    var imageFrame: NSRect {
+        let available = bounds.insetBy(dx: Self.inset, dy: Self.inset)
+        let size = image.size
+        guard size.width > 0, size.height > 0, available.width > 0, available.height > 0 else { return .zero }
+        let scale = min(1, min(available.width / size.width, available.height / size.height))
+        let width = floor(size.width * scale)
+        let height = floor(size.height * scale)
+        return NSRect(x: floor(bounds.midX - width / 2), y: floor(bounds.midY - height / 2), width: width, height: height)
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.frame = imageFrame
+        imageLayer.contentsScale = window?.backingScaleFactor ?? 2
+        CATransaction.commit()
     }
 }
 

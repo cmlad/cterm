@@ -576,6 +576,23 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tsp_full_alignment_and_dock_chip", view: view, window: window)
     }
 
+    /// The click-to-enlarge lightbox over a transcript with a prompt image and a composer image chip.
+    func testImageLightboxOverTranscript() throws {
+        let session = try TspTests.makeImageAttachmentSession()
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 820, height: 560, contentView: view)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+        try renderAndAudit(name: "tsp_image_lightbox_closed", view: view, window: window)
+
+        let image = try XCTUnwrap(view.resolvedImage(for: try XCTUnwrap(
+            session.activeSurface?.document.nodes.values.first { $0.kind == "image" }
+        )))
+        view.showImageViewer(image)
+        try renderAndAudit(name: "tsp_image_lightbox_open", view: view, window: window)
+    }
+
     /// A reply interrupted by a follow-up prompt has no usage row; its gaps to the surrounding
     /// prompt cards must still match.
     func testUsagelessAssistantTurnHasEqualMargins() throws {

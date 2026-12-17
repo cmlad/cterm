@@ -2377,13 +2377,14 @@ extension TspSurfaceView {
         chip.layer?.borderWidth = 1
         chip.layer?.borderColor = TspPalette.border.cgColor
 
-        let thumb = NSView()
+        let thumb = TspInteractiveBox()
         thumb.translatesAutoresizingMaskIntoConstraints = false
         thumb.wantsLayer = true
         thumb.layer?.cornerRadius = 6
         thumb.layer?.masksToBounds = true
         thumb.layer?.backgroundColor = TspPalette.pillBg.cgColor
         if let img = resolvedImage(for: imageNode) {
+            makeEnlargeable(thumb, image: img)
             let iv = NSImageView(image: img)
             iv.translatesAutoresizingMaskIntoConstraints = false
             iv.imageScaling = .scaleProportionallyUpOrDown
@@ -2478,6 +2479,46 @@ extension TspSurfaceView {
 
     }
 
+    /// Clicking `box` (an image or its thumbnail) opens `image` in the surface's lightbox.
+    func makeEnlargeable(_ box: TspInteractiveBox, image: NSImage) {
+        box.toolTip = "Click to enlarge"
+        box.onClick = { [weak self] _ in self?.showImageViewer(image) }
+    }
+
+    /// Opens the click-to-enlarge lightbox over the whole surface; a click or Escape closes it.
+    func showImageViewer(_ image: NSImage) {
+        dismissImageViewer()
+        let viewer = TspImageViewerView(image: image)
+        viewer.translatesAutoresizingMaskIntoConstraints = false
+        viewer.onDismiss = { [weak self] in
+            self?.dismissImageViewer()
+            self?.restoreAppropriateFirstResponder()
+        }
+        addSubview(viewer)
+        NSLayoutConstraint.activate([
+            viewer.leadingAnchor.constraint(equalTo: leadingAnchor),
+            viewer.trailingAnchor.constraint(equalTo: trailingAnchor),
+            viewer.topAnchor.constraint(equalTo: topAnchor),
+            viewer.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        imageViewer = viewer
+        imageViewerKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak viewer] event in
+            guard let self, let viewer, self.imageViewer === viewer,
+                  event.window === self.window, event.keyCode == 0x35 else { return event }
+            viewer.onDismiss?()
+            return nil
+        }
+    }
+
+    func dismissImageViewer() {
+        if let monitor = imageViewerKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            imageViewerKeyMonitor = nil
+        }
+        imageViewer?.removeFromSuperview()
+        imageViewer = nil
+    }
+
     func buildImage(_ node: TspNode) -> NSView {
         if node.props["builtin"]?.stringValue == "omp" {
             let badge = FlippedView()
@@ -2511,7 +2552,8 @@ extension TspSurfaceView {
             let displayW = max(32, round(safeW * scale))
             let displayH = max(32, round(safeH * scale))
 
-            let frame = FlippedView()
+            let frame = TspInteractiveBox()
+            makeEnlargeable(frame, image: img)
             frame.translatesAutoresizingMaskIntoConstraints = false
             frame.wantsLayer = true
             frame.layer?.cornerRadius = 8

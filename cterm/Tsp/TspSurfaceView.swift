@@ -109,6 +109,9 @@ final class TspSurfaceView: NSView {
     var activeOptionMenu: TspOptionMenuPopover?
     var optionMenuBackdrop: TspInteractiveBox?
     var optionMenuKeyMonitor: Any?
+    /// The open click-to-enlarge image lightbox, if any, and its Escape monitor.
+    var imageViewer: TspImageViewerView?
+    var imageViewerKeyMonitor: Any?
     var dockEmptyHeightConstraint: NSLayoutConstraint?
     /// The dock's height cap: 48% of the pane, 60% while omp's ask holds the composer's place.
     var dockMaxHeightConstraint: NSLayoutConstraint?
@@ -255,6 +258,9 @@ final class TspSurfaceView: NSView {
         }
         if let optionMenuKeyMonitor {
             NSEvent.removeMonitor(optionMenuKeyMonitor)
+        }
+        if let imageViewerKeyMonitor {
+            NSEvent.removeMonitor(imageViewerKeyMonitor)
         }
     }
 
