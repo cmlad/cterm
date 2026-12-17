@@ -257,17 +257,19 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         titlebarHeightSpacer.automaticallyAdjustsSize = false
         titlebarHeightSpacer.view = NSView(frame: NSRect(x: 0, y: 0, width: initialSize.width, height: 1))
         window.addTitlebarAccessoryViewController(titlebarHeightSpacer)
-        let historyButton = isQuickOmp ? Self.makeHistoryButton() : nil
-        if let historyButton {
+        let quickOmpButtons = isQuickOmp ? Self.makeQuickOmpButtons() : []
+        if !quickOmpButtons.isEmpty {
             let accessory = NSTitlebarAccessoryViewController()
             accessory.layoutAttribute = .trailing
-            let container = NSView(frame: NSRect(
-                x: 0, y: 0,
-                width: historyButton.frame.width + 12,
-                height: max(28, historyButton.frame.height)
-            ))
-            historyButton.setFrameOrigin(NSPoint(x: 0, y: floor((container.frame.height - historyButton.frame.height) / 2)))
-            container.addSubview(historyButton)
+            let height = max(28, quickOmpButtons.map(\.frame.height).max() ?? 0)
+            let container = NSView()
+            var x: CGFloat = 0
+            for button in quickOmpButtons {
+                button.setFrameOrigin(NSPoint(x: x, y: floor((height - button.frame.height) / 2)))
+                container.addSubview(button)
+                x += button.frame.width + 12
+            }
+            container.frame = NSRect(x: 0, y: 0, width: x, height: height)
             accessory.view = container
             window.addTitlebarAccessoryViewController(accessory)
         } else {
@@ -320,8 +322,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         if let panel = window as? QuickOmpPanel {
             panel.onEscape = { [weak self] in self?.hideQuickOmpOnEscape() ?? false }
         }
-        historyButton?.target = self
-        historyButton?.action = #selector(showQuickOmpHistory(_:))
+        for button in quickOmpButtons {
+            button.target = self
+        }
         tabBarView.onSelectTab = { [weak self] index in
             self?.selectTab(at: index)
         }
@@ -396,16 +399,33 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     // MARK: - Quick omp window
 
-    private static func makeHistoryButton() -> NSButton {
-        let button = NSButton(title: "History", target: nil, action: nil)
-        button.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: "History")
+    private static func makeQuickOmpButtons() -> [NSButton] {
+        [
+            makeQuickOmpButton(
+                title: "New", symbol: "plus", toolTip: "Start a new omp session",
+                action: #selector(newQuickOmpSession(_:))
+            ),
+            makeQuickOmpButton(
+                title: "History", symbol: "clock.arrow.circlepath", toolTip: "Resume a previous omp session",
+                action: #selector(showQuickOmpHistory(_:))
+            ),
+        ]
+    }
+
+    private static func makeQuickOmpButton(title: String, symbol: String, toolTip: String, action: Selector) -> NSButton {
+        let button = NSButton(title: title, target: nil, action: action)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
         button.imagePosition = .imageLeading
         button.isBordered = false
         button.contentTintColor = .secondaryLabelColor
         button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        button.toolTip = "Resume a previous omp session"
+        button.toolTip = toolTip
         button.sizeToFit()
         return button
+    }
+
+    @objc func newQuickOmpSession(_ sender: Any?) {
+        replaceQuickOmpSession(resume: false)
     }
 
     @objc func showQuickOmpHistory(_ sender: Any?) {
@@ -1531,6 +1551,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
         paneTree.installTspOverlay(overlay, for: surface)
         surface.updateGhosttyOcclusion()
+        // The quick window shows only omp's TSP overlay; the raw terminal underneath (the launch
+        // command, the gap between omp's picker and the resumed session) stays black.
+        if isQuickOmp {
+            surface.alphaValue = 0
+        }
     }
 
     func surfaceDidPostNotification(_ surface: GhosttySurfaceView, title: String, body: String) {
@@ -1585,6 +1610,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         return false
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        // The close button only hides the quick window; its omp keeps running for the next summon.
+        if isQuickOmp {
+            hideQuickOmp()
+            return false
+        }
         if session.isSingleWindow {
             session.requestCloseWindow(self)
             return false
@@ -1617,6 +1647,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        // Clicking outside the quick window dismisses it, like Spotlight.
+        if isQuickOmp, !isNoActivateMode, window?.isVisible == true {
+            hideQuickOmp()
+        }
         synchronizeSurfaceState()
         cancelFocusDwell()
         hideShortcutHints()
@@ -1750,8 +1784,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
 
 
+    /// The quick omp panel has no tab bar to align with, and its titlebar re-lays out the traffic
+    /// lights after each nudge (the panel ends up with one button left behind), so it keeps the
+    /// native positions.
     private func installTrafficLightObservers() {
-        guard let window else { return }
+        guard !isQuickOmp, let window else { return }
         var observedViews: [NSView] = []
         for type: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
             if let button = window.standardWindowButton(type) {
@@ -1780,7 +1817,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     private func adjustTrafficLights() {
-        guard !adjustingTrafficLights, let window else { return }
+        guard !isQuickOmp, !adjustingTrafficLights, let window else { return }
         adjustingTrafficLights = true
         defer { adjustingTrafficLights = false }
 

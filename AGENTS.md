@@ -9,6 +9,13 @@
 - NEVER share a `-derivedDataPath`, `CTERM_SNAPSHOT_DIR`, or `CTERM_E2E_SHOTS_DIR` with another agent (lock fights on `build.db`; binaries and PNGs overwritten mid-run). In a shared checkout, suffix each with a unique agent/task name (`.build/DerivedData-<task>`).
 - Pass env overrides to `xcodebuild test` with the `TEST_RUNNER_` prefix (`TEST_RUNNER_CTERM_SNAPSHOT_DIR=…`); bare variables do not reach the test process.
 
+## "Push to prod" / "I want to see it"
+Either phrase means, in order:
+1. Commit your changes and `git push`.
+2. Release build: `xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Release -derivedDataPath .build/DerivedData-release build`.
+3. Install: `rsync -a --delete .build/DerivedData-release/Build/Products/Release/cTerm.app/ /Applications/cTerm.app/`.
+4. Do not quit or relaunch the running cTerm (see Session Safety); tell the user to relaunch it.
+
 ## Don't Disturb the User's Desktop
 - NEVER launch `cTerm.app` without `--no-activate` (no `open`, no bare binary). `--no-activate` windows are accessory, placed off every screen (never visible on the desktop or in Mission Control), render as if shown, ignore real mouse input, and never change the system cursor; drive them only through the control socket.
 - The test bundle (`TestDesktopGuard`) runs with a prohibited activation policy and fails any test that leaves a window on a real screen: keep test windows unordered (no `makeKeyAndOrderFront`/`orderFront`), or offscreen if a test truly needs one ordered in.
