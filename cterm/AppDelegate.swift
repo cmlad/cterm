@@ -629,7 +629,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 return session.muxAttachReady
             }
             menuItem.title = localSession?.serverOutdated == true
-                ? "Restart to Update Local Server…"
+                ? "Restart Local Server for Update…"
                 : "Restart Local Server…"
             return localSession?.muxClient.isDefaultLocal == true
         }
