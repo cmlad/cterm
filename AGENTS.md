@@ -10,7 +10,7 @@
 - Pass env overrides to `xcodebuild test` with the `TEST_RUNNER_` prefix (`TEST_RUNNER_CTERM_SNAPSHOT_DIR=…`); bare variables do not reach the test process.
 
 ## "Push to prod" / "I want to see it" / "Show me" / "Commit"
-Any of these phrases (including a bare "commit") means: run `Scripts/ship.sh -m "<commit message>"` (commits all changes, rebases onto `origin/<branch>` and, on a feature branch, `origin/main`, pushes, rebuilds the Linux `cterm-mux` and bumps `daemonBuildTag` when mux sources changed (needs Docker and Zig), builds Release, installs into `/Applications/cTerm.app`). In a shared checkout, commit only your own changes first and run it without `-m`. On a rebase conflict, resolve it, `git rebase --continue`, and rerun. It never quits or relaunches the running cTerm; tell the user to relaunch it.
+Any of these phrases (including a bare "commit") means: run `Scripts/ship.sh -m "<commit message>"` (commits all changes, rebases onto `origin/<branch>` and, on a feature branch, `origin/main`, pushes, rebuilds GhosttyKit when `Patches/ghostty-tsp.patch` or `Scripts/build-ghostty.sh` changed (needs Zig and the Metal Toolchain), rebuilds the Linux `cterm-mux` and bumps `daemonBuildTag` when mux sources changed (needs Docker and Zig), builds Release, installs into `/Applications/cTerm.app`). In a shared checkout, commit only your own changes first and run it without `-m`. On a rebase conflict, resolve it, `git rebase --continue`, and rerun. It never quits or relaunches the running cTerm; tell the user to relaunch it.
 
 Feature branches (in worktrees) are fine, but NEVER open a pull request: land finished work by rebasing onto `origin/main` and pushing straight to `main` (`git push origin HEAD:main`), then delete the feature branch.
 

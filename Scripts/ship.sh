@@ -7,6 +7,8 @@ set -euo pipefail
 #       Without -m the working tree must already be clean.
 # Rebases onto origin/<branch> when it exists; on a feature branch also onto origin/main
 # (feature branches are then force-pushed with lease). Never quits or relaunches the running cTerm.
+# Rebuilds GhosttyKit/GhosttyVt (Scripts/build-ghostty.sh) when that script or
+# Patches/ghostty-tsp.patch changed since the last build, so Release never links stale ones.
 # Rebuilds the bundled Linux cterm-mux when its sources changed since the last build; if
 # daemonBuildTag was not bumped since then, bumps it in its own commit so remote hosts update.
 
@@ -43,6 +45,16 @@ if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null; then
 fi
 if [ "$branch" != main ]; then
   git rebase origin/main
+fi
+
+ghostty_source="$ROOT/Vendor/ghostty/macos/ghostty.source"
+if [ "$(cat "$ghostty_source" 2>/dev/null)" != "$(Scripts/build-ghostty.sh --source-hash)" ]; then
+  echo "==> Building GhosttyKit"
+  Scripts/build-ghostty.sh >"$ROOT/.build/ship-ghostty.log" 2>&1 || {
+    tail -20 "$ROOT/.build/ship-ghostty.log" >&2
+    echo "GhosttyKit build failed; full log: $ROOT/.build/ship-ghostty.log" >&2
+    exit 1
+  }
 fi
 
 mux_out="$ROOT/.build/linux-mux"

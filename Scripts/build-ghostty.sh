@@ -1,12 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Build patched GhosttyKit + GhosttyVt into Vendor/ghostty/macos, recording the hash of the
+# sources they were built from in Vendor/ghostty/macos/ghostty.source.
+# Usage: Scripts/build-ghostty.sh
+#        Scripts/build-ghostty.sh --source-hash   (print the hash of the current sources)
+
 ghostty_repo="https://github.com/ghostty-org/ghostty.git"
 expected_commit="83fb95624b0439ee660c2679b43b38c8b63769cd"
 expected_zig="0.17.1"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 vendor_ghostty="$root/Vendor/ghostty"
 ghostty="$root/.build/ghostty-source-$expected_commit-v4"
+tsp_patch="$root/Patches/ghostty-tsp.patch"
+
+source_hash() {
+  cat "$root/Scripts/build-ghostty.sh" "$tsp_patch" | shasum -a 256 | cut -d' ' -f1
+}
+
+if [[ "${1:-}" == "--source-hash" ]]; then
+  source_hash
+  exit 0
+fi
+ghostty_source_hash="$(source_hash)"
+
 if [[ ! -d "$vendor_ghostty/.git" && ! -f "$vendor_ghostty/.git" ]]; then
   mkdir -p "$(dirname "$vendor_ghostty")"
   git clone --no-checkout "$ghostty_repo" "$vendor_ghostty"
@@ -24,15 +41,20 @@ if [[ "$actual_commit" != "$expected_commit" ]]; then
 fi
 
 
-tsp_patch="$root/Patches/ghostty-tsp.patch"
-if [[ -f "$tsp_patch" ]]; then
-  if git -C "$ghostty" apply --check "$tsp_patch" 2>/dev/null; then
-    git -C "$ghostty" apply "$tsp_patch"
-  elif ! git -C "$ghostty" apply --reverse --check "$tsp_patch" 2>/dev/null; then
-    echo "error: failed to apply $tsp_patch cleanly to Vendor/ghostty" >&2
+# The worktree keeps the patch applied between builds. A copy of the applied revision lets a
+# changed patch replace it instead of failing to apply on top of it.
+applied_patch="$ghostty.cterm-applied.patch"
+if ! git -C "$ghostty" apply --reverse --check "$tsp_patch" 2>/dev/null; then
+  if [[ -f "$applied_patch" ]] && git -C "$ghostty" apply --reverse --check "$applied_patch" 2>/dev/null; then
+    git -C "$ghostty" apply --reverse "$applied_patch"
+  fi
+  if ! git -C "$ghostty" apply --check "$tsp_patch" 2>/dev/null; then
+    echo "error: failed to apply $tsp_patch cleanly to $ghostty" >&2
     exit 1
   fi
+  git -C "$ghostty" apply "$tsp_patch"
 fi
+cp "$tsp_patch" "$applied_patch"
 actual_zig="$(zig version 2>/dev/null || true)"
 if [[ "$actual_zig" != "$expected_zig" ]]; then
   echo "error: Zig version is '$actual_zig'; expected '$expected_zig'" >&2
@@ -139,6 +161,8 @@ install_dir="$vendor_ghostty/macos"
   exit 1
 }
 mkdir -p "$install_dir"
+rm -f "$install_dir/ghostty.source"
 rm -rf "$install_dir/GhosttyKit.xcframework" "$install_dir/GhosttyVt.xcframework"
 cp -R "$ghostty_kit" "$install_dir/GhosttyKit.xcframework"
 cp -R "$ghostty_vt" "$install_dir/GhosttyVt.xcframework"
+echo "$ghostty_source_hash" > "$install_dir/ghostty.source"
