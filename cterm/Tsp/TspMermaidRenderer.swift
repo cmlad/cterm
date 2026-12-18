@@ -124,10 +124,12 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
         win.hasShadow = false
         win.isOpaque = false
         win.backgroundColor = .clear
+        // WebKit snapshots paint in the web process, independent of window compositing: alpha 0
+        // keeps the window invisible even if something drags it onto a screen.
+        win.alphaValue = 0
+        win.isExcludedFromWindowsMenu = true
         win.contentView = wv
-        // Keep completely offscreen and non-activating while maintaining a live WebKit layer tree.
         win.setFrameOrigin(OffscreenRenderWindow.origin)
-        win.orderBack(nil)
 
         self.offscreenWindow = win
         self.webView = wv
@@ -336,7 +338,11 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
 
         Task { @MainActor [weak self, weak webView] in
             guard let self, let webView else { return }
+            // Ordered in only while rendering (WebKit needs a live layer tree for snapshots); an
+            // idle ordered-in window shows up in Cmd-` cycling and window switchers.
+            self.offscreenWindow?.orderBack(nil)
             let result = await self.renderInWebView(webView, source: source, renderId: renderId)
+            if self.queue.isEmpty { self.offscreenWindow?.orderOut(nil) }
             self.activeSource = nil
             self.finish(source: source, result: result)
             self.drainQueueIfReady()
@@ -437,9 +443,9 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
     }
 }
 
-/// Hidden host for the renderer's `WKWebView`. It must stay ordered in (so WebKit keeps a live layer
-/// tree for snapshots) but never onscreen: a plain `NSWindow` is pulled back onto a display by
-/// `constrainFrameRect` on screen changes, where its transparent content would float over other apps.
+/// Hidden host for the renderer's `WKWebView`. Ordered in only during a render (so WebKit keeps a
+/// live layer tree for snapshots), fully transparent, and never onscreen: a plain `NSWindow` is pulled
+/// back onto a display by `constrainFrameRect` on screen changes.
 private final class OffscreenRenderWindow: NSWindow {
     static let origin = NSPoint(x: -20000, y: -20000)
 
