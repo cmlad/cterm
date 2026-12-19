@@ -431,6 +431,61 @@ final class TspMarkdownTests: XCTestCase {
         XCTAssertEqual(shrink.widths[0], 400 - 32 - 160, accuracy: 0.5, "the widest prose column wraps first")
     }
 
+    func testScrollLatchPicksAxisFromFirstPointsOfTravel() throws {
+        // A sideways swipe whose first event leans vertical still pans; the transcript, which got
+        // `began` while the axis was undecided, also gets the end.
+        var latch = TspScrollAxisLatch()
+        var r = latch.route(try scrollEvent(dx: 1, dy: 2, phase: .began), canPan: true)
+        XCTAssertNil(r.panX)
+        XCTAssertTrue(r.forward)
+        r = latch.route(try scrollEvent(dx: 5, dy: 1, phase: .changed), canPan: true)
+        XCTAssertEqual(r.panX, 6, "catches up the undecided travel")
+        XCTAssertFalse(r.forward)
+        r = latch.route(try scrollEvent(dx: 3, dy: 2, phase: .changed), canPan: true)
+        XCTAssertEqual(r.panX, 3)
+        r = latch.route(try scrollEvent(dx: 0, dy: 0, phase: .ended), canPan: true)
+        XCTAssertTrue(r.forward)
+        r = latch.route(try scrollEvent(dx: 4, dy: 1, momentum: .begin), canPan: true)
+        XCTAssertEqual(r.panX, 4, "own momentum keeps panning")
+        XCTAssertFalse(r.forward)
+
+        // Vertical swipes and foreign momentum go to the transcript.
+        latch = TspScrollAxisLatch()
+        XCTAssertNil(latch.route(try scrollEvent(dx: 1, dy: 3, phase: .began), canPan: true).panX)
+        r = latch.route(try scrollEvent(dx: 2, dy: 6, phase: .changed), canPan: true)
+        XCTAssertNil(r.panX)
+        XCTAssertTrue(r.forward)
+        _ = latch.route(try scrollEvent(dx: 6, dy: 0, phase: .began), canPan: true)
+        _ = latch.route(try scrollEvent(dx: 0, dy: 0, phase: .ended), canPan: true)
+        r = latch.route(try scrollEvent(dx: 0, dy: 8, momentum: .continuous), canPan: true)
+        XCTAssertNil(r.panX, "momentum of a gesture begun elsewhere is not captured")
+        XCTAssertTrue(r.forward)
+
+        // Nothing to pan: everything passes through.
+        latch = TspScrollAxisLatch()
+        _ = latch.route(try scrollEvent(dx: 6, dy: 0, phase: .began), canPan: false)
+        r = latch.route(try scrollEvent(dx: 6, dy: 0, phase: .changed), canPan: false)
+        XCTAssertNil(r.panX)
+        XCTAssertTrue(r.forward)
+    }
+
+    private func scrollEvent(
+        dx: Int32,
+        dy: Int32,
+        phase: CGScrollPhase? = nil,
+        momentum: CGMomentumScrollPhase? = nil
+    ) throws -> NSEvent {
+        let cg = try XCTUnwrap(CGEvent(
+            scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0
+        ))
+        cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        if let phase { cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue)) }
+        if let momentum { cg.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(momentum.rawValue)) }
+        let event = try XCTUnwrap(NSEvent(cgEvent: cg))
+        XCTAssertEqual(event.scrollingDeltaX, CGFloat(dx), "synthesized event carries its delta")
+        return event
+    }
+
     // MARK: Streaming
 
     func testTypingStepsAtCadenceAndSettlesLinksAndTableRows() {

@@ -322,7 +322,7 @@ final class TspCodeLinesView: NSView {
     private var contentWidth: CGFloat = 0
     private var panX: CGFloat = 0
     private var lastLayoutSize: NSSize = .zero
-    private var gestureIsHorizontal = false
+    private var scrollLatch = TspScrollAxisLatch()
 
     static let gapHeight: CGFloat = 23
 
@@ -517,16 +517,13 @@ final class TspCodeLinesView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        if TspScrollAxisLatch.startsDecision(event) {
-            gestureIsHorizontal = !wraps && TspScrollAxisLatch.isHorizontal(event)
-        }
-        guard gestureIsHorizontal else {
-            super.scrollWheel(with: event)
-            return
-        }
         let maxPan = max(0, label.frame.width - clip.bounds.width)
-        panX = min(max(0, panX - event.scrollingDeltaX), maxPan)
-        label.frame.origin.x = -panX
+        let route = scrollLatch.route(event, canPan: !wraps && maxPan > 0.5)
+        if let dx = route.panX {
+            panX = min(max(0, panX - dx), maxPan)
+            label.frame.origin.x = -panX
+        }
+        if route.forward { super.scrollWheel(with: event) }
     }
 
     // MARK: Drawing

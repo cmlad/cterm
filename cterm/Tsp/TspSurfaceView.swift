@@ -78,6 +78,8 @@ final class TspSurfaceView: NSView {
     var pointerTrackingArea: NSTrackingArea?
     var dynamicToolTipTag: NSView.ToolTipTag?
     weak var hoveredCopyButton: TspCodeCopyButton?
+    /// The wide table whose scroller shows while hovered.
+    weak var hoveredScrollTable: TspHorizontalScrollView?
     /// The label whose hovered link is underlined.
     weak var hoveredLinkLabel: TspSelectableLabel?
     /// The pointer shows a cursor set here (hand, or I-beam over a static text field) that no cursor
@@ -503,6 +505,12 @@ final class TspSurfaceView: NSView {
         }
         hoveredLinkLabel?.clearLinkHover()
         hoveredLinkLabel = nil
+        // Scrolls clear hover too; a table still under the pointer (e.g. while its axis is
+        // undecided at the start of a swipe) keeps its scroller.
+        if let table = hoveredScrollTable, isHidden || isViewOccluded || !table.containsPointer {
+            table.isPointerInside = false
+            hoveredScrollTable = nil
+        }
         TspHoverRevealContainer.handlePointerExit(from: self)
         if pointerCursorOverridden {
             pointerCursorOverridden = false
@@ -529,9 +537,13 @@ final class TspSurfaceView: NSView {
         var clickableBox: TspInteractiveBox?
         var overTextInput = false
         var selectableLabel: TspSelectableLabel?
+        var scrollTable: TspHorizontalScrollView?
 
         var cur: NSView? = hit
         while let v = cur, v !== self {
+            if scrollTable == nil, let table = v as? TspHorizontalScrollView {
+                scrollTable = table
+            }
             if copyButton == nil, let btn = v as? TspCodeCopyButton {
                 copyButton = btn
             }
@@ -559,6 +571,11 @@ final class TspSurfaceView: NSView {
             hoveredCopyButton = copyButton
         }
         TspHoverRevealContainer.handlePointerHover(container: hoverContainer)
+        if hoveredScrollTable !== scrollTable {
+            hoveredScrollTable?.isPointerInside = false
+            scrollTable?.isPointerInside = true
+            hoveredScrollTable = scrollTable
+        }
 
         if hoveredLinkLabel !== selectableLabel {
             hoveredLinkLabel?.clearLinkHover()

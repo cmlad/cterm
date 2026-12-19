@@ -4367,35 +4367,178 @@ final class TspCaretHostView: NSView {
 
 // MARK: - Flat Hairline Data Grid (`table` kind and markdown tables)
 
-/// Scroll view that only takes horizontal wheel gestures, passing vertical ones to the transcript.
+/// Scroll view for a table wider than its pane: pans on horizontal wheel gestures, passes vertical
+/// ones to the transcript, and shows its scroller while hovered (`isPointerInside`) or panning.
 final class TspHorizontalScrollView: NSScrollView {
-    private var gestureIsHorizontal = false
+    private var latch = TspScrollAxisLatch()
+    private var isPanning = false
+    private var panningTimer: Timer?
+
+    /// Set by `TspSurfaceView`'s shared pointer tracking.
+    var isPointerInside = false {
+        didSet { if oldValue != isPointerInside { updateScroller() } }
+    }
+
+    /// The pointer is over the visible part of the table right now.
+    var containsPointer: Bool {
+        guard let window else { return false }
+        return visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+    }
+
+    /// Legacy style keeps `TspTableScroller` in a reserved strip, fully drawn by it (overlay
+    /// scrollers fade on their own and only appear once scrolling starts).
+    override var scrollerStyle: NSScroller.Style {
+        get { .legacy }
+        set { super.scrollerStyle = .legacy }
+    }
 
     override func scrollWheel(with event: NSEvent) {
-        if TspScrollAxisLatch.startsDecision(event) {
-            let overflows = (documentView?.frame.width ?? 0) > contentView.bounds.width + 0.5
-            gestureIsHorizontal = overflows && TspScrollAxisLatch.isHorizontal(event)
+        let maxX = max(0, (documentView?.frame.width ?? 0) - contentView.bounds.width)
+        let route = latch.route(event, canPan: maxX > 0.5)
+        if let dx = route.panX { pan(by: dx, maxX: maxX) }
+        if route.forward { nextResponder?.scrollWheel(with: event) }
+    }
+
+    private func pan(by dx: CGFloat, maxX: CGFloat) {
+        let clip = contentView
+        let x = min(max(0, clip.bounds.origin.x - dx), maxX)
+        if x != clip.bounds.origin.x {
+            clip.scroll(to: NSPoint(x: x, y: clip.bounds.origin.y))
+            reflectScrolledClipView(clip)
         }
-        if gestureIsHorizontal {
-            super.scrollWheel(with: event)
-        } else {
-            nextResponder?.scrollWheel(with: event)
+        isPanning = true
+        updateScroller()
+        panningTimer?.invalidate()
+        panningTimer = Timer.scheduledTimer(withTimeInterval: 0.9, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isPanning = false
+                self?.updateScroller()
+            }
         }
+    }
+
+    private func updateScroller() {
+        (horizontalScroller as? TspTableScroller)?.isRevealed = isPointerInside || isPanning
     }
 }
 
-/// One axis per wheel gesture: a trackpad gesture (and its momentum) keeps the axis chosen by its
-/// first event, so a slightly sideways start never splits it between a nested pane and the
-/// transcript, which would drop the transcript's momentum mid-gesture.
-enum TspScrollAxisLatch {
-    /// The event starts a gesture (`mayBegin` on touch resets to vertical, `began` decides) or is a
-    /// discrete mouse-wheel tick, decided on its own.
-    static func startsDecision(_ event: NSEvent) -> Bool {
-        event.phase == .mayBegin || event.phase == .began || (event.phase.isEmpty && event.momentumPhase.isEmpty)
+/// Track-less pill knob, drawn only while revealed; still draggable like any scroller.
+final class TspTableScroller: NSScroller {
+    static let thickness: CGFloat = 9
+
+    var isRevealed = false {
+        didSet { if oldValue != isRevealed { needsDisplay = true } }
     }
 
-    static func isHorizontal(_ event: NSEvent) -> Bool {
-        abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
+    override class func scrollerWidth(for controlSize: NSControl.ControlSize, scrollerStyle: NSScroller.Style) -> CGFloat {
+        thickness
+    }
+
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard isRevealed, knobProportion < 1 else { return }
+        let track = bounds.insetBy(dx: 2, dy: 2)
+        let width = max(24, track.width * knobProportion)
+        let knob = NSRect(
+            x: track.minX + (track.width - width) * doubleValue,
+            y: track.minY,
+            width: width,
+            height: track.height
+        )
+        TspPalette.muted.withAlphaComponent(0.6).setFill()
+        NSBezierPath(roundedRect: knob, xRadius: knob.height / 2, yRadius: knob.height / 2).fill()
+    }
+}
+
+/// One axis per wheel gesture: a trackpad gesture (and its momentum) keeps the axis its first
+/// `decisionDistance` points of travel lean to, so a noisy or slightly diagonal start neither
+/// misroutes a sideways swipe nor splits a gesture between a nested pane and the transcript,
+/// which would drop the transcript's momentum mid-gesture.
+struct TspScrollAxisLatch {
+    /// One wheel event's handling: pan the nested pane by `panX` and/or pass it on to the transcript.
+    struct Route {
+        var panX: CGFloat?
+        var forward: Bool
+
+        static let vertical = Route(panX: nil, forward: true)
+    }
+
+    private enum State: Equatable {
+        case idle
+        case deciding(dx: CGFloat, dy: CGFloat)
+        case horizontal
+        case vertical
+        /// A horizontal gesture lifted; its momentum (if any) follows.
+        case endedHorizontal
+    }
+
+    /// Points of trackpad travel before a gesture picks its axis; until then events go to the transcript.
+    static let decisionDistance: CGFloat = 4
+    /// Points per line of a discrete mouse-wheel tick.
+    static let lineStep: CGFloat = 12
+
+    private var state = State.idle
+    /// The transcript got this gesture's `began`, so it also gets its end.
+    private var forwardedBegin = false
+
+    mutating func route(_ event: NSEvent, canPan: Bool) -> Route {
+        let dx = event.scrollingDeltaX
+        let dy = event.scrollingDeltaY
+        let momentum = event.momentumPhase
+        if !momentum.isEmpty {
+            // Only momentum that starts right after this view's own horizontal gesture pans it;
+            // momentum of a gesture begun elsewhere passes through.
+            if momentum.contains(.began) { state = state == .endedHorizontal ? .horizontal : .idle }
+            let horizontal = state == .horizontal
+            if momentum.contains(.ended) || momentum.contains(.cancelled) { state = .idle }
+            return horizontal ? Route(panX: dx, forward: false) : .vertical
+        }
+        let phase = event.phase
+        if phase.isEmpty {
+            // Discrete mouse-wheel tick (Shift turns it horizontal), decided on its own.
+            state = .idle
+            guard canPan, abs(dx) > abs(dy) else { return .vertical }
+            return Route(panX: dx * (event.hasPreciseScrollingDeltas ? 1 : Self.lineStep), forward: false)
+        }
+        if phase.contains(.mayBegin) {
+            state = .idle
+            return .vertical
+        }
+        if phase.contains(.began) {
+            state = canPan ? .deciding(dx: 0, dy: 0) : .vertical
+            forwardedBegin = false
+        }
+        var route = Route.vertical
+        switch state {
+        case let .deciding(ax, ay):
+            let x = ax + dx
+            let y = ay + dy
+            if hypot(x, y) < Self.decisionDistance {
+                state = .deciding(dx: x, dy: y)
+            } else if abs(x) > abs(y) {
+                state = .horizontal
+                route = Route(panX: x, forward: false)
+            } else {
+                state = .vertical
+            }
+        case .horizontal:
+            route = Route(panX: dx, forward: false)
+        case .idle, .vertical, .endedHorizontal:
+            break
+        }
+        if phase.contains(.began), route.forward { forwardedBegin = true }
+        if phase.contains(.ended) || phase.contains(.cancelled) {
+            if state == .horizontal {
+                state = .endedHorizontal
+                // Close the transcript's gesture opened while the axis was undecided.
+                route.forward = forwardedBegin
+            } else {
+                state = .idle
+            }
+            forwardedBegin = false
+        }
+        return route
     }
 }
 
@@ -4449,10 +4592,10 @@ final class TspGridTableView: NSView {
         scroll.identifier = NSUserInterfaceItemIdentifier(ViewLayoutAudit.horizontalScrollExemptIdentifier)
         scroll.drawsBackground = false
         scroll.contentView.drawsBackground = false
-        scroll.hasHorizontalScroller = true
+        scroll.horizontalScroller = TspTableScroller()
+        scroll.hasHorizontalScroller = false
         scroll.hasVerticalScroller = false
-        scroll.autohidesScrollers = true
-        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = false
         scroll.verticalScrollElasticity = .none
         scroll.horizontalScrollElasticity = .none
         scroll.documentView = content
@@ -4685,9 +4828,13 @@ final class TspGridTableView: NSView {
             if r < cellLabels.count - 1 { addRule() }
         }
         content.frame = NSRect(x: 0, y: 0, width: max(totalWidth, width), height: y)
-        scroll.frame = NSRect(x: 0, y: 0, width: width, height: y)
-        if abs(y - contentHeight) > 0.5 {
-            contentHeight = y
+        // An overflowing table reserves a strip below its last row for the scroller.
+        let overflows = totalWidth > width + 0.5
+        scroll.hasHorizontalScroller = overflows
+        let height = y + (overflows ? TspTableScroller.thickness : 0)
+        scroll.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        if abs(height - contentHeight) > 0.5 {
+            contentHeight = height
             invalidateIntrinsicContentSize()
         }
     }
