@@ -3319,7 +3319,7 @@ extension TspSurfaceView {
                 if let fg = d.resolvedForegroundColor { dAttrs[.foregroundColor] = fg }
                 if d.isStrong { dAttrs[.font] = TspPalette.bodyFont(sans: sans, size: 14, weight: .semibold) }
                 if d.isTypo {
-                    dAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDash.rawValue
+                    dAttrs[.underlineStyle] = TspPalette.typoUnderlineStyle
                     dAttrs[.underlineColor] = TspPalette.typoUnderline
                 }
                 if !dAttrs.isEmpty { full.addAttributes(dAttrs, range: NSRange(location: s, length: e - s)) }

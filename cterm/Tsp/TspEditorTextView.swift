@@ -307,7 +307,7 @@ final class TspEditorTextView: NSTextView {
                     dAttrs[.font] = font
                 }
                 if d.isTypo {
-                    dAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDash.rawValue
+                    dAttrs[.underlineStyle] = TspPalette.typoUnderlineStyle
                     dAttrs[.underlineColor] = TspPalette.typoUnderline
                 }
                 if !dAttrs.isEmpty {

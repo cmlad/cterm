@@ -40,6 +40,8 @@ enum TspPalette {
     static let skill = NSColor(srgbRed: 0.80, green: 0.56, blue: 0.96, alpha: 1)
     /// Subtle very-light-orange underline for spellcheck typos in the composer editor.
     static let typoUnderline = NSColor(srgbRed: 0.92, green: 0.68, blue: 0.42, alpha: 0.55)
+    /// Short-bar (dotted) underline pattern for spellcheck typos.
+    static let typoUnderlineStyle = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue
     static let quoteBg = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.035)
     static let quoteBar = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.22)
 
