@@ -992,4 +992,348 @@ final class MuxTests: XCTestCase {
         try Data("{corrupt json".utf8).write(to: hostsURL, options: .atomic)
         XCTAssertThrowsError(try MuxHostStore.load(stateDirectory: dir.path))
     }
+
+    private func launchIsolatedDaemon() throws -> (process: Process, socketPath: String, directory: URL) {
+        let products = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let candidates = [
+            products.appendingPathComponent("cterm-mux-products/cterm-mux").path,
+            products.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux").path,
+        ]
+        let executable = try XCTUnwrap(candidates.first {
+            FileManager.default.isExecutableFile(atPath: $0)
+        })
+        let directory = URL(
+            fileURLWithPath: "/tmp/cterm-mux-rev-\(UUID().uuidString.prefix(8))",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let socketPath = directory.appendingPathComponent("mux.sock").path
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["serve", "--socket", socketPath]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        return (process, socketPath, directory)
+    }
+
+    private func openControlConnection(socketPath: String) throws -> (fd: Int32, decoder: MuxFrameDecoder) {
+        let fd = try connectUnixSocket(path: socketPath, timeout: 2)
+        var decoder = MuxFrameDecoder()
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)), fd: fd)
+        _ = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        let reqID = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlAttach(requestID: reqID)), fd: fd)
+        let ok = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .controlOk(let id, _) = $0 { return id == reqID }
+            return false
+        }
+        XCTAssertTrue(ok.contains { if case .controlOk(let id, _) = $0 { return id == reqID }; return false })
+        return (fd, decoder)
+    }
+
+    /// Finding 1: barrier-driven ordering test ensuring a stale GUI structuralCommit
+    /// cannot clobber an acknowledged CLI tab rename, and succeeds cleanly once recomputed.
+    func testStaleGuiStructuralCommitRejectedAndRecomputedPreservesCliRename() throws {
+        let daemon = try launchIsolatedDaemon()
+        defer {
+            if daemon.process.isRunning { daemon.process.terminate(); daemon.process.waitUntilExit() }
+            try? FileManager.default.removeItem(at: daemon.directory)
+        }
+
+        let guiFD = try connectUnixSocket(path: daemon.socketPath, timeout: 2)
+        defer { close(guiFD) }
+        var guiDecoder = MuxFrameDecoder()
+        try sendAll(try MuxFrameEncoder.control(
+            .clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync])
+        ), fd: guiFD)
+        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: guiFD)
+        let attachMsgs = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .attachManifest = $0 { return true }
+            return false
+        }
+        let rev0 = try XCTUnwrap(attachMsgs.compactMap { msg -> UInt64? in
+            if case .attachManifest(_, let rev) = msg { return rev }
+            return nil
+        }.last)
+
+        let pane1 = MuxPaneID()
+        let baseManifest = manifest(panes: [pane1])
+        let tab1ID = baseManifest.windows[0].tabs[0].id
+        let commit1ID = UUID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: commit1ID,
+            manifest: baseManifest,
+            launches: [.init(paneID: pane1, inheritWorkingDirectoryFrom: nil, initialSize: .initial)],
+            destroy: [],
+            baseRevision: rev0
+        ))), fd: guiFD)
+        let res1 = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .paneBootstrapEnd(let id, _) = $0 { return id == pane1 }
+            return false
+        }
+        let rev1 = try XCTUnwrap(res1.compactMap { msg -> UInt64? in
+            if case .structuralResult(let id, _, let err, let rev) = msg, id == commit1ID, err == nil { return rev }
+            return nil
+        }.last)
+        let gen1 = try XCTUnwrap(res1.compactMap { msg -> UInt64? in
+            if case .paneBootstrapEnd(let id, let g) = msg, id == pane1 { return g }
+            return nil
+        }.last)
+        try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: pane1, generation: gen1)), fd: guiFD)
+        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .attachReady = $0 { return true }
+            return false
+        }
+
+        // Barrier step 1: CLI renames tab1 to "CliRenamed" (bumping server to rev2).
+        var (ctrlFD, ctrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        defer { close(ctrlFD) }
+        let renameReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlRenameTab(requestID: renameReq, tabID: tab1ID, title: "CliRenamed")), fd: ctrlFD)
+        let renameReply = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
+            if case .controlOk(let id, _) = $0 { return id == renameReq }
+            return false
+        }
+        XCTAssertTrue(renameReply.contains { if case .controlOk(let id, _) = $0 { return id == renameReq }; return false })
+
+        // Barrier step 2: BEFORE reading workspaceSync on guiFD, GUI submits Cmd-T stamped with stale rev1
+        // and the old untitled tab1 snapshot.
+        let pane2 = MuxPaneID()
+        let tab2 = MuxTabManifest(id: MuxTabID(), customTitle: nil, root: .pane(pane2), focusedPaneID: pane2, zoomedPaneID: nil)
+        var staleProposal = baseManifest
+        staleProposal.windows[0].tabs.append(tab2)
+        staleProposal.windows[0].selectedTabID = tab2.id
+        let staleCommitID = UUID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: staleCommitID,
+            manifest: staleProposal,
+            launches: [.init(paneID: pane2, inheritWorkingDirectoryFrom: pane1, initialSize: .initial)],
+            destroy: [],
+            baseRevision: rev1
+        ))), fd: guiFD)
+
+        let staleReplies = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .structuralResult(let id, _, _, _) = $0 { return id == staleCommitID }
+            return false
+        }
+        let staleResult = try XCTUnwrap(staleReplies.compactMap { msg -> (MuxWorkspaceManifest, MuxErrorPayload?, UInt64?)? in
+            if case .structuralResult(let id, let m, let err, let rev) = msg, id == staleCommitID {
+                return (m, err, rev)
+            }
+            return nil
+        }.last)
+        XCTAssertEqual(staleResult.1?.code, "staleManifest")
+        XCTAssertEqual(staleResult.0.windows[0].tabs[0].customTitle, "CliRenamed")
+        let rev2 = try XCTUnwrap(staleResult.2)
+        XCTAssertGreaterThan(rev2, rev1)
+
+        // Barrier step 3: GUI recomputes Cmd-T onto the authoritative rev2 manifest and commits.
+        var rebasedProposal = staleResult.0
+        rebasedProposal.windows[0].tabs.append(tab2)
+        rebasedProposal.windows[0].selectedTabID = tab2.id
+        let rebasedCommitID = UUID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: rebasedCommitID,
+            manifest: rebasedProposal,
+            launches: [.init(paneID: pane2, inheritWorkingDirectoryFrom: pane1, initialSize: .initial)],
+            destroy: [],
+            baseRevision: rev2
+        ))), fd: guiFD)
+        let rebasedReplies = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .structuralResult(let id, _, _, _) = $0 { return id == rebasedCommitID }
+            return false
+        }
+        XCTAssertTrue(rebasedReplies.contains {
+            if case .structuralResult(let id, let m, let err, _) = $0, id == rebasedCommitID {
+                return err == nil && m.windows[0].tabs.count == 2 && m.windows[0].tabs[0].customTitle == "CliRenamed"
+            }
+            return false
+        })
+    }
+
+    /// Finding 5: oversized workspace mutations must be rejected before committing so the
+    /// workspace remains listable and attachable.
+    func testOversizedManifestMutationRejectedWithoutCorruptingWorkspace() throws {
+        let daemon = try launchIsolatedDaemon()
+        defer {
+            if daemon.process.isRunning { daemon.process.terminate(); daemon.process.waitUntilExit() }
+            try? FileManager.default.removeItem(at: daemon.directory)
+        }
+
+        var (ctrlFD, ctrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        defer { close(ctrlFD) }
+
+        func createTab(title: String?) throws -> MuxTabID {
+            let req = UUID()
+            let launch = MuxPaneLaunch(paneID: MuxPaneID(), inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"])
+            try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
+                requestID: req, windowID: nil, title: title, launch: launch, focus: false, subscribe: false, ephemeral: false
+            )), fd: ctrlFD)
+            let msgs = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
+                if case .controlCreateResult(let id, _, _, _, _) = $0 { return id == req }
+                return false
+            }
+            return try XCTUnwrap(msgs.compactMap {
+                if case .controlCreateResult(let id, _, let tabID, _, _) = $0, id == req { return tabID }
+                return nil
+            }.last)
+        }
+
+        let tab1 = try createTab(title: "small-1")
+        let tab2 = try createTab(title: "small-2")
+
+        // Rename tab1 to ~2 MiB (valid individually, under frameBytes - 512 KiB).
+        let bigTitle1 = String(repeating: "A", count: 2 * 1024 * 1024)
+        let r1 = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlRenameTab(requestID: r1, tabID: tab1, title: bigTitle1)), fd: ctrlFD)
+        let r1Msgs = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
+            if case .controlOk(let id, _) = $0 { return id == r1 }
+            if case .controlError(let id, _) = $0 { return id == r1 }
+            return false
+        }
+        XCTAssertTrue(r1Msgs.contains { if case .controlOk(let id, _) = $0 { return id == r1 }; return false })
+
+        // Rename tab2 to another ~2 MiB -> aggregate manifest exceeds frame cap and MUST fail pre-commit.
+        let bigTitle2 = String(repeating: "B", count: 2 * 1024 * 1024)
+        let r2 = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlRenameTab(requestID: r2, tabID: tab2, title: bigTitle2)), fd: ctrlFD)
+        let r2Msgs = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
+            if case .controlOk(let id, _) = $0 { return id == r2 }
+            if case .controlError(let id, _) = $0 { return id == r2 }
+            return false
+        }
+        XCTAssertTrue(r2Msgs.contains {
+            if case .controlError(let id, let err) = $0 { return id == r2 && err.code == "manifestTooLarge" }
+            return false
+        })
+
+        // Previous workspace must remain listable and attachable.
+        let listReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlList(requestID: listReq)), fd: ctrlFD)
+        let listMsgs = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
+            if case .controlListResult(let id, _, _) = $0 { return id == listReq }
+            return false
+        }
+        let listedManifest = try XCTUnwrap(listMsgs.compactMap { msg -> MuxWorkspaceManifest? in
+            if case .controlListResult(let id, let m, _) = msg, id == listReq { return m }
+            return nil
+        }.last)
+        XCTAssertEqual(listedManifest.windows[0].tabs[0].customTitle?.count, bigTitle1.count)
+        XCTAssertEqual(listedManifest.windows[0].tabs[1].customTitle, "small-2")
+
+        let guiFD = try connectUnixSocket(path: daemon.socketPath, timeout: 2)
+        defer { close(guiFD) }
+        var guiDecoder = MuxFrameDecoder()
+        try sendAll(try MuxFrameEncoder.control(
+            .clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync])
+        ), fd: guiFD)
+        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: guiFD)
+        let attachMsgs = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .attachManifest = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(attachMsgs.contains { if case .attachManifest = $0 { return true }; return false })
+    }
+
+    /// Finding 8: a control connection sending `.attach` must be rejected without displacing
+    /// the GUI viewer or leaking ephemeral pane leases on disconnect.
+    func testControlConnectionCannotSwitchToGuiRoleOrLeakEphemeralLease() throws {
+        let daemon = try launchIsolatedDaemon()
+        defer {
+            if daemon.process.isRunning { daemon.process.terminate(); daemon.process.waitUntilExit() }
+            try? FileManager.default.removeItem(at: daemon.directory)
+        }
+
+        // Attach GUI viewer with 1 pane.
+        let guiFD = try connectUnixSocket(path: daemon.socketPath, timeout: 2)
+        defer { close(guiFD) }
+        var guiDecoder = MuxFrameDecoder()
+        try sendAll(try MuxFrameEncoder.control(
+            .clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync])
+        ), fd: guiFD)
+        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: guiFD)
+        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .attachManifest = $0 { return true }
+            return false
+        }
+        let basePane = MuxPaneID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: UUID(),
+            manifest: manifest(panes: [basePane]),
+            launches: [.init(paneID: basePane, inheritWorkingDirectoryFrom: nil, initialSize: .initial)],
+            destroy: []
+        ))), fd: guiFD)
+        let boot = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .paneBootstrapEnd(let id, _) = $0 { return id == basePane }
+            return false
+        }
+        let gen = try XCTUnwrap(boot.compactMap { msg -> UInt64? in
+            if case .paneBootstrapEnd(let id, let g) = msg, id == basePane { return g }
+            return nil
+        }.last)
+        try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: basePane, generation: gen)), fd: guiFD)
+        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .attachReady = $0 { return true }
+            return false
+        }
+
+        // Attach control connection, create an ephemeral pane, then send out-of-role `.attach`.
+        var (ctrlFD, ctrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        let createReq = UUID()
+        let ephPane = MuxPaneID()
+        try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
+            requestID: createReq,
+            windowID: nil,
+            title: "ephemeral",
+            launch: .init(paneID: ephPane, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+            focus: false,
+            subscribe: true,
+            ephemeral: true
+        )), fd: ctrlFD)
+        _ = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
+            if case .controlCreateResult(let id, _, _, _, _) = $0 { return id == createReq }
+            return false
+        }
+
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: ctrlFD)
+        let rejectMsgs = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
+            if case .attachRejected = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(rejectMsgs.contains {
+            if case .attachRejected(let err) = $0 { return err.code == "protocol" }
+            return false
+        })
+
+        // Close control socket; ephemeral pane must be retired and GUI viewer must receive workspaceSync (not displaced!).
+        close(ctrlFD)
+
+        let guiSync = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .workspaceSync(let m, _) = $0 { return !m.paneIDs.contains(ephPane) }
+            if case .displaced = $0 { return true }
+            return false
+        }
+        XCTAssertFalse(guiSync.contains { if case .displaced = $0 { return true }; return false })
+        XCTAssertTrue(guiSync.contains {
+            if case .workspaceSync(let m, _) = $0 { return m.paneIDs == [basePane] }
+            return false
+        })
+    }
 }

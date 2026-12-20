@@ -626,20 +626,23 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     func addNewTab() {
         guard !isQuickOmp, session.structuralMutationEnabled,
-              var (workspace, windowIndex) = structuralProposal() else { return }
+              structuralProposal() != nil else { return }
         let paneID = MuxPaneID()
         let tabID = MuxTabID()
         do {
             let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_TAB, paneID: paneID)
-            workspace.windows[windowIndex].tabs.append(MuxTabManifest(
-                id: tabID,
-                customTitle: nil,
-                root: .pane(paneID),
-                focusedPaneID: paneID,
-                zoomedPaneID: nil
-            ))
-            workspace.windows[windowIndex].selectedTabID = tabID
-            session.proposeStructuralChange(workspace) { [weak self, surface] _ in
+            session.proposeStructuralChange(proposal: { [weak self] in
+                guard let self, var (workspace, windowIndex) = self.structuralProposal() else { return nil }
+                workspace.windows[windowIndex].tabs.append(MuxTabManifest(
+                    id: tabID,
+                    customTitle: nil,
+                    root: .pane(paneID),
+                    focusedPaneID: paneID,
+                    zoomedPaneID: nil
+                ))
+                workspace.windows[windowIndex].selectedTabID = tabID
+                return workspace
+            }) { [weak self, surface] _ in
                 guard let self else {
                     surface.shutdown()
                     return
@@ -674,16 +677,21 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     func closeTab(at index: Int) {
         guard session.structuralMutationEnabled,
               tabs.indices.contains(index),
-              var (workspace, windowIndex) = structuralProposal() else { return }
+              structuralProposal() != nil else { return }
         let tabID = tabs[index].id
-        workspace.windows[windowIndex].tabs.remove(at: index)
-        if workspace.windows[windowIndex].tabs.isEmpty {
-            workspace.windows.remove(at: windowIndex)
-        } else if workspace.windows[windowIndex].selectedTabID == tabID {
-            workspace.windows[windowIndex].selectedTabID =
-                workspace.windows[windowIndex].tabs[min(index, workspace.windows[windowIndex].tabs.count - 1)].id
-        }
-        session.proposeStructuralChange(workspace) { [weak self] _ in
+        session.proposeStructuralChange(proposal: { [weak self] in
+            guard let self,
+                  var (workspace, windowIndex) = self.structuralProposal(),
+                  let tabIdx = workspace.windows[windowIndex].tabs.firstIndex(where: { $0.id == tabID }) else { return nil }
+            workspace.windows[windowIndex].tabs.remove(at: tabIdx)
+            if workspace.windows[windowIndex].tabs.isEmpty {
+                workspace.windows.remove(at: windowIndex)
+            } else if workspace.windows[windowIndex].selectedTabID == tabID {
+                workspace.windows[windowIndex].selectedTabID =
+                    workspace.windows[windowIndex].tabs[min(tabIdx, workspace.windows[windowIndex].tabs.count - 1)].id
+            }
+            return workspace
+        }) { [weak self] _ in
             self?.applyCloseTab(id: tabID)
         }
     }
@@ -836,24 +844,31 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let targetTabID = targetTab.id
         guard !isQuickOmp, canMutatePanes,
               let focused = targetTab.focusedSurface,
-              var (workspace, windowIndex) = structuralProposal(),
-              let tabIndex = workspace.windows[windowIndex].tabs.firstIndex(where: { $0.id == targetTabID })
+              structuralProposal() != nil
         else { return }
+        let focusedPaneID = focused.paneID
         let paneID = MuxPaneID()
         let muxAxis: MuxSplitAxis = axis == .sideBySide ? .sideBySide : .stacked
-        let replacement = MuxPaneNode.split(
-            axis: muxAxis,
-            firstFraction: 0.5,
-            first: .pane(focused.paneID),
-            second: .pane(paneID)
-        )
-        workspace.windows[windowIndex].tabs[tabIndex].root =
-            workspace.windows[windowIndex].tabs[tabIndex].root.replacing(focused.paneID, with: replacement)
-        workspace.windows[windowIndex].tabs[tabIndex].focusedPaneID = paneID
-        workspace.windows[windowIndex].tabs[tabIndex].zoomedPaneID = nil
         do {
             let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_SPLIT, paneID: paneID)
-            session.proposeStructuralChange(workspace) { [weak self, weak focused, surface] _ in
+            session.proposeStructuralChange(proposal: { [weak self] in
+                guard let self,
+                      var (workspace, windowIndex) = self.structuralProposal(),
+                      let tabIndex = workspace.windows[windowIndex].tabs.firstIndex(where: { $0.id == targetTabID }),
+                      workspace.windows[windowIndex].tabs[tabIndex].root.paneIDs.contains(focusedPaneID)
+                else { return nil }
+                let replacement = MuxPaneNode.split(
+                    axis: muxAxis,
+                    firstFraction: 0.5,
+                    first: .pane(focusedPaneID),
+                    second: .pane(paneID)
+                )
+                workspace.windows[windowIndex].tabs[tabIndex].root =
+                    workspace.windows[windowIndex].tabs[tabIndex].root.replacing(focusedPaneID, with: replacement)
+                workspace.windows[windowIndex].tabs[tabIndex].focusedPaneID = paneID
+                workspace.windows[windowIndex].tabs[tabIndex].zoomedPaneID = nil
+                return workspace
+            }) { [weak self, weak focused, surface] _ in
                 guard let self, let focused,
                       let tab = self.tabs.first(where: { $0.id == targetTabID }) else {
                     surface.shutdown()
@@ -1144,32 +1159,37 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     private func requestRemoveSurface(_ surface: GhosttySurfaceView) {
         guard session.structuralMutationEnabled,
               let localTabIndex = tabIndex(containing: surface),
-              var (workspace, windowIndex) = structuralProposal(),
-              let workspaceTabIndex = workspace.windows[windowIndex].tabs.firstIndex(
-                where: { $0.id == tabs[localTabIndex].id }
-              ) else { return }
+              structuralProposal() != nil else { return }
         let tabID = tabs[localTabIndex].id
-        if let root = workspace.windows[windowIndex].tabs[workspaceTabIndex].root.removing(surface.paneID) {
-            workspace.windows[windowIndex].tabs[workspaceTabIndex].root = root
-            let fallback = root.paneIDs.first!
-            if workspace.windows[windowIndex].tabs[workspaceTabIndex].focusedPaneID == surface.paneID {
-                workspace.windows[windowIndex].tabs[workspaceTabIndex].focusedPaneID = fallback
+        let paneID = surface.paneID
+        session.proposeStructuralChange(proposal: { [weak self] in
+            guard let self,
+                  var (workspace, windowIndex) = self.structuralProposal(),
+                  let workspaceTabIndex = workspace.windows[windowIndex].tabs.firstIndex(where: { $0.id == tabID }),
+                  workspace.windows[windowIndex].tabs[workspaceTabIndex].root.paneIDs.contains(paneID)
+            else { return nil }
+            if let root = workspace.windows[windowIndex].tabs[workspaceTabIndex].root.removing(paneID) {
+                workspace.windows[windowIndex].tabs[workspaceTabIndex].root = root
+                let fallback = root.paneIDs.first!
+                if workspace.windows[windowIndex].tabs[workspaceTabIndex].focusedPaneID == paneID {
+                    workspace.windows[windowIndex].tabs[workspaceTabIndex].focusedPaneID = fallback
+                }
+                if workspace.windows[windowIndex].tabs[workspaceTabIndex].zoomedPaneID == paneID {
+                    workspace.windows[windowIndex].tabs[workspaceTabIndex].zoomedPaneID = nil
+                }
+            } else {
+                workspace.windows[windowIndex].tabs.remove(at: workspaceTabIndex)
+                if workspace.windows[windowIndex].tabs.isEmpty {
+                    workspace.windows.remove(at: windowIndex)
+                } else if workspace.windows[windowIndex].selectedTabID == tabID {
+                    workspace.windows[windowIndex].selectedTabID =
+                        workspace.windows[windowIndex].tabs[
+                            min(workspaceTabIndex, workspace.windows[windowIndex].tabs.count - 1)
+                        ].id
+                }
             }
-            if workspace.windows[windowIndex].tabs[workspaceTabIndex].zoomedPaneID == surface.paneID {
-                workspace.windows[windowIndex].tabs[workspaceTabIndex].zoomedPaneID = nil
-            }
-        } else {
-            workspace.windows[windowIndex].tabs.remove(at: workspaceTabIndex)
-            if workspace.windows[windowIndex].tabs.isEmpty {
-                workspace.windows.remove(at: windowIndex)
-            } else if workspace.windows[windowIndex].selectedTabID == tabID {
-                workspace.windows[windowIndex].selectedTabID =
-                    workspace.windows[windowIndex].tabs[
-                        min(workspaceTabIndex, workspace.windows[windowIndex].tabs.count - 1)
-                    ].id
-            }
-        }
-        session.proposeStructuralChange(workspace) { [weak self, weak surface] _ in
+            return workspace
+        }) { [weak self, weak surface] _ in
             guard let self, let surface else { return }
             self.applyRemoveSurface(surface)
         }
@@ -1198,6 +1218,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
         let previousSelectedTab: TerminalTab? = tabs.indices.contains(selectedTabIndex) ? tabs[selectedTabIndex] : nil
         let previousSelectedRoot = previousSelectedTab?.paneTree.rootViewController
+        let previousFocusedSurface = previousSelectedTab?.focusedSurface
 
         var newlyCreated: [GhosttySurfaceView] = []
         do {
@@ -1292,7 +1313,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             if let focused = nextSelectedTab.focusedSurface ?? nextSelectedTab.paneTree.leaves.first {
                 nextSelectedTab.focusedSurface = focused
                 nextSelectedTab.paneTree.updateDimming(activeLeaf: focused, enabled: true)
-                if window?.firstResponder !== focused {
+                let currentResponder = window?.firstResponder
+                let responderDetached: Bool
+                if let responderView = currentResponder as? NSView {
+                    responderDetached = responderView.window !== window
+                } else {
+                    responderDetached = currentResponder == nil
+                }
+                let focusChanged = focused !== previousFocusedSurface
+                if (focusChanged || responderDetached), window?.firstResponder !== focused {
                     if focused.tspOverlayView?.focusNativeEditorIfEligible() == true {
                         focused.markFocusedForTspEditor()
                     } else {

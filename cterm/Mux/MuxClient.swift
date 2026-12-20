@@ -558,7 +558,11 @@ final class MuxClient {
 
     func commit(_ commit: MuxStructuralCommit) {
         guard canSendOperations else { return }
-        send(.structuralCommit(commit))
+        var stamped = commit
+        if stamped.baseRevision == nil {
+            stamped.baseRevision = manifestRevision
+        }
+        send(.structuralCommit(stamped))
     }
     func updateLayout(_ manifest: MuxWorkspaceManifest) {
         guard canSendOperations else { return }

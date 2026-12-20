@@ -65,7 +65,7 @@ cterm run --json -- /bin/echo hello
 
 Output modes:
 - Default: `\r\n` → `\n` normalized PTY bytes
-- `--raw`: untouched PTY bytes
+- `--raw`: untouched PTY bytes (with `--json`, encoded losslessly as `outputBase64`)
 - `--screen`: Ghostty plain-text rendered screen (including scrollback) fetched on exit
 
 ## Continuous / Interactive Execution
@@ -95,7 +95,7 @@ cterm -H gpu-box close "$pane"
 
 Useful `read` and `wait` flags:
 - `cterm read <pane> [--scrollback] [--lines N] [--ansi] [--json]`
-- `cterm wait <pane> [--until exit|prompt|idle=MS] [--timeout SEC] [--json]` (default: `--until exit`)
+- `cterm wait <pane> [--until exit|prompt|output|idle=MS] [--timeout SEC] [--json]` (default: `--until exit`)
 
 ## Workspace Management
 
@@ -109,7 +109,7 @@ cterm close --tab <tab>
 
 ## Notes & Pitfalls
 
-- **`--until prompt` vs `--until idle=300`**: `cterm-mux` launches panes with `--shell-integration=none`, so `--until prompt` only triggers when the shell emits OSC 133;A. Prefer `--until idle=300` unless you know the remote shell emits OSC 133.
+- **Synchronizing turn-based `send` → `wait` → `read`**: `cterm send` acknowledges PTY enqueueing, not child execution. After `send`, `wait --until idle=300` waits for at least one response byte before starting the quiet timer (so pre-send silence does not trigger early). Always have the sent command produce output (or a sentinel) when using `--until idle=MS` or `--until output`; for silent commands, synchronize on `--until exit` or `--until prompt` (when the shell emits OSC 133;A — note `cterm-mux` launches shells with `--shell-integration=none`).
 - **Direct SSH prerequisite**: `cterm -H ssh:<host>` uses a 1-RTT BatchMode SSH proxy and requires `~/.local/bin/cterm-mux` already installed on the host (connect once in cTerm.app if missing).
 - **Paired `cterm-net` daemon upgrades**: Remote `cterm-mux` daemons reached only over `cterm-net` cannot be restarted remotely; if `cterm` reports an older daemon lacking the `"control"` capability, update and restart `cterm-mux` on the host itself (`File > Restart Server` on macOS, or `systemctl --user restart cterm-mux` / `cterm-mux stop` on Linux).
 """

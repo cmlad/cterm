@@ -17,6 +17,9 @@ final class MuxWorkspaceSession: MuxClientDelegate {
 
     private struct PendingStructuralCommit {
         var id: UUID
+        var launchSources: [MuxPaneID: MuxPaneID]
+        var recompute: (() -> MuxWorkspaceManifest?)?
+        var retriesRemaining: Int
         var apply: (MuxWorkspaceManifest) -> Void
         var reject: () -> Void
     }
@@ -133,14 +136,17 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                 initialContext: context
             )
             workspaceDidChange()
-            guard controller.window != nil, let windowManifest = controller.manifest() else {
+            guard controller.window != nil, controller.manifest() != nil else {
                 controller.shutdown()
                 controller.close()
                 return
             }
-            var proposed = authoritativeWorkspaceManifest
-            proposed.windows.append(windowManifest)
-            proposeStructuralChange(proposed) { [weak self, controller] _ in
+            proposeStructuralChange(proposal: { [weak self, weak controller] in
+                guard let self, let controller, let currentWindow = controller.manifest() else { return nil }
+                var proposed = self.authoritativeWorkspaceManifest
+                proposed.windows.append(currentWindow)
+                return proposed
+            }) { [weak self, controller] _ in
                 guard let self else { return }
                 self.windowControllers[ObjectIdentifier(controller)] = controller
                 if self.muxAttachReady {
@@ -201,14 +207,17 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                 isQuickOmp: true
             )
             controller.allSurfaces.first?.queueInitialInput(QuickOmp.launchCommand(resume: false))
-            guard controller.window != nil, let windowManifest = controller.manifest() else {
+            guard controller.window != nil, controller.manifest() != nil else {
                 controller.shutdown()
                 controller.close()
                 return
             }
-            var proposed = authoritativeWorkspaceManifest
-            proposed.windows.append(windowManifest)
-            proposeStructuralChange(proposed) { [weak self, controller] _ in
+            proposeStructuralChange(proposal: { [weak self, weak controller] in
+                guard let self, let controller, let currentWindow = controller.manifest() else { return nil }
+                var proposed = self.authoritativeWorkspaceManifest
+                proposed.windows.append(currentWindow)
+                return proposed
+            }) { [weak self, controller] _ in
                 guard let self else { return }
                 self.windowControllers[ObjectIdentifier(controller)] = controller
                 controller.showQuickOmp()
@@ -448,6 +457,44 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         apply: @escaping (MuxWorkspaceManifest) -> Void,
         reject: @escaping () -> Void = {}
     ) {
+        submitStructuralChange(
+            proposed: proposed,
+            launchSources: launchSources,
+            recompute: nil,
+            retriesRemaining: 0,
+            apply: apply,
+            reject: reject
+        )
+    }
+
+    func proposeStructuralChange(
+        launchSources: [MuxPaneID: MuxPaneID] = [:],
+        proposal: @escaping () -> MuxWorkspaceManifest?,
+        apply: @escaping (MuxWorkspaceManifest) -> Void,
+        reject: @escaping () -> Void = {}
+    ) {
+        guard !isDetaching, pendingStructuralCommit == nil, let initial = proposal() else {
+            reject()
+            return
+        }
+        submitStructuralChange(
+            proposed: initial,
+            launchSources: launchSources,
+            recompute: proposal,
+            retriesRemaining: 2,
+            apply: apply,
+            reject: reject
+        )
+    }
+
+    private func submitStructuralChange(
+        proposed: MuxWorkspaceManifest,
+        launchSources: [MuxPaneID: MuxPaneID],
+        recompute: (() -> MuxWorkspaceManifest?)?,
+        retriesRemaining: Int,
+        apply: @escaping (MuxWorkspaceManifest) -> Void,
+        reject: @escaping () -> Void
+    ) {
         guard !isDetaching, pendingStructuralCommit == nil else {
             reject()
             return
@@ -459,6 +506,9 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         let commitID = UUID()
         pendingStructuralCommit = PendingStructuralCommit(
             id: commitID,
+            launchSources: launchSources,
+            recompute: recompute,
+            retriesRemaining: retriesRemaining,
             apply: apply,
             reject: reject
         )
@@ -490,9 +540,13 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             detachAndClose()
             return
         }
-        var proposed = muxClient.manifest
-        proposed.windows.removeAll { $0.id == controller.muxWindowID }
-        proposeStructuralChange(proposed) { [weak controller] _ in
+        let targetWindowID = controller.muxWindowID
+        proposeStructuralChange(proposal: { [weak self] in
+            guard let self else { return nil }
+            var proposed = self.muxClient.manifest
+            proposed.windows.removeAll { $0.id == targetWindowID }
+            return proposed
+        }) { [weak controller] _ in
             controller?.applyAcceptedWindowClose()
         }
     }
@@ -525,9 +579,10 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             return
         }
         let removing = exitedPaneIDs
-        proposeStructuralChange(
-            manifestRemovingPanes(removing, from: muxClient.manifest)
-        ) { [weak self] _ in
+        proposeStructuralChange(proposal: { [weak self] in
+            guard let self else { return nil }
+            return self.manifestRemovingPanes(removing, from: self.muxClient.manifest)
+        }) { [weak self] _ in
             self?.applyAcceptedPaneRemoval(removing)
         }
     }
@@ -688,6 +743,20 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                 pending.apply(manifest)
                 scheduleExitedPaneCleanup()
                 flushWorkspaceProjection()
+            } else if error?.code == "staleManifest",
+                      pending.retriesRemaining > 0,
+                      let recompute = pending.recompute,
+                      !isDetaching,
+                      let retried = recompute() {
+                submitStructuralChange(
+                    proposed: retried,
+                    launchSources: pending.launchSources,
+                    recompute: recompute,
+                    retriesRemaining: pending.retriesRemaining - 1,
+                    apply: pending.apply,
+                    reject: pending.reject
+                )
+                return true
             } else {
                 pending.reject()
                 latestWorkspaceProjection = nil

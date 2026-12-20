@@ -226,79 +226,97 @@ static char **copy_argv(const char *const *src) {
     return dst;
 }
 
-static char **build_exec_candidates(
-    const char *cmd,
+enum { CTERM_MAX_PATH_COMPONENTS = 1024 };
+
+static void child_failure(int fd, int32_t stage, int error);
+
+static char *prepare_exec_search_path(
     char *const *environment,
     bool extra_env_set_path
 ) {
-    if (strchr(cmd, '/') != NULL) {
-        char **list = calloc(2, sizeof(char *));
-        if (!list) return NULL;
-        list[0] = strdup(cmd);
-        if (!list[0]) { free(list); return NULL; }
-        list[1] = NULL;
-        return list;
-    }
-
     const char *env_path = env_list_get(environment, "PATH");
-    char *owned_search_path = NULL;
-    const char *search_path = env_path;
+    if (env_path == NULL) {
+        // PATH is unset: fall back to standard search path.
 #ifdef __APPLE__
-    if (!extra_env_set_path &&
-        (!env_path || !*env_path || strcmp(env_path, "/usr/bin:/bin:/usr/sbin:/sbin") == 0)) {
-        const char *tail = (env_path && *env_path) ? env_path : "/usr/bin:/bin:/usr/sbin:/sbin";
+        if (!extra_env_set_path) {
+            return strdup("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+        }
+#endif
+        return strdup(_PATH_DEFPATH);
+    }
+    // Explicitly empty PATH="" means search only the child's current directory ("./<cmd>").
+    if (env_path[0] == '\0') {
+        return strdup("");
+    }
+#ifdef __APPLE__
+    if (!extra_env_set_path && strcmp(env_path, "/usr/bin:/bin:/usr/sbin:/sbin") == 0) {
         const char *prefix = "/opt/homebrew/bin:/usr/local/bin:";
-        owned_search_path = malloc(strlen(prefix) + strlen(tail) + 1);
-        if (!owned_search_path) return NULL;
-        strcpy(owned_search_path, prefix);
-        strcat(owned_search_path, tail);
-        search_path = owned_search_path;
+        char *combined = malloc(strlen(prefix) + strlen(env_path) + 1);
+        if (!combined) return NULL;
+        strcpy(combined, prefix);
+        strcat(combined, env_path);
+        return combined;
     }
 #else
     (void)extra_env_set_path;
 #endif
-    if (!search_path || !*search_path) {
-        search_path = _PATH_DEFPATH;
+    return strdup(env_path);
+}
+
+static void exec_with_search_path(
+    const char *cmd,
+    const char *search_path,
+    char *candidate_buf,
+    size_t candidate_cap,
+    char *const *prepared_argv,
+    char *const *environment,
+    int status_fd
+) {
+    if (strchr(cmd, '/') != NULL) {
+        execve(cmd, prepared_argv, environment);
+        child_failure(status_fd, 2, errno);
     }
 
     size_t cmd_len = strlen(cmd);
-    size_t len = 0, cap = 16;
-    char **candidates = calloc(cap, sizeof(char *));
-    if (!candidates) { free(owned_search_path); return NULL; }
-
-    const char *cursor = search_path;
-    while (true) {
+    int saved_errno = 0;
+    const char *cursor = search_path ? search_path : "";
+    for (size_t component = 0; component < CTERM_MAX_PATH_COMPONENTS; ++component) {
         const char *colon = strchr(cursor, ':');
         size_t seg_len = colon ? (size_t)(colon - cursor) : strlen(cursor);
-        char *candidate = NULL;
+
+        size_t needed = 0;
         if (seg_len == 0) {
-            candidate = malloc(2 + cmd_len + 1);
-            if (!candidate) { free_string_array(candidates); free(owned_search_path); return NULL; }
-            memcpy(candidate, "./", 2);
-            memcpy(candidate + 2, cmd, cmd_len + 1);
+            needed = 2 + cmd_len + 1;
+            if (needed <= candidate_cap) {
+                memcpy(candidate_buf, "./", 2);
+                memcpy(candidate_buf + 2, cmd, cmd_len + 1);
+            }
         } else {
             bool needs_slash = cursor[seg_len - 1] != '/';
-            candidate = malloc(seg_len + (needs_slash ? 1 : 0) + cmd_len + 1);
-            if (!candidate) { free_string_array(candidates); free(owned_search_path); return NULL; }
-            memcpy(candidate, cursor, seg_len);
-            size_t pos = seg_len;
-            if (needs_slash) candidate[pos++] = '/';
-            memcpy(candidate + pos, cmd, cmd_len + 1);
+            needed = seg_len + (needs_slash ? 1 : 0) + cmd_len + 1;
+            if (needed <= candidate_cap) {
+                memcpy(candidate_buf, cursor, seg_len);
+                size_t pos = seg_len;
+                if (needs_slash) candidate_buf[pos++] = '/';
+                memcpy(candidate_buf + pos, cmd, cmd_len + 1);
+            }
         }
-        if (len + 2 > cap) {
-            cap *= 2;
-            char **grown = realloc(candidates, cap * sizeof(char *));
-            if (!grown) { free(candidate); free_string_array(candidates); free(owned_search_path); return NULL; }
-            candidates = grown;
+
+        if (needed > candidate_cap) {
+            if (saved_errno == 0) saved_errno = ENAMETOOLONG;
+        } else {
+            execve(candidate_buf, prepared_argv, environment);
+            int err = errno;
+            if (err != ENOENT && saved_errno == 0) {
+                saved_errno = err;
+            }
         }
-        candidates[len++] = candidate;
-        candidates[len] = NULL;
+
         if (!colon) break;
         cursor = colon + 1;
     }
 
-    free(owned_search_path);
-    return candidates;
+    child_failure(status_fd, 2, saved_errno ? saved_errno : ENOENT);
 }
 
 static void child_failure(int fd, int32_t stage, int error) {
@@ -344,10 +362,15 @@ int cterm_pty_spawn(
     char *shell = strdup(*pw->pw_shell ? pw->pw_shell : _PATH_BSHELL);
     char *cwd = options->working_directory && *options->working_directory
         ? strdup(options->working_directory) : NULL;
+    if (has_argv && strlen(options->command_argv[0]) >= PATH_MAX) {
+        free(username); free(home); free(shell); free(cwd);
+        return ENAMETOOLONG;
+    }
     bool extra_env_set_path = false;
     char **environment = make_environment(options, &extra_env_set_path);
     char **prepared_argv = NULL;
-    char **exec_candidates = NULL;
+    char *exec_search_path = NULL;
+    char *exec_candidate_buf = NULL;
     char *shell_cmd_copy = NULL;
 
     if (!username || !home || !shell ||
@@ -369,12 +392,14 @@ int cterm_pty_spawn(
 
     if (has_argv) {
         prepared_argv = copy_argv(options->command_argv);
-        exec_candidates = build_exec_candidates(options->command_argv[0], environment, extra_env_set_path);
-        if (!prepared_argv || !exec_candidates) {
+        exec_search_path = prepare_exec_search_path(environment, extra_env_set_path);
+        exec_candidate_buf = malloc(PATH_MAX);
+        if (!prepared_argv || !exec_search_path || !exec_candidate_buf) {
             free(username); free(home); free(shell); free(cwd);
             free_string_array(environment);
             free_string_array(prepared_argv);
-            free_string_array(exec_candidates);
+            free(exec_search_path);
+            free(exec_candidate_buf);
             return ENOMEM;
         }
     } else if (has_shell_command) {
@@ -408,7 +433,8 @@ int cterm_pty_spawn(
         free(username); free(home); free(shell); free(cwd);
         free_string_array(environment);
         free_string_array(prepared_argv);
-        free_string_array(exec_candidates);
+        free(exec_search_path);
+        free(exec_candidate_buf);
         free(shell_cmd_copy);
         return error;
     }
@@ -430,7 +456,8 @@ int cterm_pty_spawn(
         free(username); free(home); free(shell); free(cwd);
         free_string_array(environment);
         free_string_array(prepared_argv);
-        free_string_array(exec_candidates);
+        free(exec_search_path);
+        free(exec_candidate_buf);
         free(shell_cmd_copy);
         return error;
     }
@@ -457,15 +484,15 @@ int cterm_pty_spawn(
         }
 
         if (has_argv) {
-            int saved_errno = 0;
-            for (size_t i = 0; exec_candidates[i]; ++i) {
-                execve(exec_candidates[i], prepared_argv, environment);
-                int err = errno;
-                if (err != ENOENT && saved_errno == 0) {
-                    saved_errno = err;
-                }
-            }
-            child_failure(status_pipe[1], 2, saved_errno ? saved_errno : ENOENT);
+            exec_with_search_path(
+                prepared_argv[0],
+                exec_search_path,
+                exec_candidate_buf,
+                PATH_MAX,
+                prepared_argv,
+                environment,
+                status_pipe[1]
+            );
         } else if (has_shell_command) {
             char *argv[4];
             argv[0] = login_argv0;
@@ -505,7 +532,8 @@ int cterm_pty_spawn(
     free(username); free(home); free(shell); free(cwd);
     free_string_array(environment);
     free_string_array(prepared_argv);
-    free_string_array(exec_candidates);
+    free(exec_search_path);
+    free(exec_candidate_buf);
     free(shell_cmd_copy);
     if (error) {
         close(master); close(status_pipe[0]); kill(-pid, SIGKILL); kill(pid, SIGKILL);

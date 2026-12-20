@@ -542,6 +542,7 @@ nonisolated struct MuxStructuralCommit: Codable, Equatable, Sendable {
     var manifest: MuxWorkspaceManifest
     var launches: [MuxPaneLaunch]
     var destroy: [MuxPaneID]
+    var baseRevision: UInt64? = nil
 }
 
 nonisolated enum MuxAttachKind: String, Codable, Sendable {
@@ -650,7 +651,8 @@ nonisolated enum MuxMessage: Codable, Sendable {
         paneID: MuxPaneID,
         exitedStatus: Int32?,
         atPrompt: Bool,
-        lastOutputAgeMs: Int
+        lastOutputAgeMs: Int,
+        awaitingOutputAfterInput: Bool? = nil
     )
     case controlPromptStart(paneID: MuxPaneID)
     case controlPaneClosed(paneID: MuxPaneID, status: Int32?)

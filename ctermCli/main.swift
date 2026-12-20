@@ -46,7 +46,7 @@ private func subcommandHelp(_ command: String) -> String {
     case "attach": "Usage: cterm attach <PANE> [--close-on-eof]"
     case "send": "Usage: cterm send <PANE> [--enter] [TEXT...]"
     case "read": "Usage: cterm read <PANE> [--scrollback] [--lines N] [--ansi] [--json]"
-    case "wait": "Usage: cterm wait <PANE> [--until exit|prompt|idle=MS] [--timeout SEC] [--json]"
+    case "wait": "Usage: cterm wait <PANE> [--until exit|prompt|output|idle=MS] [--timeout SEC] [--json]"
     case "focus": "Usage: cterm focus <PANE> [--json]"
     case "tab": "Usage: cterm tab rename [TAB] <TITLE> [--json]"
     case "close": "Usage: cterm close <PANE...> | --tab <TAB> [--json]"
@@ -72,7 +72,7 @@ Commands:
   attach <PANE> [--close-on-eof]
   send <PANE> [--enter] [TEXT...]
   read <PANE> [--scrollback] [--lines N] [--ansi] [--json]
-  wait <PANE> [--until exit|prompt|idle=MS] [--timeout SEC] [--json]
+  wait <PANE> [--until exit|prompt|output|idle=MS] [--timeout SEC] [--json]
   focus <PANE> [--json]
   tab rename [TAB] <TITLE> [--json]
   close <PANE...> | --tab <TAB> [--json]
@@ -238,7 +238,8 @@ private struct RunResultJSON: Encodable {
     let windowID: String
     let exitCode: Int32
     let timedOut: Bool
-    let output: String
+    let output: String?
+    let outputBase64: String?
 }
 
 private func runOneshotCommand(conn: ControlConnection, args: [String]) throws -> Int32 {
@@ -388,7 +389,8 @@ private func runOneshotCommand(conn: ControlConnection, args: [String]) throws -
             windowID: created.windowID.rawValue.uuidString,
             exitCode: result.exitCode,
             timedOut: result.timedOut,
-            output: String(decoding: result.output, as: UTF8.self)
+            output: outputMode == .raw ? nil : String(decoding: result.output, as: UTF8.self),
+            outputBase64: outputMode == .raw ? result.output.base64EncodedString() : nil
         ))
     }
     return result.exitCode
@@ -818,6 +820,7 @@ private struct WaitResultJSON: Encodable {
 private func parseWaitCondition(_ raw: String) throws -> WaitCondition {
     if raw == "exit" { return .exit }
     if raw == "prompt" { return .prompt }
+    if raw == "output" { return .output }
     if raw.hasPrefix("idle=") {
         let msStr = String(raw.dropFirst("idle=".count))
         guard let ms = Int(msStr), ms > 0 else {
@@ -825,7 +828,7 @@ private func parseWaitCondition(_ raw: String) throws -> WaitCondition {
         }
         return .idle(ms: ms)
     }
-    throw CliUsageError.message("Invalid --until '\(raw)': expected exit, prompt, or idle=MS.")
+    throw CliUsageError.message("Invalid --until '\(raw)': expected exit, prompt, output, or idle=MS.")
 }
 
 private func runWait(conn: ControlConnection, args: [String]) throws -> Int32 {
@@ -839,7 +842,7 @@ private func runWait(conn: ControlConnection, args: [String]) throws -> Int32 {
         let arg = args[i]
         switch arg {
         case "-h", "--help":
-            throw CliUsageError.help("Usage: cterm wait <PANE> [--until exit|prompt|idle=MS] [--timeout SEC] [--json]\n")
+            throw CliUsageError.help("Usage: cterm wait <PANE> [--until exit|prompt|output|idle=MS] [--timeout SEC] [--json]\n")
         case "--until":
             guard i + 1 < args.count else { throw CliUsageError.message("--until requires a condition") }
             condition = try parseWaitCondition(args[i + 1])

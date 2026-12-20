@@ -404,6 +404,15 @@ nonisolated final class MuxServer: @unchecked Sendable {
             return
         }
         if case .attach(let kind, let token) = message {
+            guard candidate.role == .handshake else {
+                send(.attachRejected(MuxErrorPayload(
+                    code: "protocol",
+                    message: candidate.role == .control
+                        ? "control connection cannot attach as GUI viewer"
+                        : "viewer is already attached"
+                )), to: candidate)
+                return
+            }
             authorize(candidate, kind: kind, token: token)
             return
         }
@@ -695,6 +704,30 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 id: commit.id,
                 manifest: manifest,
                 error: MuxErrorPayload(code: "commitBusy", message: "another structural commit is in progress"),
+                revision: manifestRevision
+            ), to: candidate)
+            return
+        }
+        if let baseRevision = commit.baseRevision, baseRevision != manifestRevision {
+            send(.structuralResult(
+                id: commit.id,
+                manifest: manifest,
+                error: MuxErrorPayload(
+                    code: "staleManifest",
+                    message: "workspace revision \(baseRevision) is stale (current \(manifestRevision))"
+                ),
+                revision: manifestRevision
+            ), to: candidate)
+            return
+        }
+        guard manifestFitsProtocolFrame(commit.manifest) else {
+            send(.structuralResult(
+                id: commit.id,
+                manifest: manifest,
+                error: MuxErrorPayload(
+                    code: "manifestTooLarge",
+                    message: "workspace manifest would exceed protocol frame limit"
+                ),
                 revision: manifestRevision
             ), to: candidate)
             return
@@ -1008,7 +1041,102 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 lastOutputAgeMs: pane.lastOutputAgeMs
             )
         }
-        send(.controlListResult(requestID: requestID, manifest: manifest, panes: summaries), to: candidate)
+        do {
+            let frame = try MuxFrameEncoder.control(.controlListResult(
+                requestID: requestID,
+                manifest: manifest,
+                panes: summaries
+            ))
+            queueLiveEvent(.control(frame), to: candidate)
+        } catch MuxProtocolError.oversizedFrame {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "manifestTooLarge", message: "workspace listing exceeds protocol frame limit")
+            ), to: candidate)
+        } catch {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "list", message: error.localizedDescription)
+            ), to: candidate)
+        }
+    }
+
+    private func commitControlCreatedPane(
+        requestID: UUID,
+        pane: MuxPane,
+        windowID: MuxWindowID,
+        tabID: MuxTabID,
+        committedManifest: MuxWorkspaceManifest?,
+        subscribe: Bool,
+        ephemeral: Bool,
+        candidate: Client?
+    ) {
+        guard let candidate, !candidate.closed else {
+            pane.terminate()
+            return
+        }
+        if pane.prePublishOverflowed {
+            pane.terminate()
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "captureOverflow", message: "initial pane output exceeded capture buffer")
+            ), to: candidate)
+            return
+        }
+        guard viewerSupportsWorkspaceSync() else {
+            pane.terminate()
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "viewerUnsupported", message: "attached GUI does not support live workspace sync")
+            ), to: candidate)
+            return
+        }
+        guard let committedManifest,
+              let validatedPanes = try? MuxManifestValidator.validate(committedManifest),
+              validatedPanes == Set(panes.keys).union([pane.id]) else {
+            pane.terminate()
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "commit", message: "workspace changed incompatibly while staging pane")
+            ), to: candidate)
+            return
+        }
+        guard manifestFitsProtocolFrame(committedManifest) else {
+            pane.terminate()
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "manifestTooLarge", message: "workspace manifest would exceed protocol frame limit")
+            ), to: candidate)
+            return
+        }
+
+        installCallbacks(for: pane)
+        manifest = committedManifest
+        manifestRevision &+= 1
+        if subscribe {
+            paneSubscribers[pane.id, default: []].insert(ObjectIdentifier(candidate))
+            candidate.subscribedPanes.insert(pane.id)
+        }
+        if ephemeral {
+            candidate.ephemeralPanes.insert(pane.id)
+        }
+        send(.controlCreateResult(
+            requestID: requestID,
+            windowID: windowID,
+            tabID: tabID,
+            paneID: pane.id,
+            manifest: manifest
+        ), to: candidate)
+        if let gui = client, gui.attached {
+            send(.workspaceSync(manifest: manifest, revision: manifestRevision), to: gui)
+            gui.pendingPanes.insert(pane.id)
+            gui.bootstrapQueue.append(pane.id)
+            startNextBootstrap(for: gui)
+        }
+        pane.publish { [weak self, weak candidate] buffered in
+            guard let self, let candidate, !candidate.closed, subscribe else { return }
+            self.queueLiveEvent(.display(pane.id, buffered), to: candidate)
+        }
     }
 
     private func executeControlCreateTab(
@@ -1127,6 +1255,13 @@ nonisolated final class MuxServer: @unchecked Sendable {
             ), to: candidate)
             return
         }
+        guard manifestFitsProtocolFrame(initial.manifest) else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "manifestTooLarge", message: "workspace manifest would exceed protocol frame limit")
+            ), to: candidate)
+            return
+        }
         let commit = MuxStructuralCommit(
             id: UUID(),
             manifest: initial.manifest,
@@ -1145,63 +1280,17 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 }
             case .success(let stagedPanes):
                 guard let pane = stagedPanes.first else { return }
-                guard let candidate, !candidate.closed else {
-                    pane.terminate()
-                    return
-                }
-                if pane.prePublishOverflowed {
-                    pane.terminate()
-                    self.send(.controlError(
-                        requestID: requestID,
-                        error: MuxErrorPayload(code: "captureOverflow", message: "initial pane output exceeded capture buffer")
-                    ), to: candidate)
-                    return
-                }
-                guard self.viewerSupportsWorkspaceSync() else {
-                    pane.terminate()
-                    self.send(.controlError(
-                        requestID: requestID,
-                        error: MuxErrorPayload(code: "viewerUnsupported", message: "attached GUI does not support live workspace sync")
-                    ), to: candidate)
-                    return
-                }
-                guard let committed = applyDelta(self.manifest),
-                      let validatedPanes = try? MuxManifestValidator.validate(committed.manifest),
-                      validatedPanes == Set(self.panes.keys).union([pane.id]) else {
-                    pane.terminate()
-                    self.send(.controlError(
-                        requestID: requestID,
-                        error: MuxErrorPayload(code: "commit", message: "workspace changed incompatibly while staging tab")
-                    ), to: candidate)
-                    return
-                }
-                self.installCallbacks(for: pane)
-                self.manifest = committed.manifest
-                self.manifestRevision &+= 1
-                if subscribe {
-                    self.paneSubscribers[pane.id, default: []].insert(ObjectIdentifier(candidate))
-                    candidate.subscribedPanes.insert(pane.id)
-                }
-                if ephemeral {
-                    candidate.ephemeralPanes.insert(pane.id)
-                }
-                self.send(.controlCreateResult(
+                let committed = applyDelta(self.manifest)
+                self.commitControlCreatedPane(
                     requestID: requestID,
-                    windowID: committed.windowID,
+                    pane: pane,
+                    windowID: committed?.windowID ?? initial.windowID,
                     tabID: tabID,
-                    paneID: pane.id,
-                    manifest: self.manifest
-                ), to: candidate)
-                if let gui = self.client, gui.attached {
-                    self.send(.workspaceSync(manifest: self.manifest, revision: self.manifestRevision), to: gui)
-                    gui.pendingPanes.insert(pane.id)
-                    gui.bootstrapQueue.append(pane.id)
-                    self.startNextBootstrap(for: gui)
-                }
-                pane.publish { [weak self, weak candidate] buffered in
-                    guard let self, let candidate, !candidate.closed, subscribe else { return }
-                    self.queueLiveEvent(.display(pane.id, buffered), to: candidate)
-                }
+                    committedManifest: committed?.manifest,
+                    subscribe: subscribe,
+                    ephemeral: ephemeral,
+                    candidate: candidate
+                )
             }
         }
     }
@@ -1317,6 +1406,13 @@ nonisolated final class MuxServer: @unchecked Sendable {
             ), to: candidate)
             return
         }
+        guard manifestFitsProtocolFrame(initial.manifest) else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "manifestTooLarge", message: "workspace manifest would exceed protocol frame limit")
+            ), to: candidate)
+            return
+        }
         let commit = MuxStructuralCommit(
             id: UUID(),
             manifest: initial.manifest,
@@ -1335,63 +1431,17 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 }
             case .success(let stagedPanes):
                 guard let pane = stagedPanes.first else { return }
-                guard let candidate, !candidate.closed else {
-                    pane.terminate()
-                    return
-                }
-                if pane.prePublishOverflowed {
-                    pane.terminate()
-                    self.send(.controlError(
-                        requestID: requestID,
-                        error: MuxErrorPayload(code: "captureOverflow", message: "initial pane output exceeded capture buffer")
-                    ), to: candidate)
-                    return
-                }
-                guard self.viewerSupportsWorkspaceSync() else {
-                    pane.terminate()
-                    self.send(.controlError(
-                        requestID: requestID,
-                        error: MuxErrorPayload(code: "viewerUnsupported", message: "attached GUI does not support live workspace sync")
-                    ), to: candidate)
-                    return
-                }
-                guard let committed = applyDelta(self.manifest),
-                      let validatedPanes = try? MuxManifestValidator.validate(committed.manifest),
-                      validatedPanes == Set(self.panes.keys).union([pane.id]) else {
-                    pane.terminate()
-                    self.send(.controlError(
-                        requestID: requestID,
-                        error: MuxErrorPayload(code: "commit", message: "workspace changed incompatibly while staging split")
-                    ), to: candidate)
-                    return
-                }
-                self.installCallbacks(for: pane)
-                self.manifest = committed.manifest
-                self.manifestRevision &+= 1
-                if subscribe {
-                    self.paneSubscribers[pane.id, default: []].insert(ObjectIdentifier(candidate))
-                    candidate.subscribedPanes.insert(pane.id)
-                }
-                if ephemeral {
-                    candidate.ephemeralPanes.insert(pane.id)
-                }
-                self.send(.controlCreateResult(
+                let committed = applyDelta(self.manifest)
+                self.commitControlCreatedPane(
                     requestID: requestID,
-                    windowID: committed.windowID,
-                    tabID: committed.tabID,
-                    paneID: pane.id,
-                    manifest: self.manifest
-                ), to: candidate)
-                if let gui = self.client, gui.attached {
-                    self.send(.workspaceSync(manifest: self.manifest, revision: self.manifestRevision), to: gui)
-                    gui.pendingPanes.insert(pane.id)
-                    gui.bootstrapQueue.append(pane.id)
-                    self.startNextBootstrap(for: gui)
-                }
-                pane.publish { [weak self, weak candidate] buffered in
-                    guard let self, let candidate, !candidate.closed, subscribe else { return }
-                    self.queueLiveEvent(.display(pane.id, buffered), to: candidate)
-                }
+                    pane: pane,
+                    windowID: committed?.windowID ?? initial.windowID,
+                    tabID: committed?.tabID ?? initial.tabID,
+                    committedManifest: committed?.manifest,
+                    subscribe: subscribe,
+                    ephemeral: ephemeral,
+                    candidate: candidate
+                )
             }
         }
     }
@@ -1474,10 +1524,24 @@ nonisolated final class MuxServer: @unchecked Sendable {
             }
             if found { break }
         }
-        guard found, validLayout(next) else {
+        guard found else {
             send(.controlError(
                 requestID: requestID,
                 error: MuxErrorPayload(code: "notFound", message: "tab not found")
+            ), to: candidate)
+            return
+        }
+        guard manifestFitsProtocolFrame(next) else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "manifestTooLarge", message: "workspace manifest would exceed protocol frame limit")
+            ), to: candidate)
+            return
+        }
+        guard validLayout(next) else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "commit", message: "invalid workspace layout")
             ), to: candidate)
             return
         }
@@ -1629,7 +1693,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
             paneID: paneID,
             exitedStatus: pane.exitedStatus,
             atPrompt: pane.atPrompt,
-            lastOutputAgeMs: pane.lastOutputAgeMs
+            lastOutputAgeMs: pane.lastOutputAgeMs,
+            awaitingOutputAfterInput: pane.awaitingOutputAfterInput
         ), to: candidate)
         if includeScreen,
            let screen = try? pane.readScreen(format: .vt, scrollback: false, lines: nil),
@@ -1708,8 +1773,19 @@ nonisolated final class MuxServer: @unchecked Sendable {
         }
     }
 
+    private func manifestFitsProtocolFrame(_ candidateManifest: MuxWorkspaceManifest) -> Bool {
+        guard let encoded = try? MuxFrameEncoder.control(
+            .attachManifest(candidateManifest, revision: manifestRevision &+ 1)
+        ) else {
+            return false
+        }
+        // Leave 512 KiB headroom for pane summaries in controlListResult and other wrapper fields.
+        return encoded.count <= MuxLimits.frameBytes - 512 * 1024
+    }
+
     private func validLayout(_ next: MuxWorkspaceManifest) -> Bool {
         (try? MuxManifestValidator.validate(next)) == Set(panes.keys)
+            && manifestFitsProtocolFrame(next)
     }
 
     @discardableResult

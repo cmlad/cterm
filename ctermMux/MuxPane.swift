@@ -282,6 +282,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
     private(set) var retainedTitle = ""
     private(set) var retainedPWD = ""
     private(set) var atPrompt = false
+    private(set) var awaitingOutputAfterInput = false
     private(set) var lastOutputUptimeNs: UInt64
     private(set) var prePublishOverflowed = false
     private var retainedProgress = ""
@@ -636,6 +637,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
             if count > 0 {
                 let data = Data(buffer.prefix(count))
                 lastOutputUptimeNs = DispatchTime.now().uptimeNanoseconds
+                awaitingOutputAfterInput = false
                 if published {
                     onPtyOutput?(id, data)
                 } else if capturePrePublish, !prePublishOverflowed {
@@ -744,7 +746,10 @@ nonisolated final class MuxPane: @unchecked Sendable {
             source: .input,
             terminateOnOverflow: false
         )
-        if accepted { atPrompt = false }
+        if accepted {
+            atPrompt = false
+            awaitingOutputAfterInput = true
+        }
         return accepted ? .accepted : .backpressured
     }
 
