@@ -1,8 +1,8 @@
 import AppKit
 import CoreImage.CIFilterBuiltins
 
-/// File › Remote Access…: the relay, letting paired devices into this Mac, pairing a device with
-/// a QR code, the device list, and letting devices reach a Linux host.
+/// File › Remote Access…, three steps: set up the relay, let paired devices reach this Mac
+/// through it (pairing, device list), and let them reach Linux servers this Mac reaches over SSH.
 @MainActor
 final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private static var shared: RemoteAccessWindowController?
@@ -29,25 +29,28 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         return view
     }
 
+    private static let width: CGFloat = 500
+
     private let access = RemoteAccess.shared
-    private let relayLabel = NSTextField(wrappingLabelWithString: "")
     private let relayHostField = NSTextField()
-    private let relayIPField = NSTextField()
-    private let relayButton = NSButton(title: "Set Up Relay", target: nil, action: nil)
-    private let hostingCheckbox = NSButton(checkboxWithTitle: "Allow paired devices to connect to this Mac", target: nil, action: nil)
+    private let relayButton = NSButton(title: "Set Up", target: nil, action: nil)
+    private let relayStatus = RemoteAccessWindowController.status()
+    private let hostingCheckbox = NSButton(checkboxWithTitle: "Allow access to this Mac", target: nil, action: nil)
     private let pairButton = NSButton(title: "Pair a Device…", target: nil, action: nil)
+    private let copyButton = NSButton(title: "Copy Code", target: nil, action: nil)
     private let qrView = NSImageView()
     private var pairingCode: String?
-    private let copyButton = NSButton(title: "Copy Code", target: nil, action: nil)
+    private let macStatus = RemoteAccessWindowController.status()
+    private let devicesHeading = RemoteAccessWindowController.note("Paired devices")
     private let devicesStack = NSStackView()
     private let linuxHostField = NSTextField()
-    private let linuxButton = NSButton(title: "Let Devices Reach Host", target: nil, action: nil)
-    private let statusLabel = NSTextField(wrappingLabelWithString: "")
+    private let linuxButton = NSButton(title: "Set Up", target: nil, action: nil)
+    private let linuxStatus = RemoteAccessWindowController.status()
     private var pairingTask: Task<Void, Never>?
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 540, height: 600),
+            contentRect: NSRect(x: 0, y: 0, width: Self.width + 40, height: 500),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -63,9 +66,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     private func buildContent(in window: NSWindow) {
-        relayHostField.placeholderString = "SSH host of the relay box"
-        relayIPField.placeholderString = "Public IP (optional)"
-        relayIPField.toolTip = "Left blank, cTerm uses the address `ssh` connects to."
+        relayHostField.placeholderString = "SSH host, e.g. devbox-cterm-relay"
         relayButton.target = self
         relayButton.action = #selector(setUpRelay)
         hostingCheckbox.target = self
@@ -74,51 +75,50 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         pairButton.action = #selector(pairDevice)
         copyButton.target = self
         copyButton.action = #selector(copyCode)
-        linuxHostField.placeholderString = "SSH host"
+        linuxHostField.placeholderString = "SSH host, e.g. devbox"
         linuxButton.target = self
-        linuxButton.action = #selector(enableLinuxHost)
+        linuxButton.action = #selector(setUpLinuxServer)
         qrView.imageScaling = .scaleProportionallyUpOrDown
         qrView.widthAnchor.constraint(equalToConstant: 260).isActive = true
         qrView.heightAnchor.constraint(equalToConstant: 260).isActive = true
         devicesStack.orientation = .vertical
         devicesStack.alignment = .leading
         devicesStack.spacing = 4
-        statusLabel.textColor = .secondaryLabelColor
 
-        let relayRow = NSStackView(views: [relayHostField, relayIPField, relayButton])
-        relayRow.spacing = 8
-        relayHostField.widthAnchor.constraint(equalToConstant: 170).isActive = true
-        relayIPField.widthAnchor.constraint(equalToConstant: 170).isActive = true
-        let pairRow = NSStackView(views: [pairButton, copyButton])
-        pairRow.spacing = 8
-        let linuxRow = NSStackView(views: [linuxHostField, linuxButton])
-        linuxRow.spacing = 8
-        linuxHostField.widthAnchor.constraint(equalToConstant: 200).isActive = true
-
-        let stack = NSStackView(views: [
-            Self.heading("Relay"),
-            Self.note("A Linux box all your devices can reach. It forwards encrypted traffic when two devices cannot connect directly, and lets in only devices you paired. Uses TCP and UDP \(RemoteAccess.relayPort)."),
-            relayLabel,
-            relayRow,
-            Self.heading("This Mac"),
-            hostingCheckbox,
-            pairRow,
-            qrView,
-            Self.note("Paired devices:"),
-            devicesStack,
-            Self.heading("Linux Host"),
-            Self.note("Makes a Linux host you already reach over SSH a paired host of this Mac, reachable through the relay. Needs a relay."),
-            linuxRow,
-            statusLabel,
+        let stack = Self.column(spacing: 24, [
+            Self.column(spacing: 10, [
+                Self.heading("Setup a Linux Relay"),
+                Self.note("A Linux server all your devices can reach. Devices connect through it when they cannot connect directly. Needs TCP and UDP \(RemoteAccess.relayPort) open."),
+                Self.row(relayHostField, relayButton),
+                relayStatus,
+            ]),
+            Self.column(spacing: 10, [
+                Self.heading("Setup Access from Relay to this Mac"),
+                Self.note("Paired devices get this Mac and every Linux server below, from one code."),
+                hostingCheckbox,
+                Self.row(pairButton, copyButton),
+                qrView,
+                macStatus,
+                devicesHeading,
+                devicesStack,
+            ]),
+            Self.column(spacing: 10, [
+                Self.heading("Setup Access from Relay to Linux servers"),
+                Self.note("For a Linux server you reach over SSH: installs cterm-net there once. After that, devices reach it through the relay, without SSH."),
+                Self.row(linuxHostField, linuxButton),
+                linuxStatus,
+            ]),
         ])
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        window.contentView = stack
+    }
+
+    private static func column(spacing: CGFloat, _ views: [NSView]) -> NSStackView {
+        let stack = NSStackView(views: views)
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
-        for view in [relayLabel, statusLabel] {
-            view.widthAnchor.constraint(equalToConstant: 500).isActive = true
-        }
-        window.contentView = stack
+        stack.spacing = spacing
+        return stack
     }
 
     private static func heading(_ text: String) -> NSTextField {
@@ -130,16 +130,38 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private static func note(_ text: String) -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: text)
         label.textColor = .secondaryLabelColor
-        label.widthAnchor.constraint(equalToConstant: 500).isActive = true
+        label.widthAnchor.constraint(equalToConstant: width).isActive = true
         return label
     }
 
+    /// A section's status line: hidden while empty.
+    private static func status() -> NSTextField {
+        let label = NSTextField(wrappingLabelWithString: "")
+        label.widthAnchor.constraint(equalToConstant: width).isActive = true
+        label.isHidden = true
+        return label
+    }
+
+    private static func row(_ field: NSView, _ button: NSView) -> NSStackView {
+        if field is NSTextField { field.widthAnchor.constraint(equalToConstant: 300).isActive = true }
+        let row = NSStackView(views: [field, button])
+        row.spacing = 8
+        return row
+    }
+
+    private func setStatus(_ label: NSTextField, _ text: String) {
+        label.stringValue = text
+        label.isHidden = text.isEmpty
+        fitWindow()
+    }
+
     private func refresh() {
-        relayLabel.stringValue = access.relayURL.map { "Relay: \($0)" + (access.relayAdminHost.map { " (on \($0))" } ?? "") }
-            ?? "No relay yet: devices can only connect on the same network."
         if relayHostField.stringValue.isEmpty { relayHostField.stringValue = access.relayAdminHost ?? "" }
+        setStatus(relayStatus, access.relayURL.map { "Relay: \($0)" } ?? "No relay yet: devices can connect only on the same network.")
         hostingCheckbox.state = access.hostingEnabled ? .on : .off
         pairButton.isEnabled = access.hostingEnabled
+        let servers = access.linuxServers.map(\.name)
+        setStatus(linuxStatus, servers.isEmpty ? "" : "Set up: \(servers.joined(separator: ", ")).")
         showCode(nil)
         refreshDevices()
     }
@@ -148,9 +170,6 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         Task {
             let devices = (try? await access.devices()) ?? []
             for view in devicesStack.arrangedSubviews { view.removeFromSuperview() }
-            if devices.isEmpty {
-                devicesStack.addArrangedSubview(Self.note("None"))
-            }
             for device in devices {
                 let label = NSTextField(labelWithString: "\(device.label)  (\(device.id.prefix(12))…)")
                 let revoke = NSButton(title: "Revoke", target: self, action: #selector(revokeDevice(_:)))
@@ -160,6 +179,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 row.spacing = 8
                 devicesStack.addArrangedSubview(row)
             }
+            devicesHeading.isHidden = devices.isEmpty
+            devicesStack.isHidden = devices.isEmpty
             fitWindow()
         }
     }
@@ -189,55 +210,61 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         return image
     }
 
-    private func run(_ button: NSButton, _ work: @escaping () async throws -> String?) {
+    /// Runs `work` with `button` disabled; progress and the result go to the section's `status`.
+    private func run(_ button: NSButton, status: NSTextField, _ work: @escaping @MainActor (@escaping (String) -> Void) async throws -> String) {
         button.isEnabled = false
         Task {
+            let result: String
             do {
-                statusLabel.stringValue = try await work() ?? ""
+                result = try await work { self.setStatus(status, $0) }
             } catch {
-                statusLabel.stringValue = error.localizedDescription
+                result = error.localizedDescription
             }
             button.isEnabled = true
             refresh()
+            setStatus(status, result)
         }
     }
 
     @objc private func setUpRelay() {
         let host = relayHostField.stringValue
-        let ip = relayIPField.stringValue
-        run(relayButton) { [access, statusLabel] in
-            let warning = try await access.setUpRelay(sshHost: host, ip: ip) { statusLabel.stringValue = $0 }
-            return warning ?? "Relay ready. Pair devices from this window; they reach this Mac anywhere."
+        run(relayButton, status: relayStatus) { [access] progress in
+            let warning = try await access.setUpRelay(sshHost: host, ip: "", onStatus: progress)
+            return warning ?? "Relay ready: \(access.relayURL ?? host)."
         }
     }
 
     @objc private func toggleHosting() {
         let enabled = hostingCheckbox.state == .on
-        run(hostingCheckbox) { [access] in
+        run(hostingCheckbox, status: macStatus) { [access] _ in
             try await access.setHostingEnabled(enabled)
-            guard enabled else { return "Paired devices can no longer connect to this Mac." }
+            guard enabled else { return "Devices can no longer reach this Mac." }
             return await Task.detached { RemoteAccess.firewallWarning() }.value
-                ?? (access.relayURL == nil ? "Devices on the same network can connect. Set up a relay to reach this Mac from anywhere." : "Paired devices can connect to this Mac.")
+                ?? (access.relayURL == nil
+                    ? "Devices on this network can reach this Mac. Set up a relay to reach it from anywhere."
+                    : "On. Pair a device to let it in.")
         }
     }
 
     @objc private func pairDevice() {
         pairingTask?.cancel()
         pairButton.isEnabled = false
-        statusLabel.stringValue = "Scan or paste the code on the other device (same network). It works once, for 10 minutes."
+        setStatus(macStatus, "Scan or paste the code on the other device, on this network. It works once, for 10 minutes.")
         pairingTask = Task {
             do {
                 let device = try await access.pairDevice { code in self.showCode(code) }
                 showCode(nil)
                 if let device {
-                    statusLabel.stringValue = "Paired \(device.label)."
-                        + (device.relayError.map { " It can connect on this network only: adding it to the relay failed (\($0))." } ?? "")
+                    let servers = access.linuxServers.map(\.name)
+                    setStatus(macStatus, "Paired \(device.label)."
+                        + (servers.isEmpty ? "" : " It can also reach \(servers.joined(separator: ", ")).")
+                        + (device.problems.isEmpty ? "" : " But " + device.problems.joined(separator: "; ") + "."))
                 } else {
-                    statusLabel.stringValue = "The pairing code expired."
+                    setStatus(macStatus, "The pairing code expired.")
                 }
             } catch {
                 showCode(nil)
-                statusLabel.stringValue = error.localizedDescription
+                setStatus(macStatus, error.localizedDescription)
             }
             pairButton.isEnabled = access.hostingEnabled
             refreshDevices()
@@ -252,16 +279,16 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func revokeDevice(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
-        run(sender) { [access] in
+        run(sender, status: macStatus) { [access] _ in
             try await access.revoke(id)
             return "Revoked."
         }
     }
 
-    @objc private func enableLinuxHost() {
+    @objc private func setUpLinuxServer() {
         let host = linuxHostField.stringValue
-        run(linuxButton) { [access, statusLabel] in
-            let peer = try await access.enableLinuxHost(sshHost: host) { statusLabel.stringValue = $0 }
+        run(linuxButton, status: linuxStatus) { [access] progress in
+            let peer = try await access.enableLinuxHost(sshHost: host, onStatus: progress)
             return "\(peer.name) is ready. Open it with File › Connect to Server."
         }
     }

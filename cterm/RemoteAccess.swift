@@ -182,17 +182,23 @@ final class RemoteAccess {
 
     // MARK: - Pairing a device with this Mac
 
-    struct PairedDevice {
+    nonisolated struct PairedDevice: Sendable {
         let id: String
         let label: String
-        /// Set when the device could not be added to the relay: it then connects on this network only.
-        let relayError: String?
+        /// Steps that failed: adding the device to the relay (it then connects on this network
+        /// only) or authorizing it on a Linux server.
+        let problems: [String]
     }
 
     /// Opens a pairing offer: `onCode` receives the code to show, and the result is the device
-    /// that used it (already let onto the relay when possible), or nil when the offer expired or
-    /// was cancelled.
-    func pairDevice(onCode: @escaping (String) -> Void) async throws -> PairedDevice? {
+    /// that used it, or nil when the offer expired or was cancelled. The code also lists this
+    /// Mac's Linux servers; once paired, the device is let onto the relay and authorized on each
+    /// of them, so one code gives it everything this Mac reaches.
+    ///
+    /// Reading the offer and those SSH steps run off the main actor: the paired device usually
+    /// attaches right away, displacing this Mac's window, and the modal alert that raises must
+    /// not hold them up.
+    func pairDevice(onCode: @escaping @MainActor (String) -> Void) async throws -> PairedDevice? {
         cancelPairing()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: MuxPeerTransport.executablePath())
@@ -204,27 +210,63 @@ final class RemoteAccess {
         process.standardInput = FileHandle.nullDevice
         try process.run()
         offerProcess = process
-        var paired: (id: String, label: String)?
-        for try await line in out.fileHandleForReading.bytes.lines {
-            if line.hasPrefix("cterm://") {
-                onCode(line)
-            } else if line.hasPrefix("paired ") {
-                let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
-                if parts.count >= 2 { paired = (parts[1], parts.count > 2 ? parts[2] : "") }
+        defer { if offerProcess === process { offerProcess = nil } }
+        let servers = linuxServers
+        let relayAdmin = relayAdminHost
+        return try await Task.detached {
+            var paired: (id: String, label: String)?
+            for try await line in out.fileHandleForReading.bytes.lines {
+                if line.hasPrefix("cterm://") {
+                    let code = Self.codeSharing(servers, line)
+                    Task { @MainActor in onCode(code) }
+                } else if line.hasPrefix("paired ") {
+                    let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
+                    if parts.count >= 2 { paired = (parts[1], parts.count > 2 ? parts[2] : "") }
+                }
             }
+            let errData = err.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard let paired else {
+                if process.terminationStatus == 1 { throw RemoteAccessError(Self.netMessage(errData, status: 1)) }
+                return nil
+            }
+            try Self.requireNodeID(paired.id)
+            var problems: [String] = []
+            do {
+                try await Self.allowOnRelay(admin: relayAdmin, id: paired.id, label: paired.label)
+            } catch {
+                problems.append("adding it to the relay failed (\(error.localizedDescription))")
+            }
+            for server in servers {
+                do {
+                    try await Self.ssh(server.sshHost!, "\(Self.remoteNet) authorize \(paired.id) \(Self.shellQuote(paired.label))")
+                } catch {
+                    problems.append("authorizing it on \(server.name) failed (\(error.localizedDescription))")
+                }
+            }
+            return PairedDevice(id: paired.id, label: paired.label, problems: problems)
+        }.value
+    }
+
+    /// `cterm-net` on a host reached over SSH.
+    private nonisolated static let remoteNet = "\"$HOME/.local/bin/cterm-net\""
+
+    /// `code` plus a `host=<id>:<name>` entry per Linux server (`cterm-net pair` ignores them).
+    private nonisolated static func codeSharing(_ servers: [MuxPeerHost], _ code: String) -> String {
+        servers.reduce(code) { code, server in
+            let value = "\(server.id):\(server.name)".addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? server.id
+            return code + "&host=" + value
         }
-        let errData = err.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        if offerProcess === process { offerProcess = nil }
-        guard let paired else {
-            if process.terminationStatus == 1 { throw RemoteAccessError(Self.netMessage(errData, status: 1)) }
-            return nil
-        }
-        do {
-            try await allowOnRelay(id: paired.id, label: paired.label)
-            return PairedDevice(id: paired.id, label: paired.label, relayError: nil)
-        } catch {
-            return PairedDevice(id: paired.id, label: paired.label, relayError: error.localizedDescription)
+    }
+
+    /// The Linux servers a pairing code shares (see `codeSharingServers`).
+    private nonisolated static func sharedServers(in code: String) -> [MuxPeerHost] {
+        (URLComponents(string: code)?.queryItems ?? []).compactMap { item in
+            guard item.name == "host", let value = item.value, value.count > 65,
+                  value[value.index(value.startIndex, offsetBy: 64)] == ":" else { return nil }
+            let id = String(value.prefix(64))
+            guard (try? requireNodeID(id)) != nil else { return nil }
+            return MuxPeerHost(id: id, name: String(value.dropFirst(65)), addrs: [])
         }
     }
 
@@ -240,9 +282,14 @@ final class RemoteAccess {
         }
     }
 
-    /// Removes a device from this Mac. The relay keeps it: it may be paired with other hosts.
+    /// Removes a device from this Mac and from the Linux servers it shares. The relay keeps it:
+    /// it may be paired with other hosts.
     func revoke(_ id: String) async throws {
+        try Self.requireNodeID(id)
         _ = try await net(["revoke", id])
+        for server in linuxServers {
+            try await Self.ssh(server.sshHost!, "if \(Self.remoteNet) devices | grep -q '^\(id) '; then \(Self.remoteNet) revoke \(id); fi")
+        }
     }
 
     // MARK: - Hosts this Mac connects to
@@ -251,6 +298,9 @@ final class RemoteAccess {
         guard let data = UserDefaults.standard.data(forKey: Self.pairedHostsKey) else { return [] }
         return (try? JSONDecoder().decode([MuxPeerHost].self, from: data)) ?? []
     }
+
+    /// The Linux servers this Mac set up, shared with every device it pairs.
+    var linuxServers: [MuxPeerHost] { pairedHosts.filter { $0.sshHost != nil } }
 
     private func savePairedHost(_ host: MuxPeerHost) {
         let hosts = [host] + pairedHosts.filter { $0.id != host.id }
@@ -262,14 +312,19 @@ final class RemoteAccess {
         UserDefaults.standard.set(try? JSONEncoder().encode(hosts), forKey: Self.pairedHostsKey)
     }
 
-    /// Pairs this Mac with the host that showed `code` (same network), and remembers the host.
-    func pairWithHost(code: String) async throws -> MuxPeerHost {
-        let output = try await net(["pair", code.trimmingCharacters(in: .whitespacesAndNewlines), "--label", localName])
+    /// Pairs this Mac with the host that showed `code` (same network), and remembers the host and
+    /// the Linux servers the code shares.
+    func pairWithHost(code rawCode: String) async throws -> MuxPeerHost {
+        let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let output = try await net(["pair", code, "--label", localName])
         struct Paired: Decodable { let id: String; let name: String; let addrs: [String] }
         guard let paired = try? JSONDecoder().decode(Paired.self, from: Data(output.utf8)) else {
             throw RemoteAccessError("Unexpected reply from cterm-net pair: \(output)")
         }
         let host = MuxPeerHost(id: paired.id, name: paired.name.isEmpty ? "Paired host" : paired.name, addrs: paired.addrs)
+        for server in Self.sharedServers(in: code).reversed() where server.id != host.id {
+            savePairedHost(server)
+        }
         savePairedHost(host)
         return host
     }
@@ -278,9 +333,13 @@ final class RemoteAccess {
 
     /// Lets `id` use the relay (run on the relay box over SSH).
     func allowOnRelay(id: String, label: String) async throws {
-        guard let admin = relayAdminHost else { return }
-        try Self.requireNodeID(id)
-        _ = try await Self.ssh(admin, "\"$HOME/.local/bin/cterm-net\" relay allow \(id) \(Self.shellQuote(label))")
+        try await Self.allowOnRelay(admin: relayAdminHost, id: id, label: label)
+    }
+
+    private nonisolated static func allowOnRelay(admin: String?, id: String, label: String) async throws {
+        guard let admin else { return }
+        try requireNodeID(id)
+        _ = try await ssh(admin, "\(remoteNet) relay allow \(id) \(shellQuote(label))")
     }
 
     /// Installs the relay on `sshHost` (Linux, systemd) and points this Mac at it. Returns a
@@ -330,7 +389,7 @@ final class RemoteAccess {
         let unit = MuxSshRemoteScripts.linuxUserUnit(description: "cterm remote access", command: "cterm-net serve")
         _ = try await Self.ssh(host, "/bin/sh -s", stdin: MuxSshRemoteScripts.linuxUserUnitInstallCommand(name: "cterm-net", unit: unit))
         try await allowOnRelay(id: hostID, label: host)
-        let peer = MuxPeerHost(id: hostID, name: host, addrs: [])
+        let peer = MuxPeerHost(id: hostID, name: host, addrs: [], sshHost: host)
         savePairedHost(peer)
         return peer
     }

@@ -9,6 +9,9 @@ nonisolated struct MuxPeerHost: Equatable, Sendable, Codable {
     let name: String
     /// Direct addresses from pairing (`ip:port`), tried alongside the relay.
     let addrs: [String]
+    /// The SSH host this Mac set the host up through (Linux servers): this Mac shares the host with
+    /// every device it pairs, authorizing them there over SSH.
+    var sshHost: String?
 }
 
 nonisolated enum MuxPeerError: LocalizedError {

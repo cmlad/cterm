@@ -301,7 +301,9 @@ nonisolated enum MuxSshRemoteScripts {
         """
     }
 
-    /// A user unit running `~/.local/bin/<command>`, restarted when it fails.
+    /// A user unit running `~/.local/bin/<command>`, restarted when it fails. `KillMode=process`:
+    /// stopping or restarting it (reinstalling cterm-net) ends only this process, never a
+    /// `cterm-mux` that `cterm-mux proxy` started from it, nor that mux's terminals.
     static func linuxUserUnit(description: String, command: String) -> String {
         """
         [Unit]
@@ -314,6 +316,7 @@ nonisolated enum MuxSshRemoteScripts {
         ExecStart=%h/.local/bin/\(command)
         Restart=on-failure
         RestartSec=2
+        KillMode=process
 
         [Install]
         WantedBy=default.target
