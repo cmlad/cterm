@@ -74,29 +74,39 @@ extension AppDelegate {
         case "remote_access":
             return await handleControlRemoteAccess(command)
 
+        case "connect_panel":
+            return await handleControlConnectPanel(command)
+
         default:
             return ["ok": false, "error": "unknown cmd '\(cmd)'"]
         }
     }
 
-    // MARK: - Remote Access
+    // MARK: - Remote Access & Connect Panel
 
-    /// The Remote Access window's operations, for automation: `op` = `status`, `setup_relay`
-    /// (`ssh_host`, optional `ip`), `hosting` (`enabled`), `pair_offer` (returns the code; the
-    /// offer keeps waiting in the background), `pair_with` (`code`; pairs and opens the host),
-    /// `enable_linux_host` (`ssh_host`).
     private func handleControlRemoteAccess(_ command: [String: Any]) async -> [String: Any] {
         let access = RemoteAccess.shared
         do {
             switch command["op"] as? String {
             case "status":
+                if command["refresh"] as? Bool == true {
+                    await access.refreshSwarmStatus(refresh: true)
+                } else if access.isSwarmEnabled && access.latestSwarmStatus == nil {
+                    await access.refreshSwarmStatus(refresh: false)
+                }
                 let devices = (try? await access.devices()) ?? []
+                let members: [[String: Any]] = (access.latestSwarmStatus?.members ?? []).map {
+                    ["id": $0.id, "label": $0.label, "role": $0.role, "serves": $0.serves, "addrs": $0.addrs]
+                }
                 return [
                     "ok": true,
                     "node_id": (try? await access.nodeID()) ?? NSNull(),
                     "relay": access.relayURL ?? NSNull(),
                     "relay_admin_host": access.relayAdminHost ?? NSNull(),
                     "hosting": access.hostingEnabled,
+                    "swarm_enabled": access.isSwarmEnabled,
+                    "epoch": access.latestSwarmStatus?.epoch ?? NSNull(),
+                    "members": members,
                     "devices": devices.map { ["id": $0.id, "label": $0.label] },
                     "paired_hosts": access.pairedHosts.map { ["id": $0.id, "name": $0.name, "addrs": $0.addrs] },
                 ]
@@ -112,25 +122,72 @@ extension AppDelegate {
             case "pair_offer":
                 let code = AsyncStream<String>.makeStream()
                 Task { @MainActor in
-                    _ = try? await access.pairDevice { code.continuation.yield($0) }
+                    _ = try? await access.startJoinOffer(
+                        onCode: { code.continuation.yield($0) },
+                        onPending: { _ in }
+                    )
                     code.continuation.finish()
                 }
                 for await first in code.stream {
                     return ["ok": true, "code": first]
                 }
                 return ["ok": false, "error": "cterm-net offer printed no code (is hosting on?)"]
+            case "offer_decide":
+                let secret = command["secret"] as? String ?? ""
+                let id = command["id"] as? String ?? ""
+                let approve = command["approve"] as? Bool ?? false
+                try await access.decideJoinOffer(secret: secret, id: id, approve: approve)
+                return ["ok": true]
+            case "offer_cancel":
+                access.cancelPairing()
+                return ["ok": true]
             case "pair_with":
-                let host = try await access.pairWithHost(code: command["code"] as? String ?? "")
-                connectToPeerHost(host)
-                return ["ok": true, "id": host.id, "name": host.name]
+                let status = try await access.joinSwarm(code: command["code"] as? String ?? "")
+                if let first = status.peerHosts.first {
+                    connectToPeerHost(first)
+                }
+                return ["ok": true, "epoch": status.epoch ?? 0, "servers": status.peerHosts.map(\.name)]
+            case "kick":
+                let id = command["id"] as? String ?? ""
+                let status = try await access.kickMember(id: id)
+                return ["ok": true, "epoch": status.epoch ?? 0]
+            case "migrate":
+                let relayHost = command["relay_host"] as? String
+                let linuxHosts = command["linux_hosts"] as? [String]
+                let status = try await access.migrateToSwarm(relayHost: relayHost, linuxSshHosts: linuxHosts) { _ in }
+                return ["ok": true, "epoch": status.epoch ?? 1]
             case "enable_linux_host":
                 let host = try await access.enableLinuxHost(sshHost: command["ssh_host"] as? String ?? "") { _ in }
                 return ["ok": true, "id": host.id, "name": host.name]
             default:
-                return ["ok": false, "error": "remote_access needs op: status, setup_relay, hosting, pair_offer, pair_with, enable_linux_host"]
+                return ["ok": false, "error": "remote_access needs op: status, setup_relay, hosting, pair_offer, offer_decide, offer_cancel, pair_with, kick, migrate, enable_linux_host"]
             }
         } catch {
             return ["ok": false, "error": error.localizedDescription]
+        }
+    }
+
+    private func handleControlConnectPanel(_ command: [String: Any]) async -> [String: Any] {
+        switch command["op"] as? String {
+        case "open":
+            let panel = ensureConnectPanelController()
+            panel.openForTesting()
+            var state = panel.currentStateForTesting()
+            state["ok"] = true
+            return state
+        case "state":
+            if command["refresh"] as? Bool == true {
+                await RemoteAccess.shared.refreshSwarmStatus(refresh: false)
+            }
+            let panel = ensureConnectPanelController()
+            var state = panel.currentStateForTesting()
+            state["ok"] = true
+            return state
+        case "close":
+            connectPanelController?.closeForTesting()
+            return ["ok": true]
+        default:
+            return ["ok": false, "error": "connect_panel needs op: open, state, close"]
         }
     }
 

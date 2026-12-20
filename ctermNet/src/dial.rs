@@ -1,6 +1,10 @@
 //! Dialing a host by its node id and carrying one mux stream over the connection.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
@@ -9,9 +13,14 @@ use iroh::{
 use n0_future::StreamExt;
 
 use crate::{
+    control::{
+        ControlClient, ControlError, LeaseConfig, LeaseEvent, LeaseWatcherHandle,
+        spawn_lease_watcher,
+    },
     endpoint::{self, MUX_ALPN, Relay},
     serve::{CLOSE_MUX_FAILED, CLOSE_NOT_AUTHORIZED},
     state::StateDir,
+    swarm::load_state_swarm,
 };
 
 /// Why a dial failed. The CLI maps `Denied` to exit code 2 and `Unreachable` to 3.
@@ -45,6 +54,7 @@ pub struct MuxStream {
     pub conn: Connection,
     pub send: SendStream,
     pub recv: RecvStream,
+    pub _lease: Option<LeaseWatcherHandle>,
 }
 
 /// Connects to `host` (trying its remembered direct address, `extra` addresses, mDNS and the
@@ -55,6 +65,44 @@ pub async fn connect(
     extra: &[SocketAddr],
     timeout: Duration,
 ) -> Result<MuxStream, DialError> {
+    connect_with_lease_config(state, host, extra, timeout, LeaseConfig::default()).await
+}
+
+/// Connects to `host` using an explicit `LeaseConfig` for swarm freshness enforcement.
+pub async fn connect_with_lease_config(
+    state: Arc<StateDir>,
+    host: EndpointId,
+    extra: &[SocketAddr],
+    timeout: Duration,
+    lease: LeaseConfig,
+) -> Result<MuxStream, DialError> {
+    let swarm_enabled = state
+        .is_swarm_enabled()
+        .map_err(|err| DialError::Denied(format!("swarm state unavailable: {err:#}")))?;
+
+    let freshness_sent_at = if swarm_enabled {
+        let local = load_state_swarm(&state)
+            .map_err(|err| DialError::Denied(format!("swarm.log unavailable: {err:#}")))?
+            .ok_or_else(|| DialError::Denied("swarm mode enabled without swarm.log".into()))?;
+        let client = ControlClient::from_swarm(&state, &local)
+            .map_err(|err| DialError::Unreachable(format!("relay control init: {err:#}")))?;
+        let (_verified, sent_at) = client
+            .freshness_check(&state, Some(host), timeout.min(Duration::from_secs(10)))
+            .await
+            .map_err(|err| match err {
+                ControlError::Revoked(msg) => DialError::Denied(format!("revoked: {msg}")),
+                ControlError::PeerRevoked(id) => {
+                    DialError::Denied(format!("host {id} is not an active swarm member"))
+                }
+                ControlError::Conflict { .. } | ControlError::Transport(_) => {
+                    DialError::Unreachable(format!("relay freshness check failed: {err}"))
+                }
+            })?;
+        Some(sent_at)
+    } else {
+        None
+    };
+
     let endpoint = endpoint::bind(&state, &[], Relay::Configured).await?;
     let mut addr = EndpointAddr::new(host);
     if let Some(relay) = state.relay()? {
@@ -68,15 +116,47 @@ pub async fn connect(
     }
     let conn = match tokio::time::timeout(timeout, endpoint.connect(addr, MUX_ALPN)).await {
         Ok(Ok(conn)) => conn,
-        Ok(Err(err)) => return Err(relay_denial(&endpoint).unwrap_or(DialError::Unreachable(format!("{host}: {err}")))),
-        Err(_) => {
+        Ok(Err(err)) => {
             return Err(relay_denial(&endpoint)
-                .unwrap_or_else(|| DialError::Unreachable(format!("{host}: no answer within {timeout:?}"))));
+                .unwrap_or(DialError::Unreachable(format!("{host}: {err}"))));
+        }
+        Err(_) => {
+            return Err(relay_denial(&endpoint).unwrap_or_else(|| {
+                DialError::Unreachable(format!("{host}: no answer within {timeout:?}"))
+            }));
         }
     };
-    let (send, recv) = conn.open_bi().await.map_err(|err| closed_error(&conn).unwrap_or(DialError::Unreachable(err.to_string())))?;
+
+    let lease_handle = if let Some(sent_at) = freshness_sent_at {
+        if Instant::now() >= sent_at + lease.ttl {
+            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"freshness lease expired");
+            return Err(DialError::Denied("freshness lease expired before opening mux stream".into()));
+        }
+        let conn_for_watcher = conn.clone();
+        Some(spawn_lease_watcher(
+            state.clone(),
+            lease,
+            Some(sent_at),
+            Some(host),
+            move |ev| {
+                if let LeaseEvent::Revoked(_) = ev {
+                    conn_for_watcher.close(
+                        CLOSE_NOT_AUTHORIZED.into(),
+                        b"swarm revoked or lease expired",
+                    );
+                }
+            },
+        ))
+    } else {
+        None
+    };
+
+    let (send, recv) = conn
+        .open_bi()
+        .await
+        .map_err(|err| closed_error(&conn).unwrap_or(DialError::Unreachable(err.to_string())))?;
     watch_path(state, conn.clone());
-    Ok(MuxStream { endpoint, conn, send, recv })
+    Ok(MuxStream { endpoint, conn, send, recv, _lease: lease_handle })
 }
 
 /// The refusal behind a connection the host closed, if it was one.

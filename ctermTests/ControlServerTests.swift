@@ -2477,25 +2477,36 @@ final class ControlServerTests: XCTestCase {
         }
         XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 8.0) { serveReady.get() }, "cterm-net serve did not become ready")
 
-        // Generate pairing code on server and pair client over local QUIC (zero SSH).
-        let offer = try Self.runCLI(
+        // Authorize client on server directly (pre-swarm direct LAN path, zero SSH).
+        let clientIDRes = try Self.runCLI(
             cliBin: URL(fileURLWithPath: netPath),
-            arguments: ["--state-dir", serverState, "offer", "--label", "realbox"],
+            arguments: ["--state-dir", clientState, "id"],
             environment: Self.cliBaseEnvironment()
         )
-        XCTAssertEqual(offer.status, 0, offer.stderr)
-        let code = offer.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertFalse(code.isEmpty)
+        XCTAssertEqual(clientIDRes.status, 0, clientIDRes.stderr)
+        let clientID = clientIDRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let paired = try Self.runCLI(
+        let serverIDRes = try Self.runCLI(
             cliBin: URL(fileURLWithPath: netPath),
-            arguments: ["--state-dir", clientState, "pair", "--label", "testclient", code],
+            arguments: ["--state-dir", serverState, "id"],
             environment: Self.cliBaseEnvironment()
         )
-        XCTAssertEqual(paired.status, 0, "pair failed: \(paired.stderr)")
-        let pairedObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(paired.stdout.utf8)) as? [String: Any])
-        let peerID = try XCTUnwrap(pairedObj["id"] as? String)
-        let peerAddrs = (pairedObj["addrs"] as? [String]) ?? []
+        XCTAssertEqual(serverIDRes.status, 0, serverIDRes.stderr)
+        let peerID = serverIDRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let authRes = try Self.runCLI(
+            cliBin: URL(fileURLWithPath: netPath),
+            arguments: ["--state-dir", serverState, "authorize", clientID, "testclient"],
+            environment: Self.cliBaseEnvironment()
+        )
+        XCTAssertEqual(authRes.status, 0, authRes.stderr)
+
+        let serveAddrsPath = (serverState as NSString).appendingPathComponent("serve-addrs")
+        XCTAssertTrue(Self.waitForFile(serveAddrsPath, timeoutSeconds: 5.0), "serve-addrs not written")
+        let peerAddrs = (try String(contentsOfFile: serveAddrsPath, encoding: .utf8))
+            .split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
 
         try MuxHostStore.save(
             MuxHostRegistry(
@@ -2513,6 +2524,219 @@ final class ControlServerTests: XCTestCase {
         )
         XCTAssertEqual(runRes.status, 0, "stderr: \(runRes.stderr)")
         XCTAssertEqual(runRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "VIA_REAL_CTERM_NET")
+    }
+
+    /// Verifies that an open Connect to Server panel on a non-hosting Mac updates live in place
+    /// when swarm peers are added and removed, while keeping SSH hosts visible.
+    func testConnectToServerLiveSwarmRosterUpdate() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle"
+        )
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-swarm-panel-mux-\(runID).sock"
+        let ctrlSock = "/tmp/cterm-swarm-panel-ctrl-\(runID).sock"
+        let stateDir = "/tmp/cterm-swarm-panel-state-\(runID)"
+        let fakeNet = "/tmp/cterm-swarm-fake-net-\(runID).sh"
+        try FileManager.default.createDirectory(
+            atPath: stateDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let enabledPath = (stateDir as NSString).appendingPathComponent("swarm.enabled")
+        let rosterPath = (stateDir as NSString).appendingPathComponent("roster.json")
+        try "1\n".write(toFile: enabledPath, atomically: true, encoding: .utf8)
+
+        let selfID = String(repeating: "a", count: 64)
+        let alphaID = String(repeating: "b", count: 64)
+        let betaID = String(repeating: "c", count: 64)
+
+        func writeRoster(epoch: Int, servers: [(String, String)]) throws {
+            let serverObjs = servers.map { ["id": $0.0, "name": $0.1, "addrs": [] as [String]] as [String: Any] }
+            let obj: [String: Any] = [
+                "enabled": true,
+                "stale": false,
+                "swarm_id": selfID,
+                "epoch": epoch,
+                "self_id": selfID,
+                "self_role": "admin",
+                "self_serves": false,
+                "members": [],
+                "servers": serverObjs,
+            ]
+            let data = try JSONSerialization.data(withJSONObject: obj)
+            try data.write(to: URL(fileURLWithPath: rosterPath), options: .atomic)
+        }
+
+        try writeRoster(epoch: 1, servers: [(alphaID, "alpha-box")])
+        try MuxHostStore.save(
+            MuxHostRegistry(pairedHosts: [], recentSshHosts: ["ssh-devbox"]),
+            stateDirectory: stateDir
+        )
+
+        let script = """
+        #!/bin/sh
+        STATE=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --state-dir) STATE="$2"; shift 2 ;;
+            *) break ;;
+          esac
+        done
+        if [ "$1" = "id" ]; then
+          echo "\(selfID)"
+          exit 0
+        fi
+        if [ "$1" = "swarm" ] && [ "$2" = "status" ]; then
+          cat "$STATE/roster.json"
+          exit 0
+        fi
+        if [ "$1" = "swarm" ] && [ "$2" = "watch" ]; then
+          LAST=""
+          while true; do
+            CUR=$(cat "$STATE/roster.json" 2>/dev/null)
+            if [ -n "$CUR" ] && [ "$CUR" != "$LAST" ]; then
+              printf '%s\\n' "$CUR"
+              LAST="$CUR"
+            fi
+            sleep 0.1
+          done
+        fi
+        exit 0
+        """
+        try script.write(toFile: fakeNet, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeNet)
+
+        let muxProc = Process()
+        muxProc.executableURL = muxBin
+        muxProc.arguments = ["serve", "--socket", muxSock]
+        muxProc.standardOutput = FileHandle.nullDevice
+        muxProc.standardError = FileHandle.nullDevice
+        try muxProc.run()
+
+        var cleanEnv = ProcessInfo.processInfo.environment
+        cleanEnv.removeValue(forKey: "CTERM_MUX_SOCKET")
+        cleanEnv.removeValue(forKey: "CTERM_CONTROL_SOCKET")
+        cleanEnv.removeValue(forKey: "TERN_PANE_SOCKET")
+        cleanEnv.removeValue(forKey: "TERN_BLOCK_ID")
+        cleanEnv["CTERM_NET_STATE_DIR"] = stateDir
+        cleanEnv["CTERM_NET_PATH"] = fakeNet
+
+        let appProc = Process()
+        appProc.executableURL = appBin
+        appProc.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
+        appProc.environment = cleanEnv
+        appProc.standardOutput = FileHandle.nullDevice
+        appProc.standardError = FileHandle.nullDevice
+
+        defer {
+            if appProc.isRunning { appProc.terminate() }
+            if muxProc.isRunning { muxProc.terminate() }
+            unlink(muxSock)
+            unlink(ctrlSock)
+            try? FileManager.default.removeItem(atPath: stateDir)
+            try? FileManager.default.removeItem(atPath: fakeNet)
+        }
+
+        XCTAssertTrue(Self.waitForFile(muxSock, timeoutSeconds: 5.0))
+        try appProc.run()
+        XCTAssertTrue(Self.waitForFile(ctrlSock, timeoutSeconds: 10.0))
+
+        let opened = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "connect_panel", "op": "open"])
+        XCTAssertEqual(opened["ok"] as? Bool, true)
+
+        func waitForPeers(_ expected: [String]) -> Bool {
+            Self.waitForCondition(timeoutSeconds: 5.0) {
+                guard let st = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "connect_panel", "op": "state"]),
+                      let peers = st["peers"] as? [String],
+                      let sshHosts = st["ssh_hosts"] as? [String] else {
+                    return false
+                }
+                return peers == expected && sshHosts.contains("ssh-devbox")
+            }
+        }
+
+        XCTAssertTrue(waitForPeers(["alpha-box"]), "Connect panel should show initial swarm peer and SSH host")
+
+        // Live add of beta-box at epoch 2.
+        try writeRoster(epoch: 2, servers: [(alphaID, "alpha-box"), (betaID, "beta-box")])
+        XCTAssertTrue(waitForPeers(["alpha-box", "beta-box"]), "Connect panel should update live when a peer joins")
+
+        // Live removal of beta-box at epoch 3 (kick).
+        try writeRoster(epoch: 3, servers: [(alphaID, "alpha-box")])
+        XCTAssertTrue(waitForPeers(["alpha-box"]), "Connect panel should update live when a peer is kicked")
+
+        let closed = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "connect_panel", "op": "close"])
+        XCTAssertEqual(closed["ok"] as? Bool, true)
+    }
+
+    /// Verifies that when `swarm.enabled` is set with corrupt/unavailable `swarm.log`, `cterm hosts`
+    /// and bare SSH resolution preserve local and SSH hosts without falling back to `hosts.json`,
+    /// while `peer:` fails closed.
+    func testCliHostResolverSwarmFailClosedPreservesSsh() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let cliBin = productsDir.appendingPathComponent("cTerm.app/Contents/Helpers/cterm")
+        let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let netCandidates = [
+            productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-net").path,
+            repoRoot.appendingPathComponent(".build/net/cterm-net-macos").path,
+            "/Applications/cTerm.app/Contents/MacOS/cterm-net",
+        ]
+        guard let netPath = netCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            throw XCTSkip("cterm-net binary not built/installed on this machine")
+        }
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: cliBin.path), "Built cterm CLI not found")
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let stateDir = "/tmp/cterm-cli-swarm-failclosed-\(runID)"
+        try FileManager.default.createDirectory(
+            atPath: stateDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(atPath: stateDir) }
+
+        let enabledPath = (stateDir as NSString).appendingPathComponent("swarm.enabled")
+        let logPath = (stateDir as NSString).appendingPathComponent("swarm.log")
+        try "1\n".write(toFile: enabledPath, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: enabledPath)
+        try "corrupt-swarm-log\n".write(toFile: logPath, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logPath)
+
+        // Legacy paired host must NOT leak into swarm mode; recent SSH host MUST remain visible.
+        let legacyID = String(repeating: "d", count: 64)
+        try MuxHostStore.save(
+            MuxHostRegistry(
+                pairedHosts: [MuxPeerHost(id: legacyID, name: "legacy-only", addrs: [], sshHost: nil)],
+                recentSshHosts: ["known-ssh-host"]
+            ),
+            stateDirectory: stateDir
+        )
+
+        let cliEnv = Self.cliBaseEnvironment(netStateDir: stateDir, netPath: netPath)
+
+        let hostsRes = try Self.runCLI(cliBin: cliBin, arguments: ["hosts", "--json"], environment: cliEnv)
+        XCTAssertEqual(hostsRes.status, 0, "cterm hosts should still succeed for local/SSH: \(hostsRes.stderr)")
+        let hostsArr = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(hostsRes.stdout.utf8)) as? [[String: Any]]
+        )
+        let names = hostsArr.compactMap { $0["name"] as? String }
+        XCTAssertTrue(names.contains("local"))
+        XCTAssertTrue(names.contains("known-ssh-host"))
+        XCTAssertFalse(names.contains("legacy-only"), "must not fall back to hosts.json when swarm.enabled exists")
+
+        let peerRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--host", "peer:legacy-only", "run", "--", "/bin/echo", "nope"],
+            environment: cliEnv
+        )
+        XCTAssertNotEqual(peerRes.status, 0, "peer: must fail closed when swarm state is corrupt")
+        XCTAssertTrue(peerRes.stderr.contains("Swarm roster unavailable"), "stderr: \(peerRes.stderr)")
     }
 
     func testDisplacedWindowShowsMessageWithoutTabsAndReattaches() throws {

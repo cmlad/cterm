@@ -1,6 +1,7 @@
 //! cterm remote access: devices reach each other's `cterm-mux` over iroh (QUIC dialed by public
 //! key), directly when they can and through a self-hosted relay otherwise.
 
+pub mod control;
 pub mod dial;
 pub mod endpoint;
 pub mod pair;
@@ -8,3 +9,4 @@ pub mod pair;
 pub mod relay;
 pub mod serve;
 pub mod state;
+pub mod swarm;

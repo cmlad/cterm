@@ -1,0 +1,812 @@
+//! Swarm membership log (`swarm.log`): single linear, append-only, hash-chained history signed by
+//! per-Mac Ed25519 admin keys.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use anyhow::{Context, Result, anyhow, bail};
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use iroh::{EndpointId, RelayUrl, SecretKey, Signature};
+use serde::{Deserialize, Serialize};
+
+use crate::state::{StateDir, read_private, sanitize_label, write_private};
+
+pub const ENTRY_VERSION: u8 = 1;
+pub const MAX_ENTRY_BYTES: usize = 256 * 1024;
+const ENTRY_SIGN_DOMAIN: &[u8] = b"cterm-swarm-entry-v1\0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Admin,
+    Member,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayInfo {
+    pub url: RelayUrl,
+    pub ca_der_b64: String,
+}
+
+impl RelayInfo {
+    pub fn from_der(url: RelayUrl, ca_der: &[u8]) -> Self {
+        Self { url, ca_der_b64: BASE64URL_NOPAD.encode(ca_der) }
+    }
+
+    pub fn ca_der(&self) -> Result<Vec<u8>> {
+        let bytes = BASE64URL_NOPAD
+            .decode(self.ca_der_b64.as_bytes())
+            .context("invalid relay ca_der_b64")?;
+        if bytes.is_empty() {
+            bail!("relay ca_der_b64 is empty");
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberRecord {
+    pub id: EndpointId,
+    pub label: String,
+    pub role: Role,
+    pub serves: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryPayload {
+    pub version: u8,
+    pub swarm_id: EndpointId,
+    pub epoch: u64,
+    pub prev_hash: String,
+    pub signer: EndpointId,
+    pub relay: RelayInfo,
+    pub members: Vec<MemberRecord>,
+    pub revoked: Vec<EndpointId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedEntry {
+    pub payload_b64: String,
+    pub signature_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSwarm {
+    pub swarm_id: EndpointId,
+    pub epoch: u64,
+    pub tip_hash: [u8; 32],
+    pub relay: RelayInfo,
+    pub members: BTreeMap<EndpointId, MemberRecord>,
+    pub revoked: BTreeSet<EndpointId>,
+    pub entries: Vec<SignedEntry>,
+    pub admission_signers: HashMap<EndpointId, EndpointId>,
+}
+
+impl VerifiedSwarm {
+    pub fn tip_hash_hex(&self) -> String {
+        HEXLOWER.encode(&self.tip_hash)
+    }
+
+    pub fn is_member(&self, id: &EndpointId) -> bool {
+        self.members.contains_key(id)
+    }
+
+    pub fn is_admin(&self, id: &EndpointId) -> bool {
+        self.members.get(id).is_some_and(|m| m.role == Role::Admin)
+    }
+}
+
+fn sign_message(payload_bytes: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(ENTRY_SIGN_DOMAIN.len() + payload_bytes.len());
+    msg.extend_from_slice(ENTRY_SIGN_DOMAIN);
+    msg.extend_from_slice(payload_bytes);
+    msg
+}
+
+/// Signs `payload` with `key`, enforcing `MAX_ENTRY_BYTES`.
+pub fn sign_entry(payload: &EntryPayload, key: &SecretKey) -> Result<SignedEntry> {
+    if payload.signer != key.public() {
+        bail!("payload signer {} does not match key {}", payload.signer, key.public());
+    }
+    let payload_bytes = serde_json::to_vec(payload).context("serializing entry payload")?;
+    let sig = key.sign(&sign_message(&payload_bytes));
+    let entry = SignedEntry {
+        payload_b64: BASE64URL_NOPAD.encode(&payload_bytes),
+        signature_b64: BASE64URL_NOPAD.encode(&sig.to_bytes()),
+    };
+    let encoded_len = serde_json::to_vec(&entry).context("measuring signed entry")?.len();
+    if encoded_len > MAX_ENTRY_BYTES {
+        bail!("signed entry exceeds MAX_ENTRY_BYTES ({encoded_len} > {MAX_ENTRY_BYTES})");
+    }
+    Ok(entry)
+}
+
+fn decode_and_verify_sig(entry: &SignedEntry) -> Result<(Vec<u8>, EntryPayload)> {
+    let encoded_len = serde_json::to_vec(entry).context("measuring signed entry")?.len();
+    if encoded_len > MAX_ENTRY_BYTES {
+        bail!("signed entry exceeds MAX_ENTRY_BYTES ({encoded_len} > {MAX_ENTRY_BYTES})");
+    }
+    let payload_bytes = BASE64URL_NOPAD
+        .decode(entry.payload_b64.as_bytes())
+        .context("decoding payload_b64")?;
+    if payload_bytes.len() > MAX_ENTRY_BYTES {
+        bail!("entry payload exceeds MAX_ENTRY_BYTES");
+    }
+    let sig_bytes = BASE64URL_NOPAD
+        .decode(entry.signature_b64.as_bytes())
+        .context("decoding signature_b64")?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow!("signature must be 64 bytes"))?;
+    let sig = Signature::from_bytes(&sig_arr);
+    let payload: EntryPayload =
+        serde_json::from_slice(&payload_bytes).context("parsing entry payload JSON")?;
+    if payload.version != ENTRY_VERSION {
+        bail!("unsupported entry version {}", payload.version);
+    }
+    payload
+        .signer
+        .verify(&sign_message(&payload_bytes), &sig)
+        .context("invalid Ed25519 signature on swarm entry")?;
+    Ok((payload_bytes, payload))
+}
+
+fn validate_member_sets(
+    payload: &EntryPayload,
+) -> Result<(BTreeMap<EndpointId, MemberRecord>, BTreeSet<EndpointId>)> {
+    let mut members = BTreeMap::new();
+    for m in &payload.members {
+        if members.insert(m.id, m.clone()).is_some() {
+            bail!("duplicate member {} at epoch {}", m.id, payload.epoch);
+        }
+    }
+    let mut revoked = BTreeSet::new();
+    for id in &payload.revoked {
+        if !revoked.insert(*id) {
+            bail!("duplicate revoked id {id} at epoch {}", payload.epoch);
+        }
+        if members.contains_key(id) {
+            bail!("id {id} is both active and revoked at epoch {}", payload.epoch);
+        }
+    }
+    if !members.values().any(|m| m.role == Role::Admin) {
+        bail!("swarm at epoch {} must have at least one active admin", payload.epoch);
+    }
+    Ok((members, revoked))
+}
+
+fn verify_genesis(entry: &SignedEntry) -> Result<VerifiedSwarm> {
+    let (payload_bytes, payload) = decode_and_verify_sig(entry)?;
+    if payload.epoch != 1 {
+        bail!("genesis entry must have epoch 1, got {}", payload.epoch);
+    }
+    if !payload.prev_hash.is_empty() {
+        bail!("genesis entry must have empty prev_hash");
+    }
+    if payload.signer != payload.swarm_id {
+        bail!("genesis signer {} must equal swarm_id {}", payload.signer, payload.swarm_id);
+    }
+    let _ = payload.relay.ca_der()?;
+    let (members, revoked) = validate_member_sets(&payload)?;
+    match members.get(&payload.signer) {
+        Some(m) if m.role == Role::Admin => {}
+        _ => bail!("genesis signer must be an active admin"),
+    }
+    let tip_hash = *blake3::hash(&payload_bytes).as_bytes();
+    let mut admission_signers = HashMap::new();
+    for id in members.keys() {
+        admission_signers.insert(*id, payload.signer);
+    }
+    Ok(VerifiedSwarm {
+        swarm_id: payload.swarm_id,
+        epoch: 1,
+        tip_hash,
+        relay: payload.relay,
+        members,
+        revoked,
+        entries: vec![entry.clone()],
+        admission_signers,
+    })
+}
+
+/// Validates a single transition from `prev` to `next`.
+pub fn verify_next_entry(prev: &VerifiedSwarm, next: &SignedEntry) -> Result<VerifiedSwarm> {
+    let (payload_bytes, payload) = decode_and_verify_sig(next)?;
+    if payload.swarm_id != prev.swarm_id {
+        bail!("swarm_id mismatch: expected {}, got {}", prev.swarm_id, payload.swarm_id);
+    }
+    let expected_epoch = prev.epoch.checked_add(1).ok_or_else(|| anyhow!("epoch overflow"))?;
+    if payload.epoch != expected_epoch {
+        bail!("epoch mismatch: expected {expected_epoch}, got {}", payload.epoch);
+    }
+    let expected_prev_hash = prev.tip_hash_hex();
+    if payload.prev_hash != expected_prev_hash {
+        bail!("prev_hash mismatch at epoch {}", payload.epoch);
+    }
+    if payload.relay != prev.relay {
+        bail!("relay config is immutable after genesis (epoch {})", payload.epoch);
+    }
+    match prev.members.get(&payload.signer) {
+        Some(m) if m.role == Role::Admin => {}
+        _ => bail!("signer {} is not an active admin in epoch {}", payload.signer, prev.epoch),
+    }
+    let (members, revoked) = validate_member_sets(&payload)?;
+
+    // Monotonic revocation: prev.revoked ⊆ revoked.
+    for id in &prev.revoked {
+        if !revoked.contains(id) {
+            bail!("revoked id {id} cannot be un-revoked at epoch {}", payload.epoch);
+        }
+    }
+    // Every removed member must be added to revoked; surviving members keep immutable roles.
+    for (id, prev_m) in &prev.members {
+        match members.get(id) {
+            None => {
+                if !revoked.contains(id) {
+                    bail!("removed member {id} must be added to revoked at epoch {}", payload.epoch);
+                }
+            }
+            Some(new_m) => {
+                if new_m.role != prev_m.role {
+                    bail!("member {id} role is immutable at epoch {}", payload.epoch);
+                }
+            }
+        }
+    }
+
+    let tip_hash = *blake3::hash(&payload_bytes).as_bytes();
+    let mut admission_signers = prev.admission_signers.clone();
+    for id in members.keys() {
+        if !prev.members.contains_key(id) {
+            admission_signers.insert(*id, payload.signer);
+        }
+    }
+    let mut entries = prev.entries.clone();
+    entries.push(next.clone());
+    Ok(VerifiedSwarm {
+        swarm_id: prev.swarm_id,
+        epoch: payload.epoch,
+        tip_hash,
+        relay: prev.relay.clone(),
+        members,
+        revoked,
+        entries,
+        admission_signers,
+    })
+}
+
+/// Parses and verifies a complete NDJSON `swarm.log`.
+pub fn verify_log(bytes: &[u8], pinned_swarm_id: Option<EndpointId>) -> Result<VerifiedSwarm> {
+    let text = std::str::from_utf8(bytes).context("swarm.log is not valid UTF-8")?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first_line = lines.next().ok_or_else(|| anyhow!("swarm.log is empty"))?;
+    if first_line.len() > MAX_ENTRY_BYTES {
+        bail!("genesis line exceeds MAX_ENTRY_BYTES");
+    }
+    let first: SignedEntry = serde_json::from_str(first_line).context("parsing genesis entry")?;
+    let mut state = verify_genesis(&first)?;
+    if let Some(pin) = pinned_swarm_id
+        && state.swarm_id != pin
+    {
+        bail!("swarm_id {} does not match pinned swarm_id {pin}", state.swarm_id);
+    }
+    for line in lines {
+        if line.len() > MAX_ENTRY_BYTES {
+            bail!("swarm.log entry exceeds MAX_ENTRY_BYTES");
+        }
+        let next: SignedEntry = serde_json::from_str(line).context("parsing swarm.log entry")?;
+        state = verify_next_entry(&state, &next)?;
+    }
+    Ok(state)
+}
+
+pub fn serialize_log(entries: &[SignedEntry]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for entry in entries {
+        serde_json::to_writer(&mut out, entry).context("serializing signed entry")?;
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+/// Creates a verified epoch-1 genesis swarm log signed by `key`.
+pub fn create_genesis(
+    key: &SecretKey,
+    label: &str,
+    serves: bool,
+    relay: RelayInfo,
+    extra_members: Vec<MemberRecord>,
+) -> Result<VerifiedSwarm> {
+    let self_id = key.public();
+    let mut seen = HashSet::new();
+    seen.insert(self_id);
+    let mut members = vec![MemberRecord {
+        id: self_id,
+        label: sanitize_label(label),
+        role: Role::Admin,
+        serves,
+    }];
+    for mut m in extra_members {
+        if !seen.insert(m.id) {
+            bail!("duplicate member {} in genesis", m.id);
+        }
+        m.label = sanitize_label(&m.label);
+        members.push(m);
+    }
+    let payload = EntryPayload {
+        version: ENTRY_VERSION,
+        swarm_id: self_id,
+        epoch: 1,
+        prev_hash: String::new(),
+        signer: self_id,
+        relay,
+        members,
+        revoked: Vec::new(),
+    };
+    let signed = sign_entry(&payload, key)?;
+    verify_genesis(&signed)
+}
+
+/// Proposes adding `member` (or updating its label/serves if already active with the same role).
+/// Returns `Ok(None)` if `member` is already active with identical role, label, and serves.
+pub fn propose_add_member(
+    current: &VerifiedSwarm,
+    key: &SecretKey,
+    mut member: MemberRecord,
+) -> Result<Option<SignedEntry>> {
+    let signer = key.public();
+    if !current.is_admin(&signer) {
+        bail!("signer {signer} is not an active admin");
+    }
+    if current.revoked.contains(&member.id) {
+        bail!("node {} is permanently revoked and cannot be re-admitted", member.id);
+    }
+    member.label = sanitize_label(&member.label);
+    let mut members = current.members.clone();
+    if let Some(existing) = members.get(&member.id) {
+        if existing.role != member.role {
+            bail!("cannot change role of existing member {}", member.id);
+        }
+        if existing.label == member.label && existing.serves == member.serves {
+            return Ok(None);
+        }
+    }
+    members.insert(member.id, member);
+    let payload = EntryPayload {
+        version: ENTRY_VERSION,
+        swarm_id: current.swarm_id,
+        epoch: current.epoch + 1,
+        prev_hash: current.tip_hash_hex(),
+        signer,
+        relay: current.relay.clone(),
+        members: members.into_values().collect(),
+        revoked: current.revoked.iter().copied().collect(),
+    };
+    let entry = sign_entry(&payload, key)?;
+    verify_next_entry(current, &entry)?;
+    Ok(Some(entry))
+}
+
+/// Proposes kicking `target`, permanently adding it to `revoked`.
+/// Returns `Ok(None)` if `target` is already revoked and not a member.
+pub fn propose_kick(
+    current: &VerifiedSwarm,
+    key: &SecretKey,
+    target: EndpointId,
+) -> Result<Option<SignedEntry>> {
+    let signer = key.public();
+    if !current.is_admin(&signer) {
+        bail!("signer {signer} is not an active admin");
+    }
+    if !current.members.contains_key(&target) {
+        if current.revoked.contains(&target) {
+            return Ok(None);
+        }
+        bail!("node {target} is not a member of the swarm");
+    }
+    let mut members = current.members.clone();
+    members.remove(&target);
+    if !members.values().any(|m| m.role == Role::Admin) {
+        bail!("cannot kick the last remaining admin");
+    }
+    let mut revoked = current.revoked.clone();
+    revoked.insert(target);
+    let payload = EntryPayload {
+        version: ENTRY_VERSION,
+        swarm_id: current.swarm_id,
+        epoch: current.epoch + 1,
+        prev_hash: current.tip_hash_hex(),
+        signer,
+        relay: current.relay.clone(),
+        members: members.into_values().collect(),
+        revoked: revoked.into_iter().collect(),
+    };
+    let entry = sign_entry(&payload, key)?;
+    verify_next_entry(current, &entry)?;
+    Ok(Some(entry))
+}
+
+/// Proposes updating `serves` for `target`. Returns `Ok(None)` if unchanged.
+pub fn propose_set_serves(
+    current: &VerifiedSwarm,
+    key: &SecretKey,
+    target: EndpointId,
+    serves: bool,
+) -> Result<Option<SignedEntry>> {
+    let signer = key.public();
+    if !current.is_admin(&signer) {
+        bail!("signer {signer} is not an active admin");
+    }
+    let mut members = current.members.clone();
+    let rec = members
+        .get_mut(&target)
+        .ok_or_else(|| anyhow!("node {target} is not a member of the swarm"))?;
+    if rec.serves == serves {
+        return Ok(None);
+    }
+    rec.serves = serves;
+    let payload = EntryPayload {
+        version: ENTRY_VERSION,
+        swarm_id: current.swarm_id,
+        epoch: current.epoch + 1,
+        prev_hash: current.tip_hash_hex(),
+        signer,
+        relay: current.relay.clone(),
+        members: members.into_values().collect(),
+        revoked: current.revoked.iter().copied().collect(),
+    };
+    let entry = sign_entry(&payload, key)?;
+    verify_next_entry(current, &entry)?;
+    Ok(Some(entry))
+}
+
+/// Loads this node's verified swarm log. Returns `Ok(None)` only when swarm mode is not enabled.
+/// When `swarm.enabled` exists, missing or corrupt `swarm.log` fails closed with `Err`.
+pub fn load_state_swarm(state: &StateDir) -> Result<Option<VerifiedSwarm>> {
+    if !state.is_swarm_enabled()? {
+        return Ok(None);
+    }
+    let bytes = read_private(&state.path("swarm.log"))?
+        .ok_or_else(|| anyhow!("swarm is enabled but swarm.log is missing"))?;
+    Ok(Some(verify_log(&bytes, None).context("verifying local swarm.log")?))
+}
+
+fn save_state_swarm_monotonic_unlocked(
+    state: &StateDir,
+    incoming: &VerifiedSwarm,
+) -> Result<VerifiedSwarm> {
+    let log_path = state.path("swarm.log");
+    if let Some(existing_bytes) = read_private(&log_path)? {
+        let existing = verify_log(&existing_bytes, None).context("verifying existing swarm.log")?;
+        if existing.swarm_id != incoming.swarm_id {
+            bail!(
+                "refusing to overwrite swarm {} with different swarm {}",
+                existing.swarm_id,
+                incoming.swarm_id
+            );
+        }
+        if incoming.epoch == existing.epoch {
+            if incoming.tip_hash != existing.tip_hash {
+                bail!("conflicting swarm.log tip at epoch {}", existing.epoch);
+            }
+            return Ok(existing);
+        }
+        if incoming.epoch < existing.epoch {
+            if existing.entries.get(..incoming.entries.len()) != Some(incoming.entries.as_slice()) {
+                bail!("incoming swarm.log is not a prefix of existing swarm.log");
+            }
+            return Ok(existing);
+        }
+        if incoming.entries.get(..existing.entries.len()) != Some(existing.entries.as_slice()) {
+            bail!("incoming swarm.log does not strictly extend existing swarm.log");
+        }
+    }
+    let bytes = serialize_log(&incoming.entries)?;
+    write_private(&log_path, &bytes)?;
+    Ok(incoming.clone())
+}
+
+/// Persists `incoming` monotonically under `swarm.lock`, never rolling back or forking.
+pub fn save_state_swarm_monotonic(
+    state: &StateDir,
+    incoming: &VerifiedSwarm,
+) -> Result<VerifiedSwarm> {
+    state.with_lock("swarm.lock", || save_state_swarm_monotonic_unlocked(state, incoming))
+}
+
+/// Verifies `log_bytes`, merges monotonically into `swarm.log`, ensures relay config is set, and
+/// durably writes `swarm.enabled`.
+pub fn install_verified_log(state: &StateDir, log_bytes: &[u8]) -> Result<VerifiedSwarm> {
+    let incoming = verify_log(log_bytes, None).context("verifying incoming swarm.log")?;
+    let ca_der = incoming.relay.ca_der()?;
+    state.with_lock("swarm.lock", || {
+        let merged = save_state_swarm_monotonic_unlocked(state, &incoming)?;
+        state.set_relay(&merged.relay.url, &ca_der)?;
+        state.mark_swarm_enabled()?;
+        Ok(merged)
+    })
+}
+
+/// Canonical JSON projection for `cterm-net swarm status` and `cterm-net swarm watch`.
+pub fn status_json(
+    state: &StateDir,
+    verified: &VerifiedSwarm,
+    stale: bool,
+) -> Result<serde_json::Value> {
+    let self_id = state.node_key()?.public();
+    let addrs_map = state.addresses().unwrap_or_default();
+    let self_member = verified.members.get(&self_id);
+    let self_role = self_member.map(|m| m.role);
+    let self_serves = self_member.map(|m| m.serves).unwrap_or(false);
+
+    let mut members = Vec::with_capacity(verified.members.len());
+    let mut servers = Vec::new();
+    for m in verified.members.values() {
+        let addrs: Vec<String> = addrs_map
+            .get(&m.id)
+            .map(|a| vec![a.to_string()])
+            .unwrap_or_default();
+        members.push(serde_json::json!({
+            "id": m.id.to_string(),
+            "label": m.label,
+            "role": m.role,
+            "serves": m.serves,
+            "addrs": addrs,
+        }));
+        if m.serves && m.id != self_id {
+            servers.push(serde_json::json!({
+                "id": m.id.to_string(),
+                "name": m.label,
+                "addrs": addrs,
+            }));
+        }
+    }
+
+    Ok(serde_json::json!({
+        "enabled": true,
+        "stale": stale,
+        "swarm_id": verified.swarm_id.to_string(),
+        "epoch": verified.epoch,
+        "self_id": self_id.to_string(),
+        "self_role": self_role,
+        "self_serves": self_serves,
+        "members": members,
+        "servers": servers,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_relay() -> RelayInfo {
+        RelayInfo::from_der("https://127.0.0.1:40000".parse().unwrap(), &[1, 2, 3, 4])
+    }
+
+    #[test]
+    fn genesis_add_kick_and_admission_signers() {
+        let founder = SecretKey::generate();
+        let mac2 = SecretKey::generate();
+        let linux = SecretKey::generate();
+
+        let s1 = create_genesis(
+            &founder,
+            "mac1",
+            true,
+            test_relay(),
+            vec![MemberRecord {
+                id: linux.public(),
+                label: "box".into(),
+                role: Role::Member,
+                serves: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(s1.epoch, 1);
+        assert_eq!(s1.admission_signers.get(&founder.public()), Some(&founder.public()));
+        assert_eq!(s1.admission_signers.get(&linux.public()), Some(&founder.public()));
+
+        let e2 = propose_add_member(
+            &s1,
+            &founder,
+            MemberRecord {
+                id: mac2.public(),
+                label: "mac2".into(),
+                role: Role::Admin,
+                serves: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let s2 = verify_next_entry(&s1, &e2).unwrap();
+        assert_eq!(s2.epoch, 2);
+        assert_eq!(s2.admission_signers.get(&mac2.public()), Some(&founder.public()));
+
+        // Idempotent add returns None.
+        assert!(
+            propose_add_member(
+                &s2,
+                &mac2,
+                MemberRecord {
+                    id: mac2.public(),
+                    label: "mac2".into(),
+                    role: Role::Admin,
+                    serves: false,
+                },
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // mac2 kicks linux.
+        let e3 = propose_kick(&s2, &mac2, linux.public()).unwrap().unwrap();
+        let s3 = verify_next_entry(&s2, &e3).unwrap();
+        assert!(!s3.is_member(&linux.public()));
+        assert!(s3.revoked.contains(&linux.public()));
+
+        // Re-admitting revoked key is rejected.
+        assert!(
+            propose_add_member(
+                &s3,
+                &founder,
+                MemberRecord {
+                    id: linux.public(),
+                    label: "box".into(),
+                    role: Role::Member,
+                    serves: true,
+                },
+            )
+            .is_err()
+        );
+
+        // Full log round-trip.
+        let bytes = serialize_log(&s3.entries).unwrap();
+        let verified = verify_log(&bytes, Some(founder.public())).unwrap();
+        assert_eq!(verified.epoch, 3);
+        assert_eq!(verified.tip_hash, s3.tip_hash);
+    }
+
+    #[test]
+    fn transition_invariants_reject_forgeries() {
+        let founder = SecretKey::generate();
+        let member = SecretKey::generate();
+        let s1 = create_genesis(
+            &founder,
+            "mac1",
+            true,
+            test_relay(),
+            vec![MemberRecord {
+                id: member.public(),
+                label: "linux".into(),
+                role: Role::Member,
+                serves: true,
+            }],
+        )
+        .unwrap();
+
+        // Non-admin signer rejected.
+        let bad_signer_payload = EntryPayload {
+            version: ENTRY_VERSION,
+            swarm_id: s1.swarm_id,
+            epoch: 2,
+            prev_hash: s1.tip_hash_hex(),
+            signer: member.public(),
+            relay: s1.relay.clone(),
+            members: s1.members.values().cloned().collect(),
+            revoked: vec![],
+        };
+        let bad_signer = sign_entry(&bad_signer_payload, &member).unwrap();
+        assert!(verify_next_entry(&s1, &bad_signer).is_err());
+
+        // Bad prev_hash rejected.
+        let bad_hash_payload = EntryPayload {
+            version: ENTRY_VERSION,
+            swarm_id: s1.swarm_id,
+            epoch: 2,
+            prev_hash: "00".repeat(32),
+            signer: founder.public(),
+            relay: s1.relay.clone(),
+            members: s1.members.values().cloned().collect(),
+            revoked: vec![],
+        };
+        let bad_hash = sign_entry(&bad_hash_payload, &founder).unwrap();
+        assert!(verify_next_entry(&s1, &bad_hash).is_err());
+
+        // Role mutation rejected.
+        let mut promoted: Vec<MemberRecord> = s1.members.values().cloned().collect();
+        promoted.iter_mut().find(|m| m.id == member.public()).unwrap().role = Role::Admin;
+        let role_mut_payload = EntryPayload {
+            version: ENTRY_VERSION,
+            swarm_id: s1.swarm_id,
+            epoch: 2,
+            prev_hash: s1.tip_hash_hex(),
+            signer: founder.public(),
+            relay: s1.relay.clone(),
+            members: promoted,
+            revoked: vec![],
+        };
+        let role_mut = sign_entry(&role_mut_payload, &founder).unwrap();
+        assert!(verify_next_entry(&s1, &role_mut).is_err());
+
+        // Removing member without adding to revoked rejected.
+        let silent_drop_payload = EntryPayload {
+            version: ENTRY_VERSION,
+            swarm_id: s1.swarm_id,
+            epoch: 2,
+            prev_hash: s1.tip_hash_hex(),
+            signer: founder.public(),
+            relay: s1.relay.clone(),
+            members: vec![s1.members[&founder.public()].clone()],
+            revoked: vec![],
+        };
+        let silent_drop = sign_entry(&silent_drop_payload, &founder).unwrap();
+        assert!(verify_next_entry(&s1, &silent_drop).is_err());
+
+        // Zero-admin lockout rejected.
+        assert!(propose_kick(&s1, &founder, founder.public()).is_err());
+
+        // Oversized entry rejected.
+        let huge_payload = EntryPayload {
+            version: ENTRY_VERSION,
+            swarm_id: s1.swarm_id,
+            epoch: 2,
+            prev_hash: s1.tip_hash_hex(),
+            signer: founder.public(),
+            relay: s1.relay.clone(),
+            members: vec![MemberRecord {
+                id: founder.public(),
+                label: "a".repeat(MAX_ENTRY_BYTES),
+                role: Role::Admin,
+                serves: true,
+            }],
+            revoked: vec![member.public()],
+        };
+        assert!(sign_entry(&huge_payload, &founder).is_err());
+    }
+
+    #[test]
+    fn monotonic_persistence_and_fail_closed_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::open(dir.path().join("remote")).unwrap();
+        let founder = state.node_key().unwrap();
+        let peer = SecretKey::generate();
+
+        // Not enabled -> Ok(None).
+        assert!(load_state_swarm(&state).unwrap().is_none());
+
+        let s1 = create_genesis(&founder, "mac1", true, test_relay(), vec![]).unwrap();
+        let e2 = propose_add_member(
+            &s1,
+            &founder,
+            MemberRecord { id: peer.public(), label: "p".into(), role: Role::Admin, serves: true },
+        )
+        .unwrap()
+        .unwrap();
+        let s2 = verify_next_entry(&s1, &e2).unwrap();
+
+        install_verified_log(&state, &serialize_log(&s2.entries).unwrap()).unwrap();
+        // Saving older prefix s1 returns s2 without rolling back.
+        let kept = save_state_swarm_monotonic(&state, &s1).unwrap();
+        assert_eq!(kept.epoch, 2);
+
+        // Saving a forked epoch 2 fails.
+        let other = SecretKey::generate();
+        let e2_fork = propose_add_member(
+            &s1,
+            &founder,
+            MemberRecord { id: other.public(), label: "o".into(), role: Role::Admin, serves: true },
+        )
+        .unwrap()
+        .unwrap();
+        let s2_fork = verify_next_entry(&s1, &e2_fork).unwrap();
+        assert!(save_state_swarm_monotonic(&state, &s2_fork).is_err());
+
+        // Corrupt swarm.log fails closed.
+        write_private(&state.path("swarm.log"), b"corrupt json\n").unwrap();
+        assert!(load_state_swarm(&state).is_err());
+
+        // Missing swarm.log fails closed.
+        std::fs::remove_file(state.path("swarm.log")).unwrap();
+        assert!(load_state_swarm(&state).is_err());
+    }
+}

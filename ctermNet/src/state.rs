@@ -7,13 +7,17 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     net::SocketAddr,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
+    },
     path::{Path, PathBuf},
     sync::Mutex,
     time::SystemTime,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use data_encoding::HEXLOWER;
 use iroh::{EndpointId, RelayUrl, SecretKey};
 
 /// The `remote/` directory of one machine.
@@ -163,6 +167,60 @@ impl StateDir {
         let text: String = all.iter().map(|(id, addr)| format!("{id} {addr}\n")).collect();
         write_private(&self.path("addresses"), text.as_bytes())
     }
+
+    /// Whether this machine has been switched into swarm mode.
+    pub fn is_swarm_enabled(&self) -> Result<bool> {
+        Ok(read_private(&self.path("swarm.enabled"))?.is_some())
+    }
+
+    /// Durably marks this machine as operating in swarm mode.
+    pub fn mark_swarm_enabled(&self) -> Result<()> {
+        write_private(&self.path("swarm.enabled"), b"1\n")
+    }
+
+    /// Runs `f` while holding an exclusive `flock` on a private `0600` lock file in this state dir.
+    pub fn with_lock<T>(&self, name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        lock_file(&self.path(name), f)
+    }
+}
+
+/// Runs `f` while holding an exclusive `flock` on a private `0600` lock file at `path`.
+pub(crate) fn lock_file<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("opening lock {}", path.display()))?;
+    check_private(path, false)?;
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: `fd` is an open file descriptor owned by `file`.
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| format!("locking {}", path.display()));
+    }
+    struct UnlockGuard(libc::c_int);
+    impl Drop for UnlockGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is still open until `file` drops after `_guard`.
+            unsafe {
+                libc::flock(self.0, libc::LOCK_UN);
+            }
+        }
+    }
+    let _guard = UnlockGuard(fd);
+    let result = f();
+    drop(_guard);
+    drop(file);
+    result
 }
 
 /// `<node-id> <label…>` lines; blank lines, `#` comments and unparsable ids are skipped.
@@ -217,19 +275,36 @@ pub(crate) fn read_private(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// Replaces `path` atomically with `bytes`, mode `0600`.
+/// Replaces `path` atomically with `bytes`, mode `0600`, fsyncing both file and parent directory.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let mut rand = [0u8; 8];
+    getrandom::fill(&mut rand).map_err(|err| anyhow!("random temp suffix: {err}"))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid file path {}", path.display()))?;
+    let tmp = path.with_file_name(format!(".{name}.tmp.{}.{}", std::process::id(), HEXLOWER.encode(&rand)));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)
         .with_context(|| format!("creating {}", tmp.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     drop(file);
-    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("replacing {}", path.display()));
+    }
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 

@@ -1,4 +1,5 @@
-//! Relay, host and devices in one process on loopback: who gets through, who is refused, pairing.
+//! Relay, host and devices in one process on loopback: legacy compatibility, swarm mesh,
+//! relay-ordered admission, active-session lease teardown, concurrent commits, and cutover safety.
 
 use std::{
     os::unix::fs::PermissionsExt,
@@ -8,21 +9,24 @@ use std::{
 };
 
 use cterm_net::{
+    control::{ControlClient, LeaseConfig},
     dial::{self, DialError},
-    endpoint::{self, Relay},
+    endpoint::{self, MUX_ALPN, Relay},
     pair::{self, PairingCode},
-    relay,
+    relay::{self, RelayHandle},
     serve::Host,
     state::StateDir,
+    swarm::{self, MemberRecord, RelayInfo, Role},
 };
-use iroh::{EndpointId, RelayUrl, Watcher};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, Watcher};
 
 struct World {
     dir: tempfile::TempDir,
     relay_dir: PathBuf,
     relay_url: RelayUrl,
     relay_ca: Vec<u8>,
-    _relay: iroh_relay::server::Server,
+    relay: Option<RelayHandle>,
+    relay_listen: std::net::SocketAddr,
 }
 
 impl World {
@@ -30,13 +34,31 @@ impl World {
         let dir = tempfile::tempdir().unwrap();
         let relay_dir = dir.path().join("relay");
         let ip = "127.0.0.1".parse().unwrap();
-        let server = relay::spawn(ip, &relay_dir, free_port()).await.unwrap();
-        let relay_url = format!("https://127.0.0.1:{}", server.https_addr().unwrap().port()).parse().unwrap();
+        let (listen, server) = loop {
+            let listen = free_port_pair();
+            if let Ok(server) = relay::spawn(ip, &relay_dir, listen).await {
+                break (listen, server);
+            }
+        };
+        let relay_url = format!("https://127.0.0.1:{}", server.https_addr().unwrap().port())
+            .parse()
+            .unwrap();
         let relay_ca = relay::root(&relay_dir, ip).unwrap();
-        Self { dir, relay_dir, relay_url, relay_ca, _relay: server }
+        Self { dir, relay_dir, relay_url, relay_ca, relay: Some(server), relay_listen: listen }
     }
 
-    /// A machine's state directory; with `on_relay`, it uses the relay and the relay lets it in.
+    fn stop_relay(&mut self) {
+        self.relay = None;
+    }
+
+    async fn restart_relay(&mut self) {
+        self.relay = None;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ip = "127.0.0.1".parse().unwrap();
+        self.relay = Some(relay::spawn(ip, &self.relay_dir, self.relay_listen).await.unwrap());
+    }
+
+    /// A machine's state directory; with `on_relay`, it uses the relay and the relay lets it in (legacy).
     fn machine(&self, name: &str, on_relay: bool) -> Arc<StateDir> {
         let state = StateDir::open(self.dir.path().join(name)).unwrap();
         state.set_relay(&self.relay_url, &self.relay_ca).unwrap();
@@ -46,25 +68,52 @@ impl World {
         Arc::new(state)
     }
 
+    /// Initializes a swarm with `founder` as epoch-1 Admin and activates it on the relay.
+    fn init_swarm(&self, founder: &StateDir, label: &str, extra: Vec<MemberRecord>) {
+        let key = founder.node_key().unwrap();
+        let genesis = swarm::create_genesis(
+            &key,
+            label,
+            true,
+            RelayInfo::from_der(self.relay_url.clone(), &self.relay_ca),
+            extra,
+        )
+        .unwrap();
+        let bytes = swarm::serialize_log(&genesis.entries).unwrap();
+        swarm::install_verified_log(founder, &bytes).unwrap();
+        relay::init_swarm(&self.relay_dir, &bytes).unwrap();
+    }
+
     /// Starts a host whose "mux" echoes its input and leaves a marker file when started.
     async fn host(&self, state: Arc<StateDir>) -> PathBuf {
+        self.host_with_lease(state, LeaseConfig::default()).await
+    }
+
+    async fn host_with_lease(&self, state: Arc<StateDir>, lease: LeaseConfig) -> PathBuf {
         let marker = self.dir.path().join(format!("mux-started-{}", id(&state)));
         let script = self.dir.path().join(format!("fake-mux-{}", id(&state)));
-        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\nexec cat\n", marker.display())).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\nexec cat\n", marker.display()))
+            .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let host = Host::bind(state.clone()).await.unwrap();
+        let host = Host::bind_with_lease_config(state.clone(), lease).await.unwrap();
         tokio::spawn(host.run(script));
         wait_for(&state.path("serve-addrs")).await;
         marker
     }
 }
 
-/// A loopback address whose port is free for both TCP and UDP, as the relay needs.
-fn free_port() -> std::net::SocketAddr {
+/// A loopback address whose port `p` is free for TCP+UDP and `p+1` is free for TCP control.
+fn free_port_pair() -> std::net::SocketAddr {
     loop {
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = tcp.local_addr().unwrap();
-        if std::net::UdpSocket::bind(addr).is_ok() {
+        let Some(ctrl_port) = addr.port().checked_add(1) else {
+            continue;
+        };
+        let ctrl_addr = std::net::SocketAddr::new(addr.ip(), ctrl_port);
+        if std::net::UdpSocket::bind(addr).is_ok()
+            && std::net::TcpListener::bind(ctrl_addr).is_ok()
+        {
             return addr;
         }
     }
@@ -72,6 +121,11 @@ fn free_port() -> std::net::SocketAddr {
 
 fn id(state: &StateDir) -> EndpointId {
     state.node_key().unwrap().public()
+}
+
+fn loopback_code(mut code: PairingCode) -> PairingCode {
+    code.addrs = vec![([127, 0, 0, 1], code.addrs[0].port()).into()];
+    code
 }
 
 async fn wait_for(path: &Path) {
@@ -84,6 +138,27 @@ async fn wait_for(path: &Path) {
     panic!("{} never appeared", path.display());
 }
 
+async fn approve_join(host: Arc<StateDir>, code: &PairingCode, joiner: Arc<StateDir>, label: &str, serves: bool) {
+    let secret = code.secret.clone();
+    let host_wait = host.clone();
+    let wait_task = tokio::spawn(async move {
+        let h2 = host_wait.clone();
+        let s2 = secret.clone();
+        pair::wait_offer(&host_wait, &secret, move |remote, _lbl, _serves| {
+            pair::decide_offer(&h2, &s2, remote, true).unwrap();
+        })
+        .await
+        .unwrap()
+    });
+    let joined = pair::join(joiner.clone(), code, label, serves).await.unwrap();
+    assert!(joined.is_some(), "expected approved join to succeed");
+    assert_eq!(wait_task.await.unwrap(), Some((id(&joiner), label.to_string())));
+}
+
+// ---------------------------------------------------------------------------
+// Legacy compatibility tests
+// ---------------------------------------------------------------------------
+
 #[tokio::test(flavor = "multi_thread")]
 async fn paired_device_reaches_the_mux() {
     let world = World::new().await;
@@ -95,7 +170,10 @@ async fn paired_device_reaches_the_mux() {
     let mut stream = dial::connect(laptop, id(&host), &[], Duration::from_secs(20)).await.unwrap();
     stream.send.write_all(b"hello mux").await.unwrap();
     let mut echoed = [0u8; 9];
-    tokio::time::timeout(Duration::from_secs(10), stream.recv.read_exact(&mut echoed)).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), stream.recv.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(&echoed, b"hello mux");
 }
 
@@ -106,7 +184,11 @@ async fn relay_refuses_an_unlisted_device() {
     let endpoint = endpoint::bind(&stranger, &[], Relay::Configured).await.unwrap();
     let mut denied = None;
     for _ in 0..100 {
-        denied = endpoint.home_relay_status().get().iter().find_map(|s| s.auth_denied_reason().map(str::to_string));
+        denied = endpoint
+            .home_relay_status()
+            .get()
+            .iter()
+            .find_map(|s| s.auth_denied_reason().map(str::to_string));
         if denied.is_some() {
             break;
         }
@@ -119,7 +201,7 @@ async fn relay_refuses_an_unlisted_device() {
 async fn host_refuses_an_unpaired_device_before_starting_the_mux() {
     let world = World::new().await;
     let host = world.machine("host", true);
-    let intruder = world.machine("intruder", true); // let in by the relay, unknown to the host
+    let intruder = world.machine("intruder", true);
     let marker = world.host(host.clone()).await;
 
     let refusal = match dial::connect(intruder, id(&host), &[], Duration::from_secs(20)).await {
@@ -135,34 +217,397 @@ async fn host_refuses_an_unpaired_device_before_starting_the_mux() {
     assert!(!marker.exists(), "the mux must not start for an unpaired device");
 }
 
+// ---------------------------------------------------------------------------
+// Swarm Acceptance Tests
+// ---------------------------------------------------------------------------
+
 #[tokio::test(flavor = "multi_thread")]
-async fn pairing_code_works_once() {
+async fn swarm_join_v2_and_mutual_mesh() {
     let world = World::new().await;
-    let host = world.machine("host", true);
-    world.host(host.clone()).await;
-    let phone = Arc::new(StateDir::open(world.dir.path().join("phone")).unwrap()); // no relay yet
+    let mac1 = world.machine("mac1", false);
+    world.init_swarm(&mac1, "mac1", vec![]);
+    world.host(mac1.clone()).await;
 
-    let code = pair::offer(&host, "home", pair::OFFER_TTL).unwrap();
-    let mut code = PairingCode::decode(&code.encode()).unwrap();
-    // Loopback: macOS's application firewall would hold inbound LAN packets to a fresh test binary.
-    code.addrs = vec![([127, 0, 0, 1], code.addrs[0].port()).into()];
-    let waiting = {
-        let host = host.clone();
-        tokio::spawn(async move { pair::wait_offer(&host).await.unwrap() })
-    };
-    assert!(pair::pair(phone.clone(), &code, "phone").await.unwrap());
-    assert_eq!(waiting.await.unwrap(), Some((id(&phone), "phone".to_string())));
-    assert!(host.is_authorized(&id(&phone)).unwrap());
-    assert_eq!(phone.relay().unwrap(), Some(world.relay_url.clone()), "device adopts the host's relay");
+    let mac2 = Arc::new(StateDir::open(world.dir.path().join("mac2")).unwrap()); // no relay yet
+    let code = loopback_code(
+        PairingCode::decode(&pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap().encode()).unwrap(),
+    );
+    approve_join(mac1.clone(), &code, mac2.clone(), "mac2", true).await;
+    assert_eq!(mac2.relay().unwrap(), Some(world.relay_url.clone()));
+    assert!(mac2.is_swarm_enabled().unwrap());
 
-    // The same code again: the offer is used up.
+    // mac2 also starts serving; verify mutual mesh (mac2 -> mac1 AND mac1 -> mac2).
+    world.host(mac2.clone()).await;
+
+    let mut s1 = dial::connect(mac2.clone(), id(&mac1), &[], Duration::from_secs(20)).await.unwrap();
+    s1.send.write_all(b"ping1").await.unwrap();
+    let mut buf = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(10), s1.recv.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"ping1");
+
+    let mut s2 = dial::connect(mac1.clone(), id(&mac2), &[], Duration::from_secs(20)).await.unwrap();
+    s2.send.write_all(b"ping2").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), s2.recv.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"ping2");
+
+    // Reusing the same v=2 code fails because the offer was consumed.
     let other = Arc::new(StateDir::open(world.dir.path().join("other")).unwrap());
-    assert!(!pair::pair(other.clone(), &code, "other").await.unwrap());
-    assert!(!host.is_authorized(&id(&other)).unwrap());
+    assert!(pair::join(other.clone(), &code, "other", false).await.unwrap().is_none());
 
-    // An expired offer.
-    let mut expired = pair::offer(&host, "home", Duration::ZERO).unwrap();
-    expired.addrs = code.addrs.clone();
-    assert!(!pair::pair(other.clone(), &expired, "other").await.unwrap());
-    assert!(!host.is_authorized(&id(&other)).unwrap());
+    // Expired offer fails.
+    let expired = loopback_code(pair::offer(&mac1, "mac1", Duration::ZERO).unwrap());
+    assert!(pair::join(other, &expired, "other", false).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_inflight_kick_and_independent_lease_teardown() {
+    let mut world = World::new().await;
+    let mac1 = world.machine("mac1", false);
+    let mac2 = world.machine("mac2", false);
+    let mac3 = world.machine("mac3", false);
+
+    // Start with mac1, mac2, mac3 all in genesis.
+    let key1 = mac1.node_key().unwrap();
+    let genesis = swarm::create_genesis(
+        &key1,
+        "mac1",
+        true,
+        RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
+        vec![
+            MemberRecord { id: id(&mac2), label: "mac2".into(), role: Role::Admin, serves: true },
+            MemberRecord { id: id(&mac3), label: "mac3".into(), role: Role::Admin, serves: true },
+        ],
+    )
+    .unwrap();
+    let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
+    swarm::install_verified_log(&mac1, &gbytes).unwrap();
+    swarm::install_verified_log(&mac2, &gbytes).unwrap();
+    swarm::install_verified_log(&mac3, &gbytes).unwrap();
+    relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
+
+    let short_lease = LeaseConfig {
+        ttl: Duration::from_millis(1200),
+        heartbeat: Duration::from_millis(300),
+    };
+    let marker = world.host_with_lease(mac1.clone(), short_lease).await;
+
+    // 1. Delayed bi-stream open after QUIC handshake while mac2 is kicked on the relay:
+    //    `serve_mux` runs its relay-ordered admission point after `accept_bi()` and must deny
+    //    before spawning `cterm-mux`.
+    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(mac1.path("serve-addrs"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    let ep2 = endpoint::bind(&mac2, &[], Relay::Off).await.unwrap();
+    let addr1 = EndpointAddr::new(id(&mac1)).with_ip_addr(([127, 0, 0, 1], serve_addrs[0].port()).into());
+    let conn2 = ep2.connect(addr1, MUX_ALPN).await.unwrap();
+
+    // Commit kick of mac2 on the relay BEFORE mac2 opens the bi-stream.
+    let client1 = ControlClient::from_state(&mac1).unwrap();
+    client1
+        .commit_with_rebase(&mac1, Duration::from_secs(5), |cur| {
+            swarm::propose_kick(cur, &key1, id(&mac2))
+        })
+        .await
+        .unwrap();
+
+    // Now mac2 attempts to open the bi-stream; mac1 must close it and NEVER start mux.
+    if let Ok((mut s, mut r)) = conn2.open_bi().await {
+        let _ = s.write_all(b"hi").await;
+        let mut b = [0u8; 4];
+        let _ = tokio::time::timeout(Duration::from_secs(5), r.read(&mut b)).await;
+    }
+    assert!(!marker.exists(), "mux must not spawn for kicked peer after delayed open_bi");
+    ep2.close().await;
+
+    // 2. Active session (mac3 -> mac1) tears down deterministically on independent lease expiry
+    //    when relay stops, then recovers once relay restarts.
+    let mut active = dial::connect_with_lease_config(
+        mac3.clone(),
+        id(&mac1),
+        &[([127, 0, 0, 1], serve_addrs[0].port()).into()],
+        Duration::from_secs(10),
+        short_lease,
+    )
+    .await
+    .unwrap();
+    active.send.write_all(b"ok").await.unwrap();
+    let mut b2 = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), active.recv.read_exact(&mut b2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&b2, b"ok");
+
+    // Kill the relay -> independent monotonic lease deadline (1.2s) must close active session.
+    world.stop_relay();
+    let closed_in = tokio::time::timeout(Duration::from_secs(4), active.conn.closed()).await;
+    assert!(closed_in.is_ok(), "active session must close when relay lease expires");
+    drop(active);
+
+    // Restart relay -> serve recovers and accepts new sessions from mac3.
+    world.restart_relay().await;
+    let mut recovered = dial::connect_with_lease_config(
+        mac3.clone(),
+        id(&mac1),
+        &[([127, 0, 0, 1], serve_addrs[0].port()).into()],
+        Duration::from_secs(10),
+        short_lease,
+    )
+    .await
+    .unwrap();
+    recovered.send.write_all(b"up").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), recovered.recv.read_exact(&mut b2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&b2, b"up");
+
+    // 3. Push-based active-session teardown: kicking mac3 while connected closes immediately.
+    client1
+        .commit_with_rebase(&mac1, Duration::from_secs(5), |cur| {
+            swarm::propose_kick(cur, &key1, id(&mac3))
+        })
+        .await
+        .unwrap();
+    let push_closed = tokio::time::timeout(Duration::from_secs(3), recovered.conn.closed()).await;
+    assert!(push_closed.is_ok(), "active session must close promptly when peer is kicked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_concurrent_commit_409_rebase_and_kick_abort() {
+    let world = World::new().await;
+    let admin1 = world.machine("admin1", false);
+    let admin2 = world.machine("admin2", false);
+    let linux = world.machine("linux", false);
+    let key1 = admin1.node_key().unwrap();
+    let key2 = admin2.node_key().unwrap();
+
+    let genesis = swarm::create_genesis(
+        &key1,
+        "admin1",
+        true,
+        RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
+        vec![MemberRecord { id: id(&admin2), label: "admin2".into(), role: Role::Admin, serves: false }],
+    )
+    .unwrap();
+    let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
+    swarm::install_verified_log(&admin1, &gbytes).unwrap();
+    swarm::install_verified_log(&admin2, &gbytes).unwrap();
+    relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
+
+    // Both admins race at epoch 1 -> 2: admin1 adds linux, admin2 updates its serves flag.
+    let c1 = ControlClient::from_state(&admin1).unwrap();
+    let c2 = ControlClient::from_state(&admin2).unwrap();
+    let a1 = admin1.clone();
+    let a2 = admin2.clone();
+    let linux_id = id(&linux);
+    let admin2_id = id(&admin2);
+
+    let (r1, r2) = tokio::join!(
+        c1.commit_with_rebase(&a1, Duration::from_secs(5), move |cur| {
+            swarm::propose_add_member(
+                cur,
+                &key1,
+                MemberRecord { id: linux_id, label: "linux".into(), role: Role::Member, serves: true },
+            )
+        }),
+        c2.commit_with_rebase(&a2, Duration::from_secs(5), move |cur| {
+            swarm::propose_set_serves(cur, &key2, admin2_id, true)
+        })
+    );
+    let v1 = r1.unwrap();
+    let v2 = r2.unwrap();
+    assert!(v1.epoch >= 2 && v2.epoch >= 2);
+    let latest = c1.pull(&admin1, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(latest.epoch, 3);
+    assert!(latest.is_member(&linux_id));
+    assert!(latest.members[&admin2_id].serves);
+
+    // Now admin1 kicks admin2; admin2's subsequent commit must abort (revoked).
+    let key1_b = admin1.node_key().unwrap();
+    let key2_b = admin2.node_key().unwrap();
+    c1.commit_with_rebase(&admin1, Duration::from_secs(5), move |cur| {
+        swarm::propose_kick(cur, &key1_b, admin2_id)
+    })
+    .await
+    .unwrap();
+    let kicked_res = c2
+        .commit_with_rebase(&admin2, Duration::from_secs(5), move |cur| {
+            swarm::propose_set_serves(cur, &key2_b, admin2_id, false)
+        })
+        .await;
+    assert!(kicked_res.is_err(), "kicked admin must not be able to commit");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_offer_burn_cancel_recovery_and_already_enabled_reject() {
+    let world = World::new().await;
+    let mac1 = world.machine("mac1", false);
+    world.init_swarm(&mac1, "mac1", vec![]);
+    world.host(mac1.clone()).await;
+
+    // 1. Rejecting a pending joiner immediately burns pairing.json.
+    let rejectee = Arc::new(StateDir::open(world.dir.path().join("rejectee")).unwrap());
+    let code1 = loopback_code(pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap());
+    let secret1 = code1.secret.clone();
+    let h1 = mac1.clone();
+    let w1 = tokio::spawn(async move {
+        let h2 = h1.clone();
+        let s2 = secret1.clone();
+        pair::wait_offer(&h1, &secret1, move |remote, _, _| {
+            pair::decide_offer(&h2, &s2, remote, false).unwrap();
+        })
+        .await
+        .unwrap()
+    });
+    assert!(pair::join(rejectee.clone(), &code1, "rejectee", false).await.unwrap().is_none());
+    assert!(w1.await.unwrap().is_none());
+    assert!(!mac1.path("pairing.json").exists(), "rejected offer must burn pairing.json");
+
+    // 2. offer-cancel invalidates server-side offer immediately.
+    let code2 = loopback_code(pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap());
+    pair::cancel_offer(&mac1).unwrap();
+    assert!(pair::join(rejectee.clone(), &code2, "rejectee", false).await.unwrap().is_none());
+
+    // 3. Crash-mid-commit recovery: simulate `pairing.json` left in `committing` after relay commit
+    //    succeeded (or before commit). Retrying by the same EndpointId recovers idempotently
+    //    without duplicate epochs or a second prompt.
+    let joiner = Arc::new(StateDir::open(world.dir.path().join("joiner")).unwrap());
+    let code3 = loopback_code(pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap());
+    // Manually commit joiner on relay (simulating crash right after relay commit, before reply).
+    let key1 = mac1.node_key().unwrap();
+    let client1 = ControlClient::from_state(&mac1).unwrap();
+    let committed = client1
+        .commit_with_rebase(&mac1, Duration::from_secs(5), |cur| {
+            swarm::propose_add_member(
+                cur,
+                &key1,
+                MemberRecord { id: id(&joiner), label: "joiner".into(), role: Role::Admin, serves: false },
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(committed.epoch, 2);
+    // Write `committing` state into pairing.json as if host crashed mid-commit.
+    let committing_json = serde_json::json!({
+        "secret": code3.secret,
+        "expires": u64::MAX / 2,
+        "label": "mac1",
+        "failures": 0,
+        "state": { "kind": "committing", "remote": id(&joiner).to_string(), "label": "joiner", "serves": false }
+    });
+    std::fs::write(mac1.path("pairing.json"), serde_json::to_vec(&committing_json).unwrap()).unwrap();
+    std::fs::set_permissions(mac1.path("pairing.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Joiner retries with same EndpointId -> recovers without prompt or duplicate epoch!
+    let recovered = pair::join(joiner.clone(), &code3, "joiner", false).await.unwrap().unwrap();
+    assert_eq!(recovered.epoch, 2, "must not mint a duplicate epoch on recovery");
+
+    // 4. Joining onto an already-swarm-enabled node is rejected immediately.
+    let code4 = loopback_code(pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap());
+    assert!(pair::join(joiner.clone(), &code4, "joiner", false).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_interrupted_cutover_recovery_and_post_cutover_fail_closed() {
+    let mut world = World::new().await;
+    let mac1 = world.machine("mac1", false);
+    let peer = world.machine("peer", true);
+    // Legacy authorization exists on mac1 — must NOT bypass swarm fail-closed post-cutover!
+    mac1.authorize(&id(&peer), "peer").unwrap();
+
+    let key1 = mac1.node_key().unwrap();
+    let genesis = swarm::create_genesis(
+        &key1,
+        "mac1",
+        true,
+        RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
+        vec![],
+    )
+    .unwrap();
+    let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
+
+    // 1. Simulate crash on relay between writing swarm.log and writing swarm.enabled.
+    std::fs::write(world.relay_dir.join("swarm.log"), &gbytes).unwrap();
+    std::fs::set_permissions(
+        world.relay_dir.join("swarm.log"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(!world.relay_dir.join("swarm.enabled").exists());
+
+    // Retrying init_swarm with exact genesis succeeds and writes missing swarm.enabled.
+    let v = relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
+    assert_eq!(v.epoch, 1);
+    assert!(world.relay_dir.join("swarm.enabled").exists());
+
+    // 2. Different genesis is rejected.
+    let other_key = iroh::SecretKey::generate();
+    let other_genesis = swarm::create_genesis(
+        &other_key,
+        "other",
+        true,
+        RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
+        vec![],
+    )
+    .unwrap();
+    assert!(
+        relay::init_swarm(&world.relay_dir, &swarm::serialize_log(&other_genesis.entries).unwrap())
+            .is_err()
+    );
+
+    // 3. Install on mac1, advance relay to epoch 2, then re-run init_swarm with epoch 1 -> preserves epoch 2.
+    swarm::install_verified_log(&mac1, &gbytes).unwrap();
+    let client1 = ControlClient::from_state(&mac1).unwrap();
+    let mac2_id = iroh::SecretKey::generate().public();
+    let ep2 = client1
+        .commit_with_rebase(&mac1, Duration::from_secs(5), |cur| {
+            swarm::propose_add_member(
+                cur,
+                &key1,
+                MemberRecord { id: mac2_id, label: "m2".into(), role: Role::Member, serves: true },
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(ep2.epoch, 2);
+    let preserved = relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
+    assert_eq!(preserved.epoch, 2, "re-running init_swarm must preserve newer verified tip");
+
+    // 4. Stopping relay makes strict pull fail (never succeeds on stale cache).
+    world.stop_relay();
+    assert!(client1.pull(&mac1, Duration::from_secs(1)).await.is_err());
+
+    // 5. Corrupt swarm.log post-cutover fails closed even when `authorized_devices` lists `peer`.
+    world.restart_relay().await;
+    let marker = world.host(mac1.clone()).await;
+    std::fs::write(mac1.path("swarm.log"), b"corrupt!\n").unwrap();
+    std::fs::set_permissions(mac1.path("swarm.log"), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(mac1.path("serve-addrs"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    let res = dial::connect(
+        peer,
+        id(&mac1),
+        &[([127, 0, 0, 1], serve_addrs[0].port()).into()],
+        Duration::from_secs(10),
+    )
+    .await;
+    if let Ok(mut stream) = res {
+        let _ = stream.send.write_all(b"hi").await;
+        let mut buf = [0u8; 4];
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.recv.read(&mut buf)).await;
+    }
+    assert!(!marker.exists(), "corrupt swarm.log must fail closed even with legacy authorized_devices");
 }

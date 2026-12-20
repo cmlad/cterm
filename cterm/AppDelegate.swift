@@ -101,6 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             } else {
                 try startLocalSession(runtime: runtime)
             }
+            RemoteAccess.shared.startSwarmWatcher()
             if !noActivate {
                 RemoteAccess.shared.resumeHosting()
                 // Test/agent instances never take the user's system-wide hotkey.
@@ -318,120 +319,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         newWindow(sender)
     }
 
+    internal var connectPanelController: ConnectToServerWindowController?
+
+    internal func ensureConnectPanelController() -> ConnectToServerWindowController {
+        if let existing = connectPanelController { return existing }
+        let controller = ConnectToServerWindowController(
+            recentHosts: { [weak self] in self?.recentRemoteHosts ?? [] },
+            onConnectPeer: { [weak self] peer in self?.connectToPeerHost(peer) },
+            onConnectSsh: { [weak self] host in self?.connectToRemoteServer(host: host) },
+            onOpenLocal: { [weak self] in self?.newWindow(nil) },
+            onJoinSwarm: { [weak self] in self?.joinSwarmPrompt() }
+        )
+        connectPanelController = controller
+        return controller
+    }
+
     @IBAction func connectToServer(_ sender: Any?) {
         if noActivate {
             NSLog("cterm(no-activate): ignoring modal connectToServer dialog")
             return
         }
-        let recent = recentRemoteHosts
-        let hosts = recent + SshConfigParser.hostAliases().filter { !recent.contains($0) }
-        let paired = RemoteAccess.shared.pairedHosts
-        var chosenPeer: MuxPeerHost?
-        let alert = NSAlert()
-        alert.messageText = "Connect to Remote Server"
-        alert.informativeText = recent.isEmpty
-            ? "Pick a host from ~/.ssh/config, or enter a hostname / user@host. cTerm will connect over SSH and install or update cterm-mux on the host automatically."
-            : "Pick a recent host (⌘1–⌘9, or arrows then Return), choose one from ~/.ssh/config, or enter a hostname / user@host. cTerm will connect over SSH and install or update cterm-mux on the host automatically."
-        alert.addButton(withTitle: "Connect")
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Pair with Code…")
-
-        let width: CGFloat = 320
-        let combo = NSComboBox(frame: NSRect(x: 0, y: 0, width: width, height: 26))
-        combo.isEditable = true
-        combo.completes = true
-        combo.usesDataSource = false
-        combo.placeholderString = "user@hostname"
-        combo.numberOfVisibleItems = 12
-        combo.addItems(withObjectValues: hosts)
-        if let last = recent.first {
-            combo.stringValue = last
-        }
-
-        let hostButtons = recent.prefix(9).enumerated().map { index, host in
-            let button = RecentHostButton(host: host, shortcut: index + 1)
-            button.onFocus = { [weak combo] host in combo?.stringValue = host }
-            button.onPress = { [weak alert, weak combo] host in
-                combo?.stringValue = host
-                alert?.buttons.first?.performClick(nil)
-            }
-            return button
-        }
-        // Paired hosts connect through cterm-net, not SSH: clicking one connects to it directly.
-        let peerButtons = paired.map { peer in
-            let button = RecentHostButton(host: peer.name, shortcut: nil)
-            button.title = "⇄   \(peer.name)"
-            button.toolTip = "Paired host \(peer.name) (\(peer.id.prefix(12))…), reached through cterm-net"
-            button.onPress = { [weak alert] _ in
-                chosenPeer = peer
-                alert?.buttons.first?.performClick(nil)
-            }
-            return button
-        }
-        let buttons = peerButtons + hostButtons
-        if buttons.isEmpty {
-            alert.accessoryView = combo
-            alert.window.initialFirstResponder = combo
-        } else {
-            let stack = NSStackView(views: buttons + [combo])
-            stack.orientation = .vertical
-            stack.alignment = .leading
-            stack.spacing = 6
-            stack.setCustomSpacing(12, after: buttons[buttons.count - 1])
-            for view in stack.arrangedSubviews {
-                view.widthAnchor.constraint(equalToConstant: width).isActive = true
-            }
-            stack.frame = NSRect(origin: .zero, size: NSSize(width: width, height: stack.fittingSize.height))
-            alert.accessoryView = stack
-            alert.layout()
-            alert.window.initialFirstResponder = combo
-            if !hostButtons.isEmpty {
-                // Tab / arrows cycle recent hosts → host field → first recent host.
-                for (button, next) in zip(hostButtons, hostButtons.dropFirst()) {
-                    button.nextKeyView = next
-                }
-                hostButtons[hostButtons.count - 1].nextKeyView = combo
-                combo.nextKeyView = hostButtons[0]
-                alert.window.initialFirstResponder = hostButtons[0]
-            }
-        }
-
-        NSApp.activate(ignoringOtherApps: true)
-        let response = alert.runModal()
-        if response == .alertThirdButtonReturn {
-            pairWithHost()
-            return
-        }
-        guard response == .alertFirstButtonReturn else { return }
-        if let chosenPeer {
-            connectToPeerHost(chosenPeer)
-            return
-        }
-        let host = combo.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty else { return }
-        connectToRemoteServer(host: host)
+        ensureConnectPanelController().present()
     }
 
-    /// Asks for a pairing code shown by another Mac (Remote Access › Pair a Device), pairs with
-    /// it on this network, and opens it.
-    private func pairWithHost() {
+    /// Asks for a `v=2` join URL shown on a hosting Mac's Remote Access window and joins the swarm.
+    private func joinSwarmPrompt() {
         let alert = NSAlert()
-        alert.messageText = "Pair with a Host"
-        alert.informativeText = "On the other Mac, open File › Remote Access and click Pair a Device, then paste its code here. Both Macs must be on the same network."
-        alert.addButton(withTitle: "Pair")
+        alert.messageText = "Join Existing Swarm"
+        alert.informativeText = "On a hosting Mac in the swarm, open File › Remote Access… and paste its join URL here. Both Macs must be on the same network."
+        alert.addButton(withTitle: "Join")
         alert.addButton(withTitle: "Cancel")
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        field.placeholderString = "cterm://pair?…"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        field.placeholderString = "cterm://pair?v=2&…"
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let code = field.stringValue
         Task { @MainActor in
             do {
-                connectToPeerHost(try await RemoteAccess.shared.pairWithHost(code: code))
+                let status = try await RemoteAccess.shared.joinSwarm(code: code)
+                if let first = status.peerHosts.first {
+                    connectToPeerHost(first)
+                }
             } catch {
                 let failure = NSAlert(error: error)
-                failure.messageText = "Could Not Pair"
+                failure.messageText = "Could Not Join Swarm"
                 failure.runModal()
             }
         }
@@ -439,54 +371,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc func showRemoteAccess(_ sender: Any?) {
         RemoteAccessWindowController.show()
-    }
-
-    /// Recent-host quick pick in the Connect dialog: focusable without Full Keyboard Access,
-    /// arrow keys move between hosts, focus mirrors the host into the text field (so Return
-    /// connects to it), and ⌘<shortcut> connects directly.
-    private final class RecentHostButton: NSButton {
-        let host: String
-        var onFocus: ((String) -> Void)?
-        var onPress: ((String) -> Void)?
-
-        init(host: String, shortcut: Int?) {
-            self.host = host
-            super.init(frame: .zero)
-            setButtonType(.momentaryPushIn)
-            bezelStyle = .rounded
-            title = shortcut.map { "⌘\($0)   \(host)" } ?? host
-            alignment = .left
-            lineBreakMode = .byTruncatingMiddle
-            if let shortcut {
-                keyEquivalent = "\(shortcut)"
-                keyEquivalentModifierMask = .command
-            }
-            toolTip = host
-            target = self
-            action = #selector(press)
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-        override var acceptsFirstResponder: Bool { isEnabled }
-        override var canBecomeKeyView: Bool { isEnabled }
-
-        override func becomeFirstResponder() -> Bool {
-            guard super.becomeFirstResponder() else { return false }
-            onFocus?(host)
-            return true
-        }
-
-        override func keyDown(with event: NSEvent) {
-            switch event.keyCode {
-            case 124, 125: window?.selectNextKeyView(self) // right, down
-            case 123, 126: window?.selectPreviousKeyView(self) // left, up
-            default: super.keyDown(with: event)
-            }
-        }
-
-        @objc private func press() { onPress?(host) }
     }
 
     /// Hosts that reached a ready multiplexer, most recent first.

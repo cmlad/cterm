@@ -3,37 +3,161 @@
 //! right after the handshake, before anything is started.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
-use iroh::{Endpoint, Watcher, endpoint::Connection};
+use iroh::{Endpoint, EndpointId, Watcher, endpoint::Connection};
 use tokio::process::Command;
 
 use crate::{
+    control::{
+        ControlClient, LeaseConfig, LeaseEvent, LeaseWatcherHandle, RevokeReason,
+        spawn_lease_watcher,
+    },
     endpoint::{self, MUX_ALPN, PAIR_ALPN, Relay},
     pair,
     state::{StateDir, write_private},
+    swarm::{VerifiedSwarm, load_state_swarm},
 };
 
-/// Application close code: the device is not in `authorized_devices`.
+/// Application close code: the device is not authorized or was revoked.
 pub const CLOSE_NOT_AUTHORIZED: u32 = 1;
 /// Application close code: the host could not start `cterm-mux proxy`.
 pub const CLOSE_MUX_FAILED: u32 = 2;
 
+struct SessionGateState {
+    latest: Option<VerifiedSwarm>,
+    lease_valid: bool,
+    active: HashMap<u64, (EndpointId, Connection)>,
+    next_id: u64,
+}
+
+#[derive(Clone)]
+struct SessionGate {
+    self_id: EndpointId,
+    inner: Arc<Mutex<SessionGateState>>,
+}
+
+impl SessionGate {
+    fn new(self_id: EndpointId, initial: Option<VerifiedSwarm>) -> Self {
+        let lease_valid = initial.is_some();
+        Self {
+            self_id,
+            inner: Arc::new(Mutex::new(SessionGateState {
+                latest: initial,
+                lease_valid,
+                active: HashMap::new(),
+                next_id: 1,
+            })),
+        }
+    }
+
+    fn register(&self, remote: EndpointId, conn: Connection) -> ConnGuard {
+        let mut g = self.inner.lock().expect("session gate lock");
+        let id = g.next_id;
+        g.next_id += 1;
+        g.active.insert(id, (remote, conn));
+        ConnGuard { gate: self.clone(), id }
+    }
+
+    fn merge_and_admit(
+        &self,
+        verified: VerifiedSwarm,
+        remote: EndpointId,
+        sent_at: Instant,
+        ttl: Duration,
+    ) -> bool {
+        let mut g = self.inner.lock().expect("session gate lock");
+        let should_replace = match g.latest.as_ref() {
+            None => true,
+            Some(cur) => verified.epoch > cur.epoch,
+        };
+        if should_replace {
+            g.latest = Some(verified);
+        }
+        let Some(latest) = g.latest.as_ref() else {
+            return false;
+        };
+        latest.is_member(&self.self_id)
+            && latest.is_member(&remote)
+            && sent_at + ttl > Instant::now()
+    }
+
+    fn on_watcher_event(&self, event: LeaseEvent) {
+        let to_close: Vec<(Connection, &'static [u8])> = {
+            let mut g = self.inner.lock().expect("session gate lock");
+            match event {
+                LeaseEvent::Updated(swarm) => {
+                    if g.latest.as_ref().is_none_or(|cur| swarm.epoch > cur.epoch) {
+                        g.latest = Some(swarm);
+                    }
+                    let Some(latest) = g.latest.as_ref() else {
+                        return;
+                    };
+                    let self_ok = latest.is_member(&self.self_id);
+                    g.active
+                        .values()
+                        .filter(|(peer, _)| !self_ok || !latest.is_member(peer))
+                        .map(|(_, conn)| (conn.clone(), b"swarm member revoked".as_slice()))
+                        .collect()
+                }
+                LeaseEvent::Revoked(reason) => {
+                    g.lease_valid = false;
+                    let msg: &'static [u8] = match reason {
+                        RevokeReason::SelfRevoked => b"host revoked from swarm",
+                        RevokeReason::PeerRevoked(_) => b"peer revoked from swarm",
+                        RevokeReason::LeaseExpired(_) => b"relay freshness lease expired",
+                    };
+                    g.active.values().map(|(_, conn)| (conn.clone(), msg)).collect()
+                }
+                LeaseEvent::LeaseValid => {
+                    g.lease_valid = true;
+                    Vec::new()
+                }
+            }
+        };
+        for (conn, reason) in to_close {
+            conn.close(CLOSE_NOT_AUTHORIZED.into(), reason);
+        }
+    }
+}
+
+struct ConnGuard {
+    gate: SessionGate,
+    id: u64,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.gate.inner.lock() {
+            g.active.remove(&self.id);
+        }
+    }
+}
+
 pub struct Host {
     endpoint: Endpoint,
     state: Arc<StateDir>,
+    gate: SessionGate,
+    lease: LeaseConfig,
+    _watcher: Option<LeaseWatcherHandle>,
 }
 
 impl Host {
     /// Binds this machine's endpoint for serving and keeps `serve-addrs` (the direct addresses
     /// pairing codes advertise) current.
     pub async fn bind(state: Arc<StateDir>) -> Result<Self> {
+        Self::bind_with_lease_config(state, LeaseConfig::default()).await
+    }
+
+    pub async fn bind_with_lease_config(state: Arc<StateDir>, lease: LeaseConfig) -> Result<Self> {
         let endpoint = endpoint::bind(&state, &[MUX_ALPN, PAIR_ALPN], Relay::Configured).await?;
+        let self_id = endpoint.id();
         let watcher_state = state.clone();
         let mut addrs = endpoint.watch_addr();
         tokio::spawn(async move {
@@ -51,7 +175,20 @@ impl Host {
                 }
             }
         });
-        Ok(Self { endpoint, state })
+
+        let swarm_enabled = state.is_swarm_enabled().unwrap_or(true);
+        let initial = if swarm_enabled { load_state_swarm(&state).ok().flatten() } else { None };
+        let gate = SessionGate::new(self_id, initial);
+        let watcher = if swarm_enabled {
+            let gate_cb = gate.clone();
+            Some(spawn_lease_watcher(state.clone(), lease, None, None, move |ev| {
+                gate_cb.on_watcher_event(ev);
+            }))
+        } else {
+            None
+        };
+
+        Ok(Self { endpoint, state, gate, lease, _watcher: watcher })
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -61,9 +198,13 @@ impl Host {
     /// Serves until the endpoint closes. Each mux connection runs `mux_exe proxy`.
     pub async fn run(self, mux_exe: PathBuf) -> Result<()> {
         let mux_exe = Arc::new(mux_exe);
+        let gate = self.gate;
+        let lease = self.lease;
+        let _watcher = self._watcher;
         while let Some(incoming) = self.endpoint.accept().await {
             let state = self.state.clone();
             let mux_exe = mux_exe.clone();
+            let gate = gate.clone();
             tokio::spawn(async move {
                 let conn = match incoming.accept() {
                     Ok(accepting) => match accepting.await {
@@ -74,7 +215,7 @@ impl Host {
                 };
                 let remote = conn.remote_id();
                 let result = match conn.alpn() {
-                    MUX_ALPN => serve_mux(&state, conn, &mux_exe).await,
+                    MUX_ALPN => serve_mux(&state, &gate, lease, conn, &mux_exe).await,
                     PAIR_ALPN => pair::accept(&state, conn).await,
                     _ => Ok(()),
                 };
@@ -87,14 +228,79 @@ impl Host {
     }
 }
 
-async fn serve_mux(state: &StateDir, conn: Connection, mux_exe: &Path) -> Result<()> {
+async fn serve_mux(
+    state: &StateDir,
+    gate: &SessionGate,
+    lease: LeaseConfig,
+    conn: Connection,
+    mux_exe: &Path,
+) -> Result<()> {
     let remote = conn.remote_id();
-    if !state.is_authorized(&remote)? {
-        eprintln!("cterm-net: refused {remote}: not in authorized_devices");
-        conn.close(CLOSE_NOT_AUTHORIZED.into(), b"device not authorized");
-        return Ok(());
-    }
-    let (mut send, mut recv) = conn.accept_bi().await.context("waiting for the mux stream")?;
+    let _guard = gate.register(remote, conn.clone());
+
+    let swarm_enabled = match state.is_swarm_enabled() {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("cterm-net: refused {remote}: swarm marker unreadable: {err:#}");
+            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm state unavailable");
+            return Ok(());
+        }
+    };
+
+    let (mut send, mut recv) = if swarm_enabled {
+        // Wait for the bi-stream first so delayed opens are still gated right before mux spawn.
+        let stream = match tokio::time::timeout(Duration::from_secs(15), conn.accept_bi()).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => return Err(err).context("waiting for the mux stream"),
+            Err(_) => {
+                conn.close(CLOSE_NOT_AUTHORIZED.into(), b"mux stream open timed out");
+                return Ok(());
+            }
+        };
+
+        // Relay-ordered admission point immediately before spawning `cterm-mux proxy`.
+        let local = match load_state_swarm(state) {
+            Ok(Some(v)) => v,
+            Ok(None) | Err(_) => {
+                eprintln!("cterm-net: refused {remote}: local swarm.log unavailable");
+                conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm state unavailable");
+                return Ok(());
+            }
+        };
+        let client = match ControlClient::from_swarm(state, &local) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("cterm-net: refused {remote}: control client init: {err:#}");
+                conn.close(CLOSE_NOT_AUTHORIZED.into(), b"relay control unavailable");
+                return Ok(());
+            }
+        };
+        let (verified, sent_at) = match client
+            .freshness_check(state, Some(remote), Duration::from_secs(10))
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("cterm-net: refused {remote}: freshness check failed: {err}");
+                conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm freshness check denied");
+                return Ok(());
+            }
+        };
+        if !gate.merge_and_admit(verified, remote, sent_at, lease.ttl) {
+            eprintln!("cterm-net: refused {remote}: not active in committed swarm");
+            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"device not authorized");
+            return Ok(());
+        }
+        stream
+    } else {
+        if !state.is_authorized(&remote)? {
+            eprintln!("cterm-net: refused {remote}: not in authorized_devices");
+            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"device not authorized");
+            return Ok(());
+        }
+        conn.accept_bi().await.context("waiting for the mux stream")?
+    };
+
     let mut child = match Command::new(mux_exe)
         .arg("proxy")
         .stdin(Stdio::piped())

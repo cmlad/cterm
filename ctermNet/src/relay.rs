@@ -13,29 +13,79 @@ use std::{
     time::SystemTime,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use iroh::EndpointId;
 use iroh_relay::server::{
     Access, AccessControl, CertConfig, ClientRateLimit, ClientRequest, Limits, QuicConfig,
     RelayConfig, Server, ServerConfig, TlsConfig,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::task::JoinHandle;
 
-use crate::state::{parse_id_lines, read_private, sanitize_label, write_private};
+use crate::{
+    control::server::{RelaySwarmStore, spawn_control_server},
+    state::{lock_file, parse_id_lines, read_private, sanitize_label, write_private},
+    swarm::{self, VerifiedSwarm},
+};
 
 /// The relay's port, for TCP (HTTPS) and UDP (QUIC address discovery) alike.
 pub const DEFAULT_PORT: u16 = 40000;
+/// Control-plane port offset (`relay_port + 1`, default `40001`).
+pub use crate::control::CONTROL_PORT_OFFSET;
 
-/// Starts the relay for clients reaching it at `ip`, with its certificates and `allowed` in
-/// `dir` (created `0700`). HTTPS listens on TCP `listen` and QUIC address discovery on UDP
-/// `listen`: clients derive both from the relay URL's port.
-pub async fn spawn(ip: IpAddr, dir: &Path, listen: SocketAddr) -> Result<Server> {
+/// Running relay server + pinned HTTPS control listener (`relay_port + 1`).
+pub struct RelayHandle {
+    server: Server,
+    control_addr: SocketAddr,
+    control_shutdown: tokio::sync::watch::Sender<bool>,
+    control_task: JoinHandle<()>,
+}
+
+impl RelayHandle {
+    pub fn https_addr(&self) -> Option<SocketAddr> {
+        self.server.https_addr()
+    }
+
+    pub fn quic_addr(&self) -> Option<SocketAddr> {
+        self.server.quic_addr()
+    }
+
+    pub fn control_addr(&self) -> SocketAddr {
+        self.control_addr
+    }
+
+    pub async fn join(&mut self) -> Result<()> {
+        self.server.join().await??;
+        Ok(())
+    }
+}
+
+impl Drop for RelayHandle {
+    fn drop(&mut self) {
+        let _ = self.control_shutdown.send(true);
+        self.control_task.abort();
+    }
+}
+
+/// Starts the relay for clients reaching it at `ip`, with its certificates, `allowed`, and
+/// optional swarm state in `dir` (created `0700`). HTTPS listens on TCP `listen`, QUIC address
+/// discovery on UDP `listen`, and the swarm control server on TCP `listen.port() + 1`.
+pub async fn spawn(ip: IpAddr, dir: &Path, listen: SocketAddr) -> Result<RelayHandle> {
     ensure_dir(dir)?;
     let tls = tls_config(dir, ip)?;
+    let store = Arc::new(RelaySwarmStore::open(dir)?);
+    let control_port = listen
+        .port()
+        .checked_add(CONTROL_PORT_OFFSET)
+        .ok_or_else(|| anyhow!("relay control port overflow"))?;
+    let control_listen = SocketAddr::new(listen.ip(), control_port);
+    let (control_addr, control_shutdown, control_task) =
+        spawn_control_server(control_listen, tls.clone(), store.clone()).await?;
+
     // Plain HTTP only answers the captive-portal probe; keep it off the network.
     let mut relay = RelayConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
     relay.tls = Some(TlsConfig::new(listen, CertConfig::Manual { server_config: tls.clone() }));
-    relay.access = Arc::new(Allowed::new(dir.join("allowed")));
+    relay.access = Arc::new(Allowed::new(dir.join("allowed"), store));
     let mut limits = Limits::default();
     let mut rate = ClientRateLimit::new(NonZeroU32::new(8 * 1024 * 1024).expect("nonzero"));
     rate.max_burst_bytes = NonZeroU32::new(16 * 1024 * 1024);
@@ -46,7 +96,53 @@ pub async fn spawn(ip: IpAddr, dir: &Path, listen: SocketAddr) -> Result<Server>
     let mut config = ServerConfig::default();
     config.relay = Some(relay);
     config.quic = Some(quic);
-    Ok(Server::spawn(config).await?)
+    match Server::spawn(config).await {
+        Ok(server) => Ok(RelayHandle { server, control_addr, control_shutdown, control_task }),
+        Err(err) => {
+            let _ = control_shutdown.send(true);
+            control_task.abort();
+            Err(err.into())
+        }
+    }
+}
+
+/// Write-once, serialized initialization of the relay's swarm log.
+/// If `swarm.log` already exists, requires exact genesis match (`entries[0] == incoming.entries[0]`),
+/// preserves a newer verified tip, and always ensures `swarm.enabled` is durably written.
+pub fn init_swarm(dir: &Path, log_bytes: &[u8]) -> Result<VerifiedSwarm> {
+    ensure_dir(dir)?;
+    let incoming = swarm::verify_log(log_bytes, None).context("verifying incoming swarm.log")?;
+    lock_file(&dir.join("swarm.lock"), || {
+        let log_path = dir.join("swarm.log");
+        let chosen = if let Some(existing_bytes) = read_private(&log_path)? {
+            let existing = swarm::verify_log(&existing_bytes, None)
+                .context("verifying existing relay swarm.log")?;
+            if existing.entries.first() != incoming.entries.first() {
+                bail!(
+                    "relay is already initialized for a different swarm ({} != {})",
+                    existing.swarm_id,
+                    incoming.swarm_id
+                );
+            }
+            if existing.epoch >= incoming.epoch {
+                if existing.entries.get(..incoming.entries.len()) != Some(incoming.entries.as_slice()) {
+                    bail!("incoming swarm.log diverges from existing relay swarm.log");
+                }
+                existing
+            } else {
+                if incoming.entries.get(..existing.entries.len()) != Some(existing.entries.as_slice()) {
+                    bail!("incoming swarm.log does not strictly extend existing relay swarm.log");
+                }
+                write_private(&log_path, &swarm::serialize_log(&incoming.entries)?)?;
+                incoming.clone()
+            }
+        } else {
+            write_private(&log_path, &swarm::serialize_log(&incoming.entries)?)?;
+            incoming.clone()
+        };
+        write_private(&dir.join("swarm.enabled"), b"1\n")?;
+        Ok(chosen)
+    })
 }
 
 /// The relay's root certificate (DER), creating the certificates if needed.
@@ -92,20 +188,21 @@ fn ensure_dir(dir: &Path) -> Result<()> {
     crate::state::StateDir::open(dir).map(|_| ())
 }
 
-/// Admits node ids listed in `allowed`, re-reading it when it changes. A missing or unreadable
-/// file admits nobody.
+/// Admits active swarm members when `swarm.enabled` is set (failing closed on corrupt/missing
+/// `swarm.log`), or legacy `allowed` file entries before swarm cutover.
 #[derive(Debug)]
 struct Allowed {
     path: PathBuf,
     cache: Mutex<Option<(SystemTime, Vec<EndpointId>)>>,
+    swarm: Arc<RelaySwarmStore>,
 }
 
 impl Allowed {
-    fn new(path: PathBuf) -> Self {
-        Self { path, cache: Mutex::new(None) }
+    fn new(path: PathBuf, swarm: Arc<RelaySwarmStore>) -> Self {
+        Self { path, cache: Mutex::new(None), swarm }
     }
 
-    fn contains(&self, id: &EndpointId) -> Result<bool> {
+    fn contains_legacy(&self, id: &EndpointId) -> Result<bool> {
         let modified = std::fs::metadata(&self.path)?.modified()?;
         let mut cache = self.cache.lock().expect("allowed cache lock");
         if cache.as_ref().map(|(at, _)| *at) != Some(modified) {
@@ -120,7 +217,12 @@ impl Allowed {
 impl AccessControl for Allowed {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let id = request.endpoint_id();
-        match self.contains(&id) {
+        let allowed = match self.swarm.is_swarm_enabled() {
+            Ok(true) => self.swarm.is_active_member(&id).await,
+            Ok(false) => self.contains_legacy(&id),
+            Err(err) => Err(err),
+        };
+        match allowed {
             Ok(true) => Access::Allow,
             Ok(false) => {
                 eprintln!("cterm-net relay: refused {id}");
@@ -132,6 +234,11 @@ impl AccessControl for Allowed {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn server_tls_config(dir: &Path, ip: IpAddr) -> Result<rustls::ServerConfig> {
+    tls_config(dir, ip)
 }
 
 /// The relay's TLS config: a root generated on first start, and a server certificate for `ip`

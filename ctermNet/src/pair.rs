@@ -1,11 +1,6 @@
-//! Pairing: a one-time code that lets a new device into a host's `authorized_devices`.
-//!
-//! The host's app runs `cterm-net offer`, which writes a short-lived offer (`pairing`) and prints
-//! a code: the host's node id, its direct addresses, its relay and the relay's root, and the
-//! secret. The device runs `cterm-net pair <code>`, which dials those direct addresses only (the
-//! relay would refuse an unpaired device, and the secret never crosses it) and presents the
-//! secret. The host's `cterm-net serve` checks it, adds the device and records the result in
-//! `pairing.done` for the waiting offer.
+//! Swarm join offers (`v=2`, direct-only `Relay::Off`): single atomic `pairing.json` state
+//! machine under `pairing.lock`, explicit confirmation bound to `(secret, EndpointId)`,
+//! commit-before-reply, and idempotent lost-reply / crash-mid-commit recovery.
 
 use std::{
     net::SocketAddr,
@@ -15,46 +10,50 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
-use iroh::{EndpointAddr, EndpointId, RelayUrl, endpoint::Connection};
-use tokio::sync::Mutex;
+use iroh::{EndpointAddr, EndpointId, endpoint::Connection};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::{
+    control::ControlClient,
     endpoint::{self, PAIR_ALPN, Relay},
     state::{StateDir, read_private, sanitize_label, write_private},
+    swarm::{
+        self, MemberRecord, Role, VerifiedSwarm, install_verified_log, load_state_swarm,
+        propose_add_member, serialize_log,
+    },
 };
 
 /// How long an offer stays valid.
 pub const OFFER_TTL: Duration = Duration::from_secs(10 * 60);
 /// Wrong secrets an offer takes before it is withdrawn.
 const MAX_FAILURES: u32 = 5;
-const MAX_REQUEST: usize = 1024;
+const MAX_REQUEST_LINE: usize = 4096;
+const MAX_REPLY_LINE: usize = 4 * 1024 * 1024;
+const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Serializes offer checks within the serving process.
-static OFFER_LOCK: Mutex<()> = Mutex::const_new(());
+const PAIRING_FILE: &str = "pairing.json";
+const PAIRING_LOCK: &str = "pairing.lock";
 
-/// What a device learns from a pairing code.
-#[derive(Debug, Clone, PartialEq)]
+/// Compact `v=2` join code: inviter identity, display name, CSPRNG secret, and direct addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingCode {
     pub id: EndpointId,
     pub name: String,
     pub secret: String,
     pub addrs: Vec<SocketAddr>,
-    pub relay: Option<(RelayUrl, Vec<u8>)>,
 }
 
 impl PairingCode {
     pub fn encode(&self) -> String {
         let mut query = url::form_urlencoded::Serializer::new(String::new());
-        query.append_pair("v", "1");
+        query.append_pair("v", "2");
         query.append_pair("id", &self.id.to_string());
         query.append_pair("name", &self.name);
         query.append_pair("s", &self.secret);
         for addr in &self.addrs {
             query.append_pair("addr", &addr.to_string());
-        }
-        if let Some((url, ca)) = &self.relay {
-            query.append_pair("relay", url.as_str());
-            query.append_pair("ca", &BASE64URL_NOPAD.encode(ca));
         }
         format!("cterm://pair?{}", query.finish())
     }
@@ -64,8 +63,7 @@ impl PairingCode {
         if url.scheme() != "cterm" || url.host_str() != Some("pair") {
             bail!("not a pairing code");
         }
-        let (mut id, mut name, mut secret, mut relay, mut ca, mut addrs) =
-            (None, String::new(), None, None, None, Vec::new());
+        let (mut id, mut name, mut secret, mut addrs) = (None, String::new(), None, Vec::new());
         let mut version = None;
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
@@ -74,72 +72,129 @@ impl PairingCode {
                 "name" => name = value.into_owned(),
                 "s" => secret = Some(value.into_owned()),
                 "addr" => addrs.push(value.parse().context("bad address")?),
-                "relay" => relay = Some(value.parse::<RelayUrl>().context("bad relay URL")?),
-                "ca" => ca = Some(BASE64URL_NOPAD.decode(value.as_bytes()).context("bad relay root")?),
                 _ => {}
             }
         }
-        if version.as_deref() != Some("1") {
-            bail!("unsupported pairing code version");
+        if version.as_deref() != Some("2") {
+            bail!("unsupported pairing code version (expected v=2)");
         }
         Ok(Self {
             id: id.ok_or_else(|| anyhow!("pairing code has no host id"))?,
             name,
             secret: secret.ok_or_else(|| anyhow!("pairing code has no secret"))?,
             addrs,
-            relay: relay.zip(ca),
         })
     }
 }
 
-#[derive(Debug, Default)]
-struct Offer {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum OfferState {
+    Open,
+    Pending {
+        remote: EndpointId,
+        label: String,
+        serves: bool,
+        requested_at: u64,
+    },
+    Approved {
+        remote: EndpointId,
+        label: String,
+        serves: bool,
+    },
+    Committing {
+        remote: EndpointId,
+        label: String,
+        serves: bool,
+    },
+    Committed {
+        remote: EndpointId,
+        label: String,
+        epoch: u64,
+    },
+    Done {
+        remote: EndpointId,
+        label: String,
+        epoch: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PairingFile {
     secret: String,
     expires: u64,
     label: String,
     failures: u32,
+    state: OfferState,
 }
 
-impl Offer {
+impl PairingFile {
     fn read(state: &StateDir) -> Result<Option<Self>> {
-        let Some(bytes) = read_private(&state.path("pairing"))? else { return Ok(None) };
-        let mut offer = Offer::default();
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-            match key {
-                "secret" => offer.secret = value.into(),
-                "expires" => offer.expires = value.parse().unwrap_or(0),
-                "label" => offer.label = value.into(),
-                "failures" => offer.failures = value.parse().unwrap_or(0),
-                _ => {}
-            }
-        }
-        Ok(Some(offer))
+        let Some(bytes) = read_private(&state.path(PAIRING_FILE))? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&bytes).context("parsing pairing.json")?))
     }
 
     fn write(&self, state: &StateDir) -> Result<()> {
-        let text = format!(
-            "secret {}\nexpires {}\nlabel {}\nfailures {}\n",
-            self.secret, self.expires, self.label, self.failures
-        );
-        write_private(&state.path("pairing"), text.as_bytes())
+        let bytes = serde_json::to_vec(self).context("serializing pairing.json")?;
+        write_private(&state.path(PAIRING_FILE), &bytes)
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JoinRequest {
+    secret: String,
+    label: String,
+    serves: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JoinReply {
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swarm_log_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
 }
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn remove(state: &StateDir, name: &str) {
-    let _ = std::fs::remove_file(state.path(name));
+fn remove_pairing_file(state: &StateDir) {
+    let _ = std::fs::remove_file(state.path(PAIRING_FILE));
 }
 
-/// Creates a new offer (replacing any earlier one) and returns its code. The host's
-/// `cterm-net serve` must be running: the code carries the addresses it listens on.
+fn remove_if_secret_matches(state: &StateDir, secret: &str) -> Result<()> {
+    state.with_lock(PAIRING_LOCK, || {
+        if let Some(offer) = PairingFile::read(state)?
+            && constant_time_eq(offer.secret.as_bytes(), secret.as_bytes())
+        {
+            remove_pairing_file(state);
+        }
+        Ok(())
+    })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Creates a new `v=2` join offer (replacing any earlier one) and returns its code.
+/// Requires swarm mode to be enabled and `serve-addrs` to be present.
 pub fn offer(state: &StateDir, label: &str, ttl: Duration) -> Result<PairingCode> {
+    if !state.is_swarm_enabled()? {
+        bail!("swarm mode is not enabled on this machine");
+    }
+    let _ = load_state_swarm(state)?.ok_or_else(|| anyhow!("swarm.log is missing"))?;
     let addrs: Vec<SocketAddr> = read_private(&state.path("serve-addrs"))?
         .map(|bytes| {
-            String::from_utf8_lossy(&bytes).lines().filter_map(|l| l.trim().parse().ok()).take(8).collect()
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter_map(|l| l.trim().parse().ok())
+                .take(8)
+                .collect()
         })
         .unwrap_or_default();
     if addrs.is_empty() {
@@ -149,115 +204,506 @@ pub fn offer(state: &StateDir, label: &str, ttl: Duration) -> Result<PairingCode
     getrandom::fill(&mut secret).map_err(|err| anyhow!("random secret: {err}"))?;
     let secret = HEXLOWER.encode(&secret);
     let label = sanitize_label(label);
-    remove(state, "pairing.done");
-    Offer { secret: secret.clone(), expires: now() + ttl.as_secs(), label: label.clone(), failures: 0 }
-        .write(state)?;
-    let relay = match (state.relay()?, state.relay_ca()?) {
-        (Some(url), Some(ca)) => Some((url, ca)),
-        _ => None,
+    let file = PairingFile {
+        secret: secret.clone(),
+        expires: now() + ttl.as_secs(),
+        label: label.clone(),
+        failures: 0,
+        state: OfferState::Open,
     };
-    Ok(PairingCode { id: state.node_key()?.public(), name: label, secret, addrs, relay })
+    state.with_lock(PAIRING_LOCK, || file.write(state))?;
+    Ok(PairingCode { id: state.node_key()?.public(), name: label, secret, addrs })
 }
 
-/// Waits until the current offer is used (returning the new device), withdrawn or expired.
-pub async fn wait_offer(state: &StateDir) -> Result<Option<(EndpointId, String)>> {
-    loop {
-        if let Some(bytes) = read_private(&state.path("pairing.done"))? {
-            remove(state, "pairing.done");
-            let text = String::from_utf8_lossy(&bytes);
-            let (id, label) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
-            return Ok(Some((id.parse().context("pairing.done")?, label.to_string())));
+/// Explicitly deletes `pairing.json` under `pairing.lock` so `serve` immediately rejects future attempts.
+pub fn cancel_offer(state: &StateDir) -> Result<()> {
+    state.with_lock(PAIRING_LOCK, || {
+        remove_pairing_file(state);
+        Ok(())
+    })
+}
+
+/// Approves or rejects a pending join request bound to `(secret, remote)`.
+/// Rejecting immediately burns `pairing.json`.
+pub fn decide_offer(
+    state: &StateDir,
+    secret: &str,
+    remote: EndpointId,
+    approve: bool,
+) -> Result<()> {
+    state.with_lock(PAIRING_LOCK, || {
+        let Some(mut offer) = PairingFile::read(state)? else {
+            bail!("no active pairing offer");
+        };
+        if !constant_time_eq(offer.secret.as_bytes(), secret.as_bytes()) {
+            bail!("pairing offer secret does not match");
         }
-        match Offer::read(state)? {
-            Some(offer) if offer.expires > now() => {}
-            Some(_) => {
-                remove(state, "pairing");
-                return Ok(None);
+        if offer.expires <= now() {
+            remove_pairing_file(state);
+            bail!("pairing offer expired");
+        }
+        match offer.state {
+            OfferState::Pending { remote: r, label, serves, .. } if r == remote => {
+                if approve {
+                    offer.state = OfferState::Approved { remote, label, serves };
+                    offer.write(state)?;
+                } else {
+                    remove_pairing_file(state);
+                }
+                Ok(())
             }
-            None => return Ok(None),
+            _ => bail!("no matching pending join request for {remote}"),
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    })
+}
+
+/// Waits on the offer identified by `secret`, invoking `on_pending` when a joiner arrives.
+/// Returns `Ok(Some((id, label)))` when the join finishes (`Done`), or `Ok(None)` when
+/// cancelled, rejected, replaced, or expired.
+pub async fn wait_offer(
+    state: &StateDir,
+    secret: &str,
+    mut on_pending: impl FnMut(EndpointId, &str, bool),
+) -> Result<Option<(EndpointId, String)>> {
+    let mut reported_pending: Option<EndpointId> = None;
+    loop {
+        let step = state.with_lock(PAIRING_LOCK, || {
+            let Some(offer) = PairingFile::read(state)? else {
+                return Ok(WaitStep::Gone);
+            };
+            if !constant_time_eq(offer.secret.as_bytes(), secret.as_bytes()) {
+                return Ok(WaitStep::Gone);
+            }
+            if offer.expires <= now() {
+                remove_pairing_file(state);
+                return Ok(WaitStep::Gone);
+            }
+            match offer.state {
+                OfferState::Done { remote, label, .. } => {
+                    remove_pairing_file(state);
+                    Ok(WaitStep::Done(remote, label))
+                }
+                OfferState::Pending { remote, label, serves, .. } => {
+                    Ok(WaitStep::Pending(remote, label, serves))
+                }
+                _ => Ok(WaitStep::Continue),
+            }
+        })?;
+        match step {
+            WaitStep::Gone => return Ok(None),
+            WaitStep::Done(id, label) => return Ok(Some((id, label))),
+            WaitStep::Pending(id, label, serves) => {
+                if reported_pending != Some(id) {
+                    reported_pending = Some(id);
+                    on_pending(id, &label, serves);
+                }
+            }
+            WaitStep::Continue => {}
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+enum WaitStep {
+    Gone,
+    Done(EndpointId, String),
+    Pending(EndpointId, String, bool),
+    Continue,
 }
 
-/// Host side of a pairing exchange.
+enum AcceptAction {
+    Denied { sleep_backoff: bool },
+    Busy,
+    ResendCommitted { label: String, epoch: u64 },
+    RecoverCommitting { label: String, serves: bool },
+    WaitApproval,
+}
+
+async fn read_line_limited<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    let res = tokio::time::timeout(timeout, async {
+        let mut limited = reader.take((max_bytes + 1) as u64);
+        limited.read_until(b'\n', &mut buf).await
+    })
+    .await
+    .map_err(|_| anyhow!("timed out reading pairing line"))??;
+    if res == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        bail!("pairing message exceeds {max_bytes} bytes");
+    }
+    Ok(Some(String::from_utf8(buf).context("pairing line is not UTF-8")?.trim().to_string()))
+}
+
+async fn send_reply(send: &mut iroh::endpoint::SendStream, reply: &JoinReply) -> Result<()> {
+    let line = format!("{}\n", serde_json::to_string(reply)?);
+    send.write_all(line.as_bytes()).await?;
+    Ok(())
+}
+
+/// Host side of a `v=2` swarm join exchange.
 pub(crate) async fn accept(state: &StateDir, conn: Connection) -> Result<()> {
     let remote = conn.remote_id();
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    let request = recv.read_to_end(MAX_REQUEST).await.context("reading pairing request")?;
-    let request = String::from_utf8_lossy(&request);
-    let (mut secret, mut label) = ("", "");
-    for line in request.lines() {
-        match line.split_once(' ') {
-            Some(("secret", value)) => secret = value,
-            Some(("label", value)) => label = value,
-            _ => {}
-        }
-    }
-    let accepted = {
-        let _guard = OFFER_LOCK.lock().await;
-        match Offer::read(state)? {
-            Some(offer) if offer.expires > now() && constant_time_eq(offer.secret.as_bytes(), secret.as_bytes()) => {
-                let label = sanitize_label(label);
-                state.authorize(&remote, &label)?;
-                write_private(&state.path("pairing.done"), format!("{remote} {label}\n").as_bytes())?;
-                remove(state, "pairing");
-                eprintln!("cterm-net: paired {remote} ({label})");
-                true
-            }
-            Some(mut offer) if offer.expires > now() => {
-                offer.failures += 1;
-                if offer.failures >= MAX_FAILURES {
-                    remove(state, "pairing");
-                } else {
-                    offer.write(state)?;
-                }
-                false
-            }
-            _ => false,
+    let (mut send, recv) = tokio::time::timeout(IO_TIMEOUT, conn.accept_bi())
+        .await
+        .map_err(|_| anyhow!("timed out accepting pairing stream"))??;
+    let mut reader = BufReader::new(recv);
+    let Some(line) = read_line_limited(&mut reader, MAX_REQUEST_LINE, IO_TIMEOUT).await? else {
+        return Ok(());
+    };
+    let req: JoinRequest = match serde_json::from_str(&line) {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = send_reply(
+                &mut send,
+                &JoinReply { status: "denied".into(), swarm_log_b64: None, message: Some("bad request".into()) },
+            )
+            .await;
+            let _ = send.finish();
+            return Ok(());
         }
     };
-    if !accepted {
-        eprintln!("cterm-net: refused pairing from {remote}");
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    let req_label = sanitize_label(&req.label);
+    let my_secret = req.secret.clone();
+
+    let action = state.with_lock(PAIRING_LOCK, || {
+        let Some(mut offer) = PairingFile::read(state)? else {
+            return Ok(AcceptAction::Denied { sleep_backoff: true });
+        };
+        if offer.expires <= now() {
+            remove_pairing_file(state);
+            return Ok(AcceptAction::Denied { sleep_backoff: false });
+        }
+        if !constant_time_eq(offer.secret.as_bytes(), my_secret.as_bytes()) {
+            offer.failures += 1;
+            if offer.failures >= MAX_FAILURES {
+                remove_pairing_file(state);
+            } else {
+                offer.write(state)?;
+            }
+            return Ok(AcceptAction::Denied { sleep_backoff: true });
+        }
+        match offer.state.clone() {
+            OfferState::Open => {
+                offer.state = OfferState::Pending {
+                    remote,
+                    label: req_label.clone(),
+                    serves: req.serves,
+                    requested_at: now(),
+                };
+                offer.write(state)?;
+                Ok(AcceptAction::WaitApproval)
+            }
+            OfferState::Pending { remote: r, .. } | OfferState::Approved { remote: r, .. } => {
+                if r == remote {
+                    Ok(AcceptAction::WaitApproval)
+                } else {
+                    Ok(AcceptAction::Busy)
+                }
+            }
+            OfferState::Committing { remote: r, label, serves } => {
+                if r == remote {
+                    Ok(AcceptAction::RecoverCommitting { label, serves })
+                } else {
+                    Ok(AcceptAction::Busy)
+                }
+            }
+            OfferState::Committed { remote: r, label, epoch }
+            | OfferState::Done { remote: r, label, epoch } => {
+                if r == remote {
+                    Ok(AcceptAction::ResendCommitted { label, epoch })
+                } else {
+                    Ok(AcceptAction::Denied { sleep_backoff: false })
+                }
+            }
+        }
+    })?;
+
+    let (commit_label, commit_epoch) = match action {
+        AcceptAction::Denied { sleep_backoff } => {
+            if sleep_backoff {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            send_reply(&mut send, &JoinReply { status: "denied".into(), swarm_log_b64: None, message: None }).await?;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+            return Ok(());
+        }
+        AcceptAction::Busy => {
+            send_reply(&mut send, &JoinReply { status: "busy".into(), swarm_log_b64: None, message: None }).await?;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+            return Ok(());
+        }
+        AcceptAction::ResendCommitted { label, epoch } => (label, epoch),
+        AcceptAction::RecoverCommitting { label, serves } => {
+            let Some(epoch) = recover_or_commit(state, &my_secret, remote, &label, serves).await? else {
+                send_reply(&mut send, &JoinReply { status: "denied".into(), swarm_log_b64: None, message: None }).await?;
+                let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                return Ok(());
+            };
+            (label, epoch)
+        }
+        AcceptAction::WaitApproval => {
+            let deadline = tokio::time::Instant::now() + APPROVAL_WAIT_TIMEOUT;
+            let claimed = loop {
+                enum Claim {
+                    Wait,
+                    Denied,
+                    AlreadyCommitted(String, u64),
+                    Claimed(String, bool),
+                }
+                let claim = state.with_lock(PAIRING_LOCK, || {
+                    let Some(mut offer) = PairingFile::read(state)? else {
+                        return Ok(Claim::Denied);
+                    };
+                    if !constant_time_eq(offer.secret.as_bytes(), my_secret.as_bytes())
+                        || offer.expires <= now()
+                    {
+                        return Ok(Claim::Denied);
+                    }
+                    match offer.state.clone() {
+                        OfferState::Approved { remote: r, label, serves } if r == remote => {
+                            offer.state = OfferState::Committing {
+                                remote,
+                                label: label.clone(),
+                                serves,
+                            };
+                            offer.write(state)?;
+                            Ok(Claim::Claimed(label, serves))
+                        }
+                        OfferState::Committed { remote: r, label, epoch } if r == remote => {
+                            Ok(Claim::AlreadyCommitted(label, epoch))
+                        }
+                        OfferState::Pending { remote: r, .. } if r == remote => Ok(Claim::Wait),
+                        _ => Ok(Claim::Denied),
+                    }
+                })?;
+                match claim {
+                    Claim::Claimed(label, serves) => break Some((label, serves, None)),
+                    Claim::AlreadyCommitted(label, epoch) => break Some((label, false, Some(epoch))),
+                    Claim::Denied => break None,
+                    Claim::Wait => {
+                        if tokio::time::Instant::now() >= deadline {
+                            let _ = remove_if_secret_matches(state, &my_secret);
+                            break None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            };
+            let Some((label, serves, maybe_epoch)) = claimed else {
+                send_reply(&mut send, &JoinReply { status: "denied".into(), swarm_log_b64: None, message: None }).await?;
+                let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                return Ok(());
+            };
+            if let Some(ep) = maybe_epoch {
+                (label, ep)
+            } else {
+                let Some(ep) = commit_and_mark(state, &my_secret, remote, &label, serves).await? else {
+                    send_reply(&mut send, &JoinReply { status: "denied".into(), swarm_log_b64: None, message: None }).await?;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                    return Ok(());
+                };
+                (label, ep)
+            }
+        }
+    };
+
+    // Send committed swarm.log and wait for explicit "ack\n".
+    let verified = load_state_swarm(state)?
+        .ok_or_else(|| anyhow!("swarm.log missing after commit"))?;
+    let log_bytes = serialize_log(&verified.entries)?;
+    send_reply(
+        &mut send,
+        &JoinReply {
+            status: "ok".into(),
+            swarm_log_b64: Some(BASE64URL_NOPAD.encode(&log_bytes)),
+            message: None,
+        },
+    )
+    .await?;
+    let _ = send.finish();
+
+    if let Ok(Some(ack)) = read_line_limited(&mut reader, 64, IO_TIMEOUT).await
+        && ack == "ack"
+    {
+        let _ = state.with_lock(PAIRING_LOCK, || {
+            if let Some(mut offer) = PairingFile::read(state)?
+                && constant_time_eq(offer.secret.as_bytes(), my_secret.as_bytes())
+            {
+                offer.state = OfferState::Done {
+                    remote,
+                    label: commit_label.clone(),
+                    epoch: commit_epoch,
+                };
+                offer.write(state)?;
+            }
+            Ok(())
+        });
     }
-    send.write_all(if accepted { b"ok\n" } else { b"denied\n" }).await?;
-    send.finish()?;
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
     Ok(())
 }
 
-/// Device side: presents the code's secret to the host. On success, adopts the host's relay
-/// (when this device has none yet) and returns the code it paired with.
-pub async fn pair(state: Arc<StateDir>, code: &PairingCode, label: &str) -> Result<bool> {
+async fn recover_or_commit(
+    state: &StateDir,
+    my_secret: &str,
+    remote: EndpointId,
+    label: &str,
+    serves: bool,
+) -> Result<Option<u64>> {
+    let self_id = state.node_key()?.public();
+    let client = ControlClient::from_state(state)?;
+    let verified = client.pull(state, IO_TIMEOUT).await?;
+    if verified.is_member(&remote) && verified.admission_signers.get(&remote) == Some(&self_id) {
+        let still_ours = state.with_lock(PAIRING_LOCK, || {
+            if let Some(mut offer) = PairingFile::read(state)?
+                && constant_time_eq(offer.secret.as_bytes(), my_secret.as_bytes())
+            {
+                offer.state = OfferState::Committed {
+                    remote,
+                    label: label.to_string(),
+                    epoch: verified.epoch,
+                };
+                offer.write(state)?;
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        return Ok(still_ours.then_some(verified.epoch));
+    }
+    commit_and_mark(state, my_secret, remote, label, serves).await
+}
+
+async fn commit_and_mark(
+    state: &StateDir,
+    my_secret: &str,
+    remote: EndpointId,
+    label: &str,
+    serves: bool,
+) -> Result<Option<u64>> {
+    let key = state.node_key()?;
+    let client = ControlClient::from_state(state)?;
+    let rec = MemberRecord {
+        id: remote,
+        label: sanitize_label(label),
+        role: Role::Admin,
+        serves,
+    };
+    let committed = match client
+        .commit_with_rebase(state, IO_TIMEOUT, |cur| {
+            propose_add_member(cur, &key, rec.clone())
+        })
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("cterm-net: swarm join commit failed: {err}");
+            let _ = remove_if_secret_matches(state, my_secret);
+            return Ok(None);
+        }
+    };
+    let still_ours = state.with_lock(PAIRING_LOCK, || {
+        if let Some(mut offer) = PairingFile::read(state)?
+            && constant_time_eq(offer.secret.as_bytes(), my_secret.as_bytes())
+        {
+            offer.state = OfferState::Committed {
+                remote,
+                label: rec.label.clone(),
+                epoch: committed.epoch,
+            };
+            offer.write(state)?;
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    Ok(still_ours.then_some(committed.epoch))
+}
+
+/// Device side: connects directly (`Relay::Off`) to the inviter's pinned `EndpointId`, sends
+/// `{ secret, label, serves }`, verifies the committed `swarm.log` and admission signer,
+/// installs swarm state, and sends `"ack\n"`.
+pub async fn join(
+    state: Arc<StateDir>,
+    code: &PairingCode,
+    label: &str,
+    serves: bool,
+) -> Result<Option<VerifiedSwarm>> {
+    if state.is_swarm_enabled()? {
+        bail!("this machine is already in a swarm");
+    }
     if code.addrs.is_empty() {
         bail!("the pairing code has no address to reach the host at");
     }
+    let self_id = state.node_key()?.public();
     let endpoint = endpoint::bind(&state, &[], Relay::Off).await?;
-    let addr = EndpointAddr::new(code.id).with_addrs(code.addrs.iter().map(|a| iroh::TransportAddr::Ip(*a)));
+    let addr = EndpointAddr::new(code.id)
+        .with_addrs(code.addrs.iter().map(|a| iroh::TransportAddr::Ip(*a)));
     let conn = tokio::time::timeout(Duration::from_secs(10), endpoint.connect(addr, PAIR_ALPN))
         .await
         .map_err(|_| anyhow!("the host did not answer at {:?}; pair on the same network", code.addrs))??;
-    let (mut send, mut recv) = conn.open_bi().await?;
-    let request = format!("secret {}\nlabel {}\n", code.secret, sanitize_label(label));
-    send.write_all(request.as_bytes()).await?;
-    send.finish()?;
-    let reply = recv.read_to_end(64).await.context("reading pairing reply")?;
+    if conn.remote_id() != code.id {
+        conn.close(1u32.into(), b"peer id mismatch");
+        endpoint.close().await;
+        bail!("connected peer does not match pairing code host id");
+    }
+    let (mut send, recv) = conn.open_bi().await?;
+    let req = JoinRequest {
+        secret: code.secret.clone(),
+        label: sanitize_label(label),
+        serves,
+    };
+    let req_line = format!("{}\n", serde_json::to_string(&req)?);
+    send.write_all(req_line.as_bytes()).await?;
+
+    let mut reader = BufReader::new(recv);
+    let reply_line = read_line_limited(&mut reader, MAX_REPLY_LINE, APPROVAL_WAIT_TIMEOUT + IO_TIMEOUT)
+        .await
+        .context("reading pairing reply")?;
+    let Some(reply_line) = reply_line else {
+        conn.close(0u32.into(), b"");
+        endpoint.close().await;
+        return Ok(None);
+    };
+    let reply: JoinReply = serde_json::from_str(&reply_line).context("parsing pairing reply")?;
+    if reply.status != "ok" {
+        conn.close(0u32.into(), b"");
+        endpoint.close().await;
+        return Ok(None);
+    }
+    let log_b64 = reply
+        .swarm_log_b64
+        .ok_or_else(|| anyhow!("host reply missing swarm_log_b64"))?;
+    let log_bytes = BASE64URL_NOPAD
+        .decode(log_b64.as_bytes())
+        .context("decoding swarm_log_b64")?;
+    let verified = swarm::verify_log(&log_bytes, None).context("verifying returned swarm.log")?;
+    if verified.admission_signers.get(&self_id) != Some(&code.id) {
+        conn.close(1u32.into(), b"admission signer mismatch");
+        endpoint.close().await;
+        bail!("returned swarm.log was not signed by the inviting host");
+    }
+    if !verified.is_member(&self_id) {
+        conn.close(1u32.into(), b"self not in swarm");
+        endpoint.close().await;
+        bail!("this device is not an active member of the returned swarm.log");
+    }
+    let installed = install_verified_log(&state, &log_bytes)?;
+    let _ = send.write_all(b"ack\n").await;
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     conn.close(0u32.into(), b"");
     endpoint.close().await;
-    if reply != b"ok\n" {
-        return Ok(false);
-    }
-    if state.relay()?.is_none()
-        && let Some((url, ca)) = &code.relay
-    {
-        state.set_relay(url, ca)?;
-    }
-    Ok(true)
+    Ok(Some(installed))
 }
 
 #[cfg(test)]
@@ -271,8 +717,10 @@ mod tests {
             name: "home mac & co".into(),
             secret: "00ff".into(),
             addrs: vec!["192.168.1.5:41641".parse().unwrap(), "[fe80::1]:9".parse().unwrap()],
-            relay: Some(("https://5.78.200.10:3341".parse().unwrap(), vec![1, 2, 3, 250])),
         };
-        assert_eq!(PairingCode::decode(&code.encode()).unwrap(), code);
+        let encoded = code.encode();
+        assert!(encoded.contains("v=2"));
+        assert_eq!(PairingCode::decode(&encoded).unwrap(), code);
+        assert!(PairingCode::decode("cterm://pair?v=1&id=abc&s=00").is_err());
     }
 }

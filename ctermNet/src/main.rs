@@ -1,6 +1,7 @@
 //! `cterm-net`: cterm's remote-access helper. cterm runs it the way it runs `ssh`.
 
 use std::{
+    io::Read,
     net::SocketAddr,
     path::PathBuf,
     process::ExitCode,
@@ -10,29 +11,44 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use cterm_net::{
+    control::{ControlClient, ControlError, LeaseConfig, LeaseEvent, RevokeReason, spawn_lease_watcher},
     dial::{self, DialError},
     pair::{self, OFFER_TTL, PairingCode},
     serve::Host,
     state::StateDir,
+    swarm::{self, MemberRecord, RelayInfo, Role},
 };
 use iroh::EndpointId;
 
 const USAGE: &str = "usage: cterm-net [--state-dir DIR] <command>
   version                          print this build (compared before updating a remote copy)
   id                               print this machine's node id
-  serve [--mux PATH]               accept paired devices (runs `cterm-mux proxy` per connection)
+  serve [--mux PATH]               accept paired/swarm devices (runs `cterm-mux proxy` per connection)
   dial [--addr IP:PORT]... <id>    connect stdin/stdout to a host's mux
-  offer [--label L] [--wait]       print a pairing code; --wait prints `paired <id> <label>`
-  pair [--label L] <code>          pair with a host; prints the host as JSON
+  offer [--label L] [--wait]       print a v=2 join code; --wait prints pending/paired events
+  offer-cancel                     invalidate the active join offer on this machine
+  offer-decide --secret S --id ID (--approve | --reject)
+                                   approve or reject a pending join request
+  pair [--label L] [--serves] <code>
+                                   join a swarm via a v=2 join code; prints status JSON
+  swarm init --label L [--serves] [--member ID:LABEL:ROLE:SERVES]... [--out PATH]
+  swarm verify [--in PATH]         verify a swarm.log (file or stdin)
+  swarm install-log [--in PATH]    verify and install swarm.log + mark swarm enabled
+  swarm status [--refresh] [--strict] [--timeout MS]
+  swarm add-linux --id ID --label L
+  swarm kick <id>
+  swarm set-serves <true|false>
+  swarm watch                      stream verified status JSON lines on membership changes
   use-relay <url> <ca>             set this machine's relay and its root (base64url, from `relay ca`)
-  devices                          list authorized devices
-  authorize <id> [label]           authorize a device (when SSH already vouches for it)
-  revoke <id>                      remove an authorized device
+  devices                          list legacy authorized devices
+  authorize <id> [label]           authorize a legacy device
+  revoke <id>                      remove a legacy authorized device
   relay serve --ip IP [--port P] [--dir DIR]
-                                   run the relay on TCP and UDP port P (default 40000); URL https://IP:P
+                                   run relay on TCP/UDP port P (default 40000) + control on TCP P+1
   relay ca --ip IP [--dir DIR]     print the relay's root (base64url)
+  relay init-swarm [--dir DIR] [--in PATH]
   relay allow <id> [label] [--dir DIR] | relay revoke <id> [--dir DIR]
-exit codes: 1 error, 2 refused (host or relay), 3 unreachable";
+exit codes: 1 error, 2 refused/revoked, 3 unreachable";
 
 struct Args {
     flags: Vec<(String, String)>,
@@ -46,7 +62,9 @@ impl Args {
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--wait" => switches.push(arg),
+                "--wait" | "--serves" | "--refresh" | "--strict" | "--approve" | "--reject" => {
+                    switches.push(arg)
+                }
                 "-h" | "--help" => bail!("{USAGE}"),
                 flag if flag.starts_with("--") => {
                     let value = args.next().ok_or_else(|| anyhow!("{flag} needs a value"))?;
@@ -139,9 +157,22 @@ async fn run() -> Result<ExitCode> {
                 Some(label) => label.to_string(),
                 None => hostname(),
             };
-            println!("{}", pair::offer(&state, &label, OFFER_TTL)?.encode());
+            let code = pair::offer(&state, &label, OFFER_TTL)?;
+            println!("{}", code.encode());
             if args.has("--wait") {
-                match pair::wait_offer(&state).await? {
+                let wait_secret = code.secret.clone();
+                match pair::wait_offer(&state, &wait_secret, |id, label, serves| {
+                    let ev = serde_json::json!({
+                        "event": "pending",
+                        "secret": wait_secret,
+                        "id": id.to_string(),
+                        "label": label,
+                        "serves": serves,
+                    });
+                    println!("{ev}");
+                })
+                .await?
+                {
                     Some((id, label)) => println!("paired {id} {label}"),
                     None => {
                         println!("expired");
@@ -150,21 +181,38 @@ async fn run() -> Result<ExitCode> {
                 }
             }
         }
+        "offer-cancel" => {
+            let state = args.state()?;
+            pair::cancel_offer(&state)?;
+        }
+        "offer-decide" => {
+            let secret = args.get("secret").ok_or_else(|| anyhow!("--secret is required"))?;
+            let id: EndpointId = args
+                .get("id")
+                .ok_or_else(|| anyhow!("--id is required"))?
+                .parse()
+                .context("--id")?;
+            let approve = args.has("--approve");
+            let reject = args.has("--reject");
+            if approve == reject {
+                bail!("exactly one of --approve or --reject is required");
+            }
+            let state = args.state()?;
+            pair::decide_offer(&state, secret, id, approve)?;
+        }
         "pair" => {
             let code = PairingCode::decode(args.pos(1, "pairing code")?)?;
             let label = args.get("label").map(str::to_string).unwrap_or_else(hostname);
-            if !pair::pair(args.state()?, &code, &label).await? {
-                eprintln!("cterm-net: the host refused the pairing code (used, expired or wrong)");
+            let serves = args.has("--serves");
+            let state = args.state()?;
+            let Some(verified) = pair::join(state.clone(), &code, &label, serves).await? else {
+                eprintln!("cterm-net: the host refused the join code (denied, used, expired or wrong)");
                 return Ok(ExitCode::from(2));
-            }
-            let json = serde_json::json!({
-                "id": code.id.to_string(),
-                "name": code.name,
-                "addrs": code.addrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                "relay": code.relay.as_ref().map(|(url, _)| url.to_string()),
-            });
+            };
+            let json = swarm::status_json(&state, &verified, false)?;
             println!("{json}");
         }
+        "swarm" => return swarm_cmd(&args).await,
         "use-relay" => {
             let url: iroh::RelayUrl = args.pos(1, "relay URL")?.parse().context("relay URL")?;
             let ca = data_encoding::BASE64URL_NOPAD
@@ -196,7 +244,7 @@ async fn run() -> Result<ExitCode> {
 /// Carries stdin/stdout over a mux stream to `host` until either side ends.
 async fn dial_stdio(state: Arc<StateDir>, host: EndpointId, extra: &[SocketAddr]) -> Result<(), DialError> {
     let stream = dial::connect(state, host, extra, Duration::from_secs(20)).await?;
-    let dial::MuxStream { endpoint, conn, mut send, mut recv } = stream;
+    let dial::MuxStream { endpoint, conn, mut send, mut recv, _lease } = stream;
     let up = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut send).await;
         let _ = send.finish();
@@ -206,12 +254,207 @@ async fn dial_stdio(state: Arc<StateDir>, host: EndpointId, extra: &[SocketAddr]
     up.abort();
     let refused = dial::closed_error(&conn);
     conn.close(0u32.into(), b"");
+    drop(_lease);
     endpoint.close().await;
     match (refused, down) {
         (Some(err), _) => Err(err),
         (None, Ok(_)) => Ok(()),
         (None, Err(err)) => Err(DialError::Unreachable(format!("connection lost: {err}"))),
     }
+}
+
+fn read_input_bytes(path: Option<&str>) -> Result<Vec<u8>> {
+    match path {
+        Some(p) => std::fs::read(p).with_context(|| format!("reading {p}")),
+        None => {
+            let mut buf = Vec::new();
+            std::io::stdin().read_to_end(&mut buf).context("reading stdin")?;
+            Ok(buf)
+        }
+    }
+}
+
+fn parse_member_spec(spec: &str) -> Result<MemberRecord> {
+    let parts: Vec<&str> = spec.splitn(4, ':').collect();
+    if parts.len() != 4 {
+        bail!("--member must be ID:LABEL:ROLE:SERVES, got {spec:?}");
+    }
+    let id: EndpointId = parts[0].parse().context("member ID")?;
+    let label = parts[1].to_string();
+    let role = match parts[2] {
+        "admin" => Role::Admin,
+        "member" => Role::Member,
+        other => bail!("invalid role {other:?} (expected admin or member)"),
+    };
+    let serves: bool = parts[3].parse().context("member serves (true/false)")?;
+    Ok(MemberRecord { id, label, role, serves })
+}
+
+async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
+    let state = args.state()?;
+    match args.pos(1, "swarm subcommand")? {
+        "init" => {
+            let label = args.get("label").map(str::to_string).unwrap_or_else(hostname);
+            let serves = args.has("--serves");
+            let url = state.relay()?.ok_or_else(|| anyhow!("relay must be configured before swarm init"))?;
+            let ca = state.relay_ca()?.ok_or_else(|| anyhow!("relay-ca.der is missing"))?;
+            let extra = args.all("member").map(parse_member_spec).collect::<Result<Vec<_>>>()?;
+            let key = state.node_key()?;
+            let verified = swarm::create_genesis(&key, &label, serves, RelayInfo::from_der(url, &ca), extra)?;
+            let bytes = swarm::serialize_log(&verified.entries)?;
+            if let Some(out) = args.get("out") {
+                std::fs::write(out, &bytes).with_context(|| format!("writing {out}"))?;
+            } else {
+                use std::io::Write;
+                std::io::stdout().write_all(&bytes)?;
+            }
+        }
+        "verify" => {
+            let bytes = read_input_bytes(args.get("in"))?;
+            let verified = swarm::verify_log(&bytes, None)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "swarm_id": verified.swarm_id.to_string(),
+                    "epoch": verified.epoch,
+                    "tip_hash": verified.tip_hash_hex(),
+                    "members": verified.members.len(),
+                })
+            );
+        }
+        "install-log" => {
+            let bytes = read_input_bytes(args.get("in"))?;
+            let verified = swarm::install_verified_log(&state, &bytes)?;
+            println!("{}", swarm::status_json(&state, &verified, false)?);
+        }
+        "status" => {
+            let Some(local) = swarm::load_state_swarm(&state)? else {
+                println!("{}", serde_json::json!({"enabled": false}));
+                return Ok(ExitCode::SUCCESS);
+            };
+            let refresh = args.has("--refresh");
+            let strict = args.has("--strict");
+            let timeout = Duration::from_millis(
+                args.get("timeout").map_or(Ok(3000), str::parse).context("--timeout")?,
+            );
+            let (verified, stale) = if refresh {
+                let client = ControlClient::from_swarm(&state, &local)?;
+                match client.pull(&state, timeout).await {
+                    Ok(v) => (v, false),
+                    Err(ControlError::Revoked(msg)) => {
+                        eprintln!("cterm-net: revoked from swarm: {msg}");
+                        return Ok(ExitCode::from(2));
+                    }
+                    Err(err) => {
+                        if strict {
+                            eprintln!("cterm-net: relay refresh failed: {err}");
+                            return Ok(ExitCode::from(3));
+                        }
+                        (local, true)
+                    }
+                }
+            } else {
+                (local, false)
+            };
+            let self_id = state.node_key()?.public();
+            if !verified.is_member(&self_id) {
+                eprintln!("cterm-net: this device has been revoked from the swarm");
+                return Ok(ExitCode::from(2));
+            }
+            println!("{}", swarm::status_json(&state, &verified, stale)?);
+        }
+        "add-linux" => {
+            let id: EndpointId = args
+                .get("id")
+                .ok_or_else(|| anyhow!("--id is required"))?
+                .parse()
+                .context("--id")?;
+            let label = args.get("label").ok_or_else(|| anyhow!("--label is required"))?.to_string();
+            let key = state.node_key()?;
+            let client = ControlClient::from_state(&state)?;
+            let rec = MemberRecord { id, label, role: Role::Member, serves: true };
+            match client
+                .commit_with_rebase(&state, Duration::from_secs(10), |cur| {
+                    swarm::propose_add_member(cur, &key, rec.clone())
+                })
+                .await
+            {
+                Ok(v) => println!("{}", swarm::status_json(&state, &v, false)?),
+                Err(ControlError::Revoked(msg)) => {
+                    eprintln!("cterm-net: {msg}");
+                    return Ok(ExitCode::from(2));
+                }
+                Err(err) => bail!("{err}"),
+            }
+        }
+        "kick" => {
+            let target: EndpointId = args.pos(2, "member id")?.parse().context("member id")?;
+            let key = state.node_key()?;
+            let client = ControlClient::from_state(&state)?;
+            match client
+                .commit_with_rebase(&state, Duration::from_secs(10), |cur| {
+                    swarm::propose_kick(cur, &key, target)
+                })
+                .await
+            {
+                Ok(v) => println!("{}", swarm::status_json(&state, &v, false)?),
+                Err(ControlError::Revoked(msg)) => {
+                    eprintln!("cterm-net: {msg}");
+                    return Ok(ExitCode::from(2));
+                }
+                Err(err) => bail!("{err}"),
+            }
+        }
+        "set-serves" => {
+            let serves: bool = args.pos(2, "true|false")?.parse().context("true|false")?;
+            let key = state.node_key()?;
+            let self_id = key.public();
+            let client = ControlClient::from_state(&state)?;
+            match client
+                .commit_with_rebase(&state, Duration::from_secs(10), |cur| {
+                    swarm::propose_set_serves(cur, &key, self_id, serves)
+                })
+                .await
+            {
+                Ok(v) => println!("{}", swarm::status_json(&state, &v, false)?),
+                Err(ControlError::Revoked(msg)) => {
+                    eprintln!("cterm-net: {msg}");
+                    return Ok(ExitCode::from(2));
+                }
+                Err(err) => bail!("{err}"),
+            }
+        }
+        "watch" => {
+            let Some(initial) = swarm::load_state_swarm(&state)? else {
+                bail!("swarm mode is not enabled");
+            };
+            println!("{}", swarm::status_json(&state, &initial, false)?);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LeaseEvent>();
+            let _handle = spawn_lease_watcher(
+                state.clone(),
+                LeaseConfig::default(),
+                None,
+                None,
+                move |ev| {
+                    let _ = tx.send(ev);
+                },
+            );
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    LeaseEvent::Updated(v) => {
+                        println!("{}", swarm::status_json(&state, &v, false)?);
+                    }
+                    LeaseEvent::Revoked(RevokeReason::SelfRevoked) => {
+                        eprintln!("cterm-net: revoked from swarm");
+                        return Ok(ExitCode::from(2));
+                    }
+                    LeaseEvent::LeaseValid | LeaseEvent::Revoked(_) => {}
+                }
+            }
+        }
+        other => bail!("unknown swarm subcommand {other:?}\n{USAGE}"),
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn hostname() -> String {
@@ -240,10 +483,27 @@ async fn relay(args: &Args) -> Result<ExitCode> {
             let port: u16 = args.get("port").map_or(Ok(relay::DEFAULT_PORT), str::parse).context("--port")?;
             let listen = std::net::SocketAddr::from(([0, 0, 0, 0], port));
             let mut server = relay::spawn(ip()?, &dir, listen).await?;
-            eprintln!("cterm-net relay: https {:?}, quic {:?}", server.https_addr(), server.quic_addr());
-            server.join().await??;
+            eprintln!(
+                "cterm-net relay: https {:?}, quic {:?}, control {}",
+                server.https_addr(),
+                server.quic_addr(),
+                server.control_addr()
+            );
+            server.join().await?;
         }
         "ca" => println!("{}", data_encoding::BASE64URL_NOPAD.encode(&relay::root(&dir, ip()?)?)),
+        "init-swarm" => {
+            let bytes = read_input_bytes(args.get("in"))?;
+            let verified = relay::init_swarm(&dir, &bytes)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "swarm_id": verified.swarm_id.to_string(),
+                    "epoch": verified.epoch,
+                    "tip_hash": verified.tip_hash_hex(),
+                })
+            );
+        }
         "allow" => {
             let id: EndpointId = args.pos(2, "node id")?.parse().context("node id")?;
             relay::allow(&dir, &id, args.positional.get(3).map(String::as_str).unwrap_or("device"))?;
