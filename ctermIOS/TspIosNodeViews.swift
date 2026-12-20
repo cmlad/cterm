@@ -28,8 +28,22 @@ struct TspIosNodeView: View {
             }
 
         case "row":
-            HStack(alignment: .center, spacing: 8) {
-                renderChildren(node)
+            if let clickAction = node.props["actions"]?["click"]?.stringValue, !clickAction.isEmpty {
+                HStack(alignment: .center, spacing: 6) {
+                    renderChildren(node)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(TspIosPalette.cardBg)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    TspIosInteractions.triggerButton(node: node, surfaceID: surfaceID, session: session)
+                }
+            } else {
+                HStack(alignment: .center, spacing: 8) {
+                    renderChildren(node)
+                }
             }
 
         case "card":
@@ -108,6 +122,9 @@ struct TspIosNodeView: View {
 
         case "item":
             TspIosItemView(node: node, document: document, surfaceID: surfaceID, session: session)
+
+        case "tabs":
+            TspIosTabsView(node: node, surfaceID: surfaceID, session: session)
 
         case "button":
             TspIosButtonView(node: node, surfaceID: surfaceID, session: session)
@@ -603,6 +620,28 @@ enum TspIosInteractions {
     static func pickerFooterAction(actID: String, node: TspNode, surfaceID: String, session: TspSession) {
         session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: actID)
     }
+
+    static func buttonAction(for node: TspNode) -> String {
+        if let click = node.props["actions"]?["click"]?.stringValue, !click.isEmpty {
+            return click
+        }
+        if let action = node.props["action"]?.stringValue, !action.isEmpty {
+            return action
+        }
+        return node.id
+    }
+
+    static func triggerButton(node: TspNode, surfaceID: String, session: TspSession) {
+        session.sendAction(
+            surfaceId: surfaceID,
+            nodeId: node.id,
+            rawAction: buttonAction(for: node)
+        )
+    }
+
+    static func selectTab(itemID: TspValue, node: TspNode, surfaceID: String, session: TspSession) {
+        session.sendSelect(surfaceId: surfaceID, nodeId: node.id, item: itemID)
+    }
 }
 
 private struct TspIosItemView: View {
@@ -672,6 +711,36 @@ private struct TspIosItemView: View {
     }
 }
 
+private struct TspIosTabsView: View {
+    let node: TspNode
+    let surfaceID: String
+    let session: TspSession
+
+    var body: some View {
+        let items = node.props["items"]?.arrayValue ?? []
+        let activeID = node.props["active"]?.stringValue
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                    let itemID = item["id"] ?? item["value"] ?? .number(Double(idx))
+                    let isActive = itemID.stringValue == activeID
+                    let label = item["label"]?.textValue ?? item["title"]?.textValue ?? item["text"]?.textValue ?? "Tab \(idx + 1)"
+                    Button(label) {
+                        TspIosInteractions.selectTab(itemID: itemID, node: node, surfaceID: surfaceID, session: session)
+                    }
+                    .font(.caption.weight(isActive ? .semibold : .regular))
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(isActive ? TspIosPalette.accent.opacity(0.22) : TspIosPalette.cardBg)
+                    .foregroundStyle(isActive ? TspIosPalette.accent : TspIosPalette.fg)
+                    .clipShape(Capsule())
+                }
+            }
+        }
+    }
+}
+
 private struct TspIosButtonView: View {
     let node: TspNode
     let surfaceID: String
@@ -679,10 +748,9 @@ private struct TspIosButtonView: View {
 
     var body: some View {
         let label = node.props["label"]?.textValue ?? node.props["text"]?.textValue ?? "Button"
-        let action = node.props["action"]?.stringValue ?? node.id
         let tone = node.props["tone"]?.stringValue
         Button(label) {
-            session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: action)
+            TspIosInteractions.triggerButton(node: node, surfaceID: surfaceID, session: session)
         }
         .font(.subheadline.weight(.medium))
         .padding(.horizontal, 12)
@@ -853,7 +921,8 @@ private struct TspIosFallbackNodeView: View {
                 ?? node.props["summary"]?.textValue
                 ?? node.props["text"]?.textValue
             if let summary, !summary.isEmpty {
-                if let action = node.props["action"]?.stringValue {
+                let clickAction = node.props["actions"]?["click"]?.stringValue ?? node.props["action"]?.stringValue
+                if let action = clickAction, !action.isEmpty {
                     Button(summary) {
                         session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: action)
                     }
@@ -867,12 +936,15 @@ private struct TspIosFallbackNodeView: View {
             }
 
             if let items = node.props["items"]?.arrayValue, !items.isEmpty {
+                let selectOnly = node.props["actions"]?["click"]?.stringValue == "select"
                 ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                     let itemID = item["id"] ?? item["value"] ?? .number(Double(idx))
                     let label = item["label"]?.textValue ?? item["title"]?.textValue ?? item["text"]?.textValue ?? item.textValue ?? "Item \(idx + 1)"
                     Button(label) {
                         session.sendSelect(surfaceId: surfaceID, nodeId: node.id, item: itemID)
-                        session.sendActivate(surfaceId: surfaceID, nodeId: node.id, item: itemID)
+                        if !selectOnly {
+                            session.sendActivate(surfaceId: surfaceID, nodeId: node.id, item: itemID)
+                        }
                     }
                     .font(.subheadline)
                     .foregroundStyle(TspIosPalette.accent)

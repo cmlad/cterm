@@ -53,7 +53,9 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
 
         // Program replaced text with something other than our expected draft echo:
         // discard held Submit actions so we never send Enter against stale or cleared text.
-        if programText != lastSyncedProgramText || pendingLocalExpectedTexts.isEmpty {
+        // When programText == lastSyncedProgramText, the producer has not changed text, so
+        // preserve any recoverable local draft (e.g. after edit-retry exhaustion).
+        if programText != lastSyncedProgramText {
             let exactMatch = programText == currentLocalText
             pendingLocalExpectedTexts.removeAll()
             hasUnsentLocalEdit = false

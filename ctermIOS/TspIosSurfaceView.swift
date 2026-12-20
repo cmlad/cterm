@@ -253,6 +253,30 @@ struct TspIosSurfaceView: View {
         if let target = transientTarget {
             performScroll(target)
             consumed = true
+            // Consume only the specific executed request on the mirror document so later
+            // unrelated updates do not replay it, without clearing a newer request.
+            if let surface = session.activeSurface,
+               surface.id == surfaceID,
+               surface.incarnation == incarnation {
+                switch target {
+                case .reveal(let id):
+                    if surface.document.pendingReveal?.id == id {
+                        surface.document.pendingReveal = nil
+                    }
+                case .top:
+                    if surface.document.pendingScroll?.amount == "top" {
+                        surface.document.pendingScroll = nil
+                    }
+                case .bottom:
+                    if surface.document.pendingScroll?.amount == "bottom" {
+                        surface.document.pendingScroll = nil
+                    }
+                case .node(let id):
+                    if surface.document.pendingScroll?.id == id {
+                        surface.document.pendingScroll = nil
+                    }
+                }
+            }
         } else {
             if pinnedToBottom {
                 performScroll(.bottom)

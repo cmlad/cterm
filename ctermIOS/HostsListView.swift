@@ -1,29 +1,101 @@
+import Observation
 import SwiftUI
 
-struct HostsListView: View {
-    let onStatusUpdated: (SwarmStatus) -> Void
+@MainActor
+@Observable
+final class HostsRefreshController {
+    typealias Loader = @Sendable () async throws -> SwarmState
 
+    private(set) var status: SwarmStatus
+    private(set) var isRefreshing = false
+    private(set) var errorBanner: String?
+
+    @ObservationIgnored private let loader: Loader
+    @ObservationIgnored private let onStatusUpdated: (SwarmStatus) -> Void
+    @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var activeTask: Task<Void, Never>?
+
+    init(
+        initialStatus: SwarmStatus,
+        onStatusUpdated: @escaping (SwarmStatus) -> Void,
+        loader: @escaping Loader = { try await CtermNetBridge.swarmState(refresh: true) }
+    ) {
+        self.status = initialStatus
+        self.onStatusUpdated = onStatusUpdated
+        self.loader = loader
+    }
+
+    func refresh() async {
+        cancel()
+        generation &+= 1
+        let gen = generation
+        isRefreshing = true
+        let loader = self.loader
+        let task = Task { @MainActor [weak self] in
+            do {
+                let next = try await loader()
+                guard let self, gen == self.generation, !Task.isCancelled else { return }
+                self.isRefreshing = false
+                self.activeTask = nil
+                switch next {
+                case .joined(let updated):
+                    self.status = updated
+                    self.errorBanner = nil
+                    self.onStatusUpdated(updated)
+                case .unjoined:
+                    self.errorBanner = "This device is no longer part of a swarm."
+                }
+            } catch CtermNetError.cancelled {
+                guard let self, gen == self.generation else { return }
+                self.isRefreshing = false
+                self.activeTask = nil
+            } catch is CancellationError {
+                guard let self, gen == self.generation else { return }
+                self.isRefreshing = false
+                self.activeTask = nil
+            } catch {
+                guard let self, gen == self.generation else { return }
+                self.isRefreshing = false
+                self.activeTask = nil
+                self.errorBanner = error.localizedDescription
+            }
+        }
+        activeTask = task
+        await task.value
+    }
+
+    func triggerRefresh() {
+        Task { await refresh() }
+    }
+
+    func cancel() {
+        generation &+= 1
+        activeTask?.cancel()
+        activeTask = nil
+        isRefreshing = false
+    }
+}
+
+struct HostsListView: View {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var status: SwarmStatus
-    @State private var isRefreshing = false
-    @State private var errorBanner: String?
-    @State private var refreshGeneration: UInt64 = 0
-    @State private var refreshTask: Task<Void, Never>?
+    @State private var controller: HostsRefreshController
 
     init(initialStatus: SwarmStatus, onStatusUpdated: @escaping (SwarmStatus) -> Void) {
-        self._status = State(initialValue: initialStatus)
-        self.onStatusUpdated = onStatusUpdated
+        self._controller = State(initialValue: HostsRefreshController(
+            initialStatus: initialStatus,
+            onStatusUpdated: onStatusUpdated
+        ))
     }
 
     var body: some View {
         List {
-            if let errorBanner, !errorBanner.isEmpty {
+            if let errorBanner = controller.errorBanner, !errorBanner.isEmpty {
                 Section {
                     Label(errorBanner, systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)
                         .foregroundStyle(TspIosPalette.error)
                 }
-            } else if status.stale {
+            } else if controller.status.stale {
                 Section {
                     Label("Showing cached hosts — relay could not be reached.", systemImage: "wifi.slash")
                         .font(.footnote)
@@ -31,7 +103,7 @@ struct HostsListView: View {
                 }
             }
 
-            if status.servers.isEmpty {
+            if controller.status.servers.isEmpty {
                 ContentUnavailableView(
                     "No Serving Hosts",
                     systemImage: "server.rack",
@@ -39,7 +111,7 @@ struct HostsListView: View {
                 )
             } else {
                 Section("Hosts") {
-                    ForEach(status.servers) { server in
+                    ForEach(controller.status.servers) { server in
                         NavigationLink {
                             TabsListView(host: server.peerHost)
                         } label: {
@@ -63,11 +135,11 @@ struct HostsListView: View {
         .navigationTitle("Hosts")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                if isRefreshing {
+                if controller.isRefreshing {
                     ProgressView()
                 } else {
                     Button {
-                        triggerRefresh()
+                        controller.triggerRefresh()
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -75,58 +147,18 @@ struct HostsListView: View {
             }
         }
         .refreshable {
-            await performRefresh()
+            await controller.refresh()
         }
         .onAppear {
-            triggerRefresh()
+            controller.triggerRefresh()
         }
         .onDisappear {
-            cancelRefresh()
+            controller.cancel()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
-                cancelRefresh()
+                controller.cancel()
             }
         }
-    }
-
-    private func triggerRefresh() {
-        cancelRefresh()
-        refreshTask = Task {
-            await performRefresh()
-        }
-    }
-
-    private func performRefresh() async {
-        refreshGeneration &+= 1
-        let gen = refreshGeneration
-        isRefreshing = true
-        do {
-            let next = try await CtermNetBridge.swarmState(refresh: true)
-            guard gen == refreshGeneration, !Task.isCancelled else { return }
-            isRefreshing = false
-            switch next {
-            case .joined(let updated):
-                status = updated
-                errorBanner = nil
-                onStatusUpdated(updated)
-            case .unjoined:
-                errorBanner = "This device is no longer part of a swarm."
-            }
-        } catch CtermNetError.cancelled {
-            if gen == refreshGeneration { isRefreshing = false }
-        } catch is CancellationError {
-            if gen == refreshGeneration { isRefreshing = false }
-        } catch {
-            guard gen == refreshGeneration else { return }
-            isRefreshing = false
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    private func cancelRefresh() {
-        refreshTask?.cancel()
-        refreshTask = nil
-        isRefreshing = false
     }
 }

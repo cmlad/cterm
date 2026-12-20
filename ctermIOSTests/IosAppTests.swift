@@ -160,7 +160,7 @@ final class IosAppTests: XCTestCase {
         try await serverEnd.drainMessages(count: 4)
 
         // Feed chunked TSP open+frame (using canonical TSP wire array ops) to both active paneA and off-screen paneB.
-        let openPayload = Data(#"o;{"sf":"main","mode":"screen","listen":true,"app":"omp"}"#.utf8)
+        let openPayload = Data(#"o;{"id":"main","mode":"screen","listen":true,"title":"omp"}"#.utf8)
         let framePayload = Data(#"f;{"sf":"main","s":1,"ops":[["add","ed","main",null,{"id":"ed","k":"editor","p":{"text":""}}]]}"#.utf8)
 
         for paneID in [paneA, paneB] {
@@ -368,10 +368,11 @@ final class IosAppTests: XCTestCase {
             sentEvents.append(payload)
         }
         session.handleAppliedPayload(TspAppliedUpdate(
-            payload: Data(#"o;{"sf":"main","mode":"screen","listen":true,"app":"omp"}"#.utf8),
+            payload: Data(#"o;{"id":"main","mode":"screen","listen":true,"title":"omp"}"#.utf8),
             surfaceID: "main", incarnation: 1, producerSequence: nil,
             updateSequence: 1, transient: false
         ))
+        XCTAssertNotNil(session.activeSurface)
 
         let composer = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: session)
 
@@ -397,10 +398,11 @@ final class IosAppTests: XCTestCase {
             emittedPayloads.append(String(decoding: payload, as: UTF8.self))
         }
         session.handleAppliedPayload(TspAppliedUpdate(
-            payload: Data(#"o;{"sf":"main","mode":"screen","listen":true,"app":"omp"}"#.utf8),
+            payload: Data(#"o;{"id":"main","mode":"screen","listen":true,"title":"omp"}"#.utf8),
             surfaceID: "main", incarnation: 1, producerSequence: nil,
             updateSequence: 1, transient: false
         ))
+        XCTAssertNotNil(session.activeSurface)
         session.handleAppliedPayload(TspAppliedUpdate(
             payload: Data(#"""
             f;{"sf":"main","s":1,"ops":[
@@ -601,10 +603,11 @@ final class IosAppTests: XCTestCase {
     func testTspRegionLayoutAndStyledSpanTextValue() {
         let session = TspSession(role: .mirror) { _ in }
         session.handleAppliedPayload(TspAppliedUpdate(
-            payload: Data(#"o;{"sf":"omp","mode":"screen","listen":true,"app":"omp"}"#.utf8),
+            payload: Data(#"o;{"id":"omp","mode":"screen","listen":true,"title":"omp"}"#.utf8),
             surfaceID: "omp", incarnation: 1, producerSequence: nil,
             updateSequence: 1, transient: false
         ))
+        XCTAssertNotNil(session.activeSurface)
         session.handleAppliedPayload(TspAppliedUpdate(
             payload: Data(#"""
             f;{"sf":"omp","s":1,"ops":[
@@ -809,9 +812,9 @@ final class IosAppTests: XCTestCase {
 
         // Open surface and apply frame with pending scroll("top") BEFORE first presentation.
         session.handleAppliedPayload(TspAppliedUpdate(
-            payload: Data(#"o;{"sf":"main","mode":"screen","listen":true,"app":"omp"}"#.utf8),
-            updateSequence: 1,
-            transient: false
+            payload: Data(#"o;{"id":"main","mode":"screen","listen":true,"title":"omp"}"#.utf8),
+            surfaceID: "main", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
         ))
         session.handleAppliedPayload(TspAppliedUpdate(
             payload: Data(#"""
@@ -823,8 +826,8 @@ final class IosAppTests: XCTestCase {
               ["scroll","main","top"]
             ]}
             """#.utf8),
-            updateSequence: 2,
-            transient: false
+            surfaceID: "main", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, transient: false
         ))
 
         guard let surface = session.activeSurface else {
@@ -854,13 +857,37 @@ final class IosAppTests: XCTestCase {
         XCTAssertTrue(acks[0].1, "First ack must carry consumedTransients == true for initial pending scroll")
         XCTAssertNil(surface.document.pendingScroll)
 
+        // Apply an unrelated update AFTER scroll("top") was acknowledged: must NOT replay scroll("top").
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"f;{"sf":"main","s":2,"ops":[["add","m2","main",null,{"id":"m2","k":"text","p":{"text":"Next"}}]]}"#.utf8),
+            surfaceID: "main", incarnation: 1, producerSequence: 2,
+            updateSequence: 3, transient: false
+        ))
+        let layout2 = TspIosSurfaceView.layoutRegions(in: surface.document)
+        let afterUnrelated = TspIosSurfaceView.resolveTransientScroll(in: surface.document, layout: layout2)
+        XCTAssertNil(afterUnrelated, "Executed scroll must not replay on subsequent unrelated updates")
+        let consumedUnrelated = TspIosSurfaceView.executePresentationAndAck(
+            session: session,
+            surfaceID: surface.id,
+            incarnation: surface.incarnation,
+            sequence: surface.highestAppliedUpdateSequence,
+            transientTarget: afterUnrelated,
+            pinnedToBottom: false,
+            cols: 80,
+            cellW: 8,
+            cellH: 17,
+            performScroll: { scrolledTargets.append($0) }
+        )
+        XCTAssertFalse(consumedUnrelated)
+        XCTAssertEqual(scrolledTargets, [.top("m1")], "Unrelated update must not scroll again")
+
         // Now apply a reveal targeting a node NOT in scrollIDs (e.g. dock child "d1"): must NOT be marked consumed.
         session.handleAppliedPayload(TspAppliedUpdate(
-            payload: Data(#"f;{"sf":"main","s":2,"ops":[["reveal","d1"]]}"#.utf8),
-            updateSequence: 3,
-            transient: false
+            payload: Data(#"f;{"sf":"main","s":3,"ops":[["reveal","d1"]]}"#.utf8),
+            surfaceID: "main", incarnation: 1, producerSequence: 3,
+            updateSequence: 4, transient: false
         ))
-        let unanchoredTarget = TspIosSurfaceView.resolveTransientScroll(in: surface.document, layout: layout)
+        let unanchoredTarget = TspIosSurfaceView.resolveTransientScroll(in: surface.document, layout: layout2)
         XCTAssertNil(unanchoredTarget)
         let consumed2 = TspIosSurfaceView.executePresentationAndAck(
             session: session,
@@ -875,9 +902,9 @@ final class IosAppTests: XCTestCase {
             performScroll: { scrolledTargets.append($0) }
         )
         XCTAssertFalse(consumed2)
-        XCTAssertEqual(acks.count, 2)
-        XCTAssertEqual(acks[1].0, 3)
-        XCTAssertFalse(acks[1].1, "Unanchored reveal must not be acknowledged as consumed")
+        XCTAssertEqual(acks.count, 3)
+        XCTAssertEqual(acks[2].0, 4)
+        XCTAssertFalse(acks[2].1, "Unanchored reveal must not be acknowledged as consumed")
     }
 
     @MainActor
@@ -898,11 +925,16 @@ final class IosAppTests: XCTestCase {
         let session = TspSession(role: .mirror) { data in
             emittedPty.append(data)
         }
+        var emittedEvents: [Data] = []
+        session.onMirrorInteraction = { _, _, payload in
+            emittedEvents.append(payload)
+        }
         session.handleAppliedPayload(TspAppliedUpdate(
-            payload: Data(#"o;{"sf":"main","mode":"screen","listen":true,"app":"omp"}"#.utf8),
-            updateSequence: 1,
-            transient: false
+            payload: Data(#"o;{"id":"main","mode":"screen","listen":true,"title":"omp"}"#.utf8),
+            surfaceID: "main", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
         ))
+        XCTAssertNotNil(session.activeSurface)
 
         let coordinator = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: session)
         coordinator.applyProgramText("", cursor: 0)
@@ -911,16 +943,169 @@ final class IosAppTests: XCTestCase {
 
         // Let initial edit + 2 retry timeouts expire (~3.8s total) without producer echo.
         try await Task.sleep(for: .milliseconds(3_900))
-        let preRetryCount = emittedPty.count
+        let preRetryEvents = emittedEvents.count
         XCTAssertFalse(emittedPty.contains(Data([0x0D])), "CR must not be sent while producer never echoed draft")
+
+        // Intervening SwiftUI updateUIView with unchanged producer text must NOT overwrite recoverable draft.
+        coordinator.applyProgramText("", cursor: 0)
 
         // User taps Send again without editing text: must re-emit ev:edit and send CR once echoed.
         coordinator.submit()
-        XCTAssertGreaterThan(emittedPty.count, preRetryCount, "Retry submit must re-emit ev:edit")
+        XCTAssertGreaterThan(emittedEvents.count, preRetryEvents, "Retry submit must re-emit ev:edit")
         XCTAssertFalse(emittedPty.contains(Data([0x0D])), "CR must wait for producer echo")
 
         coordinator.applyProgramText("retry me", cursor: 8)
         XCTAssertTrue(emittedPty.contains(Data([0x0D])), "CR must be sent once producer echoes the resynced draft")
+    }
+
+    @MainActor
+    func testRealOmpAskFixtureButtonsRowsAndSelectOnlyTabs() throws {
+        var emittedPayloads: [String] = []
+        let session = TspSession(role: .mirror) { _ in }
+        session.onMirrorInteraction = { _, _, payload in
+            emittedPayloads.append(String(decoding: payload, as: UTF8.self))
+        }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s:ask","mode":"inline","title":"omp","role":"omp.session"}"#.utf8),
+            surfaceID: "s:ask", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"s:ask","s":1,"ops":[
+              ["add","dock","s:ask",null,{"id":"dock","k":"col"}],
+              ["add","8","dock",null,{"id":"8","k":"col","p":{"role":"omp.editor.ask","gap":"md"},"c":[
+                {"id":"8.head","k":"row","p":{"role":"omp.ask.head"},"c":[{"id":"8.head/tabs","k":"tabs","p":{"role":"omp.ask.questions","active":"1","actions":{"click":"select"},"items":[
+                  {"id":"0","label":[{"t":"✓ ","s":"success"},{"t":"Replay buffer?"}]},
+                  {"id":"1","label":[{"t":"Tests?"}]}]}}]},
+                {"id":"8.actions","k":"row","p":{"role":"omp.actions"},"c":[
+                  {"id":"8.actions/hide","k":"button","p":{"role":"omp.btn","text":"Hide","actions":{"click":"hide"}}},
+                  {"id":"8.actions/note","k":"row","p":{"role":"omp.btn","actions":{"click":"note"}},"c":[{"id":"8.actions/note/0","k":"text","p":{"text":"Note"}}]},
+                  {"id":"8.actions/cancel","k":"button","p":{"role":"omp.btn","text":"Skip","actions":{"click":"cancel"}}},
+                  {"id":"8.actions/next","k":"button","p":{"role":"omp.btn","text":"Next","tone":"accent","actions":{"click":"next"}}}]}]}]
+            ]}
+            """#.utf8),
+            surfaceID: "s:ask", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, transient: false
+        ))
+
+        let surface = try XCTUnwrap(session.activeSurface)
+        let nextNode = try XCTUnwrap(surface.document.node("8.actions/next"))
+        let cancelNode = try XCTUnwrap(surface.document.node("8.actions/cancel"))
+        let noteNode = try XCTUnwrap(surface.document.node("8.actions/note"))
+        let tabsNode = try XCTUnwrap(surface.document.node("8.head/tabs"))
+
+        TspIosInteractions.triggerButton(node: nextNode, surfaceID: "s:ask", session: session)
+        TspIosInteractions.triggerButton(node: cancelNode, surfaceID: "s:ask", session: session)
+        TspIosInteractions.triggerButton(node: noteNode, surfaceID: "s:ask", session: session)
+        TspIosInteractions.selectTab(itemID: .string("0"), node: tabsNode, surfaceID: "s:ask", session: session)
+
+        XCTAssertEqual(emittedPayloads.count, 4, "Tabs selection must emit select only (no activate)")
+        XCTAssertTrue(emittedPayloads[0].contains(#""id":"8.actions/next""#) && emittedPayloads[0].contains(#""act":"next""#))
+        XCTAssertTrue(emittedPayloads[1].contains(#""id":"8.actions/cancel""#) && emittedPayloads[1].contains(#""act":"cancel""#))
+        XCTAssertTrue(emittedPayloads[2].contains(#""id":"8.actions/note""#) && emittedPayloads[2].contains(#""act":"note""#))
+        XCTAssertTrue(emittedPayloads[3].contains(#""ev":"select""#) && emittedPayloads[3].contains(#""id":"8.head/tabs""#) && emittedPayloads[3].contains(#""item":"0""#))
+    }
+
+    @MainActor
+    func testMuxClientDeniedSocketWithReadAndWriteErrorStaysFailedWithoutRedial() async throws {
+        let host = MuxPeerHost(id: "peer-denied-rw", name: "Denied Mac", addrs: [], sshHost: nil)
+        let instance1 = UUID()
+        let client = MuxClient(peer: host)
+        var dialCount = 0
+        var denialReturned = false
+        var harness1: SocketPairHarness? = try SocketPairHarness()
+        client.peerDialer = { _ in
+            dialCount += 1
+            let base = harness1!.clientDialResult()
+            return MuxClient.PeerDialResult(
+                socketFD: base.socketFD,
+                cancel: base.cancel,
+                takeError: {
+                    guard !denialReturned else { return nil }
+                    denialReturned = true
+                    return (denied: true, message: "device revoked from swarm")
+                }
+            )
+        }
+
+        client.connect(allowTakeover: true)
+        _ = try await harness1!.readControl()
+        try harness1!.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: instance1, build: "test", capabilities: nil))
+        _ = try await harness1!.readControl()
+        try harness1!.sendControl(.attachManifest(.empty, revision: 1))
+        try harness1!.sendControl(.attachReady)
+        try await waitUntil {
+            if case .attached(instance1) = client.state { return true }
+            return false
+        }
+
+        // Close server end AND queue outbound writes so both read EOF and write error fire for the same socket.
+        harness1 = nil
+        client.sendInput(Data(repeating: 0x41, count: 1024), paneID: MuxPaneID(rawValue: UUID()))
+        try await waitUntil {
+            if case .failed = client.state { return true }
+            return false
+        }
+
+        // Wait past reconnect backoff to ensure no stale write callback triggered a reconnect.
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(dialCount, 1, "Denied socket must stay .failed and never redial")
+        if case .failed(let msg) = client.state {
+            XCTAssertTrue(msg.contains("revoked"))
+        } else {
+            XCTFail("Expected .failed state, got \(client.state)")
+        }
+    }
+
+    @MainActor
+    func testHostsAndTabsControllersCancelPullToRefreshAndDropStaleLoads() async {
+        let initialStatus = SwarmStatus(stale: false, swarm_id: "s1", epoch: 1, self_id: "ios", servers: [])
+        let updatedStatus = SwarmStatus(stale: false, swarm_id: "s1", epoch: 2, self_id: "ios", servers: [
+            SwarmServer(id: "host1", name: "Studio", addrs: [])
+        ])
+
+        var statusCallbacks: [SwarmStatus] = []
+        let hostsController = HostsRefreshController(
+            initialStatus: initialStatus,
+            onStatusUpdated: { statusCallbacks.append($0) },
+            loader: {
+                try? await Task.sleep(for: .milliseconds(50))
+                return .joined(updatedStatus)
+            }
+        )
+        let pullTask = Task { await hostsController.refresh() }
+        try? await Task.sleep(for: .milliseconds(10))
+        hostsController.cancel()
+        await pullTask.value
+        XCTAssertFalse(hostsController.isRefreshing)
+        XCTAssertTrue(statusCallbacks.isEmpty, "Cancelled pull-to-refresh must not publish late results")
+
+        // Overlapping TabsLoadController loads: older slow load must not overwrite newer fast load.
+        let host = MuxPeerHost(id: "host1", name: "Studio", addrs: [], sshHost: nil)
+        let pOld = MuxPaneID(rawValue: UUID())
+        let pNew = MuxPaneID(rawValue: UUID())
+        let oldTab = HostTabSummary(id: MuxTabID(rawValue: UUID()), windowID: MuxWindowID(rawValue: UUID()), title: "Old", paneIDs: [pOld], focusedPaneID: pOld)
+        let newTab = HostTabSummary(id: MuxTabID(rawValue: UUID()), windowID: MuxWindowID(rawValue: UUID()), title: "New", paneIDs: [pNew], focusedPaneID: pNew)
+        var callIndex = 0
+        let tabsController = TabsLoadController(host: host) {
+            let idx = await MainActor.run { () -> Int in
+                callIndex += 1
+                return callIndex
+            }
+            if idx == 1 {
+                try? await Task.sleep(for: .milliseconds(80))
+                return [oldTab]
+            } else {
+                try? await Task.sleep(for: .milliseconds(10))
+                return [newTab]
+            }
+        }
+        let firstLoad = Task { await tabsController.load() }
+        try? await Task.sleep(for: .milliseconds(10))
+        await tabsController.load()
+        _ = await firstLoad.value
+        XCTAssertEqual(tabsController.tabs.map { $0.title }, ["New"], "Stale overlapping load must not overwrite newer tabs")
     }
 }
 

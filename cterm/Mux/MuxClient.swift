@@ -747,10 +747,14 @@ final class MuxClient {
             writeSource?.cancel(); writeSource = nil
             return
         }
+        let gen = transportGeneration
         let count = outbound.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
         if count > 0 { outbound.removeFirst(count) }
         else if count < 0, errno != EAGAIN, errno != EWOULDBLOCK, errno != EINTR {
-            Task { @MainActor [weak self] in self?.transportClosed() }
+            Task { @MainActor [weak self] in
+                guard let self, self.transportGeneration == gen else { return }
+                self.transportClosed()
+            }
             return
         }
         if outbound.isEmpty {
