@@ -142,7 +142,10 @@ extension AppDelegate {
                 access.cancelPairing()
                 return ["ok": true]
             case "pair_with":
-                let status = try await access.joinSwarm(code: command["code"] as? String ?? "")
+                let status = try await access.joinSwarm(
+                    code: command["code"] as? String ?? "",
+                    serves: command["serves"] as? Bool ?? false
+                )
                 if let first = status.peerHosts.first {
                     connectToPeerHost(first)
                 }

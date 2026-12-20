@@ -459,10 +459,14 @@ pub fn propose_set_serves(
     Ok(Some(entry))
 }
 
-/// Loads this node's verified swarm log. Returns `Ok(None)` only when swarm mode is not enabled.
-/// When `swarm.enabled` exists, missing or corrupt `swarm.log` fails closed with `Err`.
+/// Loads this node's verified swarm log. Returns `Ok(None)` only when neither `swarm.enabled` nor
+/// `swarm.log` exists. Fails closed on missing/corrupt `swarm.log` when enabled, AND on ambiguous
+/// mixed state (`swarm.log` present without `swarm.enabled`).
 pub fn load_state_swarm(state: &StateDir) -> Result<Option<VerifiedSwarm>> {
     if !state.is_swarm_enabled()? {
+        if std::fs::symlink_metadata(state.path("swarm.log")).is_ok() {
+            bail!("ambiguous mixed state: swarm.log exists without swarm.enabled marker");
+        }
         return Ok(None);
     }
     let bytes = read_private(&state.path("swarm.log"))?
@@ -522,6 +526,8 @@ pub fn install_verified_log(state: &StateDir, log_bytes: &[u8]) -> Result<Verifi
         let merged = save_state_swarm_monotonic_unlocked(state, &incoming)?;
         state.set_relay(&merged.relay.url, &ca_der)?;
         state.mark_swarm_enabled()?;
+        // Retire legacy pre-swarm authorization file after durable cutover.
+        let _ = std::fs::remove_file(state.path("authorized_devices"));
         Ok(merged)
     })
 }
@@ -807,5 +813,16 @@ mod tests {
         // Missing swarm.log fails closed.
         std::fs::remove_file(state.path("swarm.log")).unwrap();
         assert!(load_state_swarm(&state).is_err());
+
+        // Ambiguous mixed state (swarm.log exists without swarm.enabled) fails closed.
+        write_private(&state.path("swarm.log"), &serialize_log(&s1.entries).unwrap()).unwrap();
+        std::fs::remove_file(state.path("swarm.enabled")).unwrap();
+        assert!(load_state_swarm(&state).is_err());
+
+        // install_verified_log retires legacy authorized_devices.
+        state.authorize(&peer.public(), "legacy").unwrap();
+        assert!(state.path("authorized_devices").exists());
+        install_verified_log(&state, &serialize_log(&s1.entries).unwrap()).unwrap();
+        assert!(!state.path("authorized_devices").exists());
     }
 }

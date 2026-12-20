@@ -237,18 +237,19 @@ nonisolated enum HostResolver {
         let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return nil }
 
+        let lower = query.lowercased()
+        // Exact 64-hex EndpointId always takes precedence so a peer label cannot shadow a full ID.
+        if isFullNodeID(lower), let exactID = peers.first(where: { $0.id.lowercased() == lower }) {
+            return exactID
+        }
+
         let exactName = peers.filter { $0.name == query }
         if exactName.count == 1 { return exactName[0] }
         if exactName.count > 1 { throw HostResolverError.ambiguousPeer(query: query, matches: exactName) }
 
-        let lower = query.lowercased()
         let ciName = peers.filter { $0.name.lowercased() == lower }
         if ciName.count == 1 { return ciName[0] }
         if ciName.count > 1 { throw HostResolverError.ambiguousPeer(query: query, matches: ciName) }
-
-        if let exactID = peers.first(where: { $0.id.lowercased() == lower }) {
-            return exactID
-        }
 
         if lower.count >= 4, isHex(lower) {
             let prefixMatches = peers.filter { $0.id.lowercased().hasPrefix(lower) }

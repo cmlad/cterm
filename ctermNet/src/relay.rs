@@ -141,6 +141,8 @@ pub fn init_swarm(dir: &Path, log_bytes: &[u8]) -> Result<VerifiedSwarm> {
             incoming.clone()
         };
         write_private(&dir.join("swarm.enabled"), b"1\n")?;
+        // Retire legacy pre-swarm relay allowlist after durable cutover.
+        let _ = std::fs::remove_file(dir.join("allowed"));
         Ok(chosen)
     })
 }

@@ -86,7 +86,8 @@ impl SessionGate {
         let Some(latest) = g.latest.as_ref() else {
             return false;
         };
-        latest.is_member(&self.self_id)
+        let self_serves = latest.members.get(&self.self_id).is_some_and(|m| m.serves);
+        self_serves
             && latest.is_member(&remote)
             && sent_at + ttl > Instant::now()
     }
@@ -102,11 +103,18 @@ impl SessionGate {
                     let Some(latest) = g.latest.as_ref() else {
                         return;
                     };
-                    let self_ok = latest.is_member(&self.self_id);
+                    let self_serves = latest.members.get(&self.self_id).is_some_and(|m| m.serves);
                     g.active
                         .values()
-                        .filter(|(peer, _)| !self_ok || !latest.is_member(peer))
-                        .map(|(_, conn)| (conn.clone(), b"swarm member revoked".as_slice()))
+                        .filter(|(peer, _)| !self_serves || !latest.is_member(peer))
+                        .map(|(_, conn)| {
+                            let reason: &'static [u8] = if !self_serves {
+                                b"host disabled serving"
+                            } else {
+                                b"swarm member revoked"
+                            };
+                            (conn.clone(), reason)
+                        })
                         .collect()
                 }
                 LeaseEvent::Revoked(reason) => {
@@ -242,7 +250,15 @@ async fn serve_mux(
     let _guard = gate.register(remote, conn.clone());
 
     let swarm_enabled = match state.is_swarm_enabled() {
-        Ok(v) => v,
+        Ok(true) => true,
+        Ok(false) => {
+            if std::fs::symlink_metadata(state.path("swarm.log")).is_ok() {
+                eprintln!("cterm-net: refused {remote}: ambiguous mixed state (swarm.log without swarm.enabled)");
+                conn.close(CLOSE_NOT_AUTHORIZED.into(), b"ambiguous swarm state");
+                return Ok(());
+            }
+            false
+        }
         Err(err) => {
             eprintln!("cterm-net: refused {remote}: swarm marker unreadable: {err:#}");
             conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm state unavailable");

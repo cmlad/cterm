@@ -847,3 +847,171 @@ async fn swarm_serve_fails_closed_when_local_key_unreadable_on_reconnect() {
     );
     ep_peer.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_offer_race_two_identities_second_cannot_inherit_approval() {
+    let world = World::new().await;
+    let host = world.machine("host", false);
+    world.init_swarm(&host, "host", vec![]);
+    world.host(host.clone()).await;
+
+    let first = Arc::new(StateDir::open(world.dir.path().join("first")).unwrap());
+    let second = Arc::new(StateDir::open(world.dir.path().join("second")).unwrap());
+    let code = loopback_code(pair::offer(&host, "host", pair::OFFER_TTL).unwrap());
+    let secret = code.secret.clone();
+
+    // Waiter approves ONLY `first` once pending arrives, giving `second` a window to race.
+    let host_wait = host.clone();
+    let first_id = id(&first);
+    let wait_task = tokio::spawn(async move {
+        let h2 = host_wait.clone();
+        let s2 = secret.clone();
+        pair::wait_offer(&host_wait, &secret, move |remote, _, _| {
+            if remote == first_id {
+                std::thread::sleep(Duration::from_millis(150));
+                pair::decide_offer(&h2, &s2, remote, true).unwrap();
+            }
+        })
+        .await
+        .unwrap()
+    });
+
+    let code_a = code.clone();
+    let code_b = code.clone();
+    let j1 = tokio::spawn(async move { pair::join(first.clone(), &code_a, "first", false).await });
+    // Slight delay so `first` claims Pending, then `second` races with the exact same secret.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let j2 = tokio::spawn(async move { pair::join(second.clone(), &code_b, "second", false).await });
+
+    let r1 = j1.await.unwrap().unwrap();
+    let r2 = j2.await.unwrap().unwrap();
+    assert!(r1.is_some(), "approved first identity must join");
+    assert!(r2.is_none(), "racing second identity must be rejected and never inherit approval");
+    let _ = wait_task.await.unwrap();
+
+    let committed = swarm::load_state_swarm(&host).unwrap().unwrap();
+    assert!(committed.is_member(&first_id));
+    assert_eq!(committed.members.len(), 2, "only host + first should be in swarm");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_mixed_state_fails_closed_and_cutover_retires_legacy_files() {
+    let world = World::new().await;
+    let host = world.machine("host", false);
+    let peer = world.machine("peer", true);
+    host.authorize(&id(&peer), "peer").unwrap();
+
+    let key = host.node_key().unwrap();
+    let genesis = swarm::create_genesis(
+        &key,
+        "host",
+        true,
+        RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
+        vec![],
+    )
+    .unwrap();
+    let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
+
+    // Ambiguous mixed state: swarm.log exists WITHOUT swarm.enabled, while legacy authorized_devices lists peer.
+    std::fs::write(host.path("swarm.log"), &gbytes).unwrap();
+    std::fs::set_permissions(host.path("swarm.log"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let marker = world.host(host.clone()).await;
+
+    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(host.path("serve-addrs"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    if let Ok(mut stream) = dial::connect(
+        peer,
+        id(&host),
+        &[([127, 0, 0, 1], serve_addrs[0].port()).into()],
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        let _ = stream.send.write_all(b"x").await;
+        let mut b = [0u8; 1];
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.recv.read(&mut b)).await;
+    }
+    assert!(!marker.exists(), "ambiguous mixed state must fail closed even with authorized_devices");
+
+    // Durable cutover retires legacy `authorized_devices` on host and `allowed` on relay.
+    assert!(host.path("authorized_devices").exists());
+    assert!(world.relay_dir.join("allowed").exists());
+    swarm::install_verified_log(&host, &gbytes).unwrap();
+    relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
+    assert!(!host.path("authorized_devices").exists(), "install_verified_log must retire authorized_devices");
+    assert!(!world.relay_dir.join("allowed").exists(), "relay::init_swarm must retire allowed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_serve_enforces_self_serves_false_closes_active_and_refuses_new() {
+    let world = World::new().await;
+    let host = world.machine("host", false);
+    let peer = world.machine("peer", false);
+    let host_key = host.node_key().unwrap();
+
+    let genesis = swarm::create_genesis(
+        &host_key,
+        "host",
+        true,
+        RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
+        vec![MemberRecord {
+            id: id(&peer),
+            label: "peer".into(),
+            role: Role::Admin,
+            serves: false,
+        }],
+    )
+    .unwrap();
+    let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
+    swarm::install_verified_log(&host, &gbytes).unwrap();
+    swarm::install_verified_log(&peer, &gbytes).unwrap();
+    relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
+
+    world.host(host.clone()).await;
+    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(host.path("serve-addrs"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    let direct = ([127, 0, 0, 1], serve_addrs[0].port()).into();
+
+    // Establish active raw peer connection while host.serves == true.
+    let ep_peer = endpoint::bind(&peer, &[], Relay::Off).await.unwrap();
+    let conn = ep_peer.connect(EndpointAddr::new(id(&host)).with_ip_addr(direct), MUX_ALPN).await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"ok").await.unwrap();
+    let mut b = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut b))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&b, b"ok");
+
+    // Flip host's `serves` flag to `false` on the relay while `cterm-net serve` keeps running.
+    let client = ControlClient::from_state(&host).unwrap();
+    client
+        .commit_with_rebase(&host, Duration::from_secs(5), |cur| {
+            swarm::propose_set_serves(cur, &host_key, id(&host), false)
+        })
+        .await
+        .unwrap();
+
+    // Active connection must close promptly.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), conn.closed()).await.is_ok(),
+        "serve must close active connections when self.serves becomes false"
+    );
+
+    // New direct connection to the still-running serve must be refused.
+    let conn2 = ep_peer.connect(EndpointAddr::new(id(&host)).with_ip_addr(direct), MUX_ALPN).await.unwrap();
+    if let Ok((mut s2, mut r2)) = conn2.open_bi().await {
+        let _ = s2.write_all(b"no").await;
+        let mut buf = [0u8; 2];
+        let res = tokio::time::timeout(Duration::from_secs(5), r2.read(&mut buf)).await;
+        assert!(res.is_ok() && !matches!(res.unwrap(), Ok(Some(n)) if n > 0), "new stream must not succeed");
+    }
+    ep_peer.close().await;
+}

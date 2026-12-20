@@ -72,6 +72,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private var offerGeneration: UInt64 = 0
     private var isWindowOpen = false
     private var lastOfferDeniedLabel: String?
+    private var lastApprovedPending: PendingJoin?
     private var swarmObserver: NSObjectProtocol?
 
     private init() {
@@ -376,6 +377,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         offerGeneration &+= 1
         let gen = offerGeneration
         lastOfferDeniedLabel = nil
+        lastApprovedPending = nil
         pairingTask = Task { [weak self] in
             guard let self, self.offerGeneration == gen, self.isWindowOpen, !Task.isCancelled else { return }
             do {
@@ -398,9 +400,19 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 guard self.offerGeneration == gen else { return }
                 self.showCode(nil)
                 if let joined {
-                    self.setStatus(self.macStatus, "Admitted \(joined.label) to the swarm. Click New Join Code to add another Mac.")
+                    self.setStatus(self.macStatus, "Admitted \(joined.label) (\(RemoteAccess.fingerprint(joined.id))) to the swarm. Click New Join Code to add another Mac.")
                 } else if let deniedLabel = self.lastOfferDeniedLabel {
                     self.setStatus(self.macStatus, "Denied join request from \(deniedLabel) and invalidated the join code.")
+                } else if let approved = self.lastApprovedPending {
+                    await self.access.refreshSwarmStatus(refresh: true)
+                    if self.access.latestSwarmStatus?.members?.contains(where: { $0.id == approved.id }) == true {
+                        self.setStatus(
+                            self.macStatus,
+                            "\(approved.label) (\(RemoteAccess.fingerprint(approved.id))) was admitted to the swarm (final confirmation was lost). Kick it below if unintended."
+                        )
+                    } else {
+                        self.setStatus(self.macStatus, "Join code ended or expired. Click New Join Code to create another.")
+                    }
                 } else {
                     self.setStatus(self.macStatus, "Join code ended or expired. Click New Join Code to create another.")
                 }
@@ -417,14 +429,24 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func confirmPendingJoin(_ pending: PendingJoin) {
+        let fp = RemoteAccess.fingerprint(pending.id)
         let alert = NSAlert()
         alert.messageText = "Allow “\(pending.label)” to Join Swarm?"
-        alert.informativeText = "Device ID: \(pending.id.prefix(16))…\nRole: Admin (Mac)\nHosting: \(pending.serves ? "Yes" : "No")\n\nConfirm that this matches the Mac you are joining. Denying immediately invalidates the current join code."
-        alert.addButton(withTitle: "Allow")
+        alert.informativeText = """
+        Device Fingerprint: \(fp)
+        Role: Admin (Mac)
+        Hosting: \(pending.serves ? "Yes" : "No")
+
+        Verify this fingerprint matches the joining Mac’s screen. Approving grants Admin authority to admit or kick members and reciprocal terminal access to all hosting swarm members. Denying immediately invalidates this join code.
+        """
+        // Default to Deny so accidental Return never admits an unverified device.
         alert.addButton(withTitle: "Deny")
+        alert.addButton(withTitle: "Allow")
         let response = alert.runModal()
-        let approve = (response == .alertFirstButtonReturn)
-        if !approve {
+        let approve = (response == .alertSecondButtonReturn)
+        if approve {
+            lastApprovedPending = pending
+        } else {
             lastOfferDeniedLabel = pending.label
         }
         Task {
@@ -494,26 +516,72 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         startLiveOffer()
     }
 
-    /// Single shared join prompt used by both File › Remote Access… and File › Connect to Server….
-    static func promptJoinSwarmCode() -> String? {
-        let alert = NSAlert()
-        alert.messageText = "Join Existing Swarm"
-        alert.informativeText = "Open File › Remote Access… on a hosting Mac in the swarm and paste its join URL here. Both Macs must be on the same network."
-        alert.addButton(withTitle: "Join")
-        alert.addButton(withTitle: "Cancel")
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+    /// Single shared two-step join prompt used by File › Remote Access… and File › Connect to Server….
+    /// Shows this Mac's own fingerprint, verifies the inviter's fingerprint from the v=2 URL,
+    /// defaults to Cancel, and requires an explicit unchecked-by-default opt-in to host.
+    static func promptJoinSwarmRequest() async -> (code: String, serves: Bool)? {
+        let localID = (try? await RemoteAccess.shared.nodeID()) ?? ""
+        let localFP = localID.isEmpty ? "(unavailable)" : RemoteAccess.fingerprint(localID)
+
+        let step1 = NSAlert()
+        step1.messageText = "Join Existing Swarm"
+        step1.informativeText = """
+        This Mac’s Fingerprint: \(localFP)
+
+        Open File › Remote Access… on a hosting Mac in the swarm and paste its join URL below. Compare this Mac’s fingerprint on the inviting Mac when prompted.
+        """
+        step1.addButton(withTitle: "Continue")
+        step1.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
         field.placeholderString = "cterm://pair?v=2&…"
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
-        return field.stringValue
+        step1.accessoryView = field
+        step1.window.initialFirstResponder = field
+        guard step1.runModal() == .alertFirstButtonReturn else { return nil }
+
+        let code = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: code),
+              comps.scheme == "cterm",
+              comps.host == "pair",
+              let items = comps.queryItems,
+              items.first(where: { $0.name == "v" })?.value == "2",
+              let inviterID = items.first(where: { $0.name == "id" })?.value,
+              inviterID.count == 64 else {
+            let invalid = NSAlert()
+            invalid.messageText = "Invalid Join URL"
+            invalid.informativeText = "Expected a v=2 cterm://pair?… join URL from a hosting Mac."
+            invalid.runModal()
+            return nil
+        }
+        let inviterName = items.first(where: { $0.name == "name" })?.value ?? "Hosting Mac"
+        let inviterFP = RemoteAccess.fingerprint(inviterID)
+
+        let step2 = NSAlert()
+        step2.messageText = "Confirm Swarm Invitation"
+        step2.informativeText = """
+        Inviter: \(inviterName)
+        Inviter Fingerprint: \(inviterFP)
+        This Mac’s Fingerprint: \(localFP)
+
+        Joining grants this Mac Admin authority to admit or kick members and grants reciprocal terminal access to any swarm members that enable hosting.
+        """
+        // Default to Cancel so accidental Return does not join an unverified swarm.
+        step2.addButton(withTitle: "Cancel")
+        step2.addButton(withTitle: "Join")
+        let hostToggle = NSButton(checkboxWithTitle: "Allow other swarm members to connect to this Mac", target: nil, action: nil)
+        hostToggle.state = .off
+        hostToggle.sizeToFit()
+        step2.accessoryView = hostToggle
+        guard step2.runModal() == .alertSecondButtonReturn else { return nil }
+        return (code, hostToggle.state == .on)
     }
 
     @objc private func promptJoinSwarm() {
-        guard let code = Self.promptJoinSwarmCode() else { return }
-        run(joinSwarmButton, status: macStatus) { [access] _ in
-            let status = try await access.joinSwarm(code: code)
-            return "Joined swarm (epoch \(status.epoch ?? 0)). Open File › Connect to Server… to see all servers."
+        Task { @MainActor in
+            guard let req = await Self.promptJoinSwarmRequest() else { return }
+            run(joinSwarmButton, status: macStatus) { [access] _ in
+                let status = try await access.joinSwarm(code: req.code, serves: req.serves)
+                return "Joined swarm (epoch \(status.epoch ?? 0)). Open File › Connect to Server… to see all servers."
+            }
         }
     }
 
@@ -546,10 +614,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         case .secondaryMac:
             promptJoinSwarm()
         case .migrationInProgress:
-            run(migrationPrimaryButton, status: migrationStatus, startOfferAfter: true) { [access] progress in
-                let status = try await access.migrateToSwarm(onStatus: progress)
-                return "Migration complete (epoch \(status.epoch ?? 1))."
-            }
+            runMigrationWithHostIDConfirmation(button: migrationPrimaryButton, relayHost: nil, linuxHosts: nil)
         case .provisioningMac:
             let alert = NSAlert()
             alert.messageText = "Migrate to Swarm?"
@@ -562,12 +627,47 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             alert.addButton(withTitle: "Migrate")
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
-            run(migrationPrimaryButton, status: migrationStatus, startOfferAfter: true) { [access] progress in
-                let status = try await access.migrateToSwarm(onStatus: progress)
-                return "Migration complete (epoch \(status.epoch ?? 1)). Secondary Macs can now join using the QR/URL below."
-            }
+            runMigrationWithHostIDConfirmation(button: migrationPrimaryButton, relayHost: nil, linuxHosts: nil)
         case .swarmActive, .fresh:
             break
+        }
+    }
+
+    private func runMigrationWithHostIDConfirmation(
+        button: NSButton,
+        relayHost: String?,
+        linuxHosts: [String]?,
+        confirmed: Set<String> = []
+    ) {
+        run(button, status: migrationStatus, startOfferAfter: true) { [access] progress in
+            var confirmedIDs = confirmed
+            while true {
+                do {
+                    let status = try await access.migrateToSwarm(
+                        relayHost: relayHost,
+                        linuxSshHosts: linuxHosts,
+                        confirmedChangedIDs: confirmedIDs,
+                        onStatus: progress
+                    )
+                    return "Migration complete (epoch \(status.epoch ?? 1)). Secondary Macs can now join using the QR/URL below."
+                } catch let changed as MigrationChangedHostIDError {
+                    let confirm = NSAlert()
+                    confirm.messageText = "Host Identity Changed for “\(changed.sshHost)”"
+                    confirm.informativeText = """
+                    Previously saved fingerprint: \(RemoteAccess.fingerprint(changed.oldID))
+                    Current host fingerprint: \(RemoteAccess.fingerprint(changed.newID))
+
+                    Only confirm if you intentionally rebuilt or replaced \(changed.sshHost).
+                    """
+                    confirm.alertStyle = .warning
+                    confirm.addButton(withTitle: "Cancel")
+                    confirm.addButton(withTitle: "Confirm Replacement")
+                    guard confirm.runModal() == .alertSecondButtonReturn else {
+                        throw RemoteAccessError("Migration cancelled because \(changed.sshHost)’s identity changed.")
+                    }
+                    confirmedIDs.insert(changed.sshHost)
+                }
+            }
         }
     }
 
@@ -582,14 +682,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        run(secondaryRunMigrateButton, status: migrationStatus, startOfferAfter: true) { [access] progress in
-            let status = try await access.migrateToSwarm(
-                relayHost: relayHost,
-                linuxSshHosts: linuxHosts,
-                onStatus: progress
-            )
-            return "Migration complete (epoch \(status.epoch ?? 1))."
-        }
+        runMigrationWithHostIDConfirmation(button: secondaryRunMigrateButton, relayHost: relayHost, linuxHosts: linuxHosts)
     }
 
     func windowWillClose(_ notification: Notification) {

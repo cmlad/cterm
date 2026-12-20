@@ -344,10 +344,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Asks for a `v=2` join URL shown on a hosting Mac's Remote Access window and joins the swarm.
     private func joinSwarmPrompt() {
-        guard let code = RemoteAccessWindowController.promptJoinSwarmCode() else { return }
         Task { @MainActor in
+            guard let req = await RemoteAccessWindowController.promptJoinSwarmRequest() else { return }
             do {
-                _ = try await RemoteAccess.shared.joinSwarm(code: code)
+                _ = try await RemoteAccess.shared.joinSwarm(code: req.code, serves: req.serves)
                 ensureConnectPanelController().present()
             } catch {
                 let failure = NSAlert(error: error)
