@@ -197,6 +197,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         ])
         stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         window.contentView = stack
+        showCode(nil)
     }
 
     private static func column(spacing: CGFloat, _ views: [NSView]) -> NSStackView {

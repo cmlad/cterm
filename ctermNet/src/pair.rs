@@ -709,7 +709,7 @@ pub async fn join(
         .total_entries
         .filter(|&n| n > 0)
         .ok_or_else(|| anyhow!("host reply missing total_entries"))?;
-    let mut entries = Vec::with_capacity(total_entries);
+    let mut entries = Vec::with_capacity(total_entries.min(4096));
     for _ in 0..total_entries {
         let chunk_line = read_line_limited(&mut reader, MAX_ENTRY_LINE, IO_TIMEOUT)
             .await

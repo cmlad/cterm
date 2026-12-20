@@ -352,23 +352,32 @@ async fn swarm_inflight_kick_and_independent_lease_teardown() {
     assert!(closed_in.is_ok(), "active session must close when relay lease expires");
     drop(active);
 
-    // Restart relay -> serve recovers and accepts new sessions from mac3.
+    // Restart relay -> serve's watcher reconnects and restores LeaseValid, then accepts mac3.
     world.restart_relay().await;
-    let mut recovered = dial::connect_with_lease_config(
-        mac3.clone(),
-        id(&mac1),
-        &[([127, 0, 0, 1], serve_addrs[0].port()).into()],
-        Duration::from_secs(10),
-        short_lease,
-    )
-    .await
-    .unwrap();
-    recovered.send.write_all(b"up").await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), recovered.recv.read_exact(&mut b2))
+    let mut recovered = None;
+    for _ in 0..30 {
+        if let Ok(mut stream) = dial::connect_with_lease_config(
+            mac3.clone(),
+            id(&mac1),
+            &[([127, 0, 0, 1], serve_addrs[0].port()).into()],
+            Duration::from_secs(5),
+            short_lease,
+        )
         .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(&b2, b"up");
+        {
+            if stream.send.write_all(b"up").await.is_ok()
+                && tokio::time::timeout(Duration::from_secs(2), stream.recv.read_exact(&mut b2))
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+            {
+                assert_eq!(&b2, b"up");
+                recovered = Some(stream);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let recovered = recovered.expect("serve must recover and accept sessions after relay restart");
 
     // 3. Push-based active-session teardown: kicking mac3 while connected closes immediately.
     client1
