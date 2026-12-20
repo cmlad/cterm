@@ -395,7 +395,7 @@ final class TabBarView: NSView {
         content.layer?.borderWidth = 1
 
         let label = NSTextField(labelWithString: title)
-        label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        label.font = TspPalette.withNerdFallback(NSFont.systemFont(ofSize: 12, weight: .medium))
         label.textColor = NSColor(srgbRed: 0xe0 / 255.0, green: 0xe0 / 255.0, blue: 0xe0 / 255.0, alpha: 1.0)
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1

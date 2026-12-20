@@ -136,8 +136,30 @@ enum TspPalette {
         unscaledBodyFont(size: size + sizeBump, weight: weight)
     }
 
+    private final class BundleToken {}
+
+    /// Registers fonts bundled in `Resources/Fonts/` for the current process so `cTerm.app` and
+    /// `ctermTests` always have Geist and Symbols Nerd Font Mono even on clean Macs.
+    private static let bundledFontsRegistered: Void = {
+        let bundles = [Bundle(for: BundleToken.self), Bundle.main]
+        for bundle in bundles {
+            guard let dir = bundle.url(forResource: "Fonts", withExtension: nil),
+                  let files = try? FileManager.default.contentsOfDirectory(
+                      at: dir,
+                      includingPropertiesForKeys: nil,
+                      options: [.skipsHiddenFiles]
+                  )
+            else { continue }
+            for url in files where url.pathExtension == "ttf" || url.pathExtension == "otf" {
+                CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+            }
+            break
+        }
+    }()
+
     /// `bodyFont` at exactly `size`, ignoring `sizeBump` (the composer editor, built outside dock renders).
     static func unscaledBodyFont(size: CGFloat, weight: NSFont.Weight = .light) -> NSFont {
+        _ = bundledFontsRegistered
         let preferredNames: [String]
         if weight >= .bold {
             preferredNames = ["Geist-Bold", "Geist-SemiBold"]
@@ -158,12 +180,19 @@ enum TspPalette {
         return withNerdFallback(NSFont.systemFont(ofSize: size, weight: weight))
     }
 
-    /// The installed Nerd Font, found the way CoreText's own fallback finds it for Plane-15 icons
-    /// (`U+F0001`); nil when none is installed.
+    /// The Nerd Font fallback, preferring any system-resolved Nerd Font (including the bundled
+    /// `SymbolsNerdFontMono-Regular.ttf`) via CoreText's Plane-15 probe (`U+F0001`).
     private nonisolated(unsafe) static let nerdFallbackDescriptor: NSFontDescriptor? = {
+        _ = bundledFontsRegistered
         let probe = CTFontCreateForString(NSFont.systemFont(ofSize: 13) as CTFont, "\u{F0001}" as CFString, CFRange(location: 0, length: 2))
         let name = CTFontCopyPostScriptName(probe) as String
-        return name == "LastResort" ? nil : NSFontDescriptor(name: name, size: 0)
+        if name != "LastResort" {
+            return NSFontDescriptor(name: name, size: 0)
+        }
+        if NSFont(name: "SymbolsNFM", size: 13) != nil {
+            return NSFontDescriptor(name: "SymbolsNFM", size: 0)
+        }
+        return nil
     }()
 
     private nonisolated(unsafe) static let nerdFallbackFonts = NSCache<NSFontDescriptor, NSFont>()
@@ -316,15 +345,16 @@ enum TspPalette {
     }
 
     static func headingFont(sans: Bool = true, size: CGFloat = 14) -> NSFont {
+        _ = bundledFontsRegistered
         let size = size + sizeBump
         if let geist = NSFont(name: "Geist-SemiBold", size: size) ?? NSFont(name: "Geist-Bold", size: size) {
-            return geist
+            return withNerdFallback(geist)
         }
-        return NSFont.systemFont(ofSize: size, weight: .semibold)
+        return withNerdFallback(NSFont.systemFont(ofSize: size, weight: .semibold))
     }
 
     static func monoFont(size: CGFloat = 12, weight: NSFont.Weight = .light) -> NSFont {
-        NSFont.monospacedSystemFont(ofSize: size + sizeBump, weight: weight)
+        withNerdFallback(NSFont.monospacedSystemFont(ofSize: size + sizeBump, weight: weight))
     }
 
     /// System font with monospaced digits, for counters and clocks.

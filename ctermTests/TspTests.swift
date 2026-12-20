@@ -732,16 +732,26 @@ final class TspTests: XCTestCase {
     }
 
     @MainActor
-    func testBmpPrivateUseIconsFallBackToInstalledNerdFont() throws {
+    func testBmpPrivateUseIconsFallBackToBundledOrInstalledNerdFont() throws {
         func resolved(_ s: String, _ font: NSFont) -> String {
             CTFontCopyPostScriptName(CTFontCreateForString(font as CTFont, s as CFString, CFRange(location: 0, length: (s as NSString).length))) as String
         }
-        // A Plane-15 icon finds the Nerd Font on its own; skip machines without one.
-        let nerd = resolved("\u{F062C}", NSFont.systemFont(ofSize: 13))
-        try XCTSkipIf(nerd == "LastResort", "no Nerd Font installed")
-        XCTAssertEqual(resolved("\u{F418}", NSFont.systemFont(ofSize: 13)), "LastResort", "premise: BMP PUA skips user fonts")
+        // Trigger bundled font registration (Geist + SymbolsNerdFontMono).
+        let light = TspPalette.bodyFont(size: 12, weight: .light)
         let medium = TspPalette.bodyFont(size: 12, weight: .medium)
+        let heading = TspPalette.headingFont(size: 14)
+        let mono = TspPalette.monoFont(size: 12)
+
+        XCTAssertEqual(light.fontName, "Geist-Light", "bundled Geist-Light should be active")
+        XCTAssertEqual(medium.fontName, "Geist-Medium", "bundled Geist-Medium should be active")
+        XCTAssertEqual(heading.fontName, "Geist-SemiBold", "bundled Geist-SemiBold should be active")
+
+        let nerd = resolved("\u{F062C}", medium)
+        XCTAssertNotEqual(nerd, "LastResort", "Plane-15 Nerd Font icon must resolve via bundled or installed Nerd Font")
+        XCTAssertEqual(resolved("\u{F418}", NSFont.systemFont(ofSize: 13)), "LastResort", "premise: BMP PUA skips user fonts")
         XCTAssertEqual(resolved("\u{F418}", medium), nerd, "omp's U+F418 branch glyph must not draw tofu")
+        XCTAssertEqual(resolved("\u{F418}", heading), nerd, "headingFont must cascade to Nerd Font")
+        XCTAssertEqual(resolved("\u{F418}", mono), nerd, "monoFont must cascade to Nerd Font")
         XCTAssertEqual(resolved("\u{F418}", TspPalette.withNerdFallback(NSFont.systemFont(ofSize: 12, weight: .medium))), nerd)
         XCTAssertNotEqual(
             TspPalette.withNerdFallback(NSFont.systemFont(ofSize: 12, weight: .regular)).fontDescriptor,
