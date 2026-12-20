@@ -136,11 +136,11 @@ enum TspPalette {
         unscaledBodyFont(size: size + sizeBump, weight: weight)
     }
 
-    private final class BundleToken {}
+    private nonisolated final class BundleToken {}
 
     /// Registers fonts bundled in `Resources/Fonts/` for the current process so `cTerm.app` and
     /// `ctermTests` always have Geist and Symbols Nerd Font Mono even on clean Macs.
-    private static let bundledFontsRegistered: Void = {
+    private nonisolated(unsafe) static let bundledFontsRegistered: Void = {
         let bundles = [Bundle(for: BundleToken.self), Bundle.main]
         for bundle in bundles {
             guard let dir = bundle.url(forResource: "Fonts", withExtension: nil),
