@@ -755,9 +755,10 @@ pub fn spawn_lease_watcher(
         let mut lease_expires = initial_lease_start.unwrap_or_else(Instant::now) + lease.ttl;
         let mut lease_expired_emitted = false;
         let mut backoff = Duration::from_millis(100);
+        let mut last_published_epoch: u64 = 0;
 
         loop {
-            // Check local swarm state before connecting.
+            // Check local swarm state before connecting and publish any epoch persisted by another process.
             let local = match load_state_swarm(&state) {
                 Ok(Some(v)) => v,
                 Ok(None) => return,
@@ -776,6 +777,10 @@ pub fn spawn_lease_watcher(
                 Ok(k) => k.public(),
                 Err(_) => return,
             };
+            if local.epoch > last_published_epoch {
+                last_published_epoch = local.epoch;
+                on_event(LeaseEvent::Updated(local.clone()));
+            }
             if !local.is_member(&self_id) {
                 on_event(LeaseEvent::Revoked(RevokeReason::SelfRevoked));
                 return;
@@ -915,6 +920,7 @@ pub fn spawn_lease_watcher(
                                                 Ok(saved) => current = saved,
                                                 Err(_) => break false,
                                             }
+                                            last_published_epoch = last_published_epoch.max(current.epoch);
                                             on_event(LeaseEvent::Updated(current.clone()));
                                             if !current.is_member(&self_id) {
                                                 on_event(LeaseEvent::Revoked(RevokeReason::SelfRevoked));
@@ -1013,6 +1019,14 @@ pub mod server {
         Forbidden(String),
     }
 
+    #[derive(Debug)]
+    pub enum AuthError {
+        /// Retryable auth failure (expired/unknown challenge, bad headers, uninitialized relay).
+        Retryable(u16, String),
+        /// Confirmed non-member in initialized swarm (revoked).
+        NotMember(String),
+    }
+
     impl RelaySwarmStore {
         pub fn open(dir: &Path) -> Result<Self> {
             Self::open_with_budget(dir, DEFAULT_BATCH_BYTE_BUDGET)
@@ -1105,47 +1119,53 @@ pub mod server {
             method: &str,
             path_and_query: &str,
             body: &[u8],
-        ) -> Result<EndpointId, String> {
+        ) -> Result<EndpointId, AuthError> {
             let id_str = headers
                 .get("x-cterm-id")
-                .ok_or_else(|| "missing X-Cterm-Id".to_string())?;
+                .ok_or_else(|| AuthError::Retryable(401, "missing X-Cterm-Id".into()))?;
             let challenge_hex = headers
                 .get("x-cterm-challenge")
-                .ok_or_else(|| "missing X-Cterm-Challenge".to_string())?;
+                .ok_or_else(|| AuthError::Retryable(401, "missing X-Cterm-Challenge".into()))?;
             let sig_b64 = headers
                 .get("x-cterm-sig")
-                .ok_or_else(|| "missing X-Cterm-Sig".to_string())?;
-            let id: EndpointId = id_str.parse().map_err(|_| "bad X-Cterm-Id".to_string())?;
+                .ok_or_else(|| AuthError::Retryable(401, "missing X-Cterm-Sig".into()))?;
+            let id: EndpointId = id_str
+                .parse()
+                .map_err(|_| AuthError::Retryable(401, "bad X-Cterm-Id".into()))?;
 
             // Atomically consume single-use challenge.
             let issued = {
                 let mut map = self.challenges.lock().expect("challenge lock");
                 map.remove(challenge_hex)
             };
-            let (issued_id, issued_at) =
-                issued.ok_or_else(|| "unknown or already used challenge".to_string())?;
+            let (issued_id, issued_at) = issued.ok_or_else(|| {
+                AuthError::Retryable(401, "unknown or already used challenge".into())
+            })?;
             if issued_id != id || issued_at.elapsed() > CHALLENGE_TTL {
-                return Err("expired or mismatched challenge".into());
+                return Err(AuthError::Retryable(401, "expired or mismatched challenge".into()));
             }
 
             let challenge_bytes = HEXLOWER
                 .decode(challenge_hex.as_bytes())
-                .map_err(|_| "bad challenge hex".to_string())?;
+                .map_err(|_| AuthError::Retryable(401, "bad challenge hex".into()))?;
             let sig_bytes = BASE64URL_NOPAD
                 .decode(sig_b64.as_bytes())
-                .map_err(|_| "bad signature encoding".to_string())?;
+                .map_err(|_| AuthError::Retryable(401, "bad signature encoding".into()))?;
             let sig_arr: [u8; 64] = sig_bytes
                 .as_slice()
                 .try_into()
-                .map_err(|_| "signature must be 64 bytes".to_string())?;
+                .map_err(|_| AuthError::Retryable(401, "signature must be 64 bytes".into()))?;
             let sig = Signature::from_bytes(&sig_arr);
             id.verify(&auth_sign_message(&challenge_bytes, method, path_and_query, body), &sig)
-                .map_err(|_| "invalid auth signature".to_string())?;
+                .map_err(|_| AuthError::Retryable(401, "invalid auth signature".into()))?;
 
+            if !self.is_initialized().await.unwrap_or(false) {
+                return Err(AuthError::Retryable(503, "swarm not yet initialized on relay".into()));
+            }
             match self.is_active_member(&id).await {
                 Ok(true) => Ok(id),
-                Ok(false) => Err("not an active swarm member".into()),
-                Err(err) => Err(format!("swarm state unavailable: {err:#}")),
+                Ok(false) => Err(AuthError::NotMember("not an active swarm member".into())),
+                Err(err) => Err(AuthError::Retryable(503, format!("swarm state unavailable: {err:#}"))),
             }
         }
 
@@ -1379,9 +1399,14 @@ pub mod server {
             .await
         {
             Ok(id) => id,
-            Err(msg) => {
+            Err(AuthError::NotMember(msg)) => {
                 let err_body = serde_json::to_vec(&serde_json::json!({"error": msg}))?;
                 return write_json_response(&mut tls, 403, "Forbidden", &err_body).await;
+            }
+            Err(AuthError::Retryable(code, msg)) => {
+                let reason = if code == 503 { "Service Unavailable" } else { "Unauthorized" };
+                let err_body = serde_json::to_vec(&serde_json::json!({"error": msg}))?;
+                return write_json_response(&mut tls, code, reason, &err_body).await;
             }
         };
         // Release pre-auth concurrency slot once caller is authenticated.
@@ -1860,5 +1885,15 @@ mod tests {
         headers.insert("x-cterm-challenge".into(), ch2);
         headers.insert("x-cterm-sig".into(), BASE64URL_NOPAD.encode(&sig2.to_bytes()));
         assert!(store.verify_auth(&headers, "GET", "/v1/swarm/log?since=0", b"").await.is_ok());
+
+        // Evicted/unknown challenge returns Retryable(401), NOT NotMember(403), so watchers retry cleanly.
+        let retry_err = store
+            .verify_auth(&headers, "GET", "/v1/swarm/log?since=0", b"")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(retry_err, server::AuthError::Retryable(401, _)),
+            "consumed/expired challenge must be Retryable(401), got {retry_err:?}"
+        );
     }
 }

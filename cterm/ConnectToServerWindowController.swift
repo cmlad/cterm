@@ -63,7 +63,11 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
     private let onOpenLocal: () -> Void
     private let onJoinSwarm: () -> Void
 
+    private static let maxPeersScrollHeight: CGFloat = 260
+
     private let peersHeading = NSTextField(labelWithString: "Swarm Servers")
+    private let peersScrollView = NSScrollView()
+    private var peersScrollHeightConstraint: NSLayoutConstraint?
     private let peersStack = NSStackView()
     private let peersStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let sshHeading = NSTextField(labelWithString: "SSH & Local")
@@ -124,6 +128,18 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
         peersStack.orientation = .vertical
         peersStack.alignment = .leading
         peersStack.spacing = 6
+        peersStack.translatesAutoresizingMaskIntoConstraints = false
+
+        peersScrollView.drawsBackground = false
+        peersScrollView.borderType = .noBorder
+        peersScrollView.hasVerticalScroller = true
+        peersScrollView.hasHorizontalScroller = false
+        peersScrollView.autohidesScrollers = true
+        peersScrollView.documentView = peersStack
+        peersScrollView.widthAnchor.constraint(equalToConstant: Self.panelWidth).isActive = true
+        let scrollHeight = peersScrollView.heightAnchor.constraint(equalToConstant: 0)
+        scrollHeight.isActive = true
+        peersScrollHeightConstraint = scrollHeight
 
         peersStatusLabel.textColor = .secondaryLabelColor
         peersStatusLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -160,7 +176,7 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
 
         let root = NSStackView(views: [
             peersHeading,
-            peersStack,
+            peersScrollView,
             peersStatusLabel,
             sshHeading,
             sshStack,
@@ -247,7 +263,11 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
             peersStack.addArrangedSubview(button)
             renderedPeerTitles.append(peer.name)
         }
-        peersStack.isHidden = peers.isEmpty
+        peersStack.layoutSubtreeIfNeeded()
+        let contentHeight = peersStack.fittingSize.height
+        peersStack.frame = NSRect(x: 0, y: 0, width: Self.panelWidth, height: contentHeight)
+        peersScrollView.isHidden = peers.isEmpty
+        peersScrollHeightConstraint?.constant = peers.isEmpty ? 0 : min(contentHeight, Self.maxPeersScrollHeight)
         if access.isSwarmEnabled {
             if let err = access.lastSwarmError, peers.isEmpty {
                 peersStatusLabel.stringValue = err

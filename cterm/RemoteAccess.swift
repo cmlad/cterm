@@ -368,10 +368,9 @@ final class RemoteAccess {
 
     func shutdown() {
         stopSwarmWatcher()
+        cancelPairing()
         devServe?.terminate()
         devServe = nil
-        offerProcess?.terminate()
-        offerProcess = nil
     }
 
     /// Restarts `cterm-net serve` and waits up to 3s for a fresh `serve-addrs` file.

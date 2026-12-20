@@ -377,11 +377,15 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let gen = offerGeneration
         lastOfferDeniedLabel = nil
         pairingTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, self.offerGeneration == gen, self.isWindowOpen, !Task.isCancelled else { return }
             do {
                 let joined = try await self.access.startJoinOffer(
                     onCode: { [weak self] code in
-                        guard let self, self.offerGeneration == gen, self.isWindowOpen else { return }
+                        guard let self else { return }
+                        guard self.offerGeneration == gen, self.isWindowOpen else {
+                            self.access.cancelPairing()
+                            return
+                        }
                         self.showCode(code)
                         self.setStatus(self.macStatus, "Scan or paste this URL on another Mac on the same network. Single-use, valid for 10 minutes.")
                     },

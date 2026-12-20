@@ -445,16 +445,29 @@ async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
                     let _ = tx.send(ev);
                 },
             );
+            let mut emit_on_recovery = true;
             while let Some(ev) = rx.recv().await {
                 match ev {
                     LeaseEvent::Updated(v) => {
+                        emit_on_recovery = false;
                         println!("{}", swarm::status_json(&state, &v, false)?);
+                    }
+                    LeaseEvent::LeaseValid => {
+                        if emit_on_recovery {
+                            emit_on_recovery = false;
+                            if let Some(v) = swarm::load_state_swarm(&state)? {
+                                println!("{}", swarm::status_json(&state, &v, false)?);
+                            }
+                        }
                     }
                     LeaseEvent::Revoked(RevokeReason::SelfRevoked) => {
                         eprintln!("cterm-net: revoked from swarm");
                         return Ok(ExitCode::from(2));
                     }
-                    LeaseEvent::LeaseValid | LeaseEvent::Revoked(_) => {}
+                    LeaseEvent::Revoked(RevokeReason::LeaseExpired(_)) => {
+                        emit_on_recovery = true;
+                    }
+                    LeaseEvent::Revoked(RevokeReason::PeerRevoked(_)) => {}
                 }
             }
         }

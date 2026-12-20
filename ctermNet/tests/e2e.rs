@@ -53,9 +53,15 @@ impl World {
 
     async fn restart_relay(&mut self) {
         self.relay = None;
-        tokio::time::sleep(Duration::from_millis(100)).await;
         let ip = "127.0.0.1".parse().unwrap();
-        self.relay = Some(relay::spawn(ip, &self.relay_dir, self.relay_listen).await.unwrap());
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Ok(server) = relay::spawn(ip, &self.relay_dir, self.relay_listen).await {
+                self.relay = Some(server);
+                return;
+            }
+        }
+        panic!("relay failed to rebind {}", self.relay_listen);
     }
 
     /// A machine's state directory; with `on_relay`, it uses the relay and the relay lets it in (legacy).
@@ -703,4 +709,80 @@ async fn swarm_host_started_before_relay_init_recovers_without_restart() {
         .unwrap()
         .unwrap();
     assert_eq!(&buf, b"ok");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_serve_closes_raw_peer_when_disk_kick_persisted_during_reconnect() {
+    // Verifies P1 fix: a raw peer with NO dial-side revocation watcher connects to `host`.
+    // While `host`'s watch briefly disconnects and reconnects (well before lease expiry),
+    // another process persists a kick of `peer` to `host`'s disk and commits it on the relay.
+    // On reconnect, `host`'s watcher must publish the newer disk epoch to `SessionGate` and
+    // close the raw peer's active connection even though the relay sends no new entry on watch.
+    let mut world = World::new().await;
+    let host = world.machine("host", false);
+    let peer = world.machine("peer", false);
+    let host_key = host.node_key().unwrap();
+
+    let genesis = swarm::create_genesis(
+        &host_key,
+        "host",
+        true,
+        RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
+        vec![MemberRecord {
+            id: id(&peer),
+            label: "peer".into(),
+            role: Role::Admin,
+            serves: false,
+        }],
+    )
+    .unwrap();
+    let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
+    swarm::install_verified_log(&host, &gbytes).unwrap();
+    swarm::install_verified_log(&peer, &gbytes).unwrap();
+    relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
+
+    // Long lease TTL so lease expiry does NOT close the session — only publishing the disk kick does.
+    let long_lease = LeaseConfig {
+        ttl: Duration::from_secs(30),
+        heartbeat: Duration::from_millis(300),
+    };
+    world.host_with_lease(host.clone(), long_lease).await;
+
+    // Connect a RAW peer directly (no dial-side watcher!).
+    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(host.path("serve-addrs"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    let ep_peer = endpoint::bind(&peer, &[], Relay::Off).await.unwrap();
+    let addr_host =
+        EndpointAddr::new(id(&host)).with_ip_addr(([127, 0, 0, 1], serve_addrs[0].port()).into());
+    let conn = ep_peer.connect(addr_host, MUX_ALPN).await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"hi").await.unwrap();
+    let mut b = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut b))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&b, b"hi");
+
+    // Restart relay (drops host's watch stream while lease is still valid for ~30s), then
+    // commit kick of `peer` via ControlClient (which persists epoch 2 to `host`'s disk!).
+    world.restart_relay().await;
+    let client = ControlClient::from_state(&host).unwrap();
+    client
+        .commit_with_rebase(&host, Duration::from_secs(5), |cur| {
+            swarm::propose_kick(cur, &host_key, id(&peer))
+        })
+        .await
+        .unwrap();
+
+    // Host's reconnecting watcher must publish epoch 2 from disk and close the raw peer's conn!
+    let closed = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+    assert!(
+        closed.is_ok(),
+        "host must close raw peer connection when disk-persisted kick is loaded on watch reconnect"
+    );
+    ep_peer.close().await;
 }
