@@ -29,6 +29,7 @@ final class MuxClient {
     enum Transport: Equatable, Sendable {
         case unixSocket(MuxEndpoint)
         case ssh(host: String)
+        case peer(MuxPeerHost)
     }
 
     weak var delegate: MuxClientDelegate?
@@ -40,6 +41,7 @@ final class MuxClient {
         switch transport {
         case .unixSocket(let ep): ep
         case .ssh(let host): MuxEndpoint(socketPath: "ssh://\(host)", isDefault: false)
+        case .peer(let host): MuxEndpoint(socketPath: "peer://\(host.id)", isDefault: false)
         }
     }
     var isDefaultLocal: Bool {
@@ -93,6 +95,10 @@ final class MuxClient {
         self.transport = .ssh(host: sshHost)
     }
 
+    init(peer: MuxPeerHost) {
+        self.transport = .peer(peer)
+    }
+
     convenience init(arguments: [String] = CommandLine.arguments, environment: [String: String] = ProcessInfo.processInfo.environment) throws {
         try self.init(endpoint: MuxEndpoint.resolve(arguments: arguments, environment: environment))
     }
@@ -105,6 +111,13 @@ final class MuxClient {
             connectOnQueue(path: ep.path)
         case .ssh(let host):
             connectOverSsh(host: host)
+        case .peer(let host):
+            do {
+                let connection = try MuxPeerTransport.connect(host)
+                adoptConnectedSocket(connection.socketFD, sshPID: connection.pid, sshStderrFD: connection.stderrFD)
+            } catch {
+                fail(error)
+            }
         }
     }
 
@@ -165,6 +178,11 @@ final class MuxClient {
     /// Stops the remote daemon serving this connection (ending every pane it owns) and reconnects,
     /// which starts the cterm-mux build installed on the host.
     func restartRemoteDaemon() async throws {
+        if case .peer(let host) = transport {
+            throw NSError(domain: "cterm.mux", code: Int(ENOTSUP), userInfo: [
+                NSLocalizedDescriptionKey: "Restarting the server is not available over remote access; restart it in a window on \(host.name) itself.",
+            ])
+        }
         guard case .ssh(let host) = transport else {
             throw NSError(domain: "cterm.mux", code: Int(ENOTCONN), userInfo: [
                 NSLocalizedDescriptionKey: "Not connected to a remote multiplexer.",
@@ -580,11 +598,20 @@ final class MuxClient {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         disconnectTransport()
         guard !intentionallyDisconnected, state != .displaced else { return }
-        if case .ssh(let host) = transport, !hadAttachedInstance {
-            let detail = "cterm-mux proxy on \(host) exited before the multiplexer handshake"
-                + (stderrText.isEmpty ? "." : ":\n\(stderrText)")
-            fail(MuxSshError.sshFailed(detail))
-            return
+        if !hadAttachedInstance {
+            switch transport {
+            case .ssh(let host):
+                let detail = "cterm-mux proxy on \(host) exited before the multiplexer handshake"
+                    + (stderrText.isEmpty ? "." : ":\n\(stderrText)")
+                fail(MuxSshError.sshFailed(detail))
+                return
+            case .peer(let host):
+                let detail = stderrText.replacingOccurrences(of: "cterm-net: ", with: "")
+                fail(MuxPeerError.dialFailed(host: host.name, detail: detail))
+                return
+            case .unixSocket:
+                break
+            }
         }
         delegate?.muxClientTransportClosed(self)
         state = .disconnected

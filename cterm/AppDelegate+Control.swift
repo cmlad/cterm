@@ -71,8 +71,66 @@ extension AppDelegate {
         case "view_tree":
             return handleControlViewTree(command)
 
+        case "remote_access":
+            return await handleControlRemoteAccess(command)
+
         default:
             return ["ok": false, "error": "unknown cmd '\(cmd)'"]
+        }
+    }
+
+    // MARK: - Remote Access
+
+    /// The Remote Access window's operations, for automation: `op` = `status`, `setup_relay`
+    /// (`ssh_host`, optional `ip`), `hosting` (`enabled`), `pair_offer` (returns the code; the
+    /// offer keeps waiting in the background), `pair_with` (`code`; pairs and opens the host),
+    /// `enable_linux_host` (`ssh_host`).
+    private func handleControlRemoteAccess(_ command: [String: Any]) async -> [String: Any] {
+        let access = RemoteAccess.shared
+        do {
+            switch command["op"] as? String {
+            case "status":
+                let devices = (try? await access.devices()) ?? []
+                return [
+                    "ok": true,
+                    "node_id": (try? await access.nodeID()) ?? NSNull(),
+                    "relay": access.relayURL ?? NSNull(),
+                    "relay_admin_host": access.relayAdminHost ?? NSNull(),
+                    "hosting": access.hostingEnabled,
+                    "devices": devices.map { ["id": $0.id, "label": $0.label] },
+                    "paired_hosts": access.pairedHosts.map { ["id": $0.id, "name": $0.name, "addrs": $0.addrs] },
+                ]
+            case "setup_relay":
+                let warning = try await access.setUpRelay(
+                    sshHost: command["ssh_host"] as? String ?? "",
+                    ip: command["ip"] as? String ?? ""
+                ) { _ in }
+                return ["ok": true, "warning": warning ?? NSNull()]
+            case "hosting":
+                try await access.setHostingEnabled(command["enabled"] as? Bool ?? false)
+                return ["ok": true]
+            case "pair_offer":
+                let code = AsyncStream<String>.makeStream()
+                Task { @MainActor in
+                    _ = try? await access.pairDevice { code.continuation.yield($0) }
+                    code.continuation.finish()
+                }
+                for await first in code.stream {
+                    return ["ok": true, "code": first]
+                }
+                return ["ok": false, "error": "cterm-net offer printed no code (is hosting on?)"]
+            case "pair_with":
+                let host = try await access.pairWithHost(code: command["code"] as? String ?? "")
+                connectToPeerHost(host)
+                return ["ok": true, "id": host.id, "name": host.name]
+            case "enable_linux_host":
+                let host = try await access.enableLinuxHost(sshHost: command["ssh_host"] as? String ?? "") { _ in }
+                return ["ok": true, "id": host.id, "name": host.name]
+            default:
+                return ["ok": false, "error": "remote_access needs op: status, setup_relay, hosting, pair_offer, pair_with, enable_linux_host"]
+            }
+        } catch {
+            return ["ok": false, "error": error.localizedDescription]
         }
     }
 
@@ -244,6 +302,16 @@ extension AppDelegate {
         guard let path = command["path"] as? String, !path.isEmpty else {
             return ["ok": false, "error": "screenshot requires 'path'"]
         }
+        if command["target"] as? String == "remote_access" {
+            do {
+                let view = RemoteAccessWindowController.contentForInspection(pairingCode: command["pairing_code"] as? String)
+                let scale = CGFloat((command["scale"] as? NSNumber)?.doubleValue ?? 2.0)
+                let res = try ViewSnapshotter.renderView(view, to: URL(fileURLWithPath: path), scale: scale)
+                return ["ok": true, "path": path, "width": res.width, "height": res.height, "method": "view"]
+            } catch {
+                return ["ok": false, "error": error.localizedDescription]
+            }
+        }
         guard let controller = resolveWindowController(command), let window = controller.window else {
             return ["ok": false, "error": "no matching window"]
         }
@@ -318,6 +386,13 @@ extension AppDelegate {
     }
 
     private func handleControlAudit(_ command: [String: Any]) -> [String: Any] {
+        if command["target"] as? String == "remote_access" {
+            var dict = ViewLayoutAudit.audit(
+                RemoteAccessWindowController.contentForInspection(pairingCode: command["pairing_code"] as? String)
+            ).toDictionary()
+            dict["ok"] = true
+            return dict
+        }
         guard let controller = resolveWindowController(command), let window = controller.window else {
             return ["ok": false, "error": "no matching window"]
         }
@@ -349,6 +424,14 @@ extension AppDelegate {
         }
         if name == "toggle_quick_omp" {
             toggleQuickOmp()
+            return ["ok": true]
+        }
+        if name == "connect_peer" {
+            guard let id = command["id"] as? String, !id.isEmpty,
+                  let label = command["label"] as? String, !label.isEmpty else {
+                return ["ok": false, "error": "connect_peer requires 'id' and 'label'"]
+            }
+            connectToPeerHost(MuxPeerHost(id: id, name: label, addrs: command["addrs"] as? [String] ?? []))
             return ["ok": true]
         }
         if name == "restart_server" {

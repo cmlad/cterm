@@ -26,7 +26,8 @@ nonisolated enum MuxSshError: LocalizedError {
     }
 }
 
-nonisolated struct MuxSshConnection: Sendable {
+/// A spawned stdio proxy (`ssh … cterm-mux proxy` or `cterm-net dial`) carrying the mux protocol.
+nonisolated struct MuxProxyConnection: Sendable {
     let socketFD: Int32
     let stderrFD: Int32
     let pid: pid_t
@@ -52,7 +53,7 @@ nonisolated enum MuxSshBootstrap {
     static func prepareAndConnect(
         host rawHost: String,
         onStatus: @escaping @Sendable (String) -> Void
-    ) async throws -> MuxSshConnection {
+    ) async throws -> MuxProxyConnection {
         let host = try validateHost(rawHost)
         let resourcesURL = Bundle.main.resourceURL
         let macHelperURL = Bundle.main.executableURL?
@@ -102,20 +103,8 @@ nonisolated enum MuxSshBootstrap {
                         ? "Installing cterm-mux on \(host) (\(remoteOS) \(remoteArch))…"
                         : "Updating cterm-mux on \(host): \(remoteVersion) → \(MuxProtocolVersion.daemonBuildTag)…"
                 )
-                let rawBinaryData = try Data(contentsOf: localBinaryURL)
+                try uploadBinary(host: host, localURL: localBinaryURL, name: "cterm-mux", remoteHasGunzip: remoteHasGunzip)
                 try Task.checkCancellation()
-                let compressed = remoteHasGunzip ? gzipCompress(rawBinaryData) : nil
-                let uploadData = compressed ?? rawBinaryData
-                let unpacker = compressed != nil ? "gunzip" : "cat"
-                let installCmd = #"/bin/sh -c 'mkdir -p "$HOME/.local/bin" && tmp="$HOME/.local/bin/.cterm-mux.$$" && "# + unpacker + #" > "$tmp" && chmod 700 "$tmp" && mv -f "$tmp" "$HOME/.local/bin/cterm-mux"'"#
-                let install = try runSshCommand(host: host, command: installCmd, stdinData: uploadData)
-                try Task.checkCancellation()
-                guard install.status == 0 else {
-                    let detail = install.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    throw MuxSshError.uploadFailed(
-                        "\(host): " + (detail.isEmpty ? "exit status \(install.status)" : detail)
-                    )
-                }
             }
 
             if remoteOS == "Linux" {
@@ -140,8 +129,26 @@ nonisolated enum MuxSshBootstrap {
             guard rc == 0, sockFD >= 0, pid > 0 else {
                 throw MuxSshError.sshFailed("Failed to launch ssh proxy: \(String(cString: strerror(rc)))")
             }
-            return MuxSshConnection(socketFD: sockFD, stderrFD: errFD, pid: pid)
+            return MuxProxyConnection(socketFD: sockFD, stderrFD: errFD, pid: pid)
         }.value
+    }
+
+    /// Installs `localURL` as `~/.local/bin/<name>` on `host` (atomically; gzipped on the wire
+    /// when the host has gunzip). `name` must be a plain file name.
+    static func uploadBinary(host: String, localURL: URL, name: String, remoteHasGunzip: Bool) throws {
+        let rawBinaryData = try Data(contentsOf: localURL)
+        let compressed = remoteHasGunzip ? gzipCompress(rawBinaryData) : nil
+        let unpacker = compressed != nil ? "gunzip" : "cat"
+        let installCmd = #"/bin/sh -c 'mkdir -p "$HOME/.local/bin" && tmp="$HOME/.local/bin/."#
+            + name + #".$$" && "# + unpacker + #" > "$tmp" && chmod 700 "$tmp" && mv -f "$tmp" "$HOME/.local/bin/"#
+            + name + #""'"#
+        let install = try runSshCommand(host: host, command: installCmd, stdinData: compressed ?? rawBinaryData)
+        guard install.status == 0 else {
+            let detail = install.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw MuxSshError.uploadFailed(
+                "\(host): " + (detail.isEmpty ? "exit status \(install.status)" : detail)
+            )
+        }
     }
 
     /// Stops the default cterm-mux daemon on `host`, ending every pane it owns.
@@ -235,13 +242,13 @@ nonisolated enum MuxSshBootstrap {
         return result.isEmpty ? nil : result
     }
 
-    private struct SshCommandResult {
+    struct SshCommandResult {
         let status: Int32
         let stdout: String
         let stderr: String
     }
 
-    private static func runSshCommand(
+    static func runSshCommand(
         host: String,
         command: String,
         stdinData: Data?

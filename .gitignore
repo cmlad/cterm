@@ -1,5 +1,6 @@
 .build/
 build/
+ctermNet/target/
 DerivedData/
 xcuserdata/
 *.xcworkspace/xcuserdata/

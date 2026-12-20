@@ -20,7 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private var connectingPanel: NSPanel?
     private var connectingLabel: NSTextField?
-    private var connectingHost: String?
+    private var connectingKey: String?
 
     private var windowNumberHintMonitor: Any?
     private var windowNumberHintTimer: Timer?
@@ -98,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 try startLocalSession(runtime: runtime)
             }
             if !noActivate {
+                RemoteAccess.shared.resumeHosting()
                 // Test/agent instances never take the user's system-wide hotkey.
                 QuickOmpHotKey.register { [weak self] in self?.toggleQuickOmp() }
                 NSApp.activate(ignoringOtherApps: true)
@@ -130,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private func startLocalSession(runtime: GhosttyRuntime) throws {
         guard localSession == nil else { return }
         let client = try MuxClient()
+        RemoteAccess.shared.muxSocketPath = client.isDefaultLocal ? nil : client.endpoint.path
         let session = MuxWorkspaceSession(
             appDelegate: self,
             runtime: runtime,
@@ -243,6 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             self.windowNumberHintMonitor = nil
         }
         dismissConnectingPanel()
+        RemoteAccess.shared.shutdown()
         for session in allSessions {
             session.shutdownAllWindows()
         }
@@ -314,6 +317,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         let recent = recentRemoteHosts
         let hosts = recent + SshConfigParser.hostAliases().filter { !recent.contains($0) }
+        let paired = RemoteAccess.shared.pairedHosts
+        var chosenPeer: MuxPeerHost?
         let alert = NSAlert()
         alert.messageText = "Connect to Remote Server"
         alert.informativeText = recent.isEmpty
@@ -321,6 +326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             : "Pick a recent host (⌘1–⌘9, or arrows then Return), choose one from ~/.ssh/config, or enter a hostname / user@host. cTerm will connect over SSH and install or update cterm-mux on the host automatically."
         alert.addButton(withTitle: "Connect")
         alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Pair with Code…")
 
         let width: CGFloat = 320
         let combo = NSComboBox(frame: NSRect(x: 0, y: 0, width: width, height: 26))
@@ -343,36 +349,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
             return button
         }
-        if hostButtons.isEmpty {
+        // Paired hosts connect through cterm-net, not SSH: clicking one connects to it directly.
+        let peerButtons = paired.map { peer in
+            let button = RecentHostButton(host: peer.name, shortcut: nil)
+            button.title = "⇄   \(peer.name)"
+            button.toolTip = "Paired host \(peer.name) (\(peer.id.prefix(12))…), reached through cterm-net"
+            button.onPress = { [weak alert] _ in
+                chosenPeer = peer
+                alert?.buttons.first?.performClick(nil)
+            }
+            return button
+        }
+        let buttons = peerButtons + hostButtons
+        if buttons.isEmpty {
             alert.accessoryView = combo
             alert.window.initialFirstResponder = combo
         } else {
-            let stack = NSStackView(views: hostButtons + [combo])
+            let stack = NSStackView(views: buttons + [combo])
             stack.orientation = .vertical
             stack.alignment = .leading
             stack.spacing = 6
-            stack.setCustomSpacing(12, after: hostButtons[hostButtons.count - 1])
+            stack.setCustomSpacing(12, after: buttons[buttons.count - 1])
             for view in stack.arrangedSubviews {
                 view.widthAnchor.constraint(equalToConstant: width).isActive = true
             }
             stack.frame = NSRect(origin: .zero, size: NSSize(width: width, height: stack.fittingSize.height))
             alert.accessoryView = stack
             alert.layout()
-            // Tab / arrows cycle recent hosts → host field → first recent host.
-            for (button, next) in zip(hostButtons, hostButtons.dropFirst()) {
-                button.nextKeyView = next
+            alert.window.initialFirstResponder = combo
+            if !hostButtons.isEmpty {
+                // Tab / arrows cycle recent hosts → host field → first recent host.
+                for (button, next) in zip(hostButtons, hostButtons.dropFirst()) {
+                    button.nextKeyView = next
+                }
+                hostButtons[hostButtons.count - 1].nextKeyView = combo
+                combo.nextKeyView = hostButtons[0]
+                alert.window.initialFirstResponder = hostButtons[0]
             }
-            hostButtons[hostButtons.count - 1].nextKeyView = combo
-            combo.nextKeyView = hostButtons[0]
-            alert.window.initialFirstResponder = hostButtons[0]
         }
 
         NSApp.activate(ignoringOtherApps: true)
         let response = alert.runModal()
+        if response == .alertThirdButtonReturn {
+            pairWithHost()
+            return
+        }
         guard response == .alertFirstButtonReturn else { return }
+        if let chosenPeer {
+            connectToPeerHost(chosenPeer)
+            return
+        }
         let host = combo.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty else { return }
         connectToRemoteServer(host: host)
+    }
+
+    /// Asks for a pairing code shown by another Mac (Remote Access › Pair a Device), pairs with
+    /// it on this network, and opens it.
+    private func pairWithHost() {
+        let alert = NSAlert()
+        alert.messageText = "Pair with a Host"
+        alert.informativeText = "On the other Mac, open File › Remote Access and click Pair a Device, then paste its code here. Both Macs must be on the same network."
+        alert.addButton(withTitle: "Pair")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        field.placeholderString = "cterm://pair?…"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let code = field.stringValue
+        Task { @MainActor in
+            do {
+                connectToPeerHost(try await RemoteAccess.shared.pairWithHost(code: code))
+            } catch {
+                let failure = NSAlert(error: error)
+                failure.messageText = "Could Not Pair"
+                failure.runModal()
+            }
+        }
+    }
+
+    @objc func showRemoteAccess(_ sender: Any?) {
+        RemoteAccessWindowController.show()
     }
 
     /// Recent-host quick pick in the Connect dialog: focusable without Full Keyboard Access,
@@ -383,16 +441,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         var onFocus: ((String) -> Void)?
         var onPress: ((String) -> Void)?
 
-        init(host: String, shortcut: Int) {
+        init(host: String, shortcut: Int?) {
             self.host = host
             super.init(frame: .zero)
             setButtonType(.momentaryPushIn)
             bezelStyle = .rounded
-            title = "⌘\(shortcut)   \(host)"
+            title = shortcut.map { "⌘\($0)   \(host)" } ?? host
             alignment = .left
             lineBreakMode = .byTruncatingMiddle
-            keyEquivalent = "\(shortcut)"
-            keyEquivalentModifierMask = .command
+            if let shortcut {
+                keyEquivalent = "\(shortcut)"
+                keyEquivalentModifierMask = .command
+            }
             toolTip = host
             target = self
             action = #selector(press)
@@ -498,7 +558,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func connectToRemoteServer(host rawHost: String) {
-        guard let runtime else { return }
         let host: String
         do {
             host = try MuxSshBootstrap.validateHost(rawHost)
@@ -513,43 +572,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return
         }
 
-        if let existing = remoteSessions[host] {
+        openRemoteSession(key: host, name: host, client: MuxClient(sshHost: host)) { [weak self] in
+            self?.rememberRemoteHost(host)
+        }
+    }
+
+    /// Opens a window on a host paired for remote access, reached through `cterm-net`.
+    func connectToPeerHost(_ peer: MuxPeerHost) {
+        openRemoteSession(key: "peer:\(peer.id)", name: peer.name, client: MuxClient(peer: peer), onReady: nil)
+    }
+
+    /// `key` identifies the remote server among open sessions; `name` is what windows and the
+    /// connecting panel show.
+    private func openRemoteSession(key: String, name: String, client: MuxClient, onReady: (() -> Void)?) {
+        guard let runtime else { return }
+        if let existing = remoteSessions[key] {
             existing.bringToFront()
             return
         }
 
-        let client = MuxClient(sshHost: host)
         let session = MuxWorkspaceSession(
             appDelegate: self,
             runtime: runtime,
             muxClient: client,
-            remoteHost: host
+            remoteHost: name
         )
-        remoteSessions[host] = session
-        showConnectingPanel(host: host, status: "Connecting to \(host)…")
+        remoteSessions[key] = session
+        if !noActivate {
+            showConnectingPanel(key: key, title: name, status: "Connecting to \(name)…")
+        }
 
         session.onConnectionStatus = { [weak self] status in
-            guard let self, self.connectingHost == host else { return }
+            guard let self, self.connectingKey == key else { return }
             self.connectingLabel?.stringValue = status
         }
         session.onAttachReady = { [weak self, weak session] in
             guard let self else { return }
-            if session?.muxAttachReady == true { self.rememberRemoteHost(host) }
-            guard self.connectingHost == host else { return }
+            if session?.muxAttachReady == true { onReady?() }
+            guard self.connectingKey == key else { return }
             self.dismissConnectingPanel()
         }
         session.onDidClose = { [weak self] in
             guard let self else { return }
-            if self.connectingHost == host {
+            if self.connectingKey == key {
                 self.dismissConnectingPanel()
             }
-            self.remoteSessions.removeValue(forKey: host)
+            self.remoteSessions.removeValue(forKey: key)
             self.updateDockBadge()
         }
         session.connect()
     }
 
-    private func showConnectingPanel(host: String, status: String) {
+    private func showConnectingPanel(key: String, title: String, status: String) {
         dismissConnectingPanel()
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 380, height: 112),
@@ -557,7 +631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             backing: .buffered,
             defer: false
         )
-        panel.title = "Connecting to \(host)"
+        panel.title = "Connecting to \(title)"
         panel.isFloatingPanel = true
         panel.center()
 
@@ -583,12 +657,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         panel.contentView = content
         connectingPanel = panel
         connectingLabel = label
-        connectingHost = host
+        connectingKey = key
         panel.makeKeyAndOrderFront(nil)
     }
 
     @objc private func cancelRemoteConnect(_ sender: Any?) {
-        guard let host = connectingHost else {
+        guard let host = connectingKey else {
             dismissConnectingPanel()
             return
         }
@@ -601,7 +675,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         connectingPanel?.close()
         connectingPanel = nil
         connectingLabel = nil
-        connectingHost = nil
+        connectingKey = nil
     }
 
     @IBAction func closePaneOrWindow(_ sender: Any?) {
@@ -828,6 +902,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         disconnectItem.target = self
         let restartItem = fileMenu.addItem(withTitle: "Restart Local Server…", action: #selector(restartServer(_:)), keyEquivalent: "")
         restartItem.target = self
+        let remoteAccessItem = fileMenu.addItem(withTitle: "Remote Access…", action: #selector(showRemoteAccess(_:)), keyEquivalent: "")
+        remoteAccessItem.target = self
         fileMenu.addItem(.separator())
         let closeItem = fileMenu.addItem(withTitle: "Close Pane", action: #selector(closePaneOrWindow(_:)), keyEquivalent: "w")
         closeItem.target = self

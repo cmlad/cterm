@@ -629,6 +629,97 @@ final class ControlServerTests: XCTestCase {
         XCTAssertNil(try quickWindow(second))
     }
 
+    /// A paired host opens in its own window over `cterm-net dial`. A stand-in for `cterm-net`
+    /// records its arguments and runs `cterm-mux proxy` against a second isolated mux, so the test
+    /// covers spawn → socketpair → mux handshake → shell without a network.
+    func testPeerHostAttachesThroughCtermNet() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
+        )
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-e2e-peer-mux-\(runID).sock"
+        let peerSock = "/tmp/cterm-e2e-peer-remote-\(runID).sock"
+        let ctrlSock = "/tmp/cterm-e2e-peer-ctrl-\(runID).sock"
+        let argsPath = "/tmp/cterm-e2e-peer-args-\(runID).txt"
+        let markerPath = "/tmp/cterm-e2e-peer-marker-\(runID).txt"
+        let fakeNet = "/tmp/cterm-e2e-peer-net-\(runID).sh"
+        try """
+        #!/bin/sh
+        printf '%s\\n' "$@" > '\(argsPath)'
+        exec '\(muxBin.path)' proxy --socket '\(peerSock)'
+        """.write(toFile: fakeNet, atomically: true, encoding: .utf8)
+        chmod(fakeNet, 0o700)
+
+        var muxes: [Process] = []
+        for sock in [muxSock, peerSock] {
+            let mux = Process()
+            mux.executableURL = muxBin
+            mux.arguments = ["serve", "--socket", sock]
+            mux.standardOutput = FileHandle.nullDevice
+            mux.standardError = FileHandle.nullDevice
+            try mux.run()
+            muxes.append(mux)
+        }
+        var env = ProcessInfo.processInfo.environment
+        for key in ["CTERM_MUX_SOCKET", "CTERM_CONTROL_SOCKET", "TERN_PANE_SOCKET", "TERN_BLOCK_ID"] {
+            env.removeValue(forKey: key)
+        }
+        env["CTERM_NET_PATH"] = fakeNet
+        let app = Process()
+        app.executableURL = appBin
+        app.environment = env
+        app.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
+        app.standardOutput = FileHandle.nullDevice
+        app.standardError = FileHandle.nullDevice
+        defer {
+            if app.isRunning { app.terminate() }
+            for mux in muxes where mux.isRunning { mux.terminate() }
+            for path in [muxSock, peerSock, ctrlSock, argsPath, markerPath, fakeNet] { unlink(path) }
+        }
+        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0), Self.waitForFile(peerSock, timeoutSeconds: 5.0) else {
+            return XCTFail("cterm-mux failed to bind its sockets")
+        }
+        try app.run()
+        XCTAssertTrue(Self.waitForFile(ctrlSock, timeoutSeconds: 8.0), "cterm.app failed to bind \(ctrlSock)")
+        let idle = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 6000])
+        XCTAssertEqual(idle["mux_ready"] as? Bool, true, "local mux did not attach: \(idle)")
+
+        let peerID = String(repeating: "ab", count: 32)
+        let connect = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "action", "name": "connect_peer", "id": peerID, "label": "peerbox", "addrs": ["192.0.2.7:4242"],
+        ])
+        XCTAssertEqual(connect["ok"] as? Bool, true, "\(connect)")
+
+        func peerWindow() -> Int? {
+            guard let state = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"]),
+                  let windows = state["windows"] as? [[String: Any]] else { return nil }
+            return windows.first { window in
+                let panes = ((window["tabs"] as? [[String: Any]]) ?? []).flatMap { ($0["panes"] as? [[String: Any]]) ?? [] }
+                return (window["title"] as? String)?.hasPrefix("[peerbox]") == true
+                    && !panes.isEmpty && panes.allSatisfy { $0["is_mux_ready"] as? Bool == true }
+            }?["index"] as? Int
+        }
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 10.0) { peerWindow() != nil }, "no ready [peerbox] window")
+        let args = try String(contentsOfFile: argsPath, encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(Array(args.prefix(1)), ["--state-dir"])
+        XCTAssertEqual(Array(args.dropFirst(2)), ["dial", "--addr", "192.0.2.7:4242", peerID])
+
+        let window = try XCTUnwrap(peerWindow())
+        let sent = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "send_pty", "window": window, "text": "echo CTERM_PEER_OK > '\(markerPath)'\n",
+        ])
+        XCTAssertEqual(sent["ok"] as? Bool, true, "\(sent)")
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            (try? String(contentsOfFile: markerPath, encoding: .utf8))?.contains("CTERM_PEER_OK") == true
+        }, "the peer window's shell did not run the command")
+    }
+
     private nonisolated static func waitForFile(_ path: String, timeoutSeconds: TimeInterval) -> Bool {
         waitForCondition(timeoutSeconds: timeoutSeconds) {
             FileManager.default.fileExists(atPath: path)

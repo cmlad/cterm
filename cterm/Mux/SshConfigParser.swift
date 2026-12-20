@@ -212,9 +212,11 @@ nonisolated enum MuxSshRemoteScripts {
     WantedBy=default.target
     """
 
-    static func linuxUserServiceInstallCommand() -> String {
+    /// Shell prologue that makes `systemctl --user` usable (enabling linger if the user manager
+    /// is not running yet), or runs `unavailable` when the host has no systemd user manager.
+    static func linuxSystemdUserPreamble(unavailable: String) -> String {
         """
-        if [ ! -d /run/systemd/system ] || ! command -v systemctl >/dev/null 2>&1; then exit 0; fi
+        if [ ! -d /run/systemd/system ] || ! command -v systemctl >/dev/null 2>&1; then \(unavailable); fi
         uid=$(id -u)
         user=$(id -un)
         if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$uid" ] && [ -w "/run/user/$uid" ]; then
@@ -233,7 +235,13 @@ nonisolated enum MuxSshRemoteScripts {
                 n=$((n + 1))
             done
         fi
-        if ! systemctl --user show-environment >/dev/null 2>&1; then exit 0; fi
+        if ! systemctl --user show-environment >/dev/null 2>&1; then \(unavailable); fi
+        """
+    }
+
+    static func linuxUserServiceInstallCommand() -> String {
+        """
+        \(linuxSystemdUserPreamble(unavailable: "exit 0"))
         unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
         unit_path="$unit_dir/cterm-mux.service"
         mkdir -p "$unit_dir"
@@ -264,6 +272,51 @@ nonisolated enum MuxSshRemoteScripts {
                 loginctl enable-linger "$user" >/dev/null 2>&1 || true
             fi
         fi
+        """
+    }
+
+    /// Installs `<name>.service` as a systemd user unit, enables it and (re)starts it so it runs
+    /// the current binary. Unlike the mux unit this one is required: the script fails when the
+    /// host has no systemd user manager or the service does not stay up.
+    static func linuxUserUnitInstallCommand(name: String, unit: String) -> String {
+        """
+        \(linuxSystemdUserPreamble(unavailable: "echo 'systemd user services are not available on this host' >&2; exit 3"))
+        unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+        mkdir -p "$unit_dir"
+        cat <<'CTERM_UNIT_EOF' > "$unit_dir/\(name).service"
+        \(unit)
+        CTERM_UNIT_EOF
+        systemctl --user daemon-reload
+        systemctl --user enable \(name).service >/dev/null 2>&1
+        systemctl --user restart \(name).service
+        sleep 1
+        if ! systemctl --user is-active --quiet \(name).service; then
+            journalctl --user -u \(name).service -n 5 --no-pager >&2 2>/dev/null || true
+            echo '\(name).service did not stay running' >&2
+            exit 4
+        fi
+        if command -v loginctl >/dev/null 2>&1 && [ "$(loginctl show-user "$user" -p Linger --value 2>/dev/null)" != "yes" ]; then
+            loginctl enable-linger "$user" >/dev/null 2>&1 || true
+        fi
+        """
+    }
+
+    /// A user unit running `~/.local/bin/<command>`, restarted when it fails.
+    static func linuxUserUnit(description: String, command: String) -> String {
+        """
+        [Unit]
+        Description=\(description)
+        StartLimitIntervalSec=60
+        StartLimitBurst=5
+
+        [Service]
+        Type=simple
+        ExecStart=%h/.local/bin/\(command)
+        Restart=on-failure
+        RestartSec=2
+
+        [Install]
+        WantedBy=default.target
         """
     }
 

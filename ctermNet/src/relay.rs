@@ -1,0 +1,184 @@
+//! `cterm-net relay`: the relay on the Linux box.
+//!
+//! It serves iroh's relay over HTTPS (TCP) and QUIC address discovery (UDP) on one port number,
+//! both with a certificate root it generates for itself on first start. Clients pin that root (it travels in
+//! pairing codes), so they verify the relay; the relay lets in only node ids listed in
+//! `allowed`, each proven by the client signing the relay's challenge.
+
+use std::{
+    net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
+
+use anyhow::{Context, Result};
+use iroh::EndpointId;
+use iroh_relay::server::{
+    Access, AccessControl, CertConfig, ClientRateLimit, ClientRequest, Limits, QuicConfig,
+    RelayConfig, Server, ServerConfig, TlsConfig,
+};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+use crate::state::{parse_id_lines, read_private, sanitize_label, write_private};
+
+/// The relay's port, for TCP (HTTPS) and UDP (QUIC address discovery) alike.
+pub const DEFAULT_PORT: u16 = 40000;
+
+/// Starts the relay for clients reaching it at `ip`, with its certificates and `allowed` in
+/// `dir` (created `0700`). HTTPS listens on TCP `listen` and QUIC address discovery on UDP
+/// `listen`: clients derive both from the relay URL's port.
+pub async fn spawn(ip: IpAddr, dir: &Path, listen: SocketAddr) -> Result<Server> {
+    ensure_dir(dir)?;
+    let tls = tls_config(dir, ip)?;
+    // Plain HTTP only answers the captive-portal probe; keep it off the network.
+    let mut relay = RelayConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    relay.tls = Some(TlsConfig::new(listen, CertConfig::Manual { server_config: tls.clone() }));
+    relay.access = Arc::new(Allowed::new(dir.join("allowed")));
+    let mut limits = Limits::default();
+    let mut rate = ClientRateLimit::new(NonZeroU32::new(8 * 1024 * 1024).expect("nonzero"));
+    rate.max_burst_bytes = NonZeroU32::new(16 * 1024 * 1024);
+    limits.client_rx = Some(rate);
+    relay.limits = limits;
+    let mut quic = QuicConfig::new(listen);
+    quic.server_config = Some(tls);
+    let mut config = ServerConfig::default();
+    config.relay = Some(relay);
+    config.quic = Some(quic);
+    Ok(Server::spawn(config).await?)
+}
+
+/// The relay's root certificate (DER), creating the certificates if needed.
+pub fn root(dir: &Path, ip: IpAddr) -> Result<Vec<u8>> {
+    ensure_dir(dir)?;
+    tls_config(dir, ip)?;
+    Ok(read_private(&dir.join("ca.der"))?.expect("tls_config wrote ca.der"))
+}
+
+/// Adds `id` to the relay's `allowed` list.
+pub fn allow(dir: &Path, id: &EndpointId, label: &str) -> Result<()> {
+    ensure_dir(dir)?;
+    let mut ids = read_allowed(dir)?;
+    ids.retain(|(d, _)| d != id);
+    ids.push((*id, sanitize_label(label)));
+    write_allowed(dir, &ids)
+}
+
+/// Removes `id` from the relay's `allowed` list. Returns whether it was listed.
+pub fn revoke(dir: &Path, id: &EndpointId) -> Result<bool> {
+    let mut ids = read_allowed(dir)?;
+    let before = ids.len();
+    ids.retain(|(d, _)| d != id);
+    write_allowed(dir, &ids)?;
+    Ok(ids.len() != before)
+}
+
+fn read_allowed(dir: &Path) -> Result<Vec<(EndpointId, String)>> {
+    Ok(read_private(&dir.join("allowed"))?
+        .map(|bytes| parse_id_lines(&String::from_utf8_lossy(&bytes)))
+        .unwrap_or_default())
+}
+
+fn write_allowed(dir: &Path, ids: &[(EndpointId, String)]) -> Result<()> {
+    let mut text = String::from("# node-id label — devices allowed to use this relay\n");
+    for (id, label) in ids {
+        text.push_str(&format!("{id} {label}\n"));
+    }
+    write_private(&dir.join("allowed"), text.as_bytes())
+}
+
+fn ensure_dir(dir: &Path) -> Result<()> {
+    crate::state::StateDir::open(dir).map(|_| ())
+}
+
+/// Admits node ids listed in `allowed`, re-reading it when it changes. A missing or unreadable
+/// file admits nobody.
+#[derive(Debug)]
+struct Allowed {
+    path: PathBuf,
+    cache: Mutex<Option<(SystemTime, Vec<EndpointId>)>>,
+}
+
+impl Allowed {
+    fn new(path: PathBuf) -> Self {
+        Self { path, cache: Mutex::new(None) }
+    }
+
+    fn contains(&self, id: &EndpointId) -> Result<bool> {
+        let modified = std::fs::metadata(&self.path)?.modified()?;
+        let mut cache = self.cache.lock().expect("allowed cache lock");
+        if cache.as_ref().map(|(at, _)| *at) != Some(modified) {
+            let bytes = read_private(&self.path)?.unwrap_or_default();
+            let ids = parse_id_lines(&String::from_utf8_lossy(&bytes)).into_iter().map(|(id, _)| id).collect();
+            *cache = Some((modified, ids));
+        }
+        Ok(cache.as_ref().is_some_and(|(_, ids)| ids.contains(id)))
+    }
+}
+
+impl AccessControl for Allowed {
+    async fn on_connect(&self, request: &ClientRequest) -> Access {
+        let id = request.endpoint_id();
+        match self.contains(&id) {
+            Ok(true) => Access::Allow,
+            Ok(false) => {
+                eprintln!("cterm-net relay: refused {id}");
+                Access::Deny { reason: Some("not allowed".into()) }
+            }
+            Err(err) => {
+                eprintln!("cterm-net relay: refused {id}: {err:#}");
+                Access::Deny { reason: Some("not allowed".into()) }
+            }
+        }
+    }
+}
+
+/// The relay's TLS config: a root generated on first start, and a server certificate for `ip`
+/// signed by it (kept apart: rustls will not take a self-signed server certificate as its own
+/// root). Regenerates the server certificate when the IP changes.
+fn tls_config(dir: &Path, ip: IpAddr) -> Result<rustls::ServerConfig> {
+    let ca_path = dir.join("ca.der");
+    let ca_key_path = dir.join("ca.key");
+    let leaf_path = dir.join("leaf.der");
+    let leaf_key_path = dir.join("leaf.key");
+    let ip_path = dir.join("leaf.ip");
+
+    let ca_key = match read_private(&ca_key_path)? {
+        Some(der) => rcgen::KeyPair::try_from(der.as_slice()).context("ca.key")?,
+        None => {
+            let key = rcgen::KeyPair::generate()?;
+            write_private(&ca_key_path, &key.serialize_der())?;
+            let _ = std::fs::remove_file(&ca_path);
+            key
+        }
+    };
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.distinguished_name.push(rcgen::DnType::CommonName, "cterm relay root");
+    ca_params.not_after = rcgen::date_time_ymd(2100, 1, 1);
+    if read_private(&ca_path)?.is_none() {
+        write_private(&ca_path, ca_params.self_signed(&ca_key)?.der())?;
+        let _ = std::fs::remove_file(&leaf_path);
+    }
+
+    let current_ip = read_private(&ip_path)?.map(|b| String::from_utf8_lossy(&b).trim().to_string());
+    if read_private(&leaf_path)?.is_none() || current_ip.as_deref() != Some(&ip.to_string()) {
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate()?;
+        let mut leaf = rcgen::CertificateParams::new(Vec::<String>::new())?;
+        leaf.subject_alt_names = vec![rcgen::SanType::IpAddress(ip)];
+        leaf.not_after = rcgen::date_time_ymd(2100, 1, 1);
+        write_private(&leaf_key_path, &leaf_key.serialize_der())?;
+        write_private(&leaf_path, leaf.signed_by(&leaf_key, &issuer)?.der())?;
+        write_private(&ip_path, ip.to_string().as_bytes())?;
+    }
+
+    let ca = CertificateDer::from(read_private(&ca_path)?.expect("ca.der"));
+    let leaf = CertificateDer::from(read_private(&leaf_path)?.expect("leaf.der"));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(read_private(&leaf_key_path)?.expect("leaf.key")));
+    Ok(rustls::ServerConfig::builder_with_provider(iroh_relay::tls::default_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf, ca], key)?)
+}

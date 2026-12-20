@@ -11,6 +11,7 @@ set -euo pipefail
 # Patches/ghostty-tsp.patch changed since the last build, so Release never links stale ones.
 # Rebuilds the bundled Linux cterm-mux when its sources changed since the last build; if
 # daemonBuildTag was not bumped since then, bumps it in its own commit so remote hosts update.
+# Rebuilds cterm-net (ctermNet/, Rust) when its sources changed since the last build.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -80,6 +81,19 @@ if [ "$mux_stale" = 1 ]; then
     exit 1
   }
 fi
+
+net_hash="$(Scripts/build-net.sh --source-hash)"
+for name in macos linux-x86_64 linux-arm64; do
+  if [ "$(cat "$ROOT/.build/net/cterm-net-$name.source" 2>/dev/null)" != "$net_hash" ]; then
+    echo "==> Building cterm-net"
+    Scripts/build-net.sh >"$ROOT/.build/ship-net.log" 2>&1 || {
+      tail -20 "$ROOT/.build/ship-net.log" >&2
+      echo "cterm-net build failed; full log: $ROOT/.build/ship-net.log" >&2
+      exit 1
+    }
+    break
+  fi
+done
 
 echo "==> Pushing $branch"
 if [ "$branch" = main ]; then
