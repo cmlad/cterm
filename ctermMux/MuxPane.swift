@@ -806,6 +806,23 @@ nonisolated final class MuxPane: @unchecked Sendable {
                 pendingEchoOffset += 1
                 pendingEchoExpansion = Data([0x20, 0x08])
                 pendingEchoExpansionOffset = 0
+            } else if expected == 0x7F && actual == 0x5E {
+                // ECHOCTL renders DEL as `^?`.
+                i += 1
+                pendingEchoOffset += 1
+                pendingEchoExpansion = Data([0x3F])
+                pendingEchoExpansionOffset = 0
+            } else if expected < 0x20 && expected != 0x09 && expected != 0x0A && expected != 0x0D && actual == 0x5E {
+                // ECHOCTL renders control bytes 0x01..0x1F as `^@`..`^_`.
+                i += 1
+                pendingEchoOffset += 1
+                pendingEchoExpansion = Data([expected &+ 0x40])
+                pendingEchoExpansionOffset = 0
+            } else if expected == 0x7F || expected == 0x08 {
+                // Canonical erase on an empty line emits no echo bytes; skip and match `actual`
+                // against the next expected input byte.
+                pendingEchoOffset += 1
+                continue
             } else if actual == expected {
                 i += 1
                 pendingEchoOffset += 1
@@ -820,18 +837,6 @@ nonisolated final class MuxPane: @unchecked Sendable {
                 i += 1
                 pendingEchoOffset += 1
                 pendingEchoExpansion = Data([0x0A])
-                pendingEchoExpansionOffset = 0
-            } else if expected == 0x7F && actual == 0x5E {
-                // ECHOCTL renders DEL as `^?`.
-                i += 1
-                pendingEchoOffset += 1
-                pendingEchoExpansion = Data([0x3F])
-                pendingEchoExpansionOffset = 0
-            } else if expected < 0x20 && expected != 0x09 && expected != 0x0A && expected != 0x0D && actual == 0x5E {
-                // ECHOCTL renders control bytes 0x01..0x1F as `^@`..`^_`.
-                i += 1
-                pendingEchoOffset += 1
-                pendingEchoExpansion = Data([expected &+ 0x40])
                 pendingEchoExpansionOffset = 0
             } else {
                 resetPendingEcho()

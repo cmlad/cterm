@@ -367,7 +367,15 @@ nonisolated final class MuxServer: @unchecked Sendable {
                   client === candidate || candidate.role == .control else { return }
             let (paneID, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
             switch panes[paneID]?.input(bytes) ?? .closed {
-            case .accepted, .closed:
+            case .accepted:
+                return
+            case .closed:
+                if candidate.role == .control, !bytes.isEmpty {
+                    send(.error(MuxErrorPayload(
+                        code: "paneClosed",
+                        message: "pane closed before input was delivered"
+                    )), to: candidate)
+                }
                 return
             case .backpressured:
                 send(.error(MuxErrorPayload(

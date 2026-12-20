@@ -1236,6 +1236,7 @@ nonisolated final class ControlConnection {
 
         let socketWriteQueue = NonBlockingSocketWriteQueue()
         var stdinEOF = false
+        var sentLinkedInput = false
         var pendingCloseRequestID: UUID?
         var finalExitStatus: Int32?
         var stdinBuf = [UInt8](repeating: 0, count: 16384)
@@ -1313,6 +1314,7 @@ nonisolated final class ControlConnection {
                     if isTTY, let detachIdx = chunk.firstIndex(of: 0x1D) {
                         let prefix = chunk.prefix(upTo: detachIdx)
                         if !prefix.isEmpty {
+                            sentLinkedInput = true
                             let frame = try MuxFrameEncoder.paneBytes(
                                 tag: .paneInput,
                                 paneID: paneID,
@@ -1322,8 +1324,8 @@ nonisolated final class ControlConnection {
                         }
                         // Send an ordered zero-byte controlSend barrier behind all prior paneInput
                         // frames and wait for cterm-mux to acknowledge it (while watching for any
-                        // preceding paneInputBackpressure error) so input buffered in a local or
-                        // remote proxy is never dropped on detach.
+                        // preceding paneInputBackpressure/paneClosed error) so input buffered in a
+                        // local or remote proxy is never silently dropped on detach.
                         let syncReqID = UUID()
                         let syncFrame = try MuxFrameEncoder.control(
                             .controlSend(requestID: syncReqID, paneID: paneID, data: Data())
@@ -1337,13 +1339,14 @@ nonisolated final class ControlConnection {
                             while !pendingControlMessages.isEmpty {
                                 let msg = pendingControlMessages.removeFirst()
                                 switch msg {
-                                case .error(let err) where err.code == "paneInputBackpressure":
+                                case .error(let err)
+                                where err.code == "paneInputBackpressure" || err.code == "paneClosed":
                                     FileHandle.standardError.write(Data("cterm: \(err.message)\n".utf8))
                                     return 1
                                 case .controlOk(let reqID, _) where reqID == syncReqID:
                                     return 0
                                 case .controlError(let reqID, let err) where reqID == syncReqID:
-                                    if err.code == "paneExited" || err.code == "notFound" {
+                                    if !sentLinkedInput && (err.code == "paneExited" || err.code == "notFound") {
                                         return 0
                                     }
                                     FileHandle.standardError.write(Data("cterm: \(err.message)\n".utf8))
@@ -1369,7 +1372,7 @@ nonisolated final class ControlConnection {
                             let drainPolled = try pollControlEvents(
                                 watchSocket: true,
                                 watchStdin: false,
-                                stdoutQueue: nil,
+                                stdoutQueue: stdoutQueue,
                                 socketWriteQueue: socketWriteQueue,
                                 sigPipe: sigPipe,
                                 timeoutMs: waitMs
@@ -1381,6 +1384,7 @@ nonisolated final class ControlConnection {
                         }
                     }
                     if !chunk.isEmpty {
+                        sentLinkedInput = true
                         let frame = try MuxFrameEncoder.paneBytes(
                             tag: .paneInput,
                             paneID: paneID,
