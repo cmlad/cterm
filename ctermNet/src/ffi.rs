@@ -546,38 +546,20 @@ pub unsafe extern "C" fn cterm_net_start_dial(
             }
         };
 
-        let dial::MuxStream { endpoint, conn, mut send, mut recv, _lease } = stream;
-        let (mut sock_read, mut sock_write) = tokio_sock.into_split();
-
-        let up = tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut sock_read, &mut send).await;
-            let _ = send.finish();
-        });
-        let _up_guard = AbortOnDrop(up.abort_handle());
-
-        let down = tokio::io::copy(&mut recv, &mut sock_write).await;
-        up.abort();
-
-        let refused = dial::closed_error(&conn);
-        match (refused, down) {
-            (Some(DialError::Denied(msg)), _) => {
-                *dial_error_task.lock().expect("dial_error mutex") =
-                    Some((CTERM_NET_ERR_DENIED, msg));
-            }
-            (Some(DialError::Unreachable(msg)), _) => {
-                *dial_error_task.lock().expect("dial_error mutex") =
-                    Some((CTERM_NET_ERR_UNREACHABLE, msg));
-            }
-            (None, Err(e)) => {
-                *dial_error_task.lock().expect("dial_error mutex") =
-                    Some((CTERM_NET_ERR_UNREACHABLE, format!("connection lost: {e}")));
-            }
-            (None, Ok(_)) => {}
-        }
-
-        // Drop socket halves (closing fds[1]) only AFTER recording dial_error.
-        drop(_up_guard);
-        drop(sock_write);
+        let dial::MuxStream { endpoint, conn, send, recv, _lease, lease_revoked } = stream;
+        let conn_closed = conn.clone();
+        pump_stream_with_lease(
+            tokio_sock,
+            send,
+            recv,
+            lease_revoked,
+            async move {
+                let _ = conn_closed.closed().await;
+                dial::closed_error(&conn_closed)
+            },
+            dial_error_task,
+        )
+        .await;
         conn.close(0u32.into(), b"");
         drop(_lease);
         endpoint.close().await;
@@ -645,6 +627,80 @@ pub unsafe extern "C" fn cterm_net_string_free(ptr: *mut c_char) {
             let _ = CString::from_raw(ptr);
         }
     }
+}
+
+async fn wait_lease_revoked(
+    rx: &mut Option<tokio::sync::watch::Receiver<Option<String>>>,
+) -> String {
+    let Some(rx) = rx.as_mut() else {
+        return std::future::pending().await;
+    };
+    loop {
+        if let Some(reason) = rx.borrow().clone() {
+            return reason;
+        }
+        if rx.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+async fn pump_stream_with_lease<W, R, F>(
+    tokio_sock: tokio::net::UnixStream,
+    mut remote_send: W,
+    mut remote_recv: R,
+    mut lease_revoked: Option<tokio::sync::watch::Receiver<Option<String>>>,
+    remote_closed: F,
+    dial_error: Arc<Mutex<Option<(i32, String)>>>,
+) where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    F: Future<Output = Option<DialError>> + Send,
+{
+    let (mut sock_read, mut sock_write) = tokio_sock.into_split();
+    let up = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut sock_read, &mut remote_send).await;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut remote_send).await;
+    });
+    let _up_guard = AbortOnDrop(up.abort_handle());
+
+    tokio::pin!(remote_closed);
+
+    let outcome: Option<(i32, String)> = tokio::select! {
+        biased;
+        reason = wait_lease_revoked(&mut lease_revoked) => {
+            Some((CTERM_NET_ERR_DENIED, reason))
+        }
+        closed = &mut remote_closed => {
+            if let Some(reason) = lease_revoked.as_ref().and_then(|rx| rx.borrow().clone()) {
+                Some((CTERM_NET_ERR_DENIED, reason))
+            } else {
+                match closed {
+                    Some(DialError::Denied(msg)) => Some((CTERM_NET_ERR_DENIED, msg)),
+                    Some(DialError::Unreachable(msg)) => Some((CTERM_NET_ERR_UNREACHABLE, msg)),
+                    None => None,
+                }
+            }
+        }
+        down = tokio::io::copy(&mut remote_recv, &mut sock_write) => {
+            if let Some(reason) = lease_revoked.as_ref().and_then(|rx| rx.borrow().clone()) {
+                Some((CTERM_NET_ERR_DENIED, reason))
+            } else {
+                match down {
+                    Ok(_) => None,
+                    Err(e) => Some((CTERM_NET_ERR_UNREACHABLE, format!("connection lost: {e}"))),
+                }
+            }
+        }
+    };
+
+    if let Some(err) = outcome {
+        *dial_error.lock().expect("dial_error mutex") = Some(err);
+    }
+
+    // Abort upstream and drop socket write half (closing fds[1]) only AFTER recording dial_error.
+    drop(_up_guard);
+    drop(sock_write);
 }
 
 #[cfg(test)]
@@ -767,5 +823,67 @@ mod tests {
 
         cterm_net_cancel_op(handle2);
         assert!(!ops().lock().expect("ops mutex").contains_key(&handle2));
+    }
+
+    #[test]
+    fn ffi_pump_surfaces_lease_revocation_as_denied() {
+        let rt = runtime().expect("runtime");
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        configure_socket_fd(fds[0]).expect("cfg fd0");
+        configure_socket_fd(fds[1]).expect("cfg fd1");
+
+        let rust_sock = unsafe { StdUnixStream::from_raw_fd(fds[1]) };
+        let dial_error: Arc<Mutex<Option<(i32, String)>>> = Arc::new(Mutex::new(None));
+        let dial_error_task = dial_error.clone();
+        let (lease_tx, lease_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+
+        let handle_id = next_op_id();
+        let handle = rt.spawn(async move {
+            let tokio_sock = tokio::net::UnixStream::from_std(rust_sock).expect("from_std");
+            let (_peer_a, peer_b) = tokio::io::duplex(1024);
+            let (remote_recv, remote_send) = tokio::io::split(peer_b);
+            pump_stream_with_lease(
+                tokio_sock,
+                remote_send,
+                remote_recv,
+                Some(lease_rx),
+                std::future::pending(),
+                dial_error_task,
+            )
+            .await;
+        });
+
+        ops().lock().expect("ops mutex").insert(
+            handle_id,
+            OpSlot {
+                abort: handle.abort_handle(),
+                receiver: None,
+                dial_error,
+                is_dial: true,
+            },
+        );
+
+        // Trigger lease revocation on the established stream while downstream is idle.
+        lease_tx.send(Some("swarm freshness lease expired".to_string())).expect("send revoke");
+
+        let mut client_sock = unsafe { StdUnix::from_raw_fd(fds[0]) };
+        client_sock.set_nonblocking(false).expect("blocking");
+        client_sock.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+        let mut buf = [0u8; 16];
+        let n = client_sock.read(&mut buf).expect("read eof");
+        assert_eq!(n, 0, "expected EOF on lease revocation");
+
+        let mut err_code: i32 = 0;
+        let mut err_msg: *mut c_char = std::ptr::null_mut();
+        let has_err = unsafe { cterm_net_dial_take_error(handle_id, &mut err_code, &mut err_msg) };
+        assert_eq!(has_err, 1);
+        assert_eq!(err_code, CTERM_NET_ERR_DENIED);
+        assert!(!err_msg.is_null());
+        let msg = unsafe { CStr::from_ptr(err_msg) }.to_str().unwrap().to_string();
+        assert!(msg.contains("lease expired"), "unexpected message: {msg}");
+        unsafe { cterm_net_string_free(err_msg) };
+
+        cterm_net_cancel_op(handle_id);
     }
 }

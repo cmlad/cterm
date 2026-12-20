@@ -11,6 +11,7 @@ struct JoinSwarmView: View {
     @State private var nodeFingerprint: String = ""
     @State private var isJoining = false
     @State private var errorMessage: String?
+    @State private var joinAttemptID = UUID()
     @State private var joinTask: Task<Void, Never>?
 
     var body: some View {
@@ -127,19 +128,25 @@ struct JoinSwarmView: View {
         errorMessage = nil
         isJoining = true
         joinTask?.cancel()
+        let attemptID = UUID()
+        joinAttemptID = attemptID
         joinTask = Task {
             do {
                 let status = try await CtermNetBridge.joinSwarm(code: code, label: label)
+                guard joinAttemptID == attemptID else { return }
                 isJoining = false
                 joinTask = nil
                 onJoined(status)
             } catch CtermNetError.cancelled {
+                guard joinAttemptID == attemptID else { return }
                 isJoining = false
                 joinTask = nil
             } catch is CancellationError {
+                guard joinAttemptID == attemptID else { return }
                 isJoining = false
                 joinTask = nil
             } catch {
+                guard joinAttemptID == attemptID else { return }
                 isJoining = false
                 joinTask = nil
                 errorMessage = error.localizedDescription
@@ -148,8 +155,19 @@ struct JoinSwarmView: View {
     }
 
     private func cancelJoin() {
+        let wasJoining = isJoining
+        joinAttemptID = UUID()
         joinTask?.cancel()
         joinTask = nil
         isJoining = false
+        if wasJoining {
+            // Reconcile local state in case pair::join already persisted swarm.log before cancel took effect.
+            Task {
+                if let state = try? await CtermNetBridge.swarmState(refresh: false),
+                   case .joined(let status) = state {
+                    onJoined(status)
+                }
+            }
+        }
     }
 }

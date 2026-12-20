@@ -11,6 +11,7 @@ struct TspIosSurfaceView: View {
     @State private var lastReportedCols = 80
     @State private var lastCellW: Double = 8
     @State private var lastCellH: Double = 17
+    @State private var executedTransientSequence: UInt64 = 0
 
     var body: some View {
         let _ = tspRevision
@@ -19,6 +20,8 @@ struct TspIosSurfaceView: View {
             let presentedSurfaceID = surface.id
             let presentedIncarnation = surface.incarnation
             let presentedSequence = surface.highestAppliedUpdateSequence
+            let pendingRevealTarget = doc.pendingReveal?.id
+            let pendingScrollCommand = doc.pendingScroll
             let isBusy = hasBusyIndicator(in: doc)
             let layout = classifyRootChildren(in: doc)
 
@@ -54,13 +57,36 @@ struct TspIosSurfaceView: View {
                                     }
                                 }
                             )
-                            .onChange(of: presentedSequence) { _, _ in
-                                if let reveal = doc.pendingReveal {
+                            .onChange(of: presentedSequence) { _, newSeq in
+                                var executedTransient = false
+                                if let revealID = pendingRevealTarget {
                                     withAnimation(.easeOut(duration: 0.15)) {
-                                        proxy.scrollTo(reveal.id, anchor: .center)
+                                        proxy.scrollTo(revealID, anchor: .center)
+                                    }
+                                    executedTransient = true
+                                } else if let scroll = pendingScrollCommand {
+                                    switch scroll.amount {
+                                    case "top":
+                                        pinnedToBottom = false
+                                        if let firstID = layout.scrollIDs.first {
+                                            proxy.scrollTo(firstID, anchor: .top)
+                                            executedTransient = true
+                                        }
+                                    case "bottom":
+                                        pinnedToBottom = true
+                                        proxy.scrollTo("__tsp_bottom_anchor__", anchor: .bottom)
+                                        executedTransient = true
+                                    default:
+                                        if !scroll.id.isEmpty {
+                                            proxy.scrollTo(scroll.id, anchor: .center)
+                                            executedTransient = true
+                                        }
                                     }
                                 } else if pinnedToBottom {
                                     proxy.scrollTo("__tsp_bottom_anchor__", anchor: .bottom)
+                                }
+                                if executedTransient {
+                                    executedTransientSequence = newSeq
                                 }
                             }
                             .onAppear {
@@ -146,15 +172,15 @@ struct TspIosSurfaceView: View {
                     isActivePane: isActivePane,
                     surfaceID: presentedSurfaceID,
                     incarnation: presentedIncarnation,
-                    sequence: presentedSequence
-                ) {
+                    sequence: presentedSequence,
+                    consumedTransients: executedTransientSequence == presentedSequence
+                ) { consumed in
                     guard isActivePane else { return }
-                    let hadTransients = doc.pendingReveal != nil || doc.pendingScroll != nil
                     pane.tspSession.didDrawFrame(
                         cols: lastReportedCols,
                         cellW: lastCellW,
                         cellH: lastCellH,
-                        consumedTransients: hadTransients,
+                        consumedTransients: consumed,
                         presentedSurfaceID: presentedSurfaceID,
                         presentedIncarnation: presentedIncarnation,
                         presentedSequence: presentedSequence
@@ -239,10 +265,11 @@ private struct PresentationAckHook: UIViewRepresentable {
     let surfaceID: String
     let incarnation: UInt64
     let sequence: UInt64
-    let onPresented: () -> Void
+    let consumedTransients: Bool
+    let onPresented: (Bool) -> Void
 
     final class Coordinator {
-        var lastToken: (String, UInt64, UInt64)?
+        var lastToken: (String, UInt64, UInt64, Bool)?
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -256,15 +283,16 @@ private struct PresentationAckHook: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         guard isActivePane else { return }
-        let token = (surfaceID, incarnation, sequence)
+        let token = (surfaceID, incarnation, sequence, consumedTransients)
         if let last = context.coordinator.lastToken, last == token {
             return
         }
         context.coordinator.lastToken = token
+        let consumedSnapshot = consumedTransients
         CATransaction.begin()
         CATransaction.setCompletionBlock {
             Task { @MainActor in
-                onPresented()
+                onPresented(consumedSnapshot)
             }
         }
         CATransaction.commit()

@@ -53,6 +53,15 @@ xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Debug \
 - Writes live captures to `.build/e2e-shots/` (override dir with `TEST_RUNNER_CTERM_E2E_SHOTS_DIR`; `e2e-window.png`, `e2e-tsp.png`, `e2e-tabbar.png`). Inspect with `read`.
 - To add a new end-to-end test scenario that runs without `saferun` prompts, add a test method in `ctermTests/ControlServerTests.swift` using the existing isolated `Process` + `sendControl` pattern.
 
+### 2b. iOS Client (`ctermIOS` / `ctermIOSTests`)
+The `ctermIOS` target links `.build/net/CtermNet.xcframework` (generated, gitignored). In a fresh checkout or after editing `ctermNet/`, run `Scripts/build-net.sh ios` before building `ctermIOS`:
+```sh
+Scripts/build-net.sh ios
+xcodebuild -project cterm.xcodeproj -scheme ctermIOS -configuration Debug \
+  -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath .build/DerivedData-ios build-for-testing
+```
+
 ### 3. Targeted Unit Tests (use `-scheme ctermTests` for fast runs)
 Run only the relevant test class(es) instead of the full suite during iteration:
 - `ctermTests/TspTests` — TSP wire protocol, document model, native editor behavior

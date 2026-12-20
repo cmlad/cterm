@@ -55,6 +55,9 @@ pub struct MuxStream {
     pub send: SendStream,
     pub recv: RecvStream,
     pub _lease: Option<LeaseWatcherHandle>,
+    /// Fires with a human-readable reason when the local swarm lease watcher revokes or expires
+    /// the connection.
+    pub lease_revoked: Option<tokio::sync::watch::Receiver<Option<String>>>,
 }
 
 /// Connects to `host` (trying its remembered direct address, `extra` addresses, mDNS and the
@@ -153,6 +156,7 @@ pub async fn connect_with_lease_config(
         conn.close(CLOSE_NOT_AUTHORIZED.into(), b"freshness lease expired");
         return Err(DialError::Denied("freshness lease expired before opening mux stream".into()));
     }
+    let (revoke_tx, revoke_rx) = tokio::sync::watch::channel::<Option<String>>(None);
     let conn_for_watcher = conn.clone();
     let lease_handle = Some(spawn_lease_watcher(
         state.clone(),
@@ -160,7 +164,19 @@ pub async fn connect_with_lease_config(
         Some(sent_at),
         Some(host),
         move |ev| {
-            if let LeaseEvent::Revoked(_) = ev {
+            if let LeaseEvent::Revoked(reason) = ev {
+                let msg = match reason {
+                    crate::control::RevokeReason::SelfRevoked => {
+                        "this device was revoked from the swarm".to_string()
+                    }
+                    crate::control::RevokeReason::PeerRevoked(id) => {
+                        format!("host {id} was removed from the swarm")
+                    }
+                    crate::control::RevokeReason::LeaseExpired(detail) => {
+                        format!("swarm freshness lease expired: {detail}")
+                    }
+                };
+                let _ = revoke_tx.send(Some(msg));
                 conn_for_watcher.close(
                     CLOSE_NOT_AUTHORIZED.into(),
                     b"swarm revoked or lease expired",
@@ -168,13 +184,14 @@ pub async fn connect_with_lease_config(
             }
         },
     ));
+    let lease_revoked = Some(revoke_rx);
 
     let (send, recv) = conn
         .open_bi()
         .await
         .map_err(|err| closed_error(&conn).unwrap_or(DialError::Unreachable(err.to_string())))?;
     watch_path(state, conn.clone());
-    Ok(MuxStream { endpoint, conn, send, recv, _lease: lease_handle })
+    Ok(MuxStream { endpoint, conn, send, recv, _lease: lease_handle, lease_revoked })
 }
 
 /// The refusal behind a connection the host closed, if it was one.

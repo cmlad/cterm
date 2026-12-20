@@ -330,6 +330,206 @@ final class IosAppTests: XCTestCase {
         XCTAssertEqual(kind4, .newOrReplace)
         client.disconnectPermanently()
     }
+
+    @MainActor
+    func testSafeAndBracketedPasteEncoding() {
+        let pane = IosPaneModel(id: MuxPaneID(rawValue: UUID()))
+        // Bracketed paste off by default: multiline paste requires confirmation.
+        XCTAssertFalse(pane.isBracketedPasteEnabled)
+        XCTAssertEqual(pane.encodePaste("rm -rf /\n", allowUnsafe: false), .requiresConfirmation)
+
+        // When explicitly confirmed, it encodes (still never raw fallback).
+        if case .encoded(let confirmed) = pane.encodePaste("echo hi\n", allowUnsafe: true) {
+            XCTAssertEqual(confirmed, Data("echo hi\r".utf8))
+        } else {
+            XCTFail("Expected encoded output when allowUnsafe is true")
+        }
+
+        // Enable DEC mode 2004 (bracketed paste) via VT stream.
+        pane.applyLiveDisplay(Data("\u{1B}[?2004h".utf8))
+        XCTAssertTrue(pane.isBracketedPasteEnabled)
+        if case .encoded(let bracketed) = pane.encodePaste("line1\nline2\n", allowUnsafe: false) {
+            let text = String(decoding: bracketed, as: UTF8.self)
+            XCTAssertTrue(text.hasPrefix("\u{1B}[200~"), "Expected bracketed paste start, got \(text.debugDescription)")
+            XCTAssertTrue(text.hasSuffix("\u{1B}[201~"), "Expected bracketed paste end, got \(text.debugDescription)")
+        } else {
+            XCTFail("Expected bracketed paste to encode without confirmation")
+        }
+    }
+
+    @MainActor
+    func testComposerDoesNotSubmitOnConflictingOrUnackedEcho() async throws {
+        var sentRawPty: [Data] = []
+        var sentEvents: [Data] = []
+        let session = TspSession(role: .mirror) { data in
+            sentRawPty.append(data)
+        }
+        session.onMirrorInteraction = { _, _, payload in
+            sentEvents.append(payload)
+        }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"sf":"main","mode":"screen","listen":true,"app":"omp"}"#.utf8),
+            surfaceID: "main", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+
+        let composer = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: session)
+
+        // 1. Conflicting program replacement must discard held Submit (no CR sent).
+        composer.handleLocalChange(newText: "deploy prod", cursor: 11)
+        composer.submit()
+        composer.applyProgramText("different text")
+        XCTAssertTrue(sentRawPty.isEmpty, "Conflicting echo must NOT release held CR")
+
+        // 2. Unacknowledged draft after retries exhaust must discard held Submit (no CR sent).
+        composer.handleLocalChange(newText: "different text!", cursor: 15)
+        composer.submit()
+        try await Task.sleep(for: .milliseconds(2_300))
+        XCTAssertTrue(sentRawPty.isEmpty, "Retry exhaustion must NOT release held CR")
+        XCTAssertGreaterThanOrEqual(sentEvents.count, 2)
+    }
+
+    @MainActor
+    func testAskOptionAndPickerInteractionContracts() {
+        var emittedPayloads: [String] = []
+        let session = TspSession(role: .mirror) { _ in }
+        session.onMirrorInteraction = { _, _, payload in
+            emittedPayloads.append(String(decoding: payload, as: UTF8.self))
+        }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"sf":"main","mode":"screen","listen":true,"app":"omp"}"#.utf8),
+            surfaceID: "main", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"main","seq":1,"ops":[
+              {"op":"add","id":"ask_list","p":"main","k":"list","props":{"selected":"opt_b"}},
+              {"op":"add","id":"opt_a","p":"ask_list","k":"item","props":{"role":"omp.ask.check","label":"Option A","value":"Recommended"}},
+              {"op":"add","id":"pick","p":"main","k":"picker","props":{
+                "title":"Sessions",
+                "selected":"s1",
+                "items":[{"id":"s1","label":"First"},{"id":"s2","label":"Second"}],
+                "confirm":{"text":"Delete session?","label":"Delete","act":"delete_confirm"},
+                "actions":[{"id":"new_session","label":"New","primary":true}]
+              }}
+            ]}
+            """#.utf8),
+            surfaceID: "main", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, transient: false
+        ))
+
+        guard let surface = session.activeSurface,
+              let optNode = surface.document.node("opt_a"),
+              let pickerNode = surface.document.node("pick") else {
+            XCTFail("Expected ask option and picker nodes")
+            return
+        }
+
+        // Ask option must send node ID ("opt_a"), NOT display tag ("Recommended").
+        TspIosInteractions.askOptionSelect(node: optNode, document: surface.document, surfaceID: "main", session: session)
+        XCTAssertEqual(emittedPayloads.count, 1)
+        XCTAssertTrue(emittedPayloads[0].contains(#""ev":"select""#))
+        XCTAssertTrue(emittedPayloads[0].contains(#""id":"ask_list""#))
+        XCTAssertTrue(emittedPayloads[0].contains(#""item":"opt_a""#))
+        XCTAssertFalse(emittedPayloads[0].contains("Recommended"))
+
+        // Picker tap on unselected item ("s2") sends select ONLY (not activate).
+        TspIosInteractions.pickerTap(itemID: .string("s2"), node: pickerNode, surfaceID: "main", session: session)
+        XCTAssertEqual(emittedPayloads.count, 2)
+        XCTAssertTrue(emittedPayloads[1].contains(#""ev":"select""#))
+        XCTAssertTrue(emittedPayloads[1].contains(#""item":"s2""#))
+
+        // Picker confirm and footer action emit their exact action IDs.
+        TspIosInteractions.pickerConfirm(node: pickerNode, surfaceID: "main", session: session)
+        TspIosInteractions.pickerFooterAction(actID: "new_session", node: pickerNode, surfaceID: "main", session: session)
+        XCTAssertEqual(emittedPayloads.count, 4)
+        XCTAssertTrue(emittedPayloads[2].contains(#""act":"delete_confirm""#))
+        XCTAssertTrue(emittedPayloads[3].contains(#""act":"new_session""#))
+    }
+
+    @MainActor
+    func testServerDrivenActivePaneRemovalUpdatesFocusAndVisibility() async throws {
+        let serverEnd = try SocketPairHarness()
+        let host = MuxPeerHost(id: "peer-4", name: "Sync Mac", addrs: [], sshHost: nil)
+        let tabID = MuxTabID(rawValue: UUID())
+        let windowID = MuxWindowID(rawValue: UUID())
+        let paneA = MuxPaneID(rawValue: UUID())
+        let paneB = MuxPaneID(rawValue: UUID())
+
+        let initialManifest = MuxWorkspaceManifest(
+            windows: [
+                MuxWindowManifest(
+                    id: windowID,
+                    frame: MuxRect(x: 0, y: 0, width: 800, height: 600),
+                    tabs: [
+                        MuxTabManifest(
+                            id: tabID,
+                            customTitle: "Split",
+                            root: .split(axis: .sideBySide, firstFraction: 0.5, first: .pane(paneA), second: .pane(paneB)),
+                            focusedPaneID: paneA,
+                            zoomedPaneID: nil
+                        ),
+                    ],
+                    selectedTabID: tabID
+                ),
+            ],
+            activeWindowID: windowID
+        )
+
+        let client = MuxClient(peer: host)
+        client.peerDialer = { _ in serverEnd.clientDialResult() }
+        let session = IosWorkspaceSession(host: host, initialTabID: tabID, initialPaneID: paneA, client: client)
+        session.connect()
+
+        _ = try await serverEnd.readControl() // clientHello
+        try serverEnd.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: UUID(), build: "test", capabilities: nil))
+        _ = try await serverEnd.readControl() // attach
+        try serverEnd.sendControl(.attachManifest(initialManifest, revision: 1))
+        try serverEnd.sendControl(.attachReady)
+        try await waitUntil { session.isReady }
+        try await serverEnd.drainMessages(count: 4)
+
+        // Server removes active paneA via workspaceSync, leaving paneB.
+        let updatedManifest = MuxWorkspaceManifest(
+            windows: [
+                MuxWindowManifest(
+                    id: windowID,
+                    frame: MuxRect(x: 0, y: 0, width: 800, height: 600),
+                    tabs: [
+                        MuxTabManifest(
+                            id: tabID,
+                            customTitle: "Split",
+                            root: .pane(paneB),
+                            focusedPaneID: paneB,
+                            zoomedPaneID: nil
+                        ),
+                    ],
+                    selectedTabID: tabID
+                ),
+            ],
+            activeWindowID: windowID
+        )
+        try serverEnd.sendControl(.workspaceSync(manifest: updatedManifest, revision: 2, requestFocus: nil))
+        try await waitUntil { session.activePaneID == paneB }
+
+        let msg1 = try await serverEnd.readControl()
+        let msg2 = try await serverEnd.readControl()
+        if case .paneFocus(let focusPane, let focused) = msg1 {
+            XCTAssertEqual(focusPane, paneB)
+            XCTAssertTrue(focused)
+        } else {
+            XCTFail("Expected paneFocus for replacement pane, got \(msg1)")
+        }
+        if case .paneVisibility(let visPane, let visible) = msg2 {
+            XCTAssertEqual(visPane, paneB)
+            XCTAssertTrue(visible)
+        } else {
+            XCTFail("Expected paneVisibility for replacement pane, got \(msg2)")
+        }
+
+        session.detachAndClose()
+    }
 }
 
 // MARK: - Test Helpers

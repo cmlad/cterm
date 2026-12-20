@@ -214,6 +214,55 @@ final class IosPaneModel: Identifiable {
         terminalRevision &+= 1
     }
 
+    enum PasteEncodeOutcome: Equatable {
+        case encoded(Data)
+        case requiresConfirmation
+        case failed
+    }
+
+    var isBracketedPasteEnabled: Bool {
+        guard let terminal else { return false }
+        var cfg = GhosttyTerminalModeConfig(mode: ghostty_mode_new(2004, false), value: false)
+        guard ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_MODE, &cfg) == GHOSTTY_SUCCESS else {
+            return false
+        }
+        return cfg.value
+    }
+
+    func encodePaste(_ text: String, allowUnsafe: Bool = false) -> PasteEncodeOutcome {
+        guard !text.isEmpty else { return .failed }
+        let bracketed = isBracketedPasteEnabled
+        var inputBytes = Array(text.utf8).map { CChar(bitPattern: $0) }
+        if !bracketed && !allowUnsafe {
+            let safe = inputBytes.withUnsafeBufferPointer { buf -> Bool in
+                guard let base = buf.baseAddress else { return true }
+                return ghostty_paste_is_safe(base, buf.count)
+            }
+            if !safe || text.contains("\n") || text.contains("\r") {
+                return .requiresConfirmation
+            }
+        }
+
+        var needed: Int = 0
+        let probe = inputBytes.withUnsafeMutableBufferPointer { inBuf in
+            ghostty_paste_encode(inBuf.baseAddress, inBuf.count, bracketed, nil, 0, &needed)
+        }
+        guard (probe == GHOSTTY_SUCCESS || probe == GHOSTTY_OUT_OF_SPACE), needed > 0 else {
+            return .failed
+        }
+        var outBuf = [CChar](repeating: 0, count: needed)
+        var written: Int = 0
+        let encoded = inputBytes.withUnsafeMutableBufferPointer { inBuf in
+            outBuf.withUnsafeMutableBufferPointer { dst in
+                ghostty_paste_encode(inBuf.baseAddress, inBuf.count, bracketed, dst.baseAddress, dst.count, &written)
+            }
+        }
+        guard encoded == GHOSTTY_SUCCESS, written > 0 else {
+            return .failed
+        }
+        return .encoded(Data(outBuf.prefix(written).map { UInt8(bitPattern: $0) }))
+    }
+
     @discardableResult
     func sendTerminalInput(_ data: Data) -> Bool {
         guard !data.isEmpty else { return true }

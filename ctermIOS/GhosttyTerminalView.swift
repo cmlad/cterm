@@ -346,29 +346,42 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
     }
 
     override func paste(_ sender: Any?) {
-        guard let str = UIPasteboard.general.string, !str.isEmpty else { return }
-        var inputBytes = Array(str.utf8).map { CChar(bitPattern: $0) }
-        var needed: Int = 0
-        let probe = inputBytes.withUnsafeMutableBufferPointer { inBuf in
-            ghostty_paste_encode(inBuf.baseAddress, inBuf.count, false, nil, 0, &needed)
+        guard let pane, let str = UIPasteboard.general.string, !str.isEmpty else { return }
+        switch pane.encodePaste(str, allowUnsafe: false) {
+        case .encoded(let data):
+            pane.sendTerminalInput(data)
+        case .requiresConfirmation:
+            confirmUnsafePaste(str)
+        case .failed:
+            // Never fall back to sending raw unencoded clipboard bytes.
+            break
         }
-        guard (probe == GHOSTTY_SUCCESS || probe == GHOSTTY_OUT_OF_SPACE), needed > 0 else {
-            pane?.sendTerminalInput(Data(str.utf8))
-            return
-        }
-        var outBuf = [CChar](repeating: 0, count: needed)
-        var written: Int = 0
-        let encoded = inputBytes.withUnsafeMutableBufferPointer { inBuf in
-            outBuf.withUnsafeMutableBufferPointer { dst in
-                ghostty_paste_encode(inBuf.baseAddress, inBuf.count, false, dst.baseAddress, dst.count, &written)
+    }
+
+    private func confirmUnsafePaste(_ text: String) {
+        guard let presenter = nearestViewController() else { return }
+        let alert = UIAlertController(
+            title: "Paste multi-line text?",
+            message: "Bracketed paste is off. This text contains newlines or control characters that may run commands immediately.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Paste", style: .destructive) { [weak self] _ in
+            guard let pane = self?.pane else { return }
+            if case .encoded(let data) = pane.encodePaste(text, allowUnsafe: true) {
+                pane.sendTerminalInput(data)
             }
+        })
+        presenter.present(alert, animated: true)
+    }
+
+    private func nearestViewController() -> UIViewController? {
+        var responder: UIResponder? = self
+        while let current = responder {
+            if let vc = current as? UIViewController { return vc }
+            responder = current.next
         }
-        if encoded == GHOSTTY_SUCCESS, written > 0 {
-            let bytes = outBuf.prefix(written).map { UInt8(bitPattern: $0) }
-            pane?.sendTerminalInput(Data(bytes))
-        } else {
-            pane?.sendTerminalInput(Data(str.utf8))
-        }
+        return window?.rootViewController
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {

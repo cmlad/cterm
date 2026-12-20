@@ -230,7 +230,7 @@ async fn run() -> Result<ExitCode> {
 /// Carries stdin/stdout over a mux stream to `host` until either side ends.
 async fn dial_stdio(state: Arc<StateDir>, host: EndpointId, extra: &[SocketAddr]) -> Result<(), DialError> {
     let stream = dial::connect(state, host, extra, Duration::from_secs(20)).await?;
-    let dial::MuxStream { endpoint, conn, mut send, mut recv, _lease } = stream;
+    let dial::MuxStream { endpoint, conn, mut send, mut recv, _lease, lease_revoked: _ } = stream;
     let up = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut send).await;
         let _ = send.finish();

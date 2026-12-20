@@ -158,17 +158,35 @@ final class IosWorkspaceSession {
             tabDismissedByServer = true
             return
         }
+        let previousActiveID = activePaneID
         let tabPaneIDs = tab.root.paneIDs
-        if let current = activePaneID, tabPaneIDs.contains(current) {
-            // Keep current pane.
+        let nextActiveID: MuxPaneID?
+        if let current = previousActiveID, tabPaneIDs.contains(current) {
+            nextActiveID = current
         } else if tabPaneIDs.contains(tab.focusedPaneID) {
-            activePaneID = tab.focusedPaneID
+            nextActiveID = tab.focusedPaneID
         } else {
-            activePaneID = tabPaneIDs.first
+            nextActiveID = tabPaneIDs.first
         }
 
+        activePaneID = nextActiveID
         for (paneID, pane) in panes {
-            pane.tspSession.setVisible(paneID == activePaneID)
+            pane.tspSession.setVisible(paneID == nextActiveID)
+        }
+
+        // If the server replaced/removed the active pane while attached, sync focus/visibility/resize.
+        if isReady, previousActiveID != nextActiveID {
+            if let previousActiveID, panes[previousActiveID] != nil {
+                client.focus(previousActiveID, focused: false)
+                client.visibility(previousActiveID, visible: false)
+            }
+            if let nextActiveID {
+                client.focus(nextActiveID, focused: true)
+                client.visibility(nextActiveID, visible: true)
+                if let size = lastMeasuredSize {
+                    client.resize(nextActiveID, size: size)
+                }
+            }
         }
     }
 
@@ -268,14 +286,12 @@ extension IosWorkspaceSession: MuxClientDelegate {
             panes[paneID]?.applyExit(status: status)
         case .tspApplied(let update):
             let key = "\(update.paneID.rawValue.uuidString):\(update.updateSequence)"
-            var payload = tspTransfers[key, default: Data()]
+            var payload = tspTransfers.removeValue(forKey: key) ?? Data()
             guard payload.count == update.offset else {
-                tspTransfers.removeValue(forKey: key)
                 return true
             }
             payload.append(update.payload)
             if update.final {
-                tspTransfers.removeValue(forKey: key)
                 panes[update.paneID]?.handleTspApplied(update, payload: payload)
             } else {
                 tspTransfers[key] = payload

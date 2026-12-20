@@ -107,7 +107,7 @@ struct TspIosNodeView: View {
             TspIosListView(node: node, document: document, surfaceID: surfaceID, session: session)
 
         case "item":
-            TspIosItemView(node: node, surfaceID: surfaceID, session: session)
+            TspIosItemView(node: node, document: document, surfaceID: surfaceID, session: session)
 
         case "button":
             TspIosButtonView(node: node, surfaceID: surfaceID, session: session)
@@ -540,30 +540,116 @@ private struct TspIosListView: View {
     }
 }
 
+enum TspIosInteractions {
+    static func askListID(for node: TspNode, in document: TspDocument) -> String {
+        if let parentID = node.parentId, let parent = document.node(parentID), parent.kind == "list" {
+            return parent.id
+        }
+        return node.id
+    }
+
+    static func askOptionSelect(node: TspNode, document: TspDocument, surfaceID: String, session: TspSession) {
+        guard node.props["disabled"]?.boolValue != true else { return }
+        if let clickAction = node.props["actions"]?["click"]?.stringValue {
+            session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: clickAction)
+            return
+        }
+        let listID = askListID(for: node, in: document)
+        session.sendSelect(surfaceId: surfaceID, nodeId: listID, item: .string(node.id))
+    }
+
+    static func askOptionActivate(node: TspNode, document: TspDocument, surfaceID: String, session: TspSession) {
+        guard node.props["disabled"]?.boolValue != true else { return }
+        if let dblAction = node.props["actions"]?["dblclick"]?.stringValue {
+            session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: dblAction)
+            return
+        }
+        let listID = askListID(for: node, in: document)
+        session.sendActivate(surfaceId: surfaceID, nodeId: listID, item: .string(node.id))
+    }
+
+    static func pickerTap(itemID: TspValue, node: TspNode, surfaceID: String, session: TspSession) {
+        if node.props["selected"] == itemID {
+            session.sendActivate(surfaceId: surfaceID, nodeId: node.id, item: itemID)
+        } else {
+            session.sendSelect(surfaceId: surfaceID, nodeId: node.id, item: itemID)
+        }
+    }
+
+    static func pickerConfirm(node: TspNode, surfaceID: String, session: TspSession) {
+        let act = node.props["confirm"]?["act"]?.stringValue ?? "confirm"
+        session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: act)
+    }
+
+    static func pickerFooterAction(actID: String, node: TspNode, surfaceID: String, session: TspSession) {
+        session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: actID)
+    }
+}
+
 private struct TspIosItemView: View {
     let node: TspNode
+    let document: TspDocument
     let surfaceID: String
     let session: TspSession
 
     var body: some View {
+        let parent = node.parentId.flatMap { document.node($0) }
+        let role = node.role ?? ""
+        let isCheck = role == "omp.ask.check" || role == "omp.ask.other.check"
+        let tone = node.props["tone"]?.stringValue
+        let isChosen = tone == "accent" || tone == "success"
+        let isHighlighted = parent?.props["selected"] == .string(node.id) || node.props["selected"]?.boolValue == true
+        let isDisabled = node.props["disabled"]?.boolValue == true
         let label = node.props["label"]?.stringValue ?? node.props["text"]?.stringValue ?? node.props["title"]?.stringValue ?? ""
-        let itemVal = node.props["value"] ?? node.props["id"] ?? .string(node.id)
-        Button {
-            session.sendSelect(surfaceId: surfaceID, nodeId: node.parentId ?? node.id, item: itemVal)
-            session.sendActivate(surfaceId: surfaceID, nodeId: node.parentId ?? node.id, item: itemVal)
-        } label: {
-            HStack {
-                Text(label)
-                    .font(.subheadline)
-                    .foregroundStyle(TspIosPalette.fg)
-                Spacer()
+        let tag = node.props["value"]?.stringValue
+        let detail = node.props["detail"]?.stringValue ?? node.props["desc"]?.stringValue
+
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: isCheck
+                ? (isChosen ? "checkmark.square.fill" : "square")
+                : (isChosen ? "largecircle.fill.circle" : "circle"))
+                .font(.subheadline)
+                .foregroundStyle(isChosen ? TspIosPalette.accent : TspIosPalette.muted)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(label)
+                        .font(.subheadline)
+                        .foregroundStyle(TspIosPalette.fg)
+                    if let tag, !tag.isEmpty {
+                        Text(tag)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(TspIosPalette.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(TspIosPalette.accent.opacity(0.16))
+                            .clipShape(Capsule())
+                    }
+                }
+                if let detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(TspIosPalette.muted)
+                }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(TspIosPalette.cardBg)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            Spacer()
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(isHighlighted ? TspIosPalette.accent.opacity(0.18) : TspIosPalette.cardBg)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(isHighlighted ? TspIosPalette.accent.opacity(0.5) : TspIosPalette.border, lineWidth: 1)
+        )
+        .opacity(isDisabled ? 0.45 : 1)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            TspIosInteractions.askOptionActivate(node: node, document: document, surfaceID: surfaceID, session: session)
+        }
+        .onTapGesture(count: 1) {
+            TspIosInteractions.askOptionSelect(node: node, document: document, surfaceID: surfaceID, session: session)
+        }
     }
 }
 
@@ -639,6 +725,28 @@ private struct TspIosPickerView: View {
                 .foregroundStyle(TspIosPalette.muted)
             }
 
+            if let confirmObj = node.props["confirm"]?.objectValue,
+               let confirmText = confirmObj["text"]?.stringValue, !confirmText.isEmpty {
+                HStack(spacing: 10) {
+                    Text(confirmText)
+                        .font(.footnote)
+                        .foregroundStyle(TspIosPalette.fg)
+                    Spacer()
+                    Button(confirmObj["label"]?.stringValue ?? "Confirm") {
+                        TspIosInteractions.pickerConfirm(node: node, surfaceID: surfaceID, session: session)
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(TspIosPalette.error.opacity(0.25))
+                    .foregroundStyle(TspIosPalette.error)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .padding(8)
+                .background(TspIosPalette.cardBg)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
             TextField("Filter…", text: $query)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
@@ -652,8 +760,7 @@ private struct TspIosPickerView: View {
                         let subtitle = item["subtitle"]?.stringValue ?? item["desc"]?.stringValue
                         let isSelected = node.props["selected"] == itemID
                         Button {
-                            session.sendSelect(surfaceId: surfaceID, nodeId: node.id, item: itemID)
-                            session.sendActivate(surfaceId: surfaceID, nodeId: node.id, item: itemID)
+                            TspIosInteractions.pickerTap(itemID: itemID, node: node, surfaceID: surfaceID, session: session)
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -682,6 +789,32 @@ private struct TspIosPickerView: View {
                 }
             }
             .frame(maxHeight: 320)
+
+            if let actionDefs = node.props["actions"]?.arrayValue, !actionDefs.isEmpty {
+                Divider().background(TspIosPalette.border)
+                HStack(spacing: 8) {
+                    ForEach(Array(actionDefs.enumerated()), id: \.offset) { _, act in
+                        if let actID = act["id"]?.stringValue,
+                           let label = act["label"]?.stringValue {
+                            let isPrimary = act["primary"]?.boolValue == true
+                            Button(label) {
+                                TspIosInteractions.pickerFooterAction(
+                                    actID: actID,
+                                    node: node,
+                                    surfaceID: surfaceID,
+                                    session: session
+                                )
+                            }
+                            .font(.footnote.weight(isPrimary ? .semibold : .regular))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(isPrimary ? TspIosPalette.accent.opacity(0.22) : TspIosPalette.cardBg)
+                            .foregroundStyle(isPrimary ? TspIosPalette.accent : TspIosPalette.fg)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+            }
         }
         .padding(14)
         .background(TspIosPalette.overlayBg)

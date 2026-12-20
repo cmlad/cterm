@@ -49,25 +49,30 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
             return
         }
 
-        // Program reset/replaced text (e.g. cleared after submit).
+        // Program replaced text with something other than our expected draft echo:
+        // discard held Submit actions so we never send Enter against stale or cleared text.
         if programText != lastSyncedProgramText || pendingLocalExpectedTexts.isEmpty {
+            let exactMatch = programText == currentLocalText
             pendingLocalExpectedTexts.removeAll()
             hasUnsentLocalEdit = false
             pendingEditRetries = 0
             pendingEditTimeout?.cancel()
             pendingEditTimeout = nil
             lastSyncedProgramText = programText
-            currentLocalText = programText
-            let targetCursor = min(cursor ?? (programText as NSString).length, (programText as NSString).length)
-            currentLocalCursor = max(0, targetCursor)
-
-            if let textView, textView.text != programText {
-                isSyncingFromProgram = true
-                textView.text = programText
-                textView.selectedRange = NSRange(location: currentLocalCursor, length: 0)
-                isSyncingFromProgram = false
+            if !exactMatch {
+                afterAckActions.removeAll()
+                currentLocalText = programText
+                let targetCursor = min(cursor ?? (programText as NSString).length, (programText as NSString).length)
+                currentLocalCursor = max(0, targetCursor)
+                if let textView, textView.text != programText {
+                    isSyncingFromProgram = true
+                    textView.text = programText
+                    textView.selectedRange = NSRange(location: currentLocalCursor, length: 0)
+                    isSyncingFromProgram = false
+                }
+            } else {
+                flushAfterAckActions()
             }
-            flushAfterAckActions()
         }
     }
 
@@ -82,7 +87,7 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
     }
 
     func whenEditsAcknowledged(_ action: @escaping () -> Void) {
-        if pendingLocalExpectedTexts.isEmpty && !hasUnsentLocalEdit {
+        if pendingLocalExpectedTexts.isEmpty && !hasUnsentLocalEdit && lastSyncedProgramText == currentLocalText {
             action()
         } else {
             afterAckActions.append(action)
@@ -146,14 +151,32 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
                 self.pendingEditRetries += 1
                 self.pendingLocalExpectedTexts.removeAll()
                 self.hasUnsentLocalEdit = false
-                self.sendCoalescedEdit()
+                self.sendFullDraftResync()
             } else {
+                // Producer never acknowledged the draft: keep local text recoverable
+                // in the field, but discard queued Submit actions so Enter is NOT sent.
                 self.pendingLocalExpectedTexts.removeAll()
                 self.hasUnsentLocalEdit = false
                 self.pendingEditRetries = 0
-                self.flushAfterAckActions()
+                self.afterAckActions.removeAll()
             }
         }
+    }
+
+    private func sendFullDraftResync() {
+        guard let session else { return }
+        let oldLen = (lastSyncedProgramText as NSString).length
+        pendingLocalExpectedTexts.append(currentLocalText)
+        session.sendEdit(
+            surfaceId: surfaceID,
+            nodeId: nodeID,
+            from: 0,
+            to: oldLen,
+            text: currentLocalText,
+            cursor: currentLocalCursor,
+            len: oldLen
+        )
+        scheduleRetryTimeout()
     }
 
     private func flushAfterAckActions() {

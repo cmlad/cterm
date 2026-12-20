@@ -180,9 +180,12 @@ nonisolated enum CtermNetBridge {
                 throw CtermNetError.io("Join succeeded but swarm state remained disabled.")
             }
         } catch CtermNetError.cancelled {
-            // Reconcile late cancellation: if pair::join already committed swarm.log, return it.
-            if let local = try? await swarmState(refresh: false, stateDir: dir),
-               case .joined(let status) = local {
+            // Reconcile late cancellation in an uncancelled detached task so the local status check
+            // is not immediately cancelled by the parent join task's cancellation state.
+            let local = await Task.detached(priority: .userInitiated) {
+                try? await CtermNetBridge.swarmState(refresh: false, stateDir: dir)
+            }.value
+            if case .joined(let status) = local {
                 return status
             }
             throw CtermNetError.cancelled
