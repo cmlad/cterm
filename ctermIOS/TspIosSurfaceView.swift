@@ -1,0 +1,272 @@
+import SwiftUI
+import UIKit
+
+struct TspIosSurfaceView: View {
+    let pane: IosPaneModel
+    let tspRevision: UInt64
+    let isActivePane: Bool
+    let onResize: (MuxPaneSize) -> Void
+
+    @State private var pinnedToBottom = true
+    @State private var lastReportedCols = 80
+    @State private var lastCellW: Double = 8
+    @State private var lastCellH: Double = 17
+
+    var body: some View {
+        let _ = tspRevision
+        if let surface = pane.tspSession.activeSurface {
+            let doc = surface.document
+            let presentedSurfaceID = surface.id
+            let presentedIncarnation = surface.incarnation
+            let presentedSequence = surface.highestAppliedUpdateSequence
+            let isBusy = hasBusyIndicator(in: doc)
+            let layout = classifyRootChildren(in: doc)
+
+            ZStack(alignment: .bottom) {
+                TspIosPalette.canvasBg.ignoresSafeArea()
+
+                VStack(spacing: 0) {
+                    ScrollViewReader { proxy in
+                        ZStack(alignment: .bottomTrailing) {
+                            ScrollView(.vertical) {
+                                LazyVStack(alignment: .leading, spacing: 10) {
+                                    ForEach(layout.scrollIDs, id: \.self) { childID in
+                                        TspIosNodeView(
+                                            nodeID: childID,
+                                            document: doc,
+                                            surfaceID: surface.id,
+                                            session: pane.tspSession,
+                                            isBusy: isBusy
+                                        )
+                                        .id(childID)
+                                    }
+                                    Color.clear
+                                        .frame(height: 1)
+                                        .id("__tsp_bottom_anchor__")
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                            }
+                            .simultaneousGesture(
+                                DragGesture().onChanged { value in
+                                    if value.translation.height > 12 {
+                                        pinnedToBottom = false
+                                    }
+                                }
+                            )
+                            .onChange(of: presentedSequence) { _, _ in
+                                if let reveal = doc.pendingReveal {
+                                    withAnimation(.easeOut(duration: 0.15)) {
+                                        proxy.scrollTo(reveal.id, anchor: .center)
+                                    }
+                                } else if pinnedToBottom {
+                                    proxy.scrollTo("__tsp_bottom_anchor__", anchor: .bottom)
+                                }
+                            }
+                            .onAppear {
+                                proxy.scrollTo("__tsp_bottom_anchor__", anchor: .bottom)
+                            }
+
+                            if !pinnedToBottom {
+                                Button {
+                                    pinnedToBottom = true
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        proxy.scrollTo("__tsp_bottom_anchor__", anchor: .bottom)
+                                    }
+                                } label: {
+                                    Label("Latest", systemImage: "arrow.down")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(TspIosPalette.overlayBg)
+                                        .foregroundStyle(TspIosPalette.fg)
+                                        .clipShape(Capsule())
+                                        .overlay(Capsule().stroke(TspIosPalette.border, lineWidth: 1))
+                                }
+                                .padding(12)
+                            }
+                        }
+                    }
+
+                    if !layout.dockIDs.isEmpty {
+                        Divider().background(TspIosPalette.border)
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(layout.dockIDs, id: \.self) { childID in
+                                TspIosNodeView(
+                                    nodeID: childID,
+                                    document: doc,
+                                    surfaceID: surface.id,
+                                    session: pane.tspSession,
+                                    isBusy: isBusy
+                                )
+                            }
+                        }
+                        .background(TspIosPalette.canvasBg)
+                    }
+                }
+
+                if !layout.overlayIDs.isEmpty {
+                    Color.black.opacity(0.45)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            pane.tspSession.sendRawPty(Data([0x1B]))
+                        }
+                    VStack(spacing: 10) {
+                        ForEach(layout.overlayIDs, id: \.self) { childID in
+                            TspIosNodeView(
+                                nodeID: childID,
+                                document: doc,
+                                surfaceID: surface.id,
+                                session: pane.tspSession,
+                                isBusy: isBusy
+                            )
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                }
+
+                if !layout.toastIDs.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(layout.toastIDs, id: \.self) { childID in
+                            TspIosNodeView(
+                                nodeID: childID,
+                                document: doc,
+                                surfaceID: surface.id,
+                                session: pane.tspSession,
+                                isBusy: isBusy
+                            )
+                        }
+                    }
+                    .padding(.bottom, 72)
+                }
+            }
+            .background(
+                PresentationAckHook(
+                    isActivePane: isActivePane,
+                    surfaceID: presentedSurfaceID,
+                    incarnation: presentedIncarnation,
+                    sequence: presentedSequence
+                ) {
+                    guard isActivePane else { return }
+                    let hadTransients = doc.pendingReveal != nil || doc.pendingScroll != nil
+                    pane.tspSession.didDrawFrame(
+                        cols: lastReportedCols,
+                        cellW: lastCellW,
+                        cellH: lastCellH,
+                        consumedTransients: hadTransients,
+                        presentedSurfaceID: presentedSurfaceID,
+                        presentedIncarnation: presentedIncarnation,
+                        presentedSequence: presentedSequence
+                    )
+                }
+            )
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { newSize in
+                reportGeometry(newSize)
+            }
+        }
+    }
+
+    private func reportGeometry(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let cw = max(6.0, ceil(("M" as NSString).size(withAttributes: [.font: font]).width))
+        let ch = max(12.0, ceil(font.lineHeight + 2))
+        let cols = max(20, Int(floor(size.width / cw)))
+        let rows = max(8, Int(floor(size.height / ch)))
+        lastReportedCols = cols
+        lastCellW = cw
+        lastCellH = ch
+        let scale = UIScreen.main.scale
+        onResize(MuxPaneSize(
+            rows: UInt16(min(Int(UInt16.max), rows)),
+            columns: UInt16(min(Int(UInt16.max), cols)),
+            cellWidthPixels: UInt16(max(1, Int((cw * scale).rounded()))),
+            cellHeightPixels: UInt16(max(1, Int((ch * scale).rounded()))),
+            cellWidthPoints: cw,
+            cellHeightPoints: ch
+        ))
+    }
+
+    private struct RootLayout {
+        var scrollIDs: [String] = []
+        var dockIDs: [String] = []
+        var overlayIDs: [String] = []
+        var toastIDs: [String] = []
+    }
+
+    private func classifyRootChildren(in doc: TspDocument) -> RootLayout {
+        var layout = RootLayout()
+        for childID in doc.root.children {
+            guard let child = doc.node(childID), !child.isHidden else { continue }
+            let layer = child.props["layer"]?.stringValue
+            let role = child.role
+            if child.kind == "toast" || layer == "toast" {
+                layout.toastIDs.append(childID)
+            } else if child.kind == "overlay" || child.kind == "picker" || layer == "modal" || layer == "overlay" {
+                layout.overlayIDs.append(childID)
+            } else if role == "dock" || child.kind == "editor" || child.kind == "input" || containsDockChild(child, in: doc) {
+                layout.dockIDs.append(childID)
+            } else {
+                layout.scrollIDs.append(childID)
+            }
+        }
+        return layout
+    }
+
+    private func containsDockChild(_ node: TspNode, in doc: TspDocument) -> Bool {
+        if node.role == "dock" || node.kind == "editor" || node.kind == "input" {
+            return true
+        }
+        for id in node.children {
+            if let child = doc.node(id), !child.isHidden, containsDockChild(child, in: doc) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func hasBusyIndicator(in doc: TspDocument) -> Bool {
+        doc.nodes.values.contains { !$0.isHidden && ($0.kind == "spinner" || $0.kind == "shimmer") }
+    }
+}
+
+/// Fires `onPresented` in a `CATransaction` completion block after SwiftUI commits layout for the active pane.
+private struct PresentationAckHook: UIViewRepresentable {
+    let isActivePane: Bool
+    let surfaceID: String
+    let incarnation: UInt64
+    let sequence: UInt64
+    let onPresented: () -> Void
+
+    final class Coordinator {
+        var lastToken: (String, UInt64, UInt64)?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        guard isActivePane else { return }
+        let token = (surfaceID, incarnation, sequence)
+        if let last = context.coordinator.lastToken, last == token {
+            return
+        }
+        context.coordinator.lastToken = token
+        CATransaction.begin()
+        CATransaction.setCompletionBlock {
+            Task { @MainActor in
+                onPresented()
+            }
+        }
+        CATransaction.commit()
+    }
+}

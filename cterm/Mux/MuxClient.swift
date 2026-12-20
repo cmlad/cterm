@@ -1,6 +1,8 @@
 import Darwin
 import Foundation
+#if os(macOS)
 import ServiceManagement
+#endif
 
 @MainActor
 protocol MuxClientDelegate: AnyObject {
@@ -32,14 +34,23 @@ final class MuxClient {
         case peer(MuxPeerHost)
     }
 
+    struct PeerDialResult {
+        let socketFD: Int32
+        let cancel: () -> Void
+        let takeError: () -> (denied: Bool, message: String)?
+    }
+
     weak var delegate: MuxClientDelegate?
     var onConnectionStatus: ((String) -> Void)?
+    var peerDialer: ((MuxPeerHost) throws -> PeerDialResult)?
+    #if os(macOS)
     var onRouteChange: (() -> Void)?
     /// `nil` while disconnected, for local sockets, and for a peer connection before `cterm-net`
     /// reports its path.
     private(set) var route: ServerRoute? {
         didSet { if route != oldValue { onRouteChange?() } }
     }
+    #endif
     private(set) var state: State = .disconnected
     private(set) var manifest = MuxWorkspaceManifest.empty
     private(set) var manifestRevision: UInt64 = 0
@@ -83,6 +94,11 @@ final class MuxClient {
     private let ioQueue = DispatchQueue.main
     private var reconnectDelayMilliseconds = 100
     private var flushCompletion: (() -> Void)?
+    private var peerCancel: (() -> Void)?
+    private var peerTakeError: (() -> (denied: Bool, message: String)?)?
+    private var allowTakeoverOnNextAttach = false
+    private var isBackgroundSuspended = false
+    #if os(macOS)
     private var detachedReapers: [pid_t: DispatchSourceProcess] = [:]
     private var sshConnectTask: Task<Void, Never>?
     private var sshProxyPID: pid_t = -1
@@ -92,6 +108,7 @@ final class MuxClient {
     /// Stderr bytes after the last newline, held until their line is complete.
     private var sshStderrPartialLine = Data()
     private static let pathReportPrefix = Data("cterm-net: path ".utf8)
+    #endif
     private var intentionallyDisconnected = false
 
     var canSendOperations: Bool {
@@ -117,18 +134,40 @@ final class MuxClient {
         try self.init(endpoint: MuxEndpoint.resolve(arguments: arguments, environment: environment))
     }
 
-    func connect() {
+    func connect(allowTakeover: Bool = true) {
         guard !intentionallyDisconnected, state != .connecting, state != .displaced else { return }
+        allowTakeoverOnNextAttach = allowTakeover
         state = .connecting
         switch transport {
         case .unixSocket(let ep):
+            #if os(macOS)
             connectOnQueue(path: ep.path)
+            #else
+            fail(MuxProtocolError.invalidEndpoint("Unix socket transport is unavailable on this platform (\(ep.path))."))
+            #endif
         case .ssh(let host):
+            #if os(macOS)
             connectOverSsh(host: host)
+            #else
+            fail(MuxPeerError.dialFailed(host: host, detail: "SSH transport is unavailable on this platform."))
+            #endif
         case .peer(let host):
             do {
-                let connection = try MuxPeerTransport.connect(host)
-                adoptConnectedSocket(connection.socketFD, sshPID: connection.pid, sshStderrFD: connection.stderrFD)
+                if let dialer = peerDialer {
+                    let result = try dialer(host)
+                    adoptConnectedSocket(
+                        result.socketFD,
+                        peerCancel: result.cancel,
+                        peerTakeError: result.takeError
+                    )
+                } else {
+                    #if os(macOS)
+                    let connection = try MuxPeerTransport.connect(host)
+                    adoptConnectedSocket(connection.socketFD, sshPID: connection.pid, sshStderrFD: connection.stderrFD)
+                    #else
+                    fail(MuxPeerError.dialFailed(host: host.name, detail: "Peer transport is not configured."))
+                    #endif
+                }
             } catch {
                 fail(error)
             }
@@ -142,20 +181,41 @@ final class MuxClient {
         startupAttemptsRemaining = 0
         reconnectDelayMilliseconds = 100
         state = .disconnected
-        connect()
+        connect(allowTakeover: true)
     }
 
     func reattach() {
         guard !intentionallyDisconnected, state == .displaced else { return }
+        isBackgroundSuspended = false
         disconnectTransport()
         instance = nil
         didStartDefault = false
         startupAttemptsRemaining = 0
         reconnectDelayMilliseconds = 100
         state = .disconnected
-        connect()
+        connect(allowTakeover: true)
     }
 
+    func disconnectForBackground() {
+        guard !intentionallyDisconnected else { return }
+        isBackgroundSuspended = true
+        disconnectTransport()
+        switch state {
+        case .connecting, .bootstrapping, .attached:
+            state = .disconnected
+        case .disconnected, .displaced, .failed:
+            break
+        }
+    }
+
+    func resumeFromBackground() {
+        guard isBackgroundSuspended else { return }
+        isBackgroundSuspended = false
+        guard !intentionallyDisconnected, state != .displaced else { return }
+        connect(allowTakeover: false)
+    }
+
+    #if os(macOS)
     /// Stops the default local daemon serving this connection (ending every pane it owns) and
     /// reconnects once it has exited, which starts a fresh daemon from the current app bundle.
     func restartLocalDaemon() async throws {
@@ -223,13 +283,16 @@ final class MuxClient {
         }
         try await MuxSshBootstrap.stopRemoteDaemon(host: host)
     }
+    #endif
 
     func disconnectPermanently() {
         intentionallyDisconnected = true
+        isBackgroundSuspended = false
         disconnectTransport()
         state = .disconnected
     }
 
+    #if os(macOS)
     private func connectOverSsh(host: String) {
         sshConnectTask?.cancel()
         sshConnectTask = Task { @MainActor [weak self] in
@@ -313,14 +376,20 @@ final class MuxClient {
             }
         }
     }
+    #endif
 
     private func adoptConnectedSocket(
         _ socketFD: Int32,
         sshPID: pid_t = -1,
-        sshStderrFD: Int32 = -1
+        sshStderrFD: Int32 = -1,
+        peerCancel: (() -> Void)? = nil,
+        peerTakeError: (() -> (denied: Bool, message: String)?)? = nil
     ) {
         disconnectTransport()
         fd = socketFD
+        self.peerCancel = peerCancel
+        self.peerTakeError = peerTakeError
+        #if os(macOS)
         sshProxyPID = sshPID
         self.sshStderrFD = sshStderrFD
         sshStderrBuffer.removeAll(keepingCapacity: false)
@@ -332,6 +401,7 @@ final class MuxClient {
             errSource.setEventHandler { [weak self] in self?.readSshStderr() }
             errSource.resume()
         }
+        #endif
         state = .bootstrapping
         let generation = transportGeneration
         let read = DispatchSource.makeReadSource(fileDescriptor: socketFD, queue: ioQueue)
@@ -341,6 +411,7 @@ final class MuxClient {
         send(.clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync]))
     }
 
+    #if os(macOS)
     private func readSshStderr() {
         guard sshStderrFD >= 0 else { return }
         var buf = [UInt8](repeating: 0, count: 4096)
@@ -384,6 +455,7 @@ final class MuxClient {
         if sshStderrBuffer.count < 8192 { sshStderrBuffer.append(sshStderrPartialLine) }
         sshStderrPartialLine.removeAll(keepingCapacity: false)
     }
+    #endif
 
     private func readReady(generation: UInt64) {
         guard generation == transportGeneration,
@@ -502,11 +574,22 @@ final class MuxClient {
                 return true
             }
             serverBuild = build
+            let allowTakeover = allowTakeoverOnNextAttach
+            allowTakeoverOnNextAttach = false
             let sameInstance = instance == serverInstance
-            replacedServerInstance = instance != nil && !sameInstance
-            instance = serverInstance
-            if !sameInstance { token = UUID() }
-            send(.attach(kind: sameInstance ? .resume : .newOrReplace, token: token))
+            if sameInstance {
+                replacedServerInstance = false
+                send(.attach(kind: .resume, token: token))
+            } else if allowTakeover {
+                replacedServerInstance = instance != nil
+                instance = serverInstance
+                token = UUID()
+                send(.attach(kind: .newOrReplace, token: token))
+            } else {
+                state = .displaced
+                disconnectTransport()
+                delegate?.muxClientWasDisplaced(self)
+            }
             return true
         case .attachManifest(let attached, let revision):
             manifest = attached
@@ -654,20 +737,33 @@ final class MuxClient {
 
     private func transportClosed() {
         let hadAttachedInstance = instance != nil
+        let peerErr = peerTakeError?()
+        #if os(macOS)
         flushSshStderrPartialLine()
         let stderrText = String(decoding: sshStderrBuffer, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        #else
+        let stderrText = ""
+        #endif
         disconnectTransport()
-        guard !intentionallyDisconnected, state != .displaced else { return }
+        guard !intentionallyDisconnected, !isBackgroundSuspended, state != .displaced else { return }
+        if let peerErr, peerErr.denied, case .peer(let host) = transport {
+            fail(MuxPeerError.dialFailed(host: host.name, detail: peerErr.message))
+            return
+        }
         if !hadAttachedInstance {
             switch transport {
             case .ssh(let host):
+                #if os(macOS)
                 let detail = "cterm-mux proxy on \(host) exited before the multiplexer handshake"
                     + (stderrText.isEmpty ? "." : ":\n\(stderrText)")
                 fail(MuxSshError.sshFailed(detail))
+                #else
+                fail(MuxPeerError.dialFailed(host: host, detail: "SSH transport is unavailable on this platform."))
+                #endif
                 return
             case .peer(let host):
-                let detail = stderrText.replacingOccurrences(of: "cterm-net: ", with: "")
+                let detail = peerErr?.message ?? stderrText.replacingOccurrences(of: "cterm-net: ", with: "")
                 fail(MuxPeerError.dialFailed(host: host.name, detail: detail))
                 return
             case .unixSocket:
@@ -680,13 +776,22 @@ final class MuxClient {
         reconnectDelayMilliseconds = min(2_000, reconnectDelayMilliseconds * 2)
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(delay))
-            guard let self, !self.intentionallyDisconnected, state == .disconnected else { return }
-            connect()
+            guard let self,
+                  !self.intentionallyDisconnected,
+                  !self.isBackgroundSuspended,
+                  state == .disconnected else { return }
+            #if os(iOS)
+            connect(allowTakeover: false)
+            #else
+            connect(allowTakeover: true)
+            #endif
         }
     }
 
     private func disconnectTransport() {
+        #if os(macOS)
         sshConnectTask?.cancel(); sshConnectTask = nil
+        #endif
         transportGeneration &+= 1
         if readSourceSuspended {
             readSource?.resume()
@@ -695,6 +800,11 @@ final class MuxClient {
         readSource?.cancel(); readSource = nil
         writeSource?.cancel(); writeSource = nil
         if fd >= 0 { close(fd); fd = -1 }
+        let cancelPeer = peerCancel
+        peerCancel = nil
+        peerTakeError = nil
+        cancelPeer?()
+        #if os(macOS)
         sshStderrSource?.cancel(); sshStderrSource = nil
         if sshStderrFD >= 0 { close(sshStderrFD); sshStderrFD = -1 }
         route = nil
@@ -704,6 +814,7 @@ final class MuxClient {
             _ = kill(pid, SIGTERM)
             reapDetachedChild(pid)
         }
+        #endif
         outbound.removeAll(keepingCapacity: false)
         decoder = MuxFrameDecoder()
         frameDelivery.removeAll()
@@ -719,6 +830,7 @@ final class MuxClient {
         delegate?.muxClient(self, failed: error)
     }
 
+    #if os(macOS)
     private func startDefaultDaemon() async throws {
         let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/cterm-mux").path
         #if CTERM_DEV
@@ -879,4 +991,5 @@ final class MuxClient {
         }
         return (address, socklen_t(MemoryLayout<sa_family_t>.size + bytes.count))
     }
+    #endif
 }

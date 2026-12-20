@@ -1,0 +1,537 @@
+import CoreText
+import GhosttyVt
+import SwiftUI
+import UIKit
+
+struct GhosttyTerminalView: UIViewRepresentable {
+    let pane: IosPaneModel
+    let revision: UInt64
+    let isActive: Bool
+    let onResize: (MuxPaneSize) -> Void
+
+    func makeUIView(context: Context) -> GhosttyTerminalUIView {
+        let view = GhosttyTerminalUIView()
+        view.configure(pane: pane, onResize: onResize)
+        return view
+    }
+
+    func updateUIView(_ uiView: GhosttyTerminalUIView, context: Context) {
+        uiView.configure(pane: pane, onResize: onResize)
+        uiView.setNeedsDisplay()
+    }
+}
+
+final class GhosttyTerminalUIView: UIView, UIKeyInput {
+    private weak var pane: IosPaneModel?
+    private var onResize: ((MuxPaneSize) -> Void)?
+    private nonisolated(unsafe) var keyEncoder: GhosttyKeyEncoder?
+    private nonisolated(unsafe) var rowIterator: GhosttyRenderStateRowIterator?
+    private nonisolated(unsafe) var rowCells: GhosttyRenderStateRowCells?
+
+    private let baseFont = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    private let boldFont = UIFont.monospacedSystemFont(ofSize: 13, weight: .bold)
+    private var cellWidth: CGFloat = 8
+    private var cellHeight: CGFloat = 17
+    private var fontAscent: CGFloat = 13
+    private var lastReportedSize: MuxPaneSize?
+    private var scrollAccumulator: CGFloat = 0
+    private var stickyCtrl = false
+
+    private lazy var accessoryBar: TerminalAccessoryBar = {
+        let bar = TerminalAccessoryBar(frame: CGRect(x: 0, y: 0, width: 320, height: 42))
+        bar.onSendData = { [weak self] data in
+            self?.pane?.sendTerminalInput(data)
+        }
+        bar.onSendKey = { [weak self] key in
+            self?.sendSpecialKey(key)
+        }
+        bar.onToggleCtrl = { [weak self] enabled in
+            self?.stickyCtrl = enabled
+        }
+        bar.onDismissKeyboard = { [weak self] in
+            self?.resignFirstResponder()
+        }
+        return bar
+    }()
+
+    override var inputAccessoryView: UIView? { accessoryBar }
+    override var canBecomeFirstResponder: Bool { true }
+    var hasText: Bool { true }
+    var autocorrectionType: UITextAutocorrectionType = .no
+    var autocapitalizationType: UITextAutocapitalizationType = .none
+    var smartQuotesType: UITextSmartQuotesType = .no
+    var smartDashesType: UITextSmartDashesType = .no
+    var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
+    var keyboardAppearance: UIKeyboardAppearance = .dark
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1.0)
+        isOpaque = true
+        contentMode = .redraw
+        computeCellMetrics()
+
+        var enc: GhosttyKeyEncoder?
+        if ghostty_key_encoder_new(nil, &enc) == GHOSTTY_SUCCESS {
+            keyEncoder = enc
+        }
+        var iter: GhosttyRenderStateRowIterator?
+        if ghostty_render_state_row_iterator_new(nil, &iter) == GHOSTTY_SUCCESS {
+            rowIterator = iter
+        }
+        var cells: GhosttyRenderStateRowCells?
+        if ghostty_render_state_row_cells_new(nil, &cells) == GHOSTTY_SUCCESS {
+            rowCells = cells
+        }
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        addGestureRecognizer(tap)
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        pan.delegate = self
+        addGestureRecognizer(pan)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if let keyEncoder { ghostty_key_encoder_free(keyEncoder) }
+        if let rowIterator { ghostty_render_state_row_iterator_free(rowIterator) }
+        if let rowCells { ghostty_render_state_row_cells_free(rowCells) }
+    }
+
+    func configure(pane: IosPaneModel, onResize: @escaping (MuxPaneSize) -> Void) {
+        let changed = self.pane !== pane
+        self.pane = pane
+        self.onResize = onResize
+        if changed {
+            lastReportedSize = nil
+            reportGridSizeIfNeeded()
+        }
+    }
+
+    private func computeCellMetrics() {
+        let ctFont = baseFont as CTFont
+        let glyph = CTFontGetGlyphWithName(ctFont, "M" as CFString)
+        var advance = CGSize.zero
+        if glyph != 0 {
+            var g = glyph
+            CTFontGetAdvancesForGlyphs(ctFont, .horizontal, &g, &advance, 1)
+        }
+        cellWidth = max(6, ceil(advance.width > 0 ? advance.width : ("M" as NSString).size(withAttributes: [.font: baseFont]).width))
+        fontAscent = ceil(CTFontGetAscent(ctFont))
+        let descent = ceil(CTFontGetDescent(ctFont))
+        let leading = ceil(CTFontGetLeading(ctFont))
+        cellHeight = max(12, fontAscent + descent + leading + 2)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        reportGridSizeIfNeeded()
+    }
+
+    private func reportGridSizeIfNeeded() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let cols = UInt16(max(10, Int(floor(bounds.width / cellWidth))))
+        let rows = UInt16(max(4, Int(floor(bounds.height / cellHeight))))
+        let scale = max(1, window?.screen.scale ?? traitCollection.displayScale)
+        let size = MuxPaneSize(
+            rows: rows,
+            columns: cols,
+            cellWidthPixels: UInt16(max(1, Int((cellWidth * scale).rounded()))),
+            cellHeightPixels: UInt16(max(1, Int((cellHeight * scale).rounded()))),
+            cellWidthPoints: Double(cellWidth),
+            cellHeightPoints: Double(cellHeight)
+        )
+        if size != lastReportedSize {
+            lastReportedSize = size
+            onResize?(size)
+        }
+    }
+
+    // MARK: - Rendering
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        guard let pane,
+              let terminal = pane.terminal,
+              let renderState = pane.renderState,
+              let rowIterator,
+              let rowCells else {
+            ctx.setFillColor(backgroundColor?.cgColor ?? UIColor.black.cgColor)
+            ctx.fill(rect)
+            return
+        }
+
+        guard ghostty_render_state_update(renderState, terminal) == GHOSTTY_SUCCESS else {
+            ctx.setFillColor(backgroundColor?.cgColor ?? UIColor.black.cgColor)
+            ctx.fill(rect)
+            return
+        }
+        defer { _ = ghostty_render_state_clean(renderState) }
+
+        var defaultBg = GhosttyColorRgb(r: 20, g: 23, b: 28)
+        var defaultFg = GhosttyColorRgb(r: 229, g: 233, b: 240)
+        _ = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_COLOR_BACKGROUND, &defaultBg)
+        _ = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_COLOR_FOREGROUND, &defaultFg)
+
+        let defaultBgColor = UIColor(
+            red: CGFloat(defaultBg.r) / 255.0,
+            green: CGFloat(defaultBg.g) / 255.0,
+            blue: CGFloat(defaultBg.b) / 255.0,
+            alpha: 1.0
+        )
+        let defaultFgColor = UIColor(
+            red: CGFloat(defaultFg.r) / 255.0,
+            green: CGFloat(defaultFg.g) / 255.0,
+            blue: CGFloat(defaultFg.b) / 255.0,
+            alpha: 1.0
+        )
+
+        ctx.setFillColor(defaultBgColor.cgColor)
+        ctx.fill(rect)
+
+        var iterPtr: GhosttyRenderStateRowIterator? = rowIterator
+        guard ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &iterPtr) == GHOSTTY_SUCCESS else {
+            return
+        }
+
+        var rowIdx = 0
+        var codepoints = [UInt32](repeating: 0, count: 16)
+        while ghostty_render_state_row_iterator_next(rowIterator) {
+            let rowY = CGFloat(rowIdx) * cellHeight
+            if rowY > bounds.height { break }
+
+            var cellsPtr: GhosttyRenderStateRowCells? = rowCells
+            if ghostty_render_state_row_get(rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cellsPtr) == GHOSTTY_SUCCESS {
+                var colIdx = 0
+                while ghostty_render_state_row_cells_next(rowCells) {
+                    let cellX = CGFloat(colIdx) * cellWidth
+                    if cellX > bounds.width { break }
+
+                    var bg = GhosttyColorRgb(r: 0, g: 0, b: 0)
+                    if ghostty_render_state_row_cells_get(rowCells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bg) == GHOSTTY_SUCCESS {
+                        ctx.setFillColor(UIColor(
+                            red: CGFloat(bg.r) / 255.0,
+                            green: CGFloat(bg.g) / 255.0,
+                            blue: CGFloat(bg.b) / 255.0,
+                            alpha: 1.0
+                        ).cgColor)
+                        ctx.fill(CGRect(x: cellX, y: rowY, width: cellWidth, height: cellHeight))
+                    }
+
+                    var gLen: UInt32 = 0
+                    if ghostty_render_state_row_cells_get(rowCells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &gLen) == GHOSTTY_SUCCESS,
+                       gLen > 0 {
+                        if Int(gLen) > codepoints.count {
+                            codepoints = [UInt32](repeating: 0, count: Int(gLen))
+                        }
+                        let got = codepoints.withUnsafeMutableBufferPointer { buf in
+                            ghostty_render_state_row_cells_get(rowCells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, buf.baseAddress)
+                        }
+                        if got == GHOSTTY_SUCCESS {
+                            var str = ""
+                            str.unicodeScalars.reserveCapacity(Int(gLen))
+                            for i in 0..<Int(gLen) {
+                                if let scalar = UnicodeScalar(codepoints[i]) {
+                                    str.unicodeScalars.append(scalar)
+                                }
+                            }
+                            if !str.isEmpty && str != " " {
+                                var fg = defaultFg
+                                let hasFg = ghostty_render_state_row_cells_get(rowCells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &fg) == GHOSTTY_SUCCESS
+                                let fgColor = hasFg
+                                    ? UIColor(
+                                        red: CGFloat(fg.r) / 255.0,
+                                        green: CGFloat(fg.g) / 255.0,
+                                        blue: CGFloat(fg.b) / 255.0,
+                                        alpha: 1.0
+                                    )
+                                    : defaultFgColor
+
+                                var hasStyle = false
+                                var style = GhosttyStyle()
+                                var font = baseFont
+                                if ghostty_render_state_row_cells_get(rowCells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING, &hasStyle) == GHOSTTY_SUCCESS,
+                                   hasStyle,
+                                   ghostty_render_state_row_cells_get(rowCells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style) == GHOSTTY_SUCCESS {
+                                    if style.bold { font = boldFont }
+                                }
+
+                                let attr = NSAttributedString(string: str, attributes: [
+                                    .font: font,
+                                    .foregroundColor: fgColor,
+                                ])
+                                let line = CTLineCreateWithAttributedString(attr)
+                                ctx.saveGState()
+                                ctx.textMatrix = .identity
+                                ctx.translateBy(x: cellX, y: rowY + fontAscent)
+                                ctx.scaleBy(x: 1, y: -1)
+                                CTLineDraw(line, ctx)
+                                ctx.restoreGState()
+                            }
+                        }
+                    }
+                    colIdx += 1
+                }
+            }
+            rowIdx += 1
+        }
+
+        // Draw cursor if visible in viewport.
+        var cursorVisible = false
+        var cursorInViewport = false
+        _ = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_VISIBLE, &cursorVisible)
+        _ = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_HAS_VALUE, &cursorInViewport)
+        if cursorVisible && cursorInViewport {
+            var cx: UInt16 = 0
+            var cy: UInt16 = 0
+            _ = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_X, &cx)
+            _ = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_Y, &cy)
+            let cursorRect = CGRect(
+                x: CGFloat(cx) * cellWidth,
+                y: CGFloat(cy) * cellHeight,
+                width: cellWidth,
+                height: cellHeight
+            )
+            ctx.setFillColor(defaultFgColor.withAlphaComponent(0.65).cgColor)
+            ctx.fill(cursorRect)
+        }
+    }
+
+    // MARK: - Gestures
+
+    @objc private func handleTap() {
+        _ = becomeFirstResponder()
+    }
+
+    @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+        let translation = gesture.translation(in: self)
+        gesture.setTranslation(.zero, in: self)
+        scrollAccumulator += translation.y
+        let rows = Int32(scrollAccumulator / cellHeight)
+        if rows != 0 {
+            scrollAccumulator -= CGFloat(rows) * cellHeight
+            // Dragging down reveals earlier scrollback (negative delta).
+            pane?.scrollViewport(deltaRows: -rows)
+        }
+        if gesture.state == .ended || gesture.state == .cancelled {
+            scrollAccumulator = 0
+        }
+    }
+
+    // MARK: - UIKeyInput & Hardware Keyboard
+
+    func insertText(_ text: String) {
+        if stickyCtrl, text.count == 1, let ascii = text.lowercased().utf8.first {
+            stickyCtrl = false
+            accessoryBar.setCtrlActive(false)
+            if ascii >= UInt8(ascii: "a") && ascii <= UInt8(ascii: "z") {
+                pane?.sendTerminalInput(Data([ascii - UInt8(ascii: "a") + 1]))
+                return
+            }
+        }
+        if text == "\n" {
+            pane?.sendTerminalInput(Data([0x0D]))
+            return
+        }
+        pane?.sendTerminalInput(Data(text.utf8))
+    }
+
+    func deleteBackward() {
+        pane?.sendTerminalInput(Data([0x7F]))
+    }
+
+    override func paste(_ sender: Any?) {
+        guard let str = UIPasteboard.general.string, !str.isEmpty else { return }
+        var inputBytes = Array(str.utf8).map { CChar(bitPattern: $0) }
+        var needed: Int = 0
+        let probe = inputBytes.withUnsafeMutableBufferPointer { inBuf in
+            ghostty_paste_encode(inBuf.baseAddress, inBuf.count, false, nil, 0, &needed)
+        }
+        guard (probe == GHOSTTY_SUCCESS || probe == GHOSTTY_OUT_OF_SPACE), needed > 0 else {
+            pane?.sendTerminalInput(Data(str.utf8))
+            return
+        }
+        var outBuf = [CChar](repeating: 0, count: needed)
+        var written: Int = 0
+        let encoded = inputBytes.withUnsafeMutableBufferPointer { inBuf in
+            outBuf.withUnsafeMutableBufferPointer { dst in
+                ghostty_paste_encode(inBuf.baseAddress, inBuf.count, false, dst.baseAddress, dst.count, &written)
+            }
+        }
+        if encoded == GHOSTTY_SUCCESS, written > 0 {
+            let bytes = outBuf.prefix(written).map { UInt8(bitPattern: $0) }
+            pane?.sendTerminalInput(Data(bytes))
+        } else {
+            pane?.sendTerminalInput(Data(str.utf8))
+        }
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        var handled = false
+        for press in presses {
+            guard let key = press.key else { continue }
+            if let encoded = encodeHardwareKey(key) {
+                pane?.sendTerminalInput(encoded)
+                handled = true
+            }
+        }
+        if !handled {
+            super.pressesBegan(presses, with: event)
+        }
+    }
+
+    private func sendSpecialKey(_ key: GhosttyKey) {
+        guard let pane, let terminal = pane.terminal, let keyEncoder else { return }
+        ghostty_key_encoder_setopt_from_terminal(keyEncoder, terminal)
+        var event: GhosttyKeyEvent?
+        guard ghostty_key_event_new(nil, &event) == GHOSTTY_SUCCESS, let event else { return }
+        defer { ghostty_key_event_free(event) }
+        ghostty_key_event_set_action(event, GHOSTTY_KEY_ACTION_PRESS)
+        ghostty_key_event_set_key(event, key)
+        var mods: GhosttyMods = 0
+        if stickyCtrl {
+            mods |= GhosttyMods(GHOSTTY_MODS_CTRL)
+            stickyCtrl = false
+            accessoryBar.setCtrlActive(false)
+        }
+        ghostty_key_event_set_mods(event, mods)
+
+        var buf = [CChar](repeating: 0, count: 64)
+        var written: Int = 0
+        let rc = buf.withUnsafeMutableBufferPointer { ptr in
+            ghostty_key_encoder_encode(keyEncoder, event, ptr.baseAddress, ptr.count, &written)
+        }
+        if rc == GHOSTTY_SUCCESS, written > 0 {
+            let data = Data(buf.prefix(written).map { UInt8(bitPattern: $0) })
+            pane.sendTerminalInput(data)
+        }
+    }
+
+    private func encodeHardwareKey(_ key: UIKey) -> Data? {
+        switch key.keyCode {
+        case .keyboardEscape: return encodeKey(GHOSTTY_KEY_ESCAPE, modifiers: key.modifierFlags)
+        case .keyboardTab: return encodeKey(GHOSTTY_KEY_TAB, modifiers: key.modifierFlags)
+        case .keyboardUpArrow: return encodeKey(GHOSTTY_KEY_ARROW_UP, modifiers: key.modifierFlags)
+        case .keyboardDownArrow: return encodeKey(GHOSTTY_KEY_ARROW_DOWN, modifiers: key.modifierFlags)
+        case .keyboardLeftArrow: return encodeKey(GHOSTTY_KEY_ARROW_LEFT, modifiers: key.modifierFlags)
+        case .keyboardRightArrow: return encodeKey(GHOSTTY_KEY_ARROW_RIGHT, modifiers: key.modifierFlags)
+        default:
+            if key.modifierFlags.contains(.control),
+               let ch = key.charactersIgnoringModifiers.lowercased().utf8.first,
+               ch >= UInt8(ascii: "a"), ch <= UInt8(ascii: "z") {
+                return Data([ch - UInt8(ascii: "a") + 1])
+            }
+            return nil
+        }
+    }
+
+    private func encodeKey(_ ghosttyKey: GhosttyKey, modifiers: UIKeyModifierFlags) -> Data? {
+        guard let pane, let terminal = pane.terminal, let keyEncoder else { return nil }
+        ghostty_key_encoder_setopt_from_terminal(keyEncoder, terminal)
+        var event: GhosttyKeyEvent?
+        guard ghostty_key_event_new(nil, &event) == GHOSTTY_SUCCESS, let event else { return nil }
+        defer { ghostty_key_event_free(event) }
+        ghostty_key_event_set_action(event, GHOSTTY_KEY_ACTION_PRESS)
+        ghostty_key_event_set_key(event, ghosttyKey)
+        var mods: GhosttyMods = 0
+        if modifiers.contains(.shift) { mods |= GhosttyMods(GHOSTTY_MODS_SHIFT) }
+        if modifiers.contains(.control) { mods |= GhosttyMods(GHOSTTY_MODS_CTRL) }
+        if modifiers.contains(.alternate) { mods |= GhosttyMods(GHOSTTY_MODS_ALT) }
+        ghostty_key_event_set_mods(event, mods)
+
+        var buf = [CChar](repeating: 0, count: 64)
+        var written: Int = 0
+        let rc = buf.withUnsafeMutableBufferPointer { ptr in
+            ghostty_key_encoder_encode(keyEncoder, event, ptr.baseAddress, ptr.count, &written)
+        }
+        guard rc == GHOSTTY_SUCCESS, written > 0 else { return nil }
+        return Data(buf.prefix(written).map { UInt8(bitPattern: $0) })
+    }
+}
+
+extension GhosttyTerminalUIView: UIGestureRecognizerDelegate {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if let pan = gestureRecognizer as? UIPanGestureRecognizer {
+            let v = pan.velocity(in: self)
+            // Only claim predominantly vertical drags so horizontal swipes switch panes.
+            return abs(v.y) > abs(v.x)
+        }
+        return true
+    }
+}
+
+private final class TerminalAccessoryBar: UIInputView {
+    var onSendData: ((Data) -> Void)?
+    var onSendKey: ((GhosttyKey) -> Void)?
+    var onToggleCtrl: ((Bool) -> Void)?
+    var onDismissKeyboard: (() -> Void)?
+
+    private var ctrlActive = false
+    private let ctrlButton = UIButton(type: .system)
+
+    init(frame: CGRect) {
+        super.init(frame: frame, inputViewStyle: .keyboard)
+        allowsSelfSizing = true
+        let stack = UIStackView()
+        stack.axis = .horizontal
+        stack.spacing = 6
+        stack.distribution = .fillEqually
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -6),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+        ])
+
+        stack.addArrangedSubview(makeKeyButton("Esc") { [weak self] in self?.onSendKey?(GHOSTTY_KEY_ESCAPE) })
+        stack.addArrangedSubview(makeKeyButton("Tab") { [weak self] in self?.onSendKey?(GHOSTTY_KEY_TAB) })
+
+        styleButton(ctrlButton, title: "Ctrl")
+        ctrlButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.setCtrlActive(!self.ctrlActive)
+            self.onToggleCtrl?(self.ctrlActive)
+        }, for: .touchUpInside)
+        stack.addArrangedSubview(ctrlButton)
+
+        stack.addArrangedSubview(makeKeyButton("↑") { [weak self] in self?.onSendKey?(GHOSTTY_KEY_ARROW_UP) })
+        stack.addArrangedSubview(makeKeyButton("↓") { [weak self] in self?.onSendKey?(GHOSTTY_KEY_ARROW_DOWN) })
+        stack.addArrangedSubview(makeKeyButton("←") { [weak self] in self?.onSendKey?(GHOSTTY_KEY_ARROW_LEFT) })
+        stack.addArrangedSubview(makeKeyButton("→") { [weak self] in self?.onSendKey?(GHOSTTY_KEY_ARROW_RIGHT) })
+        stack.addArrangedSubview(makeKeyButton("⌄") { [weak self] in self?.onDismissKeyboard?() })
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setCtrlActive(_ active: Bool) {
+        ctrlActive = active
+        ctrlButton.backgroundColor = active
+            ? UIColor.systemBlue.withAlphaComponent(0.85)
+            : UIColor.secondarySystemFill
+    }
+
+    private func makeKeyButton(_ title: String, action: @escaping () -> Void) -> UIButton {
+        let button = UIButton(type: .system)
+        styleButton(button, title: title)
+        button.addAction(UIAction { _ in action() }, for: .touchUpInside)
+        return button
+    }
+
+    private func styleButton(_ button: UIButton, title: String) {
+        button.setTitle(title, for: .normal)
+        button.setTitleColor(.label, for: .normal)
+        button.titleLabel?.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
+        button.backgroundColor = .secondarySystemFill
+        button.layer.cornerRadius = 6
+    }
+}

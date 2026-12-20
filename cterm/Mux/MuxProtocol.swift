@@ -111,10 +111,18 @@ nonisolated struct MuxEndpoint: Equatable, Sendable {
     var parentDirectory: String { (socketPath as NSString).deletingLastPathComponent }
     var lockPath: String { socketPath + ".lock" }
 
+    private static var defaultHomeDirectory: String {
+        #if os(iOS)
+        NSHomeDirectory()
+        #else
+        FileManager.default.homeDirectoryForCurrentUser.path
+        #endif
+    }
+
     static func resolve(
         arguments: [String] = ProcessInfo.processInfo.arguments,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+        homeDirectory: String = MuxEndpoint.defaultHomeDirectory
     ) throws -> MuxEndpoint {
         var argumentPath: String?
         var index = 1

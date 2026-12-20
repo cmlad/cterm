@@ -1,0 +1,456 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import ctermIOS
+
+final class IosAppTests: XCTestCase {
+    @MainActor
+    func testSwarmStateDecodesUnjoinedAndJoined() throws {
+        let unjoinedJSON = Data(#"{"enabled":false}"#.utf8)
+        let unjoined = try JSONDecoder().decode(SwarmState.self, from: unjoinedJSON)
+        XCTAssertEqual(unjoined, .unjoined)
+
+        let joinedJSON = Data(#"""
+        {
+          "enabled": true,
+          "stale": false,
+          "swarm_id": "swarm-123",
+          "epoch": 7,
+          "self_id": "0123456789abcdef0123456789abcdef",
+          "servers": [
+            {
+              "id": "fedcba9876543210fedcba9876543210",
+              "name": "Mac Studio",
+              "addrs": ["192.168.1.10:4444"]
+            }
+          ]
+        }
+        """#.utf8)
+        let joined = try JSONDecoder().decode(SwarmState.self, from: joinedJSON)
+        guard case .joined(let status) = joined else {
+            XCTFail("Expected joined state")
+            return
+        }
+        XCTAssertFalse(status.stale)
+        XCTAssertEqual(status.swarm_id, "swarm-123")
+        XCTAssertEqual(status.epoch, 7)
+        XCTAssertEqual(status.servers.count, 1)
+        XCTAssertEqual(status.servers[0].name, "Mac Studio")
+        XCTAssertEqual(status.servers[0].peerHost.addrs, ["192.168.1.10:4444"])
+        XCTAssertEqual(CtermNetBridge.fingerprintPrefix(nodeID: status.self_id), "0123456789abcdef")
+    }
+
+    @MainActor
+    func testWorkspaceMultiPaneVtCheckpointReplayWithOffScreenPane() async throws {
+        let serverEnd = try SocketPairHarness()
+        let host = MuxPeerHost(id: "peer-1", name: "Test Mac", addrs: [], sshHost: nil)
+        let tabID = MuxTabID(rawValue: UUID())
+        let windowID = MuxWindowID(rawValue: UUID())
+        let paneA = MuxPaneID(rawValue: UUID())
+        let paneB = MuxPaneID(rawValue: UUID())
+        let manifest = MuxWorkspaceManifest(
+            windows: [
+                MuxWindowManifest(
+                    id: windowID,
+                    frame: MuxRect(x: 0, y: 0, width: 800, height: 600),
+                    tabs: [
+                        MuxTabManifest(
+                            id: tabID,
+                            customTitle: "Dev",
+                            root: .split(axis: .sideBySide, firstFraction: 0.5, first: .pane(paneA), second: .pane(paneB)),
+                            focusedPaneID: paneA,
+                            zoomedPaneID: nil
+                        ),
+                    ],
+                    selectedTabID: tabID
+                ),
+            ],
+            activeWindowID: windowID
+        )
+
+        let client = MuxClient(peer: host)
+        client.peerDialer = { _ in serverEnd.clientDialResult() }
+        let session = IosWorkspaceSession(host: host, initialTabID: tabID, initialPaneID: paneA, client: client)
+        session.connect()
+
+        let hello = try await serverEnd.readControl()
+        guard case .clientHello = hello else {
+            XCTFail("Expected clientHello, got \(hello)")
+            return
+        }
+        try serverEnd.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: UUID(), build: "test", capabilities: nil))
+
+        let attach = try await serverEnd.readControl()
+        guard case .attach(let kind, _) = attach else {
+            XCTFail("Expected attach, got \(attach)")
+            return
+        }
+        XCTAssertEqual(kind, .newOrReplace)
+
+        try serverEnd.sendControl(.attachManifest(manifest, revision: 1))
+
+        // Bootstrap paneA (active) and paneB (off-screen) sequentially.
+        let grid = MuxPaneSize(rows: 10, columns: 40, cellWidthPixels: 8, cellHeightPixels: 16, cellWidthPoints: 8, cellHeightPoints: 16)
+        for (paneID, text, gen) in [(paneA, "HELLO_ACTIVE_PANE", UInt64(1)), (paneB, "HELLO_OFFSCREEN_PANE", UInt64(2))] {
+            try serverEnd.sendControl(.paneBootstrapBegin(paneID: paneID, generation: gen))
+            try serverEnd.sendControl(.paneReset(paneID: paneID, generation: gen))
+            try serverEnd.sendControl(.paneBootstrapGrid(paneID: paneID, generation: gen, size: grid))
+            try serverEnd.sendPaneBytes(tag: .paneCheckpoint, paneID: paneID, generation: gen, bytes: Data(text.utf8))
+            try serverEnd.sendControl(.paneBootstrapEnd(paneID: paneID, generation: gen))
+
+            let readyMsg = try await serverEnd.readControl()
+            guard case .paneBootstrapReady(let readyPane, let readyGen) = readyMsg else {
+                XCTFail("Expected paneBootstrapReady for \(paneID), got \(readyMsg)")
+                return
+            }
+            XCTAssertEqual(readyPane, paneID)
+            XCTAssertEqual(readyGen, gen)
+        }
+
+        try serverEnd.sendControl(.attachReady)
+        try await waitUntil { session.isReady }
+
+        XCTAssertTrue(session.panes[paneA]?.readViewportText().contains("HELLO_ACTIVE_PANE") == true)
+        XCTAssertTrue(session.panes[paneB]?.readViewportText().contains("HELLO_OFFSCREEN_PANE") == true)
+
+        session.detachAndClose()
+    }
+
+    @MainActor
+    func testWorkspaceTspChunkReassemblyAndActiveOnlyRenderedAck() async throws {
+        let serverEnd = try SocketPairHarness()
+        let host = MuxPeerHost(id: "peer-2", name: "TSP Mac", addrs: [], sshHost: nil)
+        let tabID = MuxTabID(rawValue: UUID())
+        let windowID = MuxWindowID(rawValue: UUID())
+        let paneA = MuxPaneID(rawValue: UUID())
+        let paneB = MuxPaneID(rawValue: UUID())
+        let manifest = MuxWorkspaceManifest(
+            windows: [
+                MuxWindowManifest(
+                    id: windowID,
+                    frame: MuxRect(x: 0, y: 0, width: 800, height: 600),
+                    tabs: [
+                        MuxTabManifest(
+                            id: tabID,
+                            customTitle: "omp",
+                            root: .split(axis: .sideBySide, firstFraction: 0.5, first: .pane(paneA), second: .pane(paneB)),
+                            focusedPaneID: paneA,
+                            zoomedPaneID: nil
+                        ),
+                    ],
+                    selectedTabID: tabID
+                ),
+            ],
+            activeWindowID: windowID
+        )
+
+        let client = MuxClient(peer: host)
+        client.peerDialer = { _ in serverEnd.clientDialResult() }
+        let session = IosWorkspaceSession(host: host, initialTabID: tabID, initialPaneID: paneA, client: client)
+        session.connect()
+
+        _ = try await serverEnd.readControl() // clientHello
+        try serverEnd.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: UUID(), build: "test", capabilities: nil))
+        _ = try await serverEnd.readControl() // attach
+        try serverEnd.sendControl(.attachManifest(manifest, revision: 1))
+        try serverEnd.sendControl(.attachReady)
+        try await waitUntil { session.isReady }
+
+        // Drain initial focus/visibility messages.
+        try await serverEnd.drainMessages(count: 4)
+
+        // Feed chunked TSP open+frame to both active paneA and off-screen paneB.
+        let openPayload = Data(#"o;{"sf":"main","mode":"screen","listen":true,"app":"omp"}"#.utf8)
+        let framePayload = Data(#"f;{"sf":"main","seq":1,"ops":[{"op":"add","id":"ed","p":"main","k":"editor","props":{"text":""}}]}"#.utf8)
+
+        for paneID in [paneA, paneB] {
+            let splitAt = openPayload.count / 2
+            try serverEnd.sendControl(.tspApplied(MuxTspApplied(
+                paneID: paneID, surfaceID: "main", incarnation: 1, producerSequence: nil,
+                updateSequence: 1, offset: 0, final: false, transient: false,
+                payload: openPayload.prefix(splitAt), reset: nil, removedBlobIDs: nil
+            )))
+            try serverEnd.sendControl(.tspApplied(MuxTspApplied(
+                paneID: paneID, surfaceID: "main", incarnation: 1, producerSequence: nil,
+                updateSequence: 1, offset: splitAt, final: true, transient: false,
+                payload: openPayload.dropFirst(splitAt), reset: nil, removedBlobIDs: nil
+            )))
+            try serverEnd.sendControl(.tspApplied(MuxTspApplied(
+                paneID: paneID, surfaceID: "main", incarnation: 1, producerSequence: 1,
+                updateSequence: 2, offset: 0, final: true, transient: false,
+                payload: framePayload, reset: nil, removedBlobIDs: nil
+            )))
+        }
+
+        try await waitUntil {
+            session.panes[paneA]?.tspSession.activeSurface?.highestAppliedUpdateSequence == 2
+                && session.panes[paneB]?.tspSession.activeSurface?.highestAppliedUpdateSequence == 2
+        }
+
+        // Calling didDrawFrame on off-screen paneB must NOT send MuxTspRendered.
+        session.panes[paneB]?.tspSession.didDrawFrame(
+            cols: 80, cellW: 8, cellH: 16, consumedTransients: false,
+            presentedSurfaceID: "main", presentedIncarnation: 1, presentedSequence: 2
+        )
+
+        // Calling didDrawFrame on active paneA with presentedSequence == 1 must acknowledge 1 (not 2).
+        session.panes[paneA]?.tspSession.didDrawFrame(
+            cols: 80, cellW: 8, cellH: 16, consumedTransients: false,
+            presentedSurfaceID: "main", presentedIncarnation: 1, presentedSequence: 1
+        )
+        let rendered = try await serverEnd.readControl()
+        guard case .tspRendered(let ack) = rendered else {
+            XCTFail("Expected tspRendered for active pane, got \(rendered)")
+            return
+        }
+        XCTAssertEqual(ack.paneID, paneA)
+        XCTAssertEqual(ack.surfaceID, "main")
+        XCTAssertEqual(ack.incarnation, 1)
+        XCTAssertEqual(ack.updateSequence, 1)
+
+        // Verify rapid composer edits coalesce one-in-flight and hold CR (0x0D) until echoes land.
+        guard let tspSessionA = session.panes[paneA]?.tspSession else {
+            XCTFail("Missing paneA tspSession")
+            return
+        }
+        let composer = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: tspSessionA)
+        composer.handleLocalChange(newText: "h", cursor: 1)
+        composer.handleLocalChange(newText: "hi", cursor: 2)
+        composer.submit()
+
+        // First message must be the first ev:edit ("h"), NOT CR.
+        let firstEditFrame = try await serverEnd.readRawFrame()
+        XCTAssertEqual(MuxFrameTag(rawValue: firstEditFrame.tag), .control)
+        let firstMsg = try MuxFrameEncoder.decodeControl(firstEditFrame.payload)
+        guard case .tspInteraction(let edit1) = firstMsg else {
+            XCTFail("Expected first tspInteraction edit, got \(firstMsg)")
+            return
+        }
+        XCTAssertTrue(String(decoding: edit1.payload, as: UTF8.self).contains(#""text":"h""#))
+
+        // Echo "h" -> should flush coalesced second edit ("i").
+        composer.applyProgramText("h")
+        let secondMsg = try await serverEnd.readControl()
+        guard case .tspInteraction(let edit2) = secondMsg else {
+            XCTFail("Expected second coalesced tspInteraction edit, got \(secondMsg)")
+            return
+        }
+        XCTAssertTrue(String(decoding: edit2.payload, as: UTF8.self).contains(#""text":"i""#))
+
+        // Echo "hi" -> should now release held Submit CR (0x0D) as paneInput.
+        composer.applyProgramText("hi")
+        let crFrame = try await serverEnd.readRawFrame()
+        XCTAssertEqual(MuxFrameTag(rawValue: crFrame.tag), .paneInput)
+        let (_, _, crBytes) = try MuxFrameEncoder.decodePaneBytes(crFrame.payload)
+        XCTAssertEqual(crBytes, Data([0x0D]))
+
+        session.detachAndClose()
+    }
+
+    @MainActor
+    func testMuxClientResumeChangedInstanceAndDisplacedBackground() async throws {
+        let host = MuxPeerHost(id: "peer-3", name: "Resume Mac", addrs: [], sshHost: nil)
+        let instance1 = UUID()
+        let instance2 = UUID()
+
+        var harnesses: [SocketPairHarness] = []
+        let client = MuxClient(peer: host)
+        let delegate = RecordingMuxDelegate()
+        client.delegate = delegate
+        client.peerDialer = { _ in
+            let h = try SocketPairHarness()
+            harnesses.append(h)
+            return h.clientDialResult()
+        }
+
+        // 1. Initial explicit connect uses .newOrReplace.
+        client.connect(allowTakeover: true)
+        let h1 = try XCTUnwrap(harnesses.last)
+        _ = try await h1.readControl() // clientHello
+        try h1.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: instance1, build: "test", capabilities: nil))
+        let attach1 = try await h1.readControl()
+        guard case .attach(let kind1, let token1) = attach1 else {
+            XCTFail("Expected attach, got \(attach1)")
+            return
+        }
+        XCTAssertEqual(kind1, .newOrReplace)
+        try h1.sendControl(.attachManifest(.empty, revision: 1))
+        try h1.sendControl(.attachReady)
+        try await waitUntil {
+            if case .attached(instance1) = client.state { return true }
+            return false
+        }
+
+        // 2. Background -> foreground with SAME instance sends .resume with same token.
+        client.disconnectForBackground()
+        client.resumeFromBackground()
+        let h2 = try XCTUnwrap(harnesses.last)
+        _ = try await h2.readControl() // clientHello
+        try h2.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: instance1, build: "test", capabilities: nil))
+        let attach2 = try await h2.readControl()
+        guard case .attach(let kind2, let token2) = attach2 else {
+            XCTFail("Expected resume attach, got \(attach2)")
+            return
+        }
+        XCTAssertEqual(kind2, .resume)
+        XCTAssertEqual(token2, token1)
+        try h2.sendControl(.attachManifest(.empty, revision: 1))
+        try h2.sendControl(.attachReady)
+        try await waitUntil {
+            if case .attached(instance1) = client.state { return true }
+            return false
+        }
+
+        // 3. Background -> foreground with CHANGED serverInstance transitions to .displaced (never .newOrReplace).
+        client.disconnectForBackground()
+        client.resumeFromBackground()
+        let h3 = try XCTUnwrap(harnesses.last)
+        _ = try await h3.readControl() // clientHello
+        try h3.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: instance2, build: "test", capabilities: nil))
+        try await waitUntil { client.state == .displaced }
+        XCTAssertEqual(delegate.displacedCount, 1)
+
+        // 4. Already .displaced session stays .displaced across background -> foreground, and reattach() works.
+        client.disconnectForBackground()
+        XCTAssertEqual(client.state, .displaced)
+        let dialCountBeforeResume = harnesses.count
+        client.resumeFromBackground()
+        XCTAssertEqual(client.state, .displaced)
+        XCTAssertEqual(harnesses.count, dialCountBeforeResume)
+
+        client.reattach()
+        let h4 = try XCTUnwrap(harnesses.last)
+        _ = try await h4.readControl() // clientHello
+        try h4.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: instance2, build: "test", capabilities: nil))
+        let attach4 = try await h4.readControl()
+        guard case .attach(let kind4, _) = attach4 else {
+            XCTFail("Expected newOrReplace on reattach, got \(attach4)")
+            return
+        }
+        XCTAssertEqual(kind4, .newOrReplace)
+        client.disconnectPermanently()
+    }
+}
+
+// MARK: - Test Helpers
+
+@MainActor
+private final class RecordingMuxDelegate: MuxClientDelegate {
+    var displacedCount = 0
+    func muxClient(_ client: MuxClient, attached manifest: MuxWorkspaceManifest) {}
+    func muxClientReady(_ client: MuxClient) {}
+    func muxClient(_ client: MuxClient, received message: MuxMessage) -> Bool { true }
+    func muxClient(_ client: MuxClient, paneID: MuxPaneID, generation: UInt64, checkpoint: Data) -> Bool { true }
+    func muxClient(_ client: MuxClient, paneID: MuxPaneID, liveDisplay: Data) -> Bool { true }
+    func muxClient(_ client: MuxClient, failed error: Error) {}
+    func muxClientWasDisplaced(_ client: MuxClient) { displacedCount += 1 }
+    func muxClientTransportClosed(_ client: MuxClient) {}
+}
+
+private final class SocketPairHarness: @unchecked Sendable {
+    let clientFD: Int32
+    let serverFD: Int32
+    private var decoder = MuxFrameDecoder()
+    private var pending: [MuxFrame] = []
+
+    init() throws {
+        var fds: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        for fd in fds {
+            let flags = fcntl(fd, F_GETFL)
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+        self.clientFD = fds[0]
+        self.serverFD = fds[1]
+    }
+
+    deinit {
+        close(serverFD)
+    }
+
+    @MainActor
+    func clientDialResult() -> MuxClient.PeerDialResult {
+        MuxClient.PeerDialResult(
+            socketFD: clientFD,
+            cancel: {},
+            takeError: { nil }
+        )
+    }
+
+    func sendControl(_ message: MuxMessage) throws {
+        let data = try MuxFrameEncoder.control(message)
+        try writeAll(data)
+    }
+
+    func sendPaneBytes(tag: MuxFrameTag, paneID: MuxPaneID, generation: UInt64, bytes: Data) throws {
+        let data = try MuxFrameEncoder.paneBytes(tag: tag, paneID: paneID, generation: generation, bytes: bytes)
+        try writeAll(data)
+    }
+
+    func readControl() async throws -> MuxMessage {
+        let frame = try await readRawFrame()
+        guard MuxFrameTag(rawValue: frame.tag) == .control else {
+            throw NSError(domain: "IosAppTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Expected control frame, got tag \(frame.tag)"])
+        }
+        return try MuxFrameEncoder.decodeControl(frame.payload)
+    }
+
+    func drainMessages(count: Int) async throws {
+        for _ in 0..<count {
+            _ = try await readRawFrame()
+        }
+    }
+
+    func readRawFrame() async throws -> MuxFrame {
+        if !pending.isEmpty {
+            return pending.removeFirst()
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        while ContinuousClock.now < deadline {
+            let n = recv(serverFD, &buf, buf.count, 0)
+            if n > 0 {
+                let frames = try decoder.append(Data(buf.prefix(n)))
+                pending.append(contentsOf: frames)
+                if !pending.isEmpty {
+                    return pending.removeFirst()
+                }
+            } else if n == 0 {
+                throw NSError(domain: "IosAppTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Unexpected EOF on test socket"])
+            } else if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                try await Task.sleep(for: .milliseconds(5))
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+        throw NSError(domain: "IosAppTests", code: 3, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for mux frame"])
+    }
+
+    private func writeAll(_ data: Data) throws {
+        var offset = 0
+        while offset < data.count {
+            let written = data.withUnsafeBytes { raw in
+                Darwin.send(serverFD, raw.baseAddress!.advanced(by: offset), data.count - offset, 0)
+            }
+            if written > 0 {
+                offset += written
+            } else if written < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                usleep(1000)
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+    }
+}
+
+@MainActor
+private func waitUntil(timeout: Duration = .seconds(5), _ condition: @MainActor () -> Bool) async throws {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if condition() { return }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTFail("Timed out waiting for condition")
+}

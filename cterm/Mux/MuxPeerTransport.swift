@@ -1,22 +1,6 @@
 import Darwin
 import Foundation
 
-nonisolated enum MuxPeerError: LocalizedError {
-    case spawnFailed(Int32)
-    case dialFailed(host: String, detail: String)
-
-    var errorDescription: String? {
-        switch self {
-        case .spawnFailed(let code):
-            "Could not start cterm-net: \(String(cString: strerror(code)))."
-        case .dialFailed(let host, let detail):
-            detail.isEmpty
-                ? "\(host) closed the connection before the multiplexer handshake."
-                : "Could not reach \(host): \(detail)"
-        }
-    }
-}
-
 nonisolated enum MuxPeerTransport {
     /// Remote-access state directory passed to `cterm-net --state-dir` and `hosts.json`.
     /// Debug builds keep their own, like their mux socket; `CTERM_NET_STATE_DIR` replaces it.

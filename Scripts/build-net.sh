@@ -24,7 +24,7 @@ source_hash() {
   (
     cd "$root_dir"
     cat Scripts/build-net.sh ctermNet/Cargo.toml ctermNet/Cargo.lock
-    find ctermNet/src -type f -print0 | LC_ALL=C sort -z | xargs -0 cat
+    find ctermNet/src ctermNet/include -type f -print0 2>/dev/null | LC_ALL=C sort -z | xargs -0 cat
   ) | shasum -a 256 | cut -d' ' -f1
 }
 
@@ -43,9 +43,10 @@ needs_zig=0
 for build in "${builds[@]}"; do
   case "$build" in
     macos) targets+=("aarch64-apple-darwin" "x86_64-apple-darwin") ;;
+    ios) targets+=("aarch64-apple-ios" "aarch64-apple-ios-sim") ;;
     x86_64) targets+=("x86_64-unknown-linux-musl"); needs_zig=1 ;;
     arm64) targets+=("aarch64-unknown-linux-musl"); needs_zig=1 ;;
-    *) echo "Unknown build '$build' (expected macos, x86_64, arm64)" >&2; exit 1 ;;
+    *) echo "Unknown build '$build' (expected macos, ios, x86_64, arm64)" >&2; exit 1 ;;
   esac
 done
 
@@ -82,6 +83,21 @@ for build in "${builds[@]}"; do
     lipo -create -output "$out_dir/$name" \
       "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/cterm-net" \
       "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/cterm-net"
+  elif [[ "$build" == ios ]]; then
+    echo "==> cterm-net for iOS (CtermNet.xcframework)"
+    for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+      IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo_build --no-default-features --features ios-ffi --lib --target "$target"
+    done
+    xcfw="$out_dir/CtermNet.xcframework"
+    rm -rf "$xcfw"
+    xcodebuild -create-xcframework \
+      -library "$CARGO_TARGET_DIR/aarch64-apple-ios/release/libcterm_net.a" \
+      -headers "$crate_dir/include" \
+      -library "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/release/libcterm_net.a" \
+      -headers "$crate_dir/include" \
+      -output "$xcfw"
+    echo "$hash" >"$xcfw.source"
+    continue
   else
     rust_arch="$build"
     [[ "$build" == arm64 ]] && rust_arch="aarch64"

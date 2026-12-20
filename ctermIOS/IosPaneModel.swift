@@ -1,0 +1,283 @@
+import Foundation
+import GhosttyVt
+import Observation
+
+@MainActor
+@Observable
+final class IosPaneModel: Identifiable {
+    let id: MuxPaneID
+    private(set) var size: MuxPaneSize
+    private(set) var title: String?
+    private(set) var executableBasename: String?
+    private(set) var exitedStatus: Int32?
+    private(set) var terminalRevision: UInt64 = 0
+    private(set) var tspRevision: UInt64 = 0
+    private(set) var isBootstrapped = false
+
+    @ObservationIgnored private var bootstrapGeneration: UInt64 = 0
+    @ObservationIgnored nonisolated(unsafe) private(set) var terminal: GhosttyTerminal?
+    @ObservationIgnored nonisolated(unsafe) private(set) var renderState: GhosttyRenderState?
+    @ObservationIgnored let tspSession: TspSession
+
+    @ObservationIgnored var onBootstrapReady: ((UInt64) -> Void)?
+    @ObservationIgnored var onSendInput: ((Data) -> Bool)?
+    @ObservationIgnored var onInputRejected: (() -> Void)?
+    @ObservationIgnored var onTspInteraction: ((String, UInt64, Data) -> Void)?
+    @ObservationIgnored var onTspRendered: ((String, UInt64, UInt64, Bool) -> Void)?
+    @ObservationIgnored var onFatalError: ((String) -> Void)?
+
+    init(id: MuxPaneID, initialSize: MuxPaneSize = .initial) {
+        self.id = id
+        self.size = initialSize
+
+        var term: GhosttyTerminal?
+        let termResult = ghostty_terminal_new(nil, &term, max(1, initialSize.columns), max(1, initialSize.rows))
+        if termResult == GHOSTTY_SUCCESS {
+            self.terminal = term
+        }
+
+        var rs: GhosttyRenderState?
+        let rsResult = ghostty_render_state_new(nil, &rs)
+        if rsResult == GHOSTTY_SUCCESS {
+            self.renderState = rs
+        }
+
+        var sendInputBridge: ((Data) -> Void)?
+        self.tspSession = TspSession(role: .mirror) { data in
+            sendInputBridge?(data)
+        }
+
+        sendInputBridge = { [weak self] data in
+            _ = self?.sendTerminalInput(data)
+        }
+
+        self.tspSession.onUpdate = { [weak self] in
+            self?.tspRevision &+= 1
+        }
+        self.tspSession.onTitleChange = { [weak self] newTitle in
+            if let newTitle, !newTitle.isEmpty {
+                self?.title = newTitle
+            }
+        }
+        self.tspSession.onMirrorInteraction = { [weak self] surfaceID, incarnation, payload in
+            self?.onTspInteraction?(surfaceID, incarnation, payload)
+        }
+        self.tspSession.onRendered = { [weak self] surfaceID, incarnation, updateSequence, consumedTransients in
+            self?.onTspRendered?(surfaceID, incarnation, updateSequence, consumedTransients)
+        }
+    }
+
+    deinit {
+        if let rs = renderState {
+            ghostty_render_state_free(rs)
+        }
+        if let term = terminal {
+            ghostty_terminal_free(term)
+        }
+    }
+
+    var displayTitle: String {
+        if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return title
+        }
+        if let exe = executableBasename, !exe.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return exe
+        }
+        return "Terminal"
+    }
+
+    // MARK: - Bootstrap
+
+    func beginBootstrap(generation: UInt64) {
+        bootstrapGeneration = generation
+        isBootstrapped = false
+        exitedStatus = nil
+        tspSession.handleFullReset()
+        tspRevision &+= 1
+    }
+
+    func applyBootstrapReset(generation: UInt64) {
+        guard generation == bootstrapGeneration else { return }
+        guard let terminal else {
+            onFatalError?("Terminal emulator unavailable during bootstrap reset.")
+            return
+        }
+        ghostty_terminal_reset(terminal)
+    }
+
+    func applyBootstrapGrid(generation: UInt64, size: MuxPaneSize) {
+        guard generation == bootstrapGeneration else { return }
+        guard let terminal else {
+            onFatalError?("Terminal emulator unavailable during bootstrap grid.")
+            return
+        }
+        self.size = size
+        let rc = ghostty_terminal_resize(
+            terminal,
+            max(1, size.columns),
+            max(1, size.rows),
+            UInt32(max(1, size.cellWidthPixels)),
+            UInt32(max(1, size.cellHeightPixels))
+        )
+        if rc != GHOSTTY_SUCCESS {
+            onFatalError?("Terminal resize failed during bootstrap (\(rc.rawValue)).")
+        }
+    }
+
+    func applyCheckpoint(generation: UInt64, data: Data) {
+        guard generation == bootstrapGeneration else { return }
+        guard let terminal else {
+            onFatalError?("Terminal emulator unavailable during checkpoint replay.")
+            return
+        }
+        if !data.isEmpty {
+            data.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                ghostty_terminal_vt_write(terminal, base, raw.count)
+            }
+        }
+    }
+
+    func finishBootstrapTransport(generation: UInt64) {
+        guard generation == bootstrapGeneration else { return }
+        isBootstrapped = true
+        terminalRevision &+= 1
+        onBootstrapReady?(generation)
+    }
+
+    // MARK: - Live Updates
+
+    func applyLiveDisplay(_ data: Data) {
+        guard let terminal, !data.isEmpty else { return }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            ghostty_terminal_vt_write(terminal, base, raw.count)
+        }
+        terminalRevision &+= 1
+    }
+
+    func applyAuthoritativeResize(_ size: MuxPaneSize) {
+        self.size = size
+        guard let terminal else { return }
+        _ = ghostty_terminal_resize(
+            terminal,
+            max(1, size.columns),
+            max(1, size.rows),
+            UInt32(max(1, size.cellWidthPixels)),
+            UInt32(max(1, size.cellHeightPixels))
+        )
+        terminalRevision &+= 1
+    }
+
+    func applyAuthoritativeClear(_ kind: MuxClearKind) {
+        guard let terminal else { return }
+        _ = ghostty_terminal_clear_screen(terminal, kind == .history)
+        terminalRevision &+= 1
+    }
+
+    func applyProcessMetadata(_ metadata: MuxProcessMetadata) {
+        if let exe = metadata.executableBasename, !exe.isEmpty {
+            self.executableBasename = exe
+        }
+    }
+
+    func applyExit(status: Int32) {
+        exitedStatus = status
+        tspSession.handleProcessExit()
+        tspRevision &+= 1
+    }
+
+    func handleTspApplied(_ update: MuxTspApplied, payload: Data) {
+        let applied = TspAppliedUpdate(
+            payload: payload,
+            surfaceID: update.surfaceID,
+            incarnation: update.incarnation,
+            producerSequence: update.producerSequence,
+            updateSequence: update.updateSequence,
+            transient: update.transient,
+            reset: update.reset == true,
+            removedBlobIDs: update.removedBlobIDs ?? []
+        )
+        tspSession.handleAppliedPayload(applied)
+        tspRevision &+= 1
+    }
+
+    // MARK: - Viewport & Input
+
+    func scrollViewport(deltaRows: Int32) {
+        guard let terminal, deltaRows != 0 else { return }
+        let behavior = GhosttyTerminalScrollViewport(
+            tag: GHOSTTY_SCROLL_VIEWPORT_DELTA,
+            value: GhosttyTerminalScrollViewportValue(delta: Int(deltaRows))
+        )
+        ghostty_terminal_scroll_viewport(terminal, behavior)
+        terminalRevision &+= 1
+    }
+
+    @discardableResult
+    func sendTerminalInput(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return true }
+        let accepted = onSendInput?(data) ?? false
+        if !accepted {
+            onInputRejected?()
+        }
+        return accepted
+    }
+
+    /// Reads the current viewport rows as plain text (used by unit tests and accessibility).
+    func readViewportText() -> String {
+        guard let terminal, let renderState else { return "" }
+        guard ghostty_render_state_update(renderState, terminal) == GHOSTTY_SUCCESS else { return "" }
+        defer { _ = ghostty_render_state_clean(renderState) }
+
+        var rowIter: GhosttyRenderStateRowIterator?
+        guard ghostty_render_state_row_iterator_new(nil, &rowIter) == GHOSTTY_SUCCESS,
+              let rowIter else { return "" }
+        defer { ghostty_render_state_row_iterator_free(rowIter) }
+
+        var rowIterPtr: GhosttyRenderStateRowIterator? = rowIter
+        guard ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &rowIterPtr) == GHOSTTY_SUCCESS else {
+            return ""
+        }
+
+        var cells: GhosttyRenderStateRowCells?
+        guard ghostty_render_state_row_cells_new(nil, &cells) == GHOSTTY_SUCCESS,
+              let cells else { return "" }
+        defer { ghostty_render_state_row_cells_free(cells) }
+
+        var lines: [String] = []
+        var codepoints = [UInt32](repeating: 0, count: 16)
+        while ghostty_render_state_row_iterator_next(rowIter) {
+            var cellsPtr: GhosttyRenderStateRowCells? = cells
+            guard ghostty_render_state_row_get(rowIter, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cellsPtr) == GHOSTTY_SUCCESS else {
+                continue
+            }
+            var line = ""
+            while ghostty_render_state_row_cells_next(cells) {
+                var len: UInt32 = 0
+                if ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &len) == GHOSTTY_SUCCESS,
+                   len > 0 {
+                    if Int(len) > codepoints.count {
+                        codepoints = [UInt32](repeating: 0, count: Int(len))
+                    }
+                    let got = codepoints.withUnsafeMutableBufferPointer { buf in
+                        ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, buf.baseAddress)
+                    }
+                    if got == GHOSTTY_SUCCESS {
+                        for i in 0..<Int(len) {
+                            if let scalar = UnicodeScalar(codepoints[i]) {
+                                line.unicodeScalars.append(scalar)
+                            }
+                        }
+                    }
+                } else {
+                    line.append(" ")
+                }
+            }
+            while line.last == " " { line.removeLast() }
+            lines.append(line)
+        }
+        while lines.last?.isEmpty == true { lines.removeLast() }
+        return lines.joined(separator: "\n")
+    }
+}

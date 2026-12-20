@@ -657,7 +657,10 @@ final class TspSession {
         cols: Int? = nil,
         cellW: Double? = nil,
         cellH: Double? = nil,
-        consumedTransients: Bool = false
+        consumedTransients: Bool = false,
+        presentedSurfaceID: String? = nil,
+        presentedIncarnation: UInt64? = nil,
+        presentedSequence: UInt64? = nil
     ) {
         if let cols { currentCols = max(1, cols) }
         if let cellW { currentCellW = max(1, cellW.rounded()) }
@@ -666,7 +669,14 @@ final class TspSession {
         emitResizeForShownSurfaces()
         guard let surface = activeSurface else { return }
         if role == .mirror {
-            let sequence = surface.highestAppliedUpdateSequence
+            let sequence: UInt64
+            if let presentedSequence {
+                if let presentedSurfaceID, surface.id != presentedSurfaceID { return }
+                if let presentedIncarnation, surface.incarnation != presentedIncarnation { return }
+                sequence = min(presentedSequence, surface.highestAppliedUpdateSequence)
+            } else {
+                sequence = surface.highestAppliedUpdateSequence
+            }
             guard sequence > surface.lastRenderedUpdateSequence else { return }
             surface.lastRenderedUpdateSequence = sequence
             onRendered?(surface.id, surface.incarnation, sequence, consumedTransients)

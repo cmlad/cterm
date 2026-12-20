@@ -1,0 +1,316 @@
+import Foundation
+import Observation
+import SwiftUI
+
+@MainActor
+@Observable
+final class IosWorkspaceSession {
+    let host: MuxPeerHost
+    private(set) var manifest: MuxWorkspaceManifest = .empty
+    private(set) var panes: [MuxPaneID: IosPaneModel] = [:]
+    private(set) var selectedTabID: MuxTabID
+    private(set) var activePaneID: MuxPaneID?
+    private(set) var tabDismissedByServer = false
+    private(set) var isReady = false
+    private(set) var isDisplaced = false
+    private(set) var errorMessage: String?
+    private(set) var inputRejectedBanner: String?
+
+    @ObservationIgnored let client: MuxClient
+    @ObservationIgnored private var lastMeasuredSize: MuxPaneSize?
+    @ObservationIgnored private var tspTransfers: [String: Data] = [:]
+    @ObservationIgnored private var inputBannerTask: Task<Void, Never>?
+
+    init(
+        host: MuxPeerHost,
+        initialTabID: MuxTabID,
+        initialPaneID: MuxPaneID?,
+        client: MuxClient? = nil,
+        stateDir: URL? = nil
+    ) {
+        self.host = host
+        self.selectedTabID = initialTabID
+        self.activePaneID = initialPaneID
+
+        let muxClient = client ?? MuxClient(peer: host)
+        if muxClient.peerDialer == nil {
+            muxClient.peerDialer = { peerHost in
+                let dial = try CtermNetBridge.dialMux(host: peerHost, stateDir: stateDir)
+                return MuxClient.PeerDialResult(
+                    socketFD: dial.socketFD,
+                    cancel: { CtermNetBridge.cancel(dial.handleID) },
+                    takeError: { CtermNetBridge.takeDialError(dial.handleID) }
+                )
+            }
+        }
+        self.client = muxClient
+        self.client.delegate = self
+    }
+
+    var currentTab: MuxTabManifest? {
+        for window in manifest.windows {
+            if let tab = window.tabs.first(where: { $0.id == selectedTabID }) {
+                return tab
+            }
+        }
+        return nil
+    }
+
+    var currentTabPaneIDs: [MuxPaneID] {
+        currentTab?.root.paneIDs ?? []
+    }
+
+    var activePane: IosPaneModel? {
+        guard let activePaneID else { return nil }
+        return panes[activePaneID]
+    }
+
+    // MARK: - Lifecycle
+
+    func connect() {
+        errorMessage = nil
+        isDisplaced = false
+        tabDismissedByServer = false
+        client.connect(allowTakeover: true)
+    }
+
+    func detachAndClose() {
+        inputBannerTask?.cancel()
+        inputBannerTask = nil
+        client.disconnectPermanently()
+    }
+
+    func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            client.disconnectForBackground()
+        case .active:
+            client.resumeFromBackground()
+        default:
+            break
+        }
+    }
+
+    func reattach() {
+        isDisplaced = false
+        errorMessage = nil
+        client.reattach()
+    }
+
+    // MARK: - Pane Selection, Focus, Visibility & Resize
+
+    func selectPane(_ nextID: MuxPaneID) {
+        guard currentTabPaneIDs.contains(nextID) else { return }
+        let previousID = activePaneID
+        if previousID == nextID { return }
+
+        if let previousID, let previousPane = panes[previousID] {
+            if isReady {
+                client.focus(previousID, focused: false)
+                client.visibility(previousID, visible: false)
+            }
+            previousPane.tspSession.setVisible(false)
+        }
+
+        activePaneID = nextID
+        if let nextPane = panes[nextID] {
+            nextPane.tspSession.setVisible(true)
+            if isReady {
+                client.focus(nextID, focused: true)
+                client.visibility(nextID, visible: true)
+                if let size = lastMeasuredSize {
+                    client.resize(nextID, size: size)
+                }
+            }
+        }
+    }
+
+    func selectAdjacentPane(delta: Int) {
+        let ids = currentTabPaneIDs
+        guard ids.count > 1, let activePaneID, let idx = ids.firstIndex(of: activePaneID) else { return }
+        let nextIdx = max(0, min(ids.count - 1, idx + delta))
+        if nextIdx != idx {
+            selectPane(ids[nextIdx])
+        }
+    }
+
+    func requestResize(paneID: MuxPaneID, size: MuxPaneSize) {
+        guard size.columns > 0, size.rows > 0 else { return }
+        lastMeasuredSize = size
+        guard isReady, paneID == activePaneID else { return }
+        client.resize(paneID, size: size)
+    }
+
+    // MARK: - Workspace Convergence
+
+    private func reconcileWorkspace(_ nextManifest: MuxWorkspaceManifest) {
+        manifest = nextManifest
+        let validPaneIDs = Set(nextManifest.paneIDs)
+
+        for paneID in nextManifest.paneIDs where panes[paneID] == nil {
+            panes[paneID] = makePaneModel(id: paneID)
+        }
+        for existingID in Array(panes.keys) where !validPaneIDs.contains(existingID) {
+            panes.removeValue(forKey: existingID)
+        }
+
+        guard let tab = currentTab else {
+            tabDismissedByServer = true
+            return
+        }
+        let tabPaneIDs = tab.root.paneIDs
+        if let current = activePaneID, tabPaneIDs.contains(current) {
+            // Keep current pane.
+        } else if tabPaneIDs.contains(tab.focusedPaneID) {
+            activePaneID = tab.focusedPaneID
+        } else {
+            activePaneID = tabPaneIDs.first
+        }
+
+        for (paneID, pane) in panes {
+            pane.tspSession.setVisible(paneID == activePaneID)
+        }
+    }
+
+    private func makePaneModel(id: MuxPaneID) -> IosPaneModel {
+        let model = IosPaneModel(id: id)
+        model.onBootstrapReady = { [weak self] generation in
+            self?.client.paneReady(id, generation: generation)
+        }
+        model.onSendInput = { [weak self] data in
+            self?.client.sendInput(data, paneID: id) ?? false
+        }
+        model.onInputRejected = { [weak self] in
+            self?.showInputRejectedBanner("Input queue full — terminal is busy.")
+        }
+        model.onTspInteraction = { [weak self] surfaceID, incarnation, payload in
+            self?.client.send(.tspInteraction(MuxTspInteraction(
+                paneID: id,
+                surfaceID: surfaceID,
+                incarnation: incarnation,
+                payload: payload
+            )))
+        }
+        model.onTspRendered = { [weak self] surfaceID, incarnation, updateSequence, consumedTransients in
+            guard let self, id == self.activePaneID else { return }
+            self.client.send(.tspRendered(MuxTspRendered(
+                paneID: id,
+                surfaceID: surfaceID,
+                incarnation: incarnation,
+                updateSequence: updateSequence,
+                consumedTransients: consumedTransients
+            )))
+        }
+        model.onFatalError = { [weak self] message in
+            self?.errorMessage = message
+            self?.client.disconnectPermanently()
+        }
+        return model
+    }
+
+    private func showInputRejectedBanner(_ text: String) {
+        inputRejectedBanner = text
+        inputBannerTask?.cancel()
+        inputBannerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
+            self?.inputRejectedBanner = nil
+        }
+    }
+}
+
+extension IosWorkspaceSession: MuxClientDelegate {
+    func muxClient(_ client: MuxClient, attached manifest: MuxWorkspaceManifest) {
+        tspTransfers.removeAll()
+        isReady = false
+        isDisplaced = false
+        errorMessage = nil
+        reconcileWorkspace(manifest)
+    }
+
+    func muxClientReady(_ client: MuxClient) {
+        isReady = true
+        if let activePaneID {
+            for paneID in panes.keys where paneID != activePaneID {
+                client.focus(paneID, focused: false)
+                client.visibility(paneID, visible: false)
+            }
+            client.focus(activePaneID, focused: true)
+            client.visibility(activePaneID, visible: true)
+            if let size = lastMeasuredSize {
+                client.resize(activePaneID, size: size)
+            }
+        }
+    }
+
+    func muxClient(_ client: MuxClient, received message: MuxMessage) -> Bool {
+        switch message {
+        case .workspaceSync(let synced, _, _):
+            reconcileWorkspace(synced)
+        case .structuralResult(_, let authoritative, _, _):
+            reconcileWorkspace(authoritative)
+        case .paneBootstrapBegin(let paneID, let generation):
+            panes[paneID]?.beginBootstrap(generation: generation)
+        case .paneReset(let paneID, let generation):
+            panes[paneID]?.applyBootstrapReset(generation: generation)
+        case .paneBootstrapGrid(let paneID, let generation, let size):
+            panes[paneID]?.applyBootstrapGrid(generation: generation, size: size)
+        case .paneBootstrapEnd(let paneID, let generation):
+            panes[paneID]?.finishBootstrapTransport(generation: generation)
+        case .paneResizeApplied(let paneID, let size):
+            panes[paneID]?.applyAuthoritativeResize(size)
+        case .paneClearApplied(let paneID, let kind):
+            panes[paneID]?.applyAuthoritativeClear(kind)
+        case .paneProcessSnapshot(let paneID, let metadata),
+             .paneProcessMetadata(let paneID, let metadata):
+            panes[paneID]?.applyProcessMetadata(metadata)
+        case .paneExit(let paneID, let status, _):
+            panes[paneID]?.applyExit(status: status)
+        case .tspApplied(let update):
+            let key = "\(update.paneID.rawValue.uuidString):\(update.updateSequence)"
+            var payload = tspTransfers[key, default: Data()]
+            guard payload.count == update.offset else {
+                tspTransfers.removeValue(forKey: key)
+                return true
+            }
+            payload.append(update.payload)
+            if update.final {
+                tspTransfers.removeValue(forKey: key)
+                panes[update.paneID]?.handleTspApplied(update, payload: payload)
+            } else {
+                tspTransfers[key] = payload
+            }
+        case .error(let error) where error.code == "paneInputBackpressure":
+            showInputRejectedBanner("Input queue full — terminal is busy.")
+        default:
+            break
+        }
+        return true
+    }
+
+    func muxClient(_ client: MuxClient, paneID: MuxPaneID, generation: UInt64, checkpoint: Data) -> Bool {
+        panes[paneID]?.applyCheckpoint(generation: generation, data: checkpoint)
+        return true
+    }
+
+    func muxClient(_ client: MuxClient, paneID: MuxPaneID, liveDisplay: Data) -> Bool {
+        panes[paneID]?.applyLiveDisplay(liveDisplay)
+        return true
+    }
+
+    func muxClient(_ client: MuxClient, failed error: Error) {
+        isReady = false
+        errorMessage = error.localizedDescription
+    }
+
+    func muxClientWasDisplaced(_ client: MuxClient) {
+        tspTransfers.removeAll()
+        isReady = false
+        isDisplaced = true
+    }
+
+    func muxClientTransportClosed(_ client: MuxClient) {
+        tspTransfers.removeAll()
+        isReady = false
+    }
+}

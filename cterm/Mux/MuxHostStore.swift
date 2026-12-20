@@ -1,4 +1,21 @@
+import Darwin
 import Foundation
+
+nonisolated enum MuxPeerError: LocalizedError {
+    case spawnFailed(Int32)
+    case dialFailed(host: String, detail: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .spawnFailed(let code):
+            "Could not start cterm-net: \(String(cString: strerror(code)))."
+        case .dialFailed(let host, let detail):
+            detail.isEmpty
+                ? "\(host) closed the connection before the multiplexer handshake."
+                : "Could not reach \(host): \(detail)"
+        }
+    }
+}
 
 /// A host paired for remote access, reached through `cterm-net dial` instead of SSH.
 nonisolated struct MuxPeerHost: Equatable, Sendable, Codable {

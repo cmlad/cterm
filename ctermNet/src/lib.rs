@@ -4,6 +4,8 @@
 pub mod control;
 pub mod dial;
 pub mod endpoint;
+#[cfg(feature = "ios-ffi")]
+pub mod ffi;
 pub mod pair;
 #[cfg(feature = "relay")]
 pub mod relay;

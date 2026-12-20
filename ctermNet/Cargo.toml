@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 description = "cterm remote access: device-to-device QUIC over iroh, pairing, and the relay"
 
+[lib]
+name = "cterm_net"
+crate-type = ["rlib", "staticlib"]
+
 [[bin]]
 name = "cterm-net"
 path = "src/main.rs"
@@ -13,6 +17,7 @@ path = "src/main.rs"
 default = ["relay"]
 # The relay server (`cterm-net relay …`): built for the Linux box; the app bundle may leave it out.
 relay = ["iroh-relay/server", "dep:rcgen"]
+ios-ffi = []
 
 [dependencies]
 iroh = "=1.7.0"

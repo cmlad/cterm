@@ -1,0 +1,317 @@
+import SwiftUI
+import UIKit
+
+@MainActor
+final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
+    let surfaceID: String
+    let nodeID: String
+    private weak var session: TspSession?
+    weak var textView: UITextView?
+
+    private(set) var lastSyncedProgramText: String = ""
+    private var pendingLocalExpectedTexts: [String] = []
+    private var hasUnsentLocalEdit = false
+    private var pendingEditRetries = 0
+    private var pendingEditTimeout: Task<Void, Never>?
+    private var afterAckActions: [() -> Void] = []
+    private var isSyncingFromProgram = false
+    private var currentLocalText: String = ""
+    private var currentLocalCursor: Int = 0
+
+    static let pendingEditTimeoutSeconds: TimeInterval = 0.5
+    static let maxPendingEditRetries = 3
+
+    init(surfaceID: String, nodeID: String, session: TspSession) {
+        self.surfaceID = surfaceID
+        self.nodeID = nodeID
+        self.session = session
+    }
+
+    deinit {
+        pendingEditTimeout?.cancel()
+    }
+
+    func applyProgramText(_ programText: String, cursor: Int? = nil) {
+        if let matchIdx = pendingLocalExpectedTexts.firstIndex(of: programText) {
+            pendingLocalExpectedTexts.removeSubrange(0...matchIdx)
+            lastSyncedProgramText = programText
+            pendingEditRetries = 0
+            if pendingLocalExpectedTexts.isEmpty {
+                pendingEditTimeout?.cancel()
+                pendingEditTimeout = nil
+                if hasUnsentLocalEdit {
+                    hasUnsentLocalEdit = false
+                    sendCoalescedEdit()
+                } else {
+                    flushAfterAckActions()
+                }
+            }
+            return
+        }
+
+        // Program reset/replaced text (e.g. cleared after submit).
+        if programText != lastSyncedProgramText || pendingLocalExpectedTexts.isEmpty {
+            pendingLocalExpectedTexts.removeAll()
+            hasUnsentLocalEdit = false
+            pendingEditRetries = 0
+            pendingEditTimeout?.cancel()
+            pendingEditTimeout = nil
+            lastSyncedProgramText = programText
+            currentLocalText = programText
+            let targetCursor = min(cursor ?? (programText as NSString).length, (programText as NSString).length)
+            currentLocalCursor = max(0, targetCursor)
+
+            if let textView, textView.text != programText {
+                isSyncingFromProgram = true
+                textView.text = programText
+                textView.selectedRange = NSRange(location: currentLocalCursor, length: 0)
+                isSyncingFromProgram = false
+            }
+            flushAfterAckActions()
+        }
+    }
+
+    func handleLocalChange(newText: String, cursor: Int) {
+        currentLocalText = newText
+        currentLocalCursor = max(0, min(cursor, (newText as NSString).length))
+        if !pendingLocalExpectedTexts.isEmpty {
+            hasUnsentLocalEdit = true
+            return
+        }
+        sendCoalescedEdit()
+    }
+
+    func whenEditsAcknowledged(_ action: @escaping () -> Void) {
+        if pendingLocalExpectedTexts.isEmpty && !hasUnsentLocalEdit {
+            action()
+        } else {
+            afterAckActions.append(action)
+        }
+    }
+
+    func submit() {
+        whenEditsAcknowledged { [weak self] in
+            guard let self, let session = self.session else { return }
+            if session.acceptSelectedAutocomplete() {
+                return
+            }
+            session.sendRawPty(Data([0x0D]))
+        }
+    }
+
+    func interrupt() {
+        session?.sendRawPty(Data([0x03]))
+    }
+
+    private func sendCoalescedEdit() {
+        guard let session else { return }
+        let oldNS = lastSyncedProgramText as NSString
+        let newNS = currentLocalText as NSString
+        let oldLen = oldNS.length
+        let newLen = newNS.length
+
+        var prefix = 0
+        let minLen = min(oldLen, newLen)
+        while prefix < minLen && oldNS.character(at: prefix) == newNS.character(at: prefix) {
+            prefix += 1
+        }
+        var oldSuffix = oldLen
+        var newSuffix = newLen
+        while oldSuffix > prefix && newSuffix > prefix
+            && oldNS.character(at: oldSuffix - 1) == newNS.character(at: newSuffix - 1) {
+            oldSuffix -= 1
+            newSuffix -= 1
+        }
+
+        let inserted = newNS.substring(with: NSRange(location: prefix, length: newSuffix - prefix))
+        pendingLocalExpectedTexts.append(currentLocalText)
+        session.sendEdit(
+            surfaceId: surfaceID,
+            nodeId: nodeID,
+            from: prefix,
+            to: oldSuffix,
+            text: inserted,
+            cursor: currentLocalCursor,
+            len: oldLen
+        )
+        scheduleRetryTimeout()
+    }
+
+    private func scheduleRetryTimeout() {
+        pendingEditTimeout?.cancel()
+        pendingEditTimeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.pendingEditTimeoutSeconds))
+            guard !Task.isCancelled, let self, !self.pendingLocalExpectedTexts.isEmpty else { return }
+            if self.pendingEditRetries < Self.maxPendingEditRetries {
+                self.pendingEditRetries += 1
+                self.pendingLocalExpectedTexts.removeAll()
+                self.hasUnsentLocalEdit = false
+                self.sendCoalescedEdit()
+            } else {
+                self.pendingLocalExpectedTexts.removeAll()
+                self.hasUnsentLocalEdit = false
+                self.pendingEditRetries = 0
+                self.flushAfterAckActions()
+            }
+        }
+    }
+
+    private func flushAfterAckActions() {
+        guard !afterAckActions.isEmpty else { return }
+        let actions = afterAckActions
+        afterAckActions.removeAll()
+        for action in actions {
+            action()
+        }
+    }
+
+    // MARK: - UITextViewDelegate
+
+    func textViewDidChange(_ textView: UITextView) {
+        guard !isSyncingFromProgram else { return }
+        // Do not emit intermediate IME composition edits.
+        if textView.markedTextRange != nil { return }
+        let text = textView.text ?? ""
+        let cursor = textView.selectedRange.location
+        handleLocalChange(newText: text, cursor: cursor)
+    }
+
+    func textView(
+        _ textView: UITextView,
+        shouldChangeTextIn range: NSRange,
+        replacementText text: String
+    ) -> Bool {
+        if text == "\n" && textView.markedTextRange == nil {
+            submit()
+            return false
+        }
+        return true
+    }
+}
+
+struct TspIosComposerView: View {
+    let surfaceID: String
+    let node: TspNode
+    let session: TspSession
+    let isBusy: Bool
+
+    @State private var coordinator: TspIosComposerCoordinator?
+
+    private var programText: String {
+        node.props["text"]?.stringValue ?? node.props["value"]?.stringValue ?? ""
+    }
+
+    private var placeholder: String {
+        node.props["placeholder"]?.stringValue ?? "Message omp…"
+    }
+
+    private var programCursor: Int? {
+        node.props["cursor"]?.intValue
+    }
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            ZStack(alignment: .topLeading) {
+                if programText.isEmpty && (coordinator?.textView?.text.isEmpty ?? true) {
+                    Text(placeholder)
+                        .font(.system(size: 15))
+                        .foregroundStyle(TspIosPalette.muted)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .allowsHitTesting(false)
+                }
+                ComposerTextViewRepresentable(
+                    surfaceID: surfaceID,
+                    nodeID: node.id,
+                    programText: programText,
+                    programCursor: programCursor,
+                    session: session,
+                    coordinatorBinding: $coordinator
+                )
+                .frame(minHeight: 38, maxHeight: 120)
+            }
+            .background(TspIosPalette.editorBg)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(TspIosPalette.border, lineWidth: 1)
+            )
+
+            if isBusy {
+                Button {
+                    coordinator?.interrupt()
+                } label: {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(TspIosPalette.error)
+                }
+                .accessibilityLabel("Interrupt")
+            }
+
+            Button {
+                coordinator?.submit()
+            } label: {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 28))
+                    .foregroundStyle(TspIosPalette.accent)
+            }
+            .accessibilityLabel("Send")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
+}
+
+private struct ComposerTextViewRepresentable: UIViewRepresentable {
+    let surfaceID: String
+    let nodeID: String
+    let programText: String
+    let programCursor: Int?
+    let session: TspSession
+    @Binding var coordinatorBinding: TspIosComposerCoordinator?
+
+    func makeCoordinator() -> TspIosComposerCoordinator {
+        TspIosComposerCoordinator(surfaceID: surfaceID, nodeID: nodeID, session: session)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = ComposerUITextView()
+        tv.font = UIFont.systemFont(ofSize: 15)
+        tv.textColor = UIColor(TspIosPalette.fg)
+        tv.backgroundColor = .clear
+        tv.isScrollEnabled = true
+        tv.textContainerInset = UIEdgeInsets(top: 8, left: 6, bottom: 8, right: 6)
+        tv.keyboardAppearance = .dark
+        tv.returnKeyType = .send
+        tv.delegate = context.coordinator
+        tv.onSubmit = { [weak coord = context.coordinator] in coord?.submit() }
+        context.coordinator.textView = tv
+        context.coordinator.applyProgramText(programText, cursor: programCursor)
+        DispatchQueue.main.async {
+            coordinatorBinding = context.coordinator
+        }
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        context.coordinator.applyProgramText(programText, cursor: programCursor)
+    }
+}
+
+private final class ComposerUITextView: UITextView {
+    var onSubmit: (() -> Void)?
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        for press in presses {
+            if let key = press.key, key.keyCode == .keyboardReturnOrEnter {
+                if key.modifierFlags.contains(.shift) {
+                    insertText("\n")
+                } else {
+                    onSubmit?()
+                }
+                return
+            }
+        }
+        super.pressesBegan(presses, with: event)
+    }
+}
