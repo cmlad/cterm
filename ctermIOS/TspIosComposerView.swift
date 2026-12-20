@@ -350,9 +350,12 @@ private struct ComposerTextViewRepresentable: UIViewRepresentable {
             tv.insertText("\n")
             coord.isInsertingLiteralNewline = false
         }
+        let hasLocalTextBinding = _hasLocalText
         context.coordinator.onLocalTextPresenceChanged = { present in
-            if hasLocalText != present {
-                hasLocalText = present
+            DispatchQueue.main.async {
+                if hasLocalTextBinding.wrappedValue != present {
+                    hasLocalTextBinding.wrappedValue = present
+                }
             }
         }
         context.coordinator.textView = tv
