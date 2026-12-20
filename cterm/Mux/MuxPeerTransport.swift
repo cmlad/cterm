@@ -1,61 +1,5 @@
-#if canImport(Darwin)
 import Darwin
-#elseif canImport(Musl)
-import CMuxProcess
-import Musl
-#elseif canImport(Glibc)
-import CMuxProcess
-import Glibc
-#endif
 import Foundation
-
-nonisolated enum MuxSshError: LocalizedError {
-    case invalidHost(String)
-    case sshFailed(String)
-    case unsupportedRemotePlatform(os: String, arch: String)
-    case missingBundledBinary(host: String, os: String, arch: String, remoteVersion: String)
-    case uploadFailed(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .invalidHost(let message): message
-        case .sshFailed(let message): message
-        case .unsupportedRemotePlatform(let os, let arch):
-            "Remote platform \(os)/\(arch) is not supported."
-        case .missingBundledBinary(let host, let os, let arch, let remoteVersion):
-            """
-            \(host) needs \(MuxProtocolVersion.daemonBuildTag) (installed: \
-            \(remoteVersion.isEmpty ? "none" : remoteVersion)), but this cTerm.app does not bundle \
-            the \(os) \(arch) binary. \(os == "Linux" ? "Run Scripts/build-linux-mux.sh, then rebuild cTerm." : "Rebuild cTerm.")
-            """
-        case .uploadFailed(let message):
-            "Failed to install cterm-mux on remote host: \(message)"
-        }
-    }
-}
-
-/// A spawned stdio proxy (`ssh … cterm-mux proxy`, `cterm-mux proxy`, or `cterm-net dial`) carrying the mux protocol.
-nonisolated struct MuxProxyConnection: Sendable {
-    let socketFD: Int32
-    let stderrFD: Int32
-    let pid: pid_t
-}
-
-nonisolated enum MuxHostValidation {
-    static func validateSshHost(_ raw: String) throws -> String {
-        let host = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty else {
-            throw MuxSshError.invalidHost("Enter an SSH hostname or alias from ~/.ssh/config.")
-        }
-        guard !host.hasPrefix("-") else {
-            throw MuxSshError.invalidHost("SSH hostname cannot start with '-'.")
-        }
-        guard host.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
-            throw MuxSshError.invalidHost("SSH hostname cannot contain spaces.")
-        }
-        return host
-    }
-}
 
 nonisolated enum MuxPeerError: LocalizedError {
     case spawnFailed(Int32)
@@ -85,15 +29,7 @@ nonisolated enum MuxPeerTransport {
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> String {
         if let path = environment["CTERM_NET_STATE_DIR"], !path.isEmpty { return path }
-        #if os(Linux)
-        let configRoot: String
-        if let xdg = environment["XDG_CONFIG_HOME"], !xdg.isEmpty {
-            configRoot = xdg
-        } else {
-            configRoot = (homeDirectory as NSString).appendingPathComponent(".config")
-        }
-        return (configRoot as NSString).appendingPathComponent("cterm/remote")
-        #elseif CTERM_DEV
+        #if CTERM_DEV
         return (homeDirectory as NSString)
             .appendingPathComponent("Library/Application Support/cterm-dev/remote")
         #else
@@ -104,33 +40,10 @@ nonisolated enum MuxPeerTransport {
 
     /// Resolves the canonical path to the current executable (resolving symlinks).
     static func resolvedSelfExecutablePath() -> String {
-        #if canImport(Darwin)
-        var size: UInt32 = 0
-        _ = _NSGetExecutablePath(nil, &size)
-        if size > 0 {
-            var buf = [CChar](repeating: 0, count: Int(size))
-            if _NSGetExecutablePath(&buf, &size) == 0 {
-                if let resolved = realpath(buf, nil) {
-                    defer { free(resolved) }
-                    return String(cString: resolved)
-                }
-                let len = buf.firstIndex(of: 0) ?? buf.count
-                return String(decoding: buf.prefix(len).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-            }
+        if let url = Bundle.main.executableURL {
+            return url.resolvingSymlinksInPath().path
         }
-        #elseif os(Linux)
-        var buf = [CChar](repeating: 0, count: 4096)
-        let n = readlink("/proc/self/exe", &buf, buf.count - 1)
-        if n > 0 {
-            return String(decoding: buf.prefix(Int(n)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-        }
-        #endif
-        let arg0 = CommandLine.arguments.first ?? ""
-        if !arg0.isEmpty, let resolved = realpath(arg0, nil) {
-            defer { free(resolved) }
-            return String(cString: resolved)
-        }
-        return Bundle.main.executableURL?.resolvingSymlinksInPath().path ?? arg0
+        return URL(fileURLWithPath: CommandLine.arguments.first ?? "").resolvingSymlinksInPath().path
     }
 
     /// The bundled `cterm-net`; `CTERM_NET_PATH` replaces it (tests run a stand-in).

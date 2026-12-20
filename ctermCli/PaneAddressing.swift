@@ -11,7 +11,7 @@ nonisolated enum PaneAddressError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingSelfEnvironment:
-            return "@self requires CTERM_PANE_ID or CTERM_PANE to be set (run inside a cterm pane or pass an explicit pane ID)."
+            return "@self requires CTERM_PANE_ID to be set (run inside a cterm pane or pass an explicit pane ID)."
         case .noActiveWorkspace:
             return "No active window or pane exists in the multiplexer."
         case .paneNotFound(let selector):
@@ -56,14 +56,12 @@ nonisolated enum PaneAddressResolver {
     }
 
     static func selfPaneID(environment: [String: String] = ProcessInfo.processInfo.environment) -> MuxPaneID? {
-        for key in ["CTERM_PANE_ID", "CTERM_PANE"] {
-            if let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !raw.isEmpty,
-               let uuid = UUID(uuidString: raw) {
-                return MuxPaneID(rawValue: uuid)
-            }
+        guard let raw = environment["CTERM_PANE_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let uuid = UUID(uuidString: raw) else {
+            return nil
         }
-        return nil
+        return MuxPaneID(rawValue: uuid)
     }
 
     static func defaultWindowID(

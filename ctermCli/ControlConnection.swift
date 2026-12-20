@@ -1,29 +1,5 @@
-#if canImport(Darwin)
 import Darwin
-#elseif canImport(Musl)
-import CMuxProcess
-import Musl
-#elseif canImport(Glibc)
-import CMuxProcess
-import Glibc
-#endif
 import Foundation
-
-#if canImport(Darwin) || canImport(Musl)
-private let cliStreamSocketType: Int32 = SOCK_STREAM
-#else
-private let cliStreamSocketType: Int32 = Int32(SOCK_STREAM.rawValue)
-#endif
-
-private func cliSocketSend(_ fd: Int32, _ pointer: UnsafeRawPointer?, _ length: Int) -> Int {
-    #if canImport(Darwin)
-    return Darwin.send(fd, pointer, length, 0)
-    #elseif canImport(Musl)
-    return Musl.send(fd, pointer, length, Int32(MSG_NOSIGNAL))
-    #else
-    return Glibc.send(fd, pointer, length, Int32(MSG_NOSIGNAL))
-    #endif
-}
 
 private func cliMonotonicNowNs() -> UInt64 {
     var ts = timespec()
@@ -263,11 +239,11 @@ nonisolated final class ControlConnection {
     func close() {
         if sockFD >= 0 {
             _ = shutdown(sockFD, Int32(SHUT_RDWR))
-            _ = DarwinOrPosixClose(sockFD)
+            _ = Darwin.close(sockFD)
             sockFD = -1
         }
         if proxyStderrFD >= 0 {
-            _ = DarwinOrPosixClose(proxyStderrFD)
+            _ = Darwin.close(proxyStderrFD)
             proxyStderrFD = -1
         }
         if proxyPID > 0 {
@@ -290,16 +266,6 @@ nonisolated final class ControlConnection {
                 }
             }
         }
-    }
-
-    private func DarwinOrPosixClose(_ fd: Int32) -> Int32 {
-        #if canImport(Darwin)
-        return Darwin.close(fd)
-        #elseif canImport(Musl)
-        return Musl.close(fd)
-        #else
-        return Glibc.close(fd)
-        #endif
     }
 
     private func openTransport(environment: [String: String]) throws {
@@ -357,7 +323,6 @@ nonisolated final class ControlConnection {
         }
         let selfPath = MuxPeerTransport.resolvedSelfExecutablePath()
         let selfDir = (selfPath as NSString).deletingLastPathComponent
-        #if canImport(Darwin)
         // Inside cTerm.app/Contents/Helpers/cterm -> ../MacOS/cterm-mux
         let bundleMacOS = ((selfDir as NSString).deletingLastPathComponent as NSString)
             .appendingPathComponent("MacOS/cterm-mux")
@@ -369,40 +334,23 @@ nonisolated final class ControlConnection {
             return sameDir
         }
         return bundleMacOS
-        #else
-        let sameDir = (selfDir as NSString).appendingPathComponent("cterm-mux")
-        if FileManager.default.isExecutableFile(atPath: sameDir) {
-            return sameDir
-        }
-        let localBin = (FileManager.default.homeDirectoryForCurrentUser.path as NSString)
-            .appendingPathComponent(".local/bin/cterm-mux")
-        return localBin
-        #endif
     }
 
     private static func connectUnixSocketDirect(path: String) throws -> Int32 {
-        let fd = socket(AF_UNIX, cliStreamSocketType, 0)
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw ControlConnectionError.io(errno) }
         var closeOnFailure = true
         defer {
             if closeOnFailure {
-                #if canImport(Darwin)
                 _ = Darwin.close(fd)
-                #elseif canImport(Musl)
-                _ = Musl.close(fd)
-                #else
-                _ = Glibc.close(fd)
-                #endif
             }
         }
         let fdFlags = fcntl(fd, F_GETFD)
         if fdFlags >= 0 { _ = fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) }
         let stFlags = fcntl(fd, F_GETFL)
         if stFlags >= 0 { _ = fcntl(fd, F_SETFL, stFlags | O_NONBLOCK) }
-        #if canImport(Darwin)
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
-        #endif
 
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
@@ -496,7 +444,7 @@ nonisolated final class ControlConnection {
             guard let base = raw.baseAddress else { return }
             var offset = 0
             while offset < raw.count {
-                let n = cliSocketSend(sockFD, base.advanced(by: offset), raw.count - offset)
+                let n = Darwin.send(sockFD, base.advanced(by: offset), raw.count - offset, 0)
                 if n > 0 {
                     offset += n
                     continue
@@ -554,7 +502,7 @@ nonisolated final class ControlConnection {
                 continue
             }
             if n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                _ = DarwinOrPosixClose(proxyStderrFD)
+                _ = Darwin.close(proxyStderrFD)
                 proxyStderrFD = -1
                 return
             }
@@ -636,26 +584,103 @@ nonisolated final class ControlConnection {
         return true
     }
 
-    private func pollForInput(timeoutMs: Int) throws -> Bool {
-        if eofReached { return false }
-        var fds: [pollfd] = [pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0)]
-        if proxyStderrFD >= 0 {
-            fds.append(pollfd(fd: proxyStderrFD, events: Int16(POLLIN), revents: 0))
+    private struct PollEventsResult {
+        var signal: Int32?
+        var stdinReady: Bool
+    }
+
+    private func drainPaneDisplayFrames(
+        for paneID: MuxPaneID,
+        handler: (Data) throws -> Void
+    ) throws {
+        var remaining: [MuxFrame] = []
+        for frame in pendingStreamFrames {
+            if frame.tag == MuxFrameTag.paneDisplayLive.rawValue {
+                let (id, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
+                if id == paneID {
+                    try handler(bytes)
+                    continue
+                }
+            }
+            remaining.append(frame)
         }
+        pendingStreamFrames = remaining
+    }
+
+    private func pollControlEvents(
+        watchSocket: Bool,
+        watchStdin: Bool = false,
+        stdoutQueue: NonBlockingStdoutQueue? = nil,
+        sigPipe: SignalPipe? = nil,
+        timeoutMs: Int32
+    ) throws -> PollEventsResult {
+        var fds: [pollfd] = []
+        let sockIndex: Int?
+        if watchSocket && !eofReached && sockFD >= 0 {
+            sockIndex = fds.count
+            fds.append(pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0))
+        } else {
+            sockIndex = nil
+        }
+        let stdoutIndex: Int?
+        if let stdoutQueue, stdoutQueue.pendingBytes > 0 {
+            stdoutIndex = fds.count
+            fds.append(pollfd(fd: STDOUT_FILENO, events: Int16(POLLOUT), revents: 0))
+        } else {
+            stdoutIndex = nil
+        }
+        let stdinIndex: Int?
+        if watchStdin {
+            stdinIndex = fds.count
+            fds.append(pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0))
+        } else {
+            stdinIndex = nil
+        }
+        let stderrIndex: Int?
+        if proxyStderrFD >= 0 {
+            stderrIndex = fds.count
+            fds.append(pollfd(fd: proxyStderrFD, events: Int16(POLLIN), revents: 0))
+        } else {
+            stderrIndex = nil
+        }
+        let sigIndex: Int?
+        if let sigPipe {
+            sigIndex = fds.count
+            fds.append(pollfd(fd: sigPipe.readFD, events: Int16(POLLIN), revents: 0))
+        } else {
+            sigIndex = nil
+        }
+
         let ready = fds.withUnsafeMutableBufferPointer { buf in
-            poll(buf.baseAddress, nfds_t(buf.count), Int32(clamping: timeoutMs))
+            poll(buf.baseAddress, nfds_t(buf.count), timeoutMs)
         }
         if ready < 0 {
-            if errno == EINTR { return true }
+            if errno == EINTR { return PollEventsResult(signal: nil, stdinReady: false) }
             throw ControlConnectionError.io(errno)
         }
-        if fds.count > 1, (fds[1].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+        if let sigIndex, (fds[sigIndex].revents & Int16(POLLIN)) != 0,
+           let sig = sigPipe?.drainSignal() {
+            return PollEventsResult(signal: sig, stdinReady: false)
+        }
+        if let stdoutIndex, (fds[stdoutIndex].revents & Int16(POLLOUT | POLLERR | POLLHUP)) != 0 {
+            try stdoutQueue?.flushOnce()
+        }
+        if let stderrIndex, (fds[stderrIndex].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
             drainProxyStderr()
         }
-        if (fds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
-            return try readSocketNonBlocking()
+        if let sockIndex, (fds[sockIndex].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+            _ = try readSocketNonBlocking()
         }
-        return true
+        let stdinReady = stdinIndex.map {
+            (fds[$0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0
+        } ?? false
+        return PollEventsResult(signal: nil, stdinReady: stdinReady)
+    }
+
+    private func pollForInput(timeoutMs: Int) throws -> Bool {
+        if eofReached { return false }
+        _ = try pollControlEvents(watchSocket: true, timeoutMs: Int32(clamping: timeoutMs))
+        return !eofReached
     }
 
     private func nextControlMessage(timeoutMs: Int) throws -> MuxMessage {
@@ -943,29 +968,14 @@ nonisolated final class ControlConnection {
             }
         }
 
-        func drainStreamFrames() throws {
-            var remaining: [MuxFrame] = []
-            for frame in pendingStreamFrames {
-                if frame.tag == MuxFrameTag.paneDisplayLive.rawValue {
-                    let (id, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
-                    if id == paneID {
-                        try emitChunk(bytes)
-                        continue
-                    }
-                }
-                remaining.append(frame)
-            }
-            pendingStreamFrames = remaining
-        }
-
         while true {
-            try drainStreamFrames()
+            try drainPaneDisplayFrames(for: paneID, handler: emitChunk)
             if exitedStatus == nil {
                 while !pendingControlMessages.isEmpty {
                     let msg = pendingControlMessages.removeFirst()
                     switch msg {
                     case .paneExit(let id, let status, _) where id == paneID:
-                        try drainStreamFrames()
+                        try drainPaneDisplayFrames(for: paneID, handler: emitChunk)
                         flushPendingCR()
                         if mode == .screen {
                             let screen = try readScreen(paneID: paneID, format: .plain, scrollback: true, lines: nil)
@@ -1025,59 +1035,18 @@ nonisolated final class ControlConnection {
                 pollTimeoutMs = Int32(min(UInt64(Int32.max), (deadlineNs - now) / 1_000_000 + 1))
             }
 
-            var fds: [pollfd] = []
-            let sockIndex: Int?
-            if exitedStatus == nil && !(stdoutQueue?.isBackpressured ?? false) {
-                sockIndex = fds.count
-                fds.append(pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0))
-            } else {
-                sockIndex = nil
-            }
-            let stdoutIndex: Int?
-            if let stdoutQueue, stdoutQueue.pendingBytes > 0 {
-                stdoutIndex = fds.count
-                fds.append(pollfd(fd: STDOUT_FILENO, events: Int16(POLLOUT), revents: 0))
-            } else {
-                stdoutIndex = nil
-            }
-            let stderrIndex: Int?
-            if proxyStderrFD >= 0 {
-                stderrIndex = fds.count
-                fds.append(pollfd(fd: proxyStderrFD, events: Int16(POLLIN), revents: 0))
-            } else {
-                stderrIndex = nil
-            }
-            let sigIndex: Int?
-            if let sigPipe {
-                sigIndex = fds.count
-                fds.append(pollfd(fd: sigPipe.readFD, events: Int16(POLLIN), revents: 0))
-            } else {
-                sigIndex = nil
-            }
-
-            let ready = fds.withUnsafeMutableBufferPointer { buf in
-                poll(buf.baseAddress, nfds_t(buf.count), pollTimeoutMs)
-            }
-            if ready < 0 {
-                if errno == EINTR { continue }
-                throw ControlConnectionError.io(errno)
-            }
-            if let sigIndex, (fds[sigIndex].revents & Int16(POLLIN)) != 0,
-               let sig = sigPipe?.drainSignal() {
+            let polled = try pollControlEvents(
+                watchSocket: exitedStatus == nil && !(stdoutQueue?.isBackpressured ?? false),
+                stdoutQueue: stdoutQueue,
+                sigPipe: sigPipe,
+                timeoutMs: pollTimeoutMs
+            )
+            if let sig = polled.signal {
                 flushPendingCR()
                 if !keepOpen {
                     closeEphemeralIgnoringNotFound(paneID)
                 }
                 return OneshotResult(exitCode: 128 + sig, output: captured, timedOut: false)
-            }
-            if let stdoutIndex, (fds[stdoutIndex].revents & Int16(POLLOUT | POLLERR | POLLHUP)) != 0 {
-                try stdoutQueue?.flushOnce()
-            }
-            if let stderrIndex, (fds[stderrIndex].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
-                drainProxyStderr()
-            }
-            if let sockIndex, (fds[sockIndex].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
-                _ = try readSocketNonBlocking()
             }
         }
     }
@@ -1116,38 +1085,23 @@ nonisolated final class ControlConnection {
         var finalExitStatus: Int32?
         var stdinBuf = [UInt8](repeating: 0, count: 16384)
 
-        func drainStreamFrames() throws {
-            var remaining: [MuxFrame] = []
-            for frame in pendingStreamFrames {
-                if frame.tag == MuxFrameTag.paneDisplayLive.rawValue {
-                    let (id, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
-                    if id == paneID {
-                        stdoutQueue.append(bytes)
-                        continue
-                    }
-                }
-                remaining.append(frame)
-            }
-            pendingStreamFrames = remaining
-        }
-
         while true {
-            try drainStreamFrames()
+            try drainPaneDisplayFrames(for: paneID) { stdoutQueue.append($0) }
             if finalExitStatus == nil {
                 while !pendingControlMessages.isEmpty {
                     let msg = pendingControlMessages.removeFirst()
                     switch msg {
                     case .paneExit(let id, let status, _) where id == paneID:
-                        try drainStreamFrames()
+                        try drainPaneDisplayFrames(for: paneID) { stdoutQueue.append($0) }
                         finalExitStatus = status
                         break
                     case .controlPaneClosed(let id, let status) where id == paneID:
-                        try drainStreamFrames()
+                        try drainPaneDisplayFrames(for: paneID) { stdoutQueue.append($0) }
                         finalExitStatus = status ?? 0
                         break
                     case .controlOk(let reqID, _) where reqID == pendingCloseRequestID:
                         pendingCloseRequestID = nil
-                        try drainStreamFrames()
+                        try drainPaneDisplayFrames(for: paneID) { stdoutQueue.append($0) }
                         finalExitStatus = 0
                         break
                     case .controlError(let reqID, let err) where reqID == pendingCloseRequestID:
@@ -1181,64 +1135,17 @@ nonisolated final class ControlConnection {
                 throw ControlConnectionError.disconnected(formattedDisconnectReason())
             }
 
-            var fds: [pollfd] = []
-            let sockIndex: Int?
-            if finalExitStatus == nil && !stdoutQueue.isBackpressured {
-                sockIndex = fds.count
-                fds.append(pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0))
-            } else {
-                sockIndex = nil
+            let polled = try pollControlEvents(
+                watchSocket: finalExitStatus == nil && !stdoutQueue.isBackpressured,
+                watchStdin: finalExitStatus == nil && !stdinEOF,
+                stdoutQueue: stdoutQueue,
+                sigPipe: sigPipe,
+                timeoutMs: -1
+            )
+            if let sig = polled.signal {
+                return 128 + sig
             }
-            let stdoutIndex: Int?
-            if stdoutQueue.pendingBytes > 0 {
-                stdoutIndex = fds.count
-                fds.append(pollfd(fd: STDOUT_FILENO, events: Int16(POLLOUT), revents: 0))
-            } else {
-                stdoutIndex = nil
-            }
-            let stdinIndex: Int?
-            if finalExitStatus == nil && !stdinEOF {
-                stdinIndex = fds.count
-                fds.append(pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0))
-            } else {
-                stdinIndex = nil
-            }
-            let stderrIndex: Int?
-            if proxyStderrFD >= 0 {
-                stderrIndex = fds.count
-                fds.append(pollfd(fd: proxyStderrFD, events: Int16(POLLIN), revents: 0))
-            } else {
-                stderrIndex = nil
-            }
-            let sigIndex: Int?
-            if let sigPipe {
-                sigIndex = fds.count
-                fds.append(pollfd(fd: sigPipe.readFD, events: Int16(POLLIN), revents: 0))
-            } else {
-                sigIndex = nil
-            }
-
-            let ready = fds.withUnsafeMutableBufferPointer { buf in
-                poll(buf.baseAddress, nfds_t(buf.count), -1)
-            }
-            if ready < 0 {
-                if errno == EINTR { continue }
-                throw ControlConnectionError.io(errno)
-            }
-            if let sigIndex, (fds[sigIndex].revents & Int16(POLLIN)) != 0,
-               let sig = sigPipe?.drainSignal() {
-                return sig == SIGINT ? 0 : (128 + sig)
-            }
-            if let stdoutIndex, (fds[stdoutIndex].revents & Int16(POLLOUT | POLLERR | POLLHUP)) != 0 {
-                try stdoutQueue.flushOnce()
-            }
-            if let stderrIndex, (fds[stderrIndex].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
-                drainProxyStderr()
-            }
-            if let sockIndex, (fds[sockIndex].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
-                _ = try readSocketNonBlocking()
-            }
-            if let stdinIndex, (fds[stdinIndex].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+            if polled.stdinReady {
                 let n = read(STDIN_FILENO, &stdinBuf, stdinBuf.count)
                 if n > 0 {
                     let chunk = Data(stdinBuf.prefix(n))
@@ -1316,18 +1223,7 @@ nonisolated final class ControlConnection {
 
         while true {
             var sawOutput = false
-            var remainingFrames: [MuxFrame] = []
-            for frame in pendingStreamFrames {
-                if frame.tag == MuxFrameTag.paneDisplayLive.rawValue {
-                    let (id, _, _) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
-                    if id == paneID {
-                        sawOutput = true
-                        continue
-                    }
-                }
-                remainingFrames.append(frame)
-            }
-            pendingStreamFrames = remainingFrames
+            try drainPaneDisplayFrames(for: paneID) { _ in sawOutput = true }
             if sawOutput {
                 switch condition {
                 case .output:

@@ -587,17 +587,27 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         }
     }
 
+    private func activeNonQuickWindowID(includeMain: Bool, fallbackToAny: Bool) -> MuxWindowID? {
+        if let key = NSApp.keyWindow?.windowController as? TerminalWindowController,
+           key.session === self, !key.isQuickOmp {
+            return key.muxWindowID
+        }
+        if includeMain,
+           let main = NSApp.mainWindow?.windowController as? TerminalWindowController,
+           main.session === self, !main.isQuickOmp {
+            return main.muxWindowID
+        }
+        if fallbackToAny {
+            return windowControllers.values.first(where: { !$0.isQuickOmp })?.muxWindowID
+        }
+        return nil
+    }
+
     func workspaceManifest() -> MuxWorkspaceManifest {
         let controllers = Array(windowControllers.values)
-        let activeID: MuxWindowID? =
-            (NSApp.keyWindow?.windowController as? TerminalWindowController)
-            .flatMap { $0.session === self && !$0.isQuickOmp ? $0.muxWindowID : nil }
-            ?? (NSApp.mainWindow?.windowController as? TerminalWindowController)
-            .flatMap { $0.session === self && !$0.isQuickOmp ? $0.muxWindowID : nil }
-            ?? controllers.first(where: { !$0.isQuickOmp })?.muxWindowID
         return MuxWorkspaceManifest(
             windows: controllers.compactMap { $0.manifest() },
-            activeWindowID: activeID
+            activeWindowID: activeNonQuickWindowID(includeMain: true, fallbackToAny: true)
         )
     }
 
@@ -849,8 +859,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         latestWorkspaceProjection = nil
         exitedPaneIDs.formIntersection(Set(syncedManifest.paneIDs))
         let previousActiveWindowID =
-            (NSApp.keyWindow?.windowController as? TerminalWindowController)
-            .flatMap { $0.session === self && !$0.isQuickOmp ? $0.muxWindowID : nil }
+            activeNonQuickWindowID(includeMain: false, fallbackToAny: false)
             ?? lastSyncedActiveWindowID
 
         isRebuildingWorkspace = true

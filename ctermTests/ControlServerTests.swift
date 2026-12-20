@@ -1615,7 +1615,41 @@ final class ControlServerTests: XCTestCase {
 
         let env = Self.cliBaseEnvironment()
 
-        // 1. Acknowledged close on EOF (headless).
+        // 0. Ephemeral `cterm run` pane must report `keepOpen == false` in `cterm ls --json`.
+        let ephProc = Process()
+        ephProc.executableURL = cliBin
+        ephProc.arguments = ["--socket", muxSock, "run", "--", "/bin/sleep", "10"]
+        ephProc.environment = env
+        ephProc.standardOutput = FileHandle.nullDevice
+        ephProc.standardError = FileHandle.nullDevice
+        try ephProc.run()
+        defer {
+            if ephProc.isRunning { ephProc.terminate() }
+        }
+        var sawEphemeralKeepOpenFalse = false
+        let ephDeadline = Date().addingTimeInterval(4.0)
+        while Date() < ephDeadline {
+            let ls = try Self.runCLI(cliBin: cliBin, arguments: ["--socket", muxSock, "ls", "--json"], environment: env)
+            if let arr = (try? JSONSerialization.jsonObject(with: Data(ls.stdout.utf8))) as? [[String: Any]],
+               let first = arr.first {
+                XCTAssertEqual(first["keepOpen"] as? Bool, false, "Ephemeral run pane must not expose keepOpen: true")
+                sawEphemeralKeepOpenFalse = true
+                break
+            }
+            usleep(50_000)
+        }
+        XCTAssertTrue(sawEphemeralKeepOpenFalse, "Expected to observe running ephemeral pane in cterm ls")
+        ephProc.terminate()
+        ephProc.waitUntilExit()
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 4.0) {
+            guard let ls = try? Self.runCLI(cliBin: cliBin, arguments: ["--socket", muxSock, "ls", "--json"], environment: env),
+                  let arr = (try? JSONSerialization.jsonObject(with: Data(ls.stdout.utf8))) as? [[String: Any]] else {
+                return false
+            }
+            return arr.isEmpty
+        })
+
+        // 1. Acknowledged close on EOF (headless) + SIGINT exit code 130 (128+SIGINT).
         let created1 = try Self.runCLI(
             cliBin: cliBin,
             arguments: ["--socket", muxSock, "new", "--json", "--", "/bin/sleep", "30"],
@@ -1623,6 +1657,21 @@ final class ControlServerTests: XCTestCase {
         )
         XCTAssertEqual(created1.status, 0, created1.stderr)
         let pane1 = try XCTUnwrap((try JSONSerialization.jsonObject(with: Data(created1.stdout.utf8)) as? [String: Any])?["paneID"] as? String)
+
+        let sigPipe = Pipe()
+        let sigAttach = Process()
+        sigAttach.executableURL = cliBin
+        sigAttach.arguments = ["--socket", muxSock, "attach", pane1]
+        sigAttach.environment = env
+        sigAttach.standardInput = sigPipe
+        sigAttach.standardOutput = FileHandle.nullDevice
+        sigAttach.standardError = FileHandle.nullDevice
+        try sigAttach.run()
+        usleep(200_000)
+        kill(sigAttach.processIdentifier, SIGINT)
+        sigAttach.waitUntilExit()
+        try? sigPipe.fileHandleForWriting.close()
+        XCTAssertEqual(sigAttach.terminationStatus, 128 + SIGINT, "Interrupted attach must return 128+SIGINT")
 
         let attachOk = try Self.runCLI(
             cliBin: cliBin,

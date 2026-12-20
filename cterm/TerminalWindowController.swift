@@ -588,13 +588,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 runtime: runtime, muxClient: session.muxClient, paneID: paneID
             )
         }
-        let tabs = manifest.tabs.map { tab -> TerminalTab in
-            let tree = PaneTree<GhosttySurfaceView>(muxNode: tab.root) { surfaces[$0]! }
-            return TerminalTab(
-                id: tab.id, paneTree: tree,
-                focused: surfaces[tab.focusedPaneID], title: tab.customTitle
-            )
-        }
+        let tabs = manifest.tabs.map { Self.buildTab(from: $0, surfaces: surfaces) }
         guard let first = tabs.first else { throw GhosttySurfaceView.SurfaceError.allocationFailed }
         self.init(
             runtime: runtime, session: session, existingTab: first,
@@ -604,16 +598,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         )
         self.tabs = tabs
         self.selectedTabIndex = max(0, tabs.firstIndex { $0.id == manifest.selectedTabID } ?? 0)
-        for tab in tabs {
-            for surface in tab.paneTree.leaves {
-                surface.owner = self
-                self.attachTspOverlay(to: surface, in: tab.paneTree)
-            }
-            tab.paneTree.onDividerTrackingEnded = { [weak self] in self?.publishLayout() }
-            if let zoomedPaneID = manifest.tabs.first(where: { $0.id == tab.id })?.zoomedPaneID,
-               let zoomed = surfaces[zoomedPaneID] {
-                tab.paneTree.setZoomed(zoomed)
-            }
+        for (tab, tabManifest) in zip(tabs, manifest.tabs) {
+            self.configureTab(tab, manifest: tabManifest, surfaces: surfaces)
         }
         if let window = self.window {
             window.setFrame(
@@ -1278,23 +1264,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                         surface.tspOverlayView?.removeFromSuperview()
                     }
                 }
-                let tree = PaneTree<GhosttySurfaceView>(muxNode: tabManifest.root) { surfacesByID[$0]! }
-                let focused = surfacesByID[tabManifest.focusedPaneID] ?? tree.leaves.first
-                let newTab = TerminalTab(
-                    id: tabManifest.id,
-                    paneTree: tree,
-                    focused: focused,
-                    title: tabManifest.customTitle
-                )
-                for surface in newTab.paneTree.leaves {
-                    surface.owner = self
-                    attachTspOverlay(to: surface, in: newTab.paneTree)
-                }
-                newTab.paneTree.onDividerTrackingEnded = { [weak self] in self?.publishLayout() }
-                if let zoomedID = tabManifest.zoomedPaneID, let zoomed = surfacesByID[zoomedID] {
-                    newTab.paneTree.setZoomed(zoomed)
-                }
-                nextTabs.append(newTab)
+                nextTabs.append(makeTab(from: tabManifest, surfaces: surfacesByID))
             }
         }
 
@@ -1335,6 +1305,44 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             refreshPaneAttentionDots()
         }
         session.updateDockBadge()
+    }
+
+    private static func buildTab(
+        from tabManifest: MuxTabManifest,
+        surfaces: [MuxPaneID: GhosttySurfaceView]
+    ) -> TerminalTab {
+        let tree = PaneTree<GhosttySurfaceView>(muxNode: tabManifest.root) { surfaces[$0]! }
+        let focused = surfaces[tabManifest.focusedPaneID] ?? tree.leaves.first
+        return TerminalTab(
+            id: tabManifest.id,
+            paneTree: tree,
+            focused: focused,
+            title: tabManifest.customTitle
+        )
+    }
+
+    private func configureTab(
+        _ tab: TerminalTab,
+        manifest tabManifest: MuxTabManifest,
+        surfaces: [MuxPaneID: GhosttySurfaceView]
+    ) {
+        for surface in tab.paneTree.leaves {
+            surface.owner = self
+            attachTspOverlay(to: surface, in: tab.paneTree)
+        }
+        tab.paneTree.onDividerTrackingEnded = { [weak self] in self?.publishLayout() }
+        if let zoomedID = tabManifest.zoomedPaneID, let zoomed = surfaces[zoomedID] {
+            tab.paneTree.setZoomed(zoomed)
+        }
+    }
+
+    private func makeTab(
+        from tabManifest: MuxTabManifest,
+        surfaces: [MuxPaneID: GhosttySurfaceView]
+    ) -> TerminalTab {
+        let tab = Self.buildTab(from: tabManifest, surfaces: surfaces)
+        configureTab(tab, manifest: tabManifest, surfaces: surfaces)
+        return tab
     }
 
     private func applyRemoveSurface(_ surface: GhosttySurfaceView) {

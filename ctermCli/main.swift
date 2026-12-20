@@ -1,12 +1,4 @@
-#if canImport(Darwin)
 import Darwin
-#elseif canImport(Musl)
-import CMuxProcess
-import Musl
-#elseif canImport(Glibc)
-import CMuxProcess
-import Glibc
-#endif
 import Foundation
 
 nonisolated enum CliUsageError: LocalizedError {
@@ -39,6 +31,7 @@ private func printJSON<T: Encodable>(_ value: T) throws {
 
 private func subcommandHelp(_ command: String) -> String {
     switch command {
+    case "hosts": "Usage: cterm hosts [--json]"
     case "ls": "Usage: cterm ls [--json]"
     case "run": "Usage: cterm run [--tab | --split [PANE] [right|down]] [--title T] [--cwd DIR] [--env K=V ...] [--keep-open] [--focus] [--raw | --screen] [--timeout SEC] [--json] (-c CMD | -- ARGV...)"
     case "new": "Usage: cterm new [--title T] [--cwd DIR] [--env K=V ...] [--keep-open] [--focus] [--link [--close-on-eof]] [--json] [-c CMD | -- ARGV...]"
@@ -50,8 +43,13 @@ private func subcommandHelp(_ command: String) -> String {
     case "focus": "Usage: cterm focus <PANE> [--json]"
     case "tab": "Usage: cterm tab rename [TAB] <TITLE> [--json]"
     case "close": "Usage: cterm close <PANE...> | --tab <TAB> [--json]"
+    case "skill": "Usage: cterm skill <print|setup|remove> [--dir PATH]"
     default: mainUsage
     }
+}
+
+private func usageHelpError(_ command: String) -> CliUsageError {
+    .help(subcommandHelp(command) + "\n")
 }
 
 private let mainUsage = """
@@ -96,23 +94,85 @@ private func parseAxis(_ raw: String) -> MuxSplitAxis? {
     }
 }
 
-private struct ParsedCommandSpec {
+private struct CommonLaunchOptions {
+    var cwd: String?
+    var env: [String: String] = [:]
+    var keepOpen = false
+    var focus = false
+    var json = false
     var command: [String]?
     var shellCommand: String?
-}
 
-private func validateCommandSpec(_ spec: ParsedCommandSpec, required: Bool) throws {
-    if spec.command != nil && spec.shellCommand != nil {
-        throw CliUsageError.message("Cannot combine -c and -- ARGV.")
+    /// Attempts to consume a shared launch option at `args[index]`, advancing `index`.
+    mutating func consume(commandName: String, args: [String], index: inout Int) throws -> Bool {
+        let arg = args[index]
+        switch arg {
+        case "-h", "--help":
+            throw usageHelpError(commandName)
+        case "--cwd":
+            guard index + 1 < args.count else { throw CliUsageError.message("--cwd requires a path") }
+            cwd = args[index + 1]
+            index += 2
+            return true
+        case "--env":
+            guard index + 1 < args.count else { throw CliUsageError.message("--env requires KEY=VALUE") }
+            let (k, v) = try parseEnvPair(args[index + 1])
+            env[k] = v
+            index += 2
+            return true
+        case "--keep-open":
+            keepOpen = true
+            index += 1
+            return true
+        case "--focus":
+            focus = true
+            index += 1
+            return true
+        case "--json":
+            json = true
+            index += 1
+            return true
+        case "-c":
+            guard index + 1 < args.count else { throw CliUsageError.message("-c requires a shell command") }
+            shellCommand = args[index + 1]
+            index += 2
+            return true
+        case "--":
+            command = Array(args[(index + 1)...])
+            index = args.count
+            return true
+        default:
+            return false
+        }
     }
-    if let cmd = spec.command, cmd.isEmpty {
-        throw CliUsageError.message("Command after '--' cannot be empty.")
+
+    func validateCommand(required: Bool) throws {
+        if command != nil && shellCommand != nil {
+            throw CliUsageError.message("Cannot combine -c and -- ARGV.")
+        }
+        if let cmd = command, cmd.isEmpty {
+            throw CliUsageError.message("Command after '--' cannot be empty.")
+        }
+        if let sc = shellCommand, sc.isEmpty {
+            throw CliUsageError.message("Command for '-c' cannot be empty.")
+        }
+        if required && command == nil && shellCommand == nil {
+            throw CliUsageError.message("Specify a command via '-c CMD' or '-- ARGV...'.")
+        }
     }
-    if let sc = spec.shellCommand, sc.isEmpty {
-        throw CliUsageError.message("Command for '-c' cannot be empty.")
-    }
-    if required && spec.command == nil && spec.shellCommand == nil {
-        throw CliUsageError.message("Specify a command via '-c CMD' or '-- ARGV...'.")
+
+    func makePaneLaunch(initialSize: MuxPaneSize = .initial) -> MuxPaneLaunch {
+        MuxPaneLaunch(
+            paneID: MuxPaneID(),
+            inheritWorkingDirectoryFrom: nil,
+            initialSize: initialSize,
+            forkSocketPath: nil,
+            workingDirectory: cwd,
+            command: command,
+            shellCommand: shellCommand,
+            environment: env.isEmpty ? nil : env,
+            keepOpen: keepOpen ? true : nil
+        )
     }
 }
 
@@ -127,7 +187,7 @@ private func runHosts(args: [String]) throws -> Int32 {
     for arg in args {
         switch arg {
         case "--json": json = true
-        case "-h", "--help": throw CliUsageError.help("Usage: cterm hosts [--json]\n")
+        case "-h", "--help": throw usageHelpError("hosts")
         default: throw CliUsageError.message("Unknown option for hosts: \(arg)")
         }
     }
@@ -174,7 +234,7 @@ private func runLs(conn: ControlConnection, args: [String]) throws -> Int32 {
     for arg in args {
         switch arg {
         case "--json": json = true
-        case "-h", "--help": throw CliUsageError.help("Usage: cterm ls [--json]\n")
+        case "-h", "--help": throw usageHelpError("ls")
         default: throw CliUsageError.message("Unknown option for ls: \(arg)")
         }
     }
@@ -247,23 +307,15 @@ private func runOneshotCommand(conn: ControlConnection, args: [String]) throws -
     var splitTarget: String?
     var splitAxis: MuxSplitAxis = .sideBySide
     var title: String?
-    var cwd: String?
-    var env: [String: String] = [:]
-    var keepOpen = false
-    var focus = false
     var outputMode: OneshotOutputMode = .normalized
     var timeoutSeconds: Double?
-    var json = false
-    var spec = ParsedCommandSpec()
+    var common = CommonLaunchOptions()
 
     var i = 0
     while i < args.count {
+        if try common.consume(commandName: "run", args: args, index: &i) { continue }
         let arg = args[i]
         switch arg {
-        case "-h", "--help":
-            throw CliUsageError.help(
-                "Usage: cterm run [--tab | --split [PANE] [right|down]] [--title T] [--cwd DIR] [--env K=V ...] [--keep-open] [--focus] [--raw | --screen] [--timeout SEC] [--json] (-c CMD | -- ARGV...)\n"
-            )
         case "--tab":
             useSplit = false
             i += 1
@@ -287,21 +339,6 @@ private func runOneshotCommand(conn: ControlConnection, args: [String]) throws -
             guard i + 1 < args.count else { throw CliUsageError.message("--title requires a value") }
             title = args[i + 1]
             i += 2
-        case "--cwd":
-            guard i + 1 < args.count else { throw CliUsageError.message("--cwd requires a path") }
-            cwd = args[i + 1]
-            i += 2
-        case "--env":
-            guard i + 1 < args.count else { throw CliUsageError.message("--env requires KEY=VALUE") }
-            let (k, v) = try parseEnvPair(args[i + 1])
-            env[k] = v
-            i += 2
-        case "--keep-open":
-            keepOpen = true
-            i += 1
-        case "--focus":
-            focus = true
-            i += 1
         case "--raw":
             if outputMode == .screen {
                 throw CliUsageError.message("Cannot combine --raw and --screen.")
@@ -320,33 +357,13 @@ private func runOneshotCommand(conn: ControlConnection, args: [String]) throws -
             }
             timeoutSeconds = sec
             i += 2
-        case "--json":
-            json = true
-            i += 1
-        case "-c":
-            guard i + 1 < args.count else { throw CliUsageError.message("-c requires a shell command") }
-            spec.shellCommand = args[i + 1]
-            i += 2
-        case "--":
-            spec.command = Array(args[(i + 1)...])
-            i = args.count
         default:
             throw CliUsageError.message("Unknown option for run: \(arg)")
         }
     }
 
-    try validateCommandSpec(spec, required: true)
-    let launch = MuxPaneLaunch(
-        paneID: MuxPaneID(),
-        inheritWorkingDirectoryFrom: nil,
-        initialSize: .initial,
-        forkSocketPath: nil,
-        workingDirectory: cwd,
-        command: spec.command,
-        shellCommand: spec.shellCommand,
-        environment: env.isEmpty ? nil : env,
-        keepOpen: keepOpen ? true : nil
-    )
+    try common.validateCommand(required: true)
+    let launch = common.makePaneLaunch()
 
     let created: (windowID: MuxWindowID, tabID: MuxTabID, paneID: MuxPaneID, manifest: MuxWorkspaceManifest)
     if useSplit {
@@ -358,9 +375,9 @@ private func runOneshotCommand(conn: ControlConnection, args: [String]) throws -
             axis: splitAxis,
             ratio: nil,
             launch: launch,
-            focus: focus,
+            focus: common.focus,
             subscribe: true,
-            ephemeral: !keepOpen
+            ephemeral: !common.keepOpen
         )
     } else {
         let (manifest, _) = try conn.list()
@@ -369,9 +386,9 @@ private func runOneshotCommand(conn: ControlConnection, args: [String]) throws -
             windowID: windowID,
             title: title,
             launch: launch,
-            focus: focus,
+            focus: common.focus,
             subscribe: true,
-            ephemeral: !keepOpen
+            ephemeral: !common.keepOpen
         )
     }
 
@@ -379,10 +396,10 @@ private func runOneshotCommand(conn: ControlConnection, args: [String]) throws -
         paneID: created.paneID,
         mode: outputMode,
         timeoutSeconds: timeoutSeconds,
-        keepOpen: keepOpen,
-        streamToStdout: !json
+        keepOpen: common.keepOpen,
+        streamToStdout: !common.json
     )
-    if json {
+    if common.json {
         try printJSON(RunResultJSON(
             paneID: created.paneID.rawValue.uuidString,
             tabID: created.tabID.rawValue.uuidString,
@@ -402,97 +419,13 @@ private struct CreatedPaneJSON: Encodable {
     let paneID: String
 }
 
-private func runNew(conn: ControlConnection, args: [String]) throws -> Int32 {
-    var title: String?
-    var cwd: String?
-    var env: [String: String] = [:]
-    var keepOpen = false
-    var focus = false
-    var link = false
-    var closeOnEOF = false
-    var json = false
-    var spec = ParsedCommandSpec()
-
-    var i = 0
-    while i < args.count {
-        let arg = args[i]
-        switch arg {
-        case "-h", "--help":
-            throw CliUsageError.help(
-                "Usage: cterm new [--title T] [--cwd DIR] [--env K=V ...] [--keep-open] [--focus] [--link [--close-on-eof]] [--json] [-c CMD | -- ARGV...]\n"
-            )
-        case "--title":
-            guard i + 1 < args.count else { throw CliUsageError.message("--title requires a value") }
-            title = args[i + 1]
-            i += 2
-        case "--cwd":
-            guard i + 1 < args.count else { throw CliUsageError.message("--cwd requires a path") }
-            cwd = args[i + 1]
-            i += 2
-        case "--env":
-            guard i + 1 < args.count else { throw CliUsageError.message("--env requires KEY=VALUE") }
-            let (k, v) = try parseEnvPair(args[i + 1])
-            env[k] = v
-            i += 2
-        case "--keep-open":
-            keepOpen = true
-            i += 1
-        case "--focus":
-            focus = true
-            i += 1
-        case "--link":
-            link = true
-            i += 1
-        case "--close-on-eof":
-            closeOnEOF = true
-            i += 1
-        case "--json":
-            json = true
-            i += 1
-        case "-c":
-            guard i + 1 < args.count else { throw CliUsageError.message("-c requires a shell command") }
-            spec.shellCommand = args[i + 1]
-            i += 2
-        case "--":
-            spec.command = Array(args[(i + 1)...])
-            i = args.count
-        default:
-            throw CliUsageError.message("Unknown option for new: \(arg)")
-        }
-    }
-
-    if closeOnEOF && !link {
-        throw CliUsageError.message("--close-on-eof requires --link.")
-    }
-    if json && link {
-        throw CliUsageError.message("Cannot combine --json with --link.")
-    }
-    try validateCommandSpec(spec, required: false)
-
-    let initialSize = link ? cliTerminalWindowSize() : .initial
-    let launch = MuxPaneLaunch(
-        paneID: MuxPaneID(),
-        inheritWorkingDirectoryFrom: nil,
-        initialSize: initialSize,
-        forkSocketPath: nil,
-        workingDirectory: cwd,
-        command: spec.command,
-        shellCommand: spec.shellCommand,
-        environment: env.isEmpty ? nil : env,
-        keepOpen: keepOpen ? true : nil
-    )
-
-    let (manifest, _) = try conn.list()
-    let windowID = PaneAddressResolver.defaultWindowID(manifest: manifest)
-    let created = try conn.createTab(
-        windowID: windowID,
-        title: title,
-        launch: launch,
-        focus: focus,
-        subscribe: link,
-        ephemeral: false
-    )
-
+private func finishCreatedPane(
+    conn: ControlConnection,
+    created: (windowID: MuxWindowID, tabID: MuxTabID, paneID: MuxPaneID, manifest: MuxWorkspaceManifest),
+    link: Bool,
+    closeOnEOF: Bool,
+    json: Bool
+) throws -> Int32 {
     if link {
         return try conn.runLink(paneID: created.paneID, closeOnEOF: closeOnEOF)
     }
@@ -508,64 +441,79 @@ private func runNew(conn: ControlConnection, args: [String]) throws -> Int32 {
     return 0
 }
 
-private func runSplit(conn: ControlConnection, args: [String]) throws -> Int32 {
-    var targetSelector: String?
-    var axis: MuxSplitAxis = .sideBySide
-    var ratio: Double?
-    var cwd: String?
-    var env: [String: String] = [:]
-    var keepOpen = false
-    var focus = false
+private func runNew(conn: ControlConnection, args: [String]) throws -> Int32 {
+    var title: String?
     var link = false
     var closeOnEOF = false
-    var json = false
-    var spec = ParsedCommandSpec()
+    var common = CommonLaunchOptions()
 
     var i = 0
     while i < args.count {
+        if try common.consume(commandName: "new", args: args, index: &i) { continue }
         let arg = args[i]
         switch arg {
-        case "-h", "--help":
-            throw CliUsageError.help(
-                "Usage: cterm split [PANE] [right|down] [--ratio R] [--cwd DIR] [--env K=V ...] [--keep-open] [--focus] [--link [--close-on-eof]] [--json] [-c CMD | -- ARGV...]\n"
-            )
-        case "--ratio":
-            guard i + 1 < args.count, let r = Double(args[i + 1]), r.isFinite, r > 0, r < 1 else {
-                throw CliUsageError.message("--ratio requires a number strictly between 0 and 1")
-            }
-            ratio = r
+        case "--title":
+            guard i + 1 < args.count else { throw CliUsageError.message("--title requires a value") }
+            title = args[i + 1]
             i += 2
-        case "--cwd":
-            guard i + 1 < args.count else { throw CliUsageError.message("--cwd requires a path") }
-            cwd = args[i + 1]
-            i += 2
-        case "--env":
-            guard i + 1 < args.count else { throw CliUsageError.message("--env requires KEY=VALUE") }
-            let (k, v) = try parseEnvPair(args[i + 1])
-            env[k] = v
-            i += 2
-        case "--keep-open":
-            keepOpen = true
-            i += 1
-        case "--focus":
-            focus = true
-            i += 1
         case "--link":
             link = true
             i += 1
         case "--close-on-eof":
             closeOnEOF = true
             i += 1
-        case "--json":
-            json = true
-            i += 1
-        case "-c":
-            guard i + 1 < args.count else { throw CliUsageError.message("-c requires a shell command") }
-            spec.shellCommand = args[i + 1]
+        default:
+            throw CliUsageError.message("Unknown option for new: \(arg)")
+        }
+    }
+
+    if closeOnEOF && !link {
+        throw CliUsageError.message("--close-on-eof requires --link.")
+    }
+    if common.json && link {
+        throw CliUsageError.message("Cannot combine --json with --link.")
+    }
+    try common.validateCommand(required: false)
+
+    let launch = common.makePaneLaunch(initialSize: link ? cliTerminalWindowSize() : .initial)
+    let (manifest, _) = try conn.list()
+    let windowID = PaneAddressResolver.defaultWindowID(manifest: manifest)
+    let created = try conn.createTab(
+        windowID: windowID,
+        title: title,
+        launch: launch,
+        focus: common.focus,
+        subscribe: link,
+        ephemeral: false
+    )
+    return try finishCreatedPane(conn: conn, created: created, link: link, closeOnEOF: closeOnEOF, json: common.json)
+}
+
+private func runSplit(conn: ControlConnection, args: [String]) throws -> Int32 {
+    var targetSelector: String?
+    var axis: MuxSplitAxis = .sideBySide
+    var ratio: Double?
+    var link = false
+    var closeOnEOF = false
+    var common = CommonLaunchOptions()
+
+    var i = 0
+    while i < args.count {
+        if try common.consume(commandName: "split", args: args, index: &i) { continue }
+        let arg = args[i]
+        switch arg {
+        case "--ratio":
+            guard i + 1 < args.count, let r = Double(args[i + 1]), r.isFinite, r > 0, r < 1 else {
+                throw CliUsageError.message("--ratio requires a number strictly between 0 and 1")
+            }
+            ratio = r
             i += 2
-        case "--":
-            spec.command = Array(args[(i + 1)...])
-            i = args.count
+        case "--link":
+            link = true
+            i += 1
+        case "--close-on-eof":
+            closeOnEOF = true
+            i += 1
         default:
             if arg.hasPrefix("-") {
                 throw CliUsageError.message("Unknown option for split: \(arg)")
@@ -584,10 +532,10 @@ private func runSplit(conn: ControlConnection, args: [String]) throws -> Int32 {
     if closeOnEOF && !link {
         throw CliUsageError.message("--close-on-eof requires --link.")
     }
-    if json && link {
+    if common.json && link {
         throw CliUsageError.message("Cannot combine --json with --link.")
     }
-    try validateCommandSpec(spec, required: false)
+    try common.validateCommand(required: false)
 
     let selector: String
     if let targetSelector {
@@ -601,42 +549,17 @@ private func runSplit(conn: ControlConnection, args: [String]) throws -> Int32 {
     let (manifest, panes) = try conn.list()
     let targetPaneID = try PaneAddressResolver.resolvePane(selector, manifest: manifest, panes: panes)
 
-    let initialSize = link ? cliTerminalWindowSize() : .initial
-    let launch = MuxPaneLaunch(
-        paneID: MuxPaneID(),
-        inheritWorkingDirectoryFrom: nil,
-        initialSize: initialSize,
-        forkSocketPath: nil,
-        workingDirectory: cwd,
-        command: spec.command,
-        shellCommand: spec.shellCommand,
-        environment: env.isEmpty ? nil : env,
-        keepOpen: keepOpen ? true : nil
-    )
-
+    let launch = common.makePaneLaunch(initialSize: link ? cliTerminalWindowSize() : .initial)
     let created = try conn.splitPane(
         targetPaneID: targetPaneID,
         axis: axis,
         ratio: ratio,
         launch: launch,
-        focus: focus,
+        focus: common.focus,
         subscribe: link,
         ephemeral: false
     )
-
-    if link {
-        return try conn.runLink(paneID: created.paneID, closeOnEOF: closeOnEOF)
-    }
-    if json {
-        try printJSON(CreatedPaneJSON(
-            windowID: created.windowID.rawValue.uuidString,
-            tabID: created.tabID.rawValue.uuidString,
-            paneID: created.paneID.rawValue.uuidString
-        ))
-    } else {
-        printStdout("\(created.paneID.rawValue.uuidString)\n")
-    }
-    return 0
+    return try finishCreatedPane(conn: conn, created: created, link: link, closeOnEOF: closeOnEOF, json: common.json)
 }
 
 private func runAttach(conn: ControlConnection, args: [String]) throws -> Int32 {
@@ -645,7 +568,7 @@ private func runAttach(conn: ControlConnection, args: [String]) throws -> Int32 
     for arg in args {
         switch arg {
         case "-h", "--help":
-            throw CliUsageError.help("Usage: cterm attach <PANE> [--close-on-eof]\n")
+            throw usageHelpError("attach")
         case "--close-on-eof":
             closeOnEOF = true
         case "--json":
@@ -682,7 +605,7 @@ private func runSend(conn: ControlConnection, args: [String]) throws -> Int32 {
         if selector == nil {
             switch arg {
             case "-h", "--help":
-                throw CliUsageError.help("Usage: cterm send <PANE> [--enter] [TEXT...]\n")
+                throw usageHelpError("send")
             case "--enter":
                 enter = true
             default:
@@ -752,7 +675,7 @@ private func runRead(conn: ControlConnection, args: [String]) throws -> Int32 {
         let arg = args[i]
         switch arg {
         case "-h", "--help":
-            throw CliUsageError.help("Usage: cterm read <PANE> [--scrollback] [--lines N] [--ansi] [--json]\n")
+            throw usageHelpError("read")
         case "--scrollback":
             scrollback = true
             i += 1
@@ -842,7 +765,7 @@ private func runWait(conn: ControlConnection, args: [String]) throws -> Int32 {
         let arg = args[i]
         switch arg {
         case "-h", "--help":
-            throw CliUsageError.help("Usage: cterm wait <PANE> [--until exit|prompt|output|idle=MS] [--timeout SEC] [--json]\n")
+            throw usageHelpError("wait")
         case "--until":
             guard i + 1 < args.count else { throw CliUsageError.message("--until requires a condition") }
             condition = try parseWaitCondition(args[i + 1])
@@ -903,7 +826,7 @@ private func runFocus(conn: ControlConnection, args: [String]) throws -> Int32 {
     for arg in args {
         switch arg {
         case "-h", "--help":
-            throw CliUsageError.help("Usage: cterm focus <PANE> [--json]\n")
+            throw usageHelpError("focus")
         case "--json":
             json = true
         default:
@@ -931,10 +854,10 @@ private func runFocus(conn: ControlConnection, args: [String]) throws -> Int32 {
 
 private func runTab(conn: ControlConnection, args: [String]) throws -> Int32 {
     guard let sub = args.first else {
-        throw CliUsageError.message("Usage: cterm tab rename [TAB] <TITLE> [--json]")
+        throw CliUsageError.message(subcommandHelp("tab"))
     }
     if sub == "-h" || sub == "--help" {
-        throw CliUsageError.help("Usage: cterm tab rename [TAB] <TITLE> [--json]\n")
+        throw usageHelpError("tab")
     }
     guard sub == "rename" else {
         throw CliUsageError.message("Unknown tab subcommand '\(sub)'. Expected: rename")
@@ -945,7 +868,7 @@ private func runTab(conn: ControlConnection, args: [String]) throws -> Int32 {
     for arg in args.dropFirst() {
         switch arg {
         case "-h", "--help":
-            throw CliUsageError.help("Usage: cterm tab rename [TAB] <TITLE> [--json]\n")
+            throw usageHelpError("tab")
         case "--json":
             json = true
         default:
@@ -969,7 +892,7 @@ private func runTab(conn: ControlConnection, args: [String]) throws -> Int32 {
         tabSelector = positionals[0]
         newTitle = positionals[1]
     default:
-        throw CliUsageError.message("Usage: cterm tab rename [TAB] <TITLE> [--json]")
+        throw CliUsageError.message(subcommandHelp("tab"))
     }
 
     let (manifest, panes) = try conn.list()
@@ -996,7 +919,7 @@ private func runClose(conn: ControlConnection, args: [String]) throws -> Int32 {
         let arg = args[i]
         switch arg {
         case "-h", "--help":
-            throw CliUsageError.help("Usage: cterm close <PANE...> | --tab <TAB> [--json]\n")
+            throw usageHelpError("close")
         case "--tab":
             guard i + 1 < args.count else { throw CliUsageError.message("--tab requires a TAB selector") }
             tabSelector = args[i + 1]
@@ -1044,10 +967,10 @@ private func runClose(conn: ControlConnection, args: [String]) throws -> Int32 {
 
 private func runSkill(args: [String]) throws -> Int32 {
     guard let sub = args.first else {
-        throw CliUsageError.message("Usage: cterm skill <print|setup|remove> [--dir PATH]")
+        throw CliUsageError.message(subcommandHelp("skill"))
     }
     if sub == "-h" || sub == "--help" {
-        throw CliUsageError.help("Usage: cterm skill <print|setup|remove> [--dir PATH]\n")
+        throw usageHelpError("skill")
     }
     var customDir: String?
     var i = 1
@@ -1058,7 +981,7 @@ private func runSkill(args: [String]) throws -> Int32 {
             customDir = (args[i + 1] as NSString).expandingTildeInPath
             i += 2
         case "-h", "--help":
-            throw CliUsageError.help("Usage: cterm skill <print|setup|remove> [--dir PATH]\n")
+            throw usageHelpError("skill")
         default:
             throw CliUsageError.message("Unknown option for skill \(sub): \(args[i])")
         }

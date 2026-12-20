@@ -274,7 +274,12 @@ nonisolated final class MuxPane: @unchecked Sendable {
     }
 
     let id: MuxPaneID
+    /// User-requested keep-open setting (visible in `cterm ls` and `paneExit`).
     let keepOpen: Bool
+    /// Daemon-internal retention for ephemeral control panes so an attached GUI
+    /// viewer does not destroy the pane before the CLI finishes reading and retires it.
+    let retainAfterExit: Bool
+    var shouldRetainInViewerOnExit: Bool { keepOpen || retainAfterExit }
     private(set) var size: MuxPaneSize
     private(set) var childPID: pid_t
     private(set) var exitedStatus: Int32?
@@ -341,6 +346,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
         programVersion: String,
         muxSocketPath: String? = nil,
         capturePrePublish: Bool = false,
+        retainAfterExit: Bool = false,
         queue: DispatchQueue,
         completion: @escaping @Sendable (Result<MuxPane, Error>) -> Void
     ) {
@@ -351,6 +357,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
                 programVersion: programVersion,
                 muxSocketPath: muxSocketPath,
                 capturePrePublish: capturePrePublish,
+                retainAfterExit: retainAfterExit,
                 queue: queue
             )
             pane.awaitExec { result in
@@ -378,10 +385,12 @@ nonisolated final class MuxPane: @unchecked Sendable {
         programVersion: String,
         muxSocketPath: String?,
         capturePrePublish: Bool,
+        retainAfterExit: Bool,
         queue: DispatchQueue
     ) throws {
         id = launch.paneID
         keepOpen = launch.keepOpen == true
+        self.retainAfterExit = retainAfterExit
         size = launch.initialSize
         self.capturePrePublish = capturePrePublish
         self.queue = queue

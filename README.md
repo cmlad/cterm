@@ -92,6 +92,16 @@ Manual OpenSSH Unix-socket forwarding against `cterm-mux serve` + `--mux-socket`
 
 Checkpoint streaming is bounded. If live output grows faster than a forwarded connection can carry it during bootstrap, cterm disconnects and retries from a fresh complete checkpoint rather than truncating retained state; a continuously saturated link may therefore keep retrying until it can catch up.
 
+### CLI & Agent Control
+
+`cTerm.app` bundles a standalone `cterm` CLI at `Contents/Helpers/cterm` (`Scripts/ship.sh` symlinks `~/.local/bin/cterm` to it) that talks directly to `cterm-mux` without displacing an attached GUI window:
+
+- Discover reachable hosts (local, paired `cterm-net` peers with no SSH, and SSH hosts): `cterm hosts`
+- List, create, split, focus, rename, and close tabs/panes: `cterm ls`, `cterm new`, `cterm split`, `cterm focus`, `cterm tab rename`, `cterm close`
+- Run one-shot commands with lossless PTY output and exit codes: `cterm [-H <host>] run -- <cmd> [args...]`
+- Drive interactive sessions via linked stdio (`--link` / `cterm attach`) or turn-based `cterm send` / `cterm wait` / `cterm read`
+- Install the agent skill into `~/.agents/skills/cterm/SKILL.md`: `cterm skill setup`
+
 ## Architecture
 
 - `cterm/AppDelegate.swift` — Application lifecycle, mux attachment, workspace projection, window registry, and menus.

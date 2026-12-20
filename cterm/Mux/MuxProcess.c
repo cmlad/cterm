@@ -175,14 +175,12 @@ static char **make_environment(
     }
 
     if (options->pane_id && *options->pane_id) {
-        if (!env_list_set_kv(&result, &len, &cap, "CTERM_PANE_ID", options->pane_id) ||
-            !env_list_set_kv(&result, &len, &cap, "CTERM_PANE", options->pane_id)) {
+        if (!env_list_set_kv(&result, &len, &cap, "CTERM_PANE_ID", options->pane_id)) {
             free_string_array(result);
             return NULL;
         }
     } else {
         env_list_unset(result, &len, "CTERM_PANE_ID");
-        env_list_unset(result, &len, "CTERM_PANE");
     }
 
     if (options->mux_socket_path && *options->mux_socket_path) {

@@ -37,7 +37,7 @@ cterm -H my-gpu-box ls --json
 ## Addressing Panes and Tabs
 
 Explicit targeting is required for destructive and input commands (`send`, `read`, `wait`, `attach`, `focus`, `close`). Valid pane selectors:
-- `@self` — the current pane (`$CTERM_PANE_ID` / `$CTERM_PANE`)
+- `@self` — the current pane (`$CTERM_PANE_ID`)
 - `@focused` — the focused pane of the active window's selected tab
 - Full UUID or unique `>=4`-hex UUID prefix
 - Exact case-insensitive custom tab title
@@ -111,7 +111,7 @@ cterm close --tab <tab>
 
 - **Synchronizing turn-based `send` → `wait` → `read`**: `cterm send` acknowledges PTY enqueueing, not child execution. After `send`, `wait --until idle=300` waits for at least one response byte before starting the quiet timer (so pre-send silence does not trigger early). Always have the sent command produce output (or a sentinel) when using `--until idle=MS` or `--until output`; for silent commands, synchronize on `--until exit` or `--until prompt` (when the shell emits OSC 133;A — note `cterm-mux` launches shells with `--shell-integration=none`).
 - **Direct SSH prerequisite**: `cterm -H ssh:<host>` uses a 1-RTT BatchMode SSH proxy and requires `~/.local/bin/cterm-mux` already installed on the host (connect once in cTerm.app if missing).
-- **Paired `cterm-net` daemon upgrades**: Remote `cterm-mux` daemons reached only over `cterm-net` cannot be restarted remotely; if `cterm` reports an older daemon lacking the `"control"` capability, update and restart `cterm-mux` on the host itself (`File > Restart Server` on macOS, or `systemctl --user restart cterm-mux` / `cterm-mux stop` on Linux).
+- **Paired `cterm-net` daemon upgrades**: Remote `cterm-mux` daemons reached only over `cterm-net` cannot be restarted remotely; if `cterm` reports an older daemon lacking the `"control"` capability, update and restart `cterm-mux` on the host itself (`File > Restart Server` on macOS, or `cterm-mux stop` on Linux).
 """
 
     static func defaultSkillDirectory() -> String {
