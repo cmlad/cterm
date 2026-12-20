@@ -220,8 +220,9 @@ final class IosWorkspaceSession {
             )))
         }
         model.onFatalError = { [weak self] message in
+            self?.isReady = false
             self?.errorMessage = message
-            self?.client.disconnectPermanently()
+            self?.client.disconnectForRetry(reason: message)
         }
         return model
     }

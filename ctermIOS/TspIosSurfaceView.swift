@@ -7,6 +7,7 @@ struct TspIosSurfaceView: View {
     let isActivePane: Bool
     let onResize: (MuxPaneSize) -> Void
 
+    @Environment(\.displayScale) private var displayScale
     @State private var pinnedToBottom = true
     @State private var lastReportedCols = 80
     @State private var lastCellW: Double = 8
@@ -23,7 +24,7 @@ struct TspIosSurfaceView: View {
             let pendingRevealTarget = doc.pendingReveal?.id
             let pendingScrollCommand = doc.pendingScroll
             let isBusy = hasBusyIndicator(in: doc)
-            let layout = classifyRootChildren(in: doc)
+            let layout = Self.layoutRegions(in: doc)
 
             ZStack(alignment: .bottom) {
                 TspIosPalette.canvasBg.ignoresSafeArea()
@@ -205,7 +206,7 @@ struct TspIosSurfaceView: View {
         lastReportedCols = cols
         lastCellW = cw
         lastCellH = ch
-        let scale = UIScreen.main.scale
+        let scale = max(1.0, displayScale)
         onResize(MuxPaneSize(
             rows: UInt16(min(Int(UInt16.max), rows)),
             columns: UInt16(min(Int(UInt16.max), cols)),
@@ -216,15 +217,37 @@ struct TspIosSurfaceView: View {
         ))
     }
 
-    private struct RootLayout {
+    struct RootLayout: Equatable {
         var scrollIDs: [String] = []
         var dockIDs: [String] = []
         var overlayIDs: [String] = []
         var toastIDs: [String] = []
     }
 
-    private func classifyRootChildren(in doc: TspDocument) -> RootLayout {
+    static func layoutRegions(in doc: TspDocument) -> RootLayout {
         var layout = RootLayout()
+        let hasRegions = doc.mainNode != nil || doc.dockNode != nil || doc.layerNode != nil
+        if hasRegions {
+            if let main = doc.mainNode, !main.isHidden {
+                layout.scrollIDs = main.children.filter { doc.node($0)?.isHidden != true }
+            }
+            if let dock = doc.dockNode, !dock.isHidden {
+                layout.dockIDs = dock.children.filter { doc.node($0)?.isHidden != true }
+            }
+            if let layer = doc.layerNode, !layer.isHidden {
+                for childID in layer.children {
+                    guard let child = doc.node(childID), !child.isHidden else { continue }
+                    if child.kind == "toast" || child.props["layer"]?.stringValue == "toast" {
+                        layout.toastIDs.append(childID)
+                    } else {
+                        layout.overlayIDs.append(childID)
+                    }
+                }
+            }
+            return layout
+        }
+
+        // Fallback for non-standard documents without main/dock/layer region nodes.
         for childID in doc.root.children {
             guard let child = doc.node(childID), !child.isHidden else { continue }
             let layer = child.props["layer"]?.stringValue
@@ -233,25 +256,13 @@ struct TspIosSurfaceView: View {
                 layout.toastIDs.append(childID)
             } else if child.kind == "overlay" || child.kind == "picker" || layer == "modal" || layer == "overlay" {
                 layout.overlayIDs.append(childID)
-            } else if role == "dock" || child.kind == "editor" || child.kind == "input" || containsDockChild(child, in: doc) {
+            } else if role == "dock" || child.kind == "editor" || child.kind == "input" {
                 layout.dockIDs.append(childID)
             } else {
                 layout.scrollIDs.append(childID)
             }
         }
         return layout
-    }
-
-    private func containsDockChild(_ node: TspNode, in doc: TspDocument) -> Bool {
-        if node.role == "dock" || node.kind == "editor" || node.kind == "input" {
-            return true
-        }
-        for id in node.children {
-            if let child = doc.node(id), !child.isHidden, containsDockChild(child, in: doc) {
-                return true
-            }
-        }
-        return false
     }
 
     private func hasBusyIndicator(in doc: TspDocument) -> Bool {

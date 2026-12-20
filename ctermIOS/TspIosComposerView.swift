@@ -15,6 +15,8 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
     private var pendingEditTimeout: Task<Void, Never>?
     private var afterAckActions: [() -> Void] = []
     private var isSyncingFromProgram = false
+    var isInsertingLiteralNewline = false
+    var onLocalTextPresenceChanged: ((Bool) -> Void)?
     private var currentLocalText: String = ""
     private var currentLocalCursor: Int = 0
 
@@ -70,6 +72,7 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
                     textView.selectedRange = NSRange(location: currentLocalCursor, length: 0)
                     isSyncingFromProgram = false
                 }
+                onLocalTextPresenceChanged?(!programText.isEmpty)
             } else {
                 flushAfterAckActions()
             }
@@ -79,6 +82,7 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
     func handleLocalChange(newText: String, cursor: Int) {
         currentLocalText = newText
         currentLocalCursor = max(0, min(cursor, (newText as NSString).length))
+        onLocalTextPresenceChanged?(!newText.isEmpty)
         if !pendingLocalExpectedTexts.isEmpty {
             hasUnsentLocalEdit = true
             return
@@ -204,7 +208,7 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         shouldChangeTextIn range: NSRange,
         replacementText text: String
     ) -> Bool {
-        if text == "\n" && textView.markedTextRange == nil {
+        if text == "\n" && !isInsertingLiteralNewline && textView.markedTextRange == nil {
             submit()
             return false
         }
@@ -219,13 +223,14 @@ struct TspIosComposerView: View {
     let isBusy: Bool
 
     @State private var coordinator: TspIosComposerCoordinator?
+    @State private var hasLocalText = false
 
     private var programText: String {
         node.props["text"]?.stringValue ?? node.props["value"]?.stringValue ?? ""
     }
 
     private var placeholder: String {
-        node.props["placeholder"]?.stringValue ?? "Message omp…"
+        node.props["placeholder"]?.textValue ?? "Message omp…"
     }
 
     private var programCursor: Int? {
@@ -235,7 +240,7 @@ struct TspIosComposerView: View {
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
             ZStack(alignment: .topLeading) {
-                if programText.isEmpty && (coordinator?.textView?.text.isEmpty ?? true) {
+                if programText.isEmpty && !hasLocalText {
                     Text(placeholder)
                         .font(.system(size: 15))
                         .foregroundStyle(TspIosPalette.muted)
@@ -249,7 +254,8 @@ struct TspIosComposerView: View {
                     programText: programText,
                     programCursor: programCursor,
                     session: session,
-                    coordinatorBinding: $coordinator
+                    coordinatorBinding: $coordinator,
+                    hasLocalText: $hasLocalText
                 )
                 .frame(minHeight: 38, maxHeight: 120)
             }
@@ -292,6 +298,7 @@ private struct ComposerTextViewRepresentable: UIViewRepresentable {
     let programCursor: Int?
     let session: TspSession
     @Binding var coordinatorBinding: TspIosComposerCoordinator?
+    @Binding var hasLocalText: Bool
 
     func makeCoordinator() -> TspIosComposerCoordinator {
         TspIosComposerCoordinator(surfaceID: surfaceID, nodeID: nodeID, session: session)
@@ -308,10 +315,22 @@ private struct ComposerTextViewRepresentable: UIViewRepresentable {
         tv.returnKeyType = .send
         tv.delegate = context.coordinator
         tv.onSubmit = { [weak coord = context.coordinator] in coord?.submit() }
+        tv.onInsertNewline = { [weak coord = context.coordinator, weak tv] in
+            guard let coord, let tv else { return }
+            coord.isInsertingLiteralNewline = true
+            tv.insertText("\n")
+            coord.isInsertingLiteralNewline = false
+        }
+        context.coordinator.onLocalTextPresenceChanged = { present in
+            if hasLocalText != present {
+                hasLocalText = present
+            }
+        }
         context.coordinator.textView = tv
         context.coordinator.applyProgramText(programText, cursor: programCursor)
         DispatchQueue.main.async {
             coordinatorBinding = context.coordinator
+            hasLocalText = !programText.isEmpty
         }
         return tv
     }
@@ -323,12 +342,13 @@ private struct ComposerTextViewRepresentable: UIViewRepresentable {
 
 private final class ComposerUITextView: UITextView {
     var onSubmit: (() -> Void)?
+    var onInsertNewline: (() -> Void)?
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         for press in presses {
             if let key = press.key, key.keyCode == .keyboardReturnOrEnter {
                 if key.modifierFlags.contains(.shift) {
-                    insertText("\n")
+                    onInsertNewline?()
                 } else {
                     onSubmit?()
                 }

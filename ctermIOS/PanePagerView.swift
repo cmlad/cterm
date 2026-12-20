@@ -30,13 +30,14 @@ struct PanePagerView: View {
             VStack(spacing: 0) {
                 if paneIDs.count > 1 {
                     paneIndicatorBar
+                        .highPriorityGesture(paneSwipeGesture)
                 }
 
                 ZStack {
                     if let pane = session.activePane {
                         paneContent(for: pane)
                             .id(pane.id)
-                            .simultaneousGesture(paneSwipeGesture)
+                            .gesture(paneSwipeGesture)
                     } else if session.errorMessage == nil && !session.isDisplaced {
                         ProgressView("Attaching to \(session.host.name)…")
                     }

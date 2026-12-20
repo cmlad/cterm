@@ -159,9 +159,9 @@ final class IosAppTests: XCTestCase {
         // Drain initial focus/visibility messages.
         try await serverEnd.drainMessages(count: 4)
 
-        // Feed chunked TSP open+frame to both active paneA and off-screen paneB.
+        // Feed chunked TSP open+frame (using canonical TSP wire array ops) to both active paneA and off-screen paneB.
         let openPayload = Data(#"o;{"sf":"main","mode":"screen","listen":true,"app":"omp"}"#.utf8)
-        let framePayload = Data(#"f;{"sf":"main","seq":1,"ops":[{"op":"add","id":"ed","p":"main","k":"editor","props":{"text":""}}]}"#.utf8)
+        let framePayload = Data(#"f;{"sf":"main","s":1,"ops":[["add","ed","main",null,{"id":"ed","k":"editor","p":{"text":""}}]]}"#.utf8)
 
         for paneID in [paneA, paneB] {
             let splitAt = openPayload.count / 2
@@ -183,8 +183,8 @@ final class IosAppTests: XCTestCase {
         }
 
         try await waitUntil {
-            session.panes[paneA]?.tspSession.activeSurface?.highestAppliedUpdateSequence == 2
-                && session.panes[paneB]?.tspSession.activeSurface?.highestAppliedUpdateSequence == 2
+            session.panes[paneA]?.tspSession.activeSurface?.document.node("ed") != nil
+                && session.panes[paneB]?.tspSession.activeSurface?.document.node("ed") != nil
         }
 
         // Calling didDrawFrame on off-screen paneB must NOT send MuxTspRendered.
@@ -403,16 +403,16 @@ final class IosAppTests: XCTestCase {
         ))
         session.handleAppliedPayload(TspAppliedUpdate(
             payload: Data(#"""
-            f;{"sf":"main","seq":1,"ops":[
-              {"op":"add","id":"ask_list","p":"main","k":"list","props":{"selected":"opt_b"}},
-              {"op":"add","id":"opt_a","p":"ask_list","k":"item","props":{"role":"omp.ask.check","label":"Option A","value":"Recommended"}},
-              {"op":"add","id":"pick","p":"main","k":"picker","props":{
+            f;{"sf":"main","s":1,"ops":[
+              ["add","ask_list","main",null,{"id":"ask_list","k":"list","p":{"selected":"opt_b"}}],
+              ["add","opt_a","ask_list",null,{"id":"opt_a","k":"item","p":{"role":"omp.ask.check","label":"Option A","value":"Recommended"}}],
+              ["add","pick","main",null,{"id":"pick","k":"picker","p":{
                 "title":"Sessions",
                 "selected":"s1",
                 "items":[{"id":"s1","label":"First"},{"id":"s2","label":"Second"}],
                 "confirm":{"text":"Delete session?","label":"Delete","act":"delete_confirm"},
                 "actions":[{"id":"new_session","label":"New","primary":true}]
-              }}
+              }}]
             ]}
             """#.utf8),
             surfaceID: "main", incarnation: 1, producerSequence: 1,
@@ -529,6 +529,123 @@ final class IosAppTests: XCTestCase {
         }
 
         session.detachAndClose()
+    }
+
+    @MainActor
+    func testControlBrowserProjectTabsTitleFallbackAndMultiWindow() {
+        let win1 = MuxWindowID(rawValue: UUID())
+        let win2 = MuxWindowID(rawValue: UUID())
+        let tab1 = MuxTabID(rawValue: UUID())
+        let tab2 = MuxTabID(rawValue: UUID())
+        let tab3 = MuxTabID(rawValue: UUID())
+        let p1 = MuxPaneID(rawValue: UUID())
+        let p2 = MuxPaneID(rawValue: UUID())
+        let p3 = MuxPaneID(rawValue: UUID())
+
+        let manifest = MuxWorkspaceManifest(
+            windows: [
+                MuxWindowManifest(
+                    id: win1,
+                    frame: MuxRect(x: 0, y: 0, width: 800, height: 600),
+                    tabs: [
+                        MuxTabManifest(id: tab1, customTitle: "Custom", root: .pane(p1), focusedPaneID: p1, zoomedPaneID: nil),
+                        MuxTabManifest(id: tab2, customTitle: nil, root: .pane(p2), focusedPaneID: p2, zoomedPaneID: nil),
+                    ],
+                    selectedTabID: tab1
+                ),
+                MuxWindowManifest(
+                    id: win2,
+                    frame: MuxRect(x: 0, y: 0, width: 800, height: 600),
+                    tabs: [
+                        MuxTabManifest(id: tab3, customTitle: nil, root: .pane(p3), focusedPaneID: p3, zoomedPaneID: nil),
+                    ],
+                    selectedTabID: tab3
+                ),
+            ],
+            activeWindowID: win1
+        )
+        let panes = [
+            MuxPaneSummary(paneID: p1, title: "zsh", workingDirectory: nil, executableBasename: "zsh", foregroundPID: nil, size: .initial, exitedStatus: nil, keepOpen: false, atPrompt: true, lastOutputAgeMs: 0),
+            MuxPaneSummary(paneID: p2, title: "   ", workingDirectory: nil, executableBasename: "omp", foregroundPID: nil, size: .initial, exitedStatus: nil, keepOpen: false, atPrompt: true, lastOutputAgeMs: 0),
+            MuxPaneSummary(paneID: p3, title: "", workingDirectory: nil, executableBasename: nil, foregroundPID: nil, size: .initial, exitedStatus: nil, keepOpen: false, atPrompt: true, lastOutputAgeMs: 0),
+        ]
+
+        let projected = MuxControlBrowser.projectTabs(manifest: manifest, panes: panes)
+        XCTAssertEqual(projected.count, 3)
+        XCTAssertEqual(projected[0].title, "Custom")
+        XCTAssertEqual(projected[1].title, "omp")
+        XCTAssertEqual(projected[2].title, "Terminal")
+    }
+
+    @MainActor
+    func testTspRegionLayoutAndStyledSpanTextValue() {
+        let session = TspSession(role: .mirror) { _ in }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"sf":"omp","mode":"screen","listen":true,"app":"omp"}"#.utf8),
+            surfaceID: "omp", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"omp","s":1,"ops":[
+              ["add","main","omp",null,{"id":"main","k":"col","p":{}}],
+              ["add","dock","omp",null,{"id":"dock","k":"col","p":{}}],
+              ["add","layer","omp",null,{"id":"layer","k":"col","p":{}}],
+              ["add","msg1","main",null,{"id":"msg1","k":"text","p":{"text":[{"t":"Hello ","s":""},{"t":"world","s":"b"}]}}],
+              ["add","ask_ed","main",null,{"id":"ask_ed","k":"editor","p":{"text":""}}],
+              ["add","composer","dock",null,{"id":"composer","k":"editor","p":{"text":""}}],
+              ["add","picker1","layer",null,{"id":"picker1","k":"picker","p":{"title":"Pick"}}],
+              ["add","toast1","layer",null,{"id":"toast1","k":"toast","p":{"text":"Saved"}}]
+            ]}
+            """#.utf8),
+            surfaceID: "omp", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, transient: false
+        ))
+
+        guard let doc = session.activeSurface?.document else {
+            XCTFail("Expected active surface document")
+            return
+        }
+        let regions = TspIosSurfaceView.layoutRegions(in: doc)
+        XCTAssertEqual(regions.scrollIDs, ["msg1", "ask_ed"])
+        XCTAssertEqual(regions.dockIDs, ["composer"])
+        XCTAssertEqual(regions.overlayIDs, ["picker1"])
+        XCTAssertEqual(regions.toastIDs, ["toast1"])
+        XCTAssertEqual(doc.node("msg1")?.props["text"]?.textValue, "Hello world")
+    }
+
+    @MainActor
+    func testMuxClientFailedStateStaysFailedAcrossBackgroundAndAllowsRetry() {
+        let host = MuxPeerHost(id: "peer-5", name: "Retry Mac", addrs: [], sshHost: nil)
+        var dialCount = 0
+        let client = MuxClient(peer: host)
+        client.peerDialer = { _ in
+            dialCount += 1
+            throw MuxPeerError.dialFailed(host: host.name, detail: "offline")
+        }
+
+        client.connect(allowTakeover: true)
+        XCTAssertEqual(dialCount, 1)
+        if case .failed = client.state {
+            // Expected.
+        } else {
+            XCTFail("Expected .failed state, got \(client.state)")
+        }
+
+        // Background -> foreground while .failed must NOT attempt resume or transition to .displaced.
+        client.disconnectForBackground()
+        client.resumeFromBackground()
+        XCTAssertEqual(dialCount, 1)
+        if case .failed = client.state {
+            // Expected.
+        } else {
+            XCTFail("Expected .failed state to remain intact, got \(client.state)")
+        }
+
+        // Explicit disconnectForRetry + connect must allow retrying.
+        client.disconnectForRetry(reason: "terminal error")
+        client.connect(allowTakeover: true)
+        XCTAssertEqual(dialCount, 2)
     }
 }
 

@@ -77,7 +77,7 @@ for build in "${builds[@]}"; do
   if [[ "$build" == macos ]]; then
     echo "==> cterm-net for macOS"
     for target in aarch64-apple-darwin x86_64-apple-darwin; do
-      MACOSX_DEPLOYMENT_TARGET=13.0 cargo_build --no-default-features --target "$target"
+      MACOSX_DEPLOYMENT_TARGET=13.0 cargo_build --bin cterm-net --no-default-features --target "$target"
     done
     name="cterm-net-macos"
     lipo -create -output "$out_dir/$name" \
@@ -118,7 +118,7 @@ EOF
     (
       export "CC_${target//-/_}=$wrapper" "AR_${target//-/_}=$out_dir/zig/ar" \
         "CARGO_TARGET_${env_target}_LINKER=rust-lld"
-      cargo_build --target "$target"
+      cargo_build --bin cterm-net --target "$target"
     )
     name="cterm-net-linux-$build"
     cp -f "$CARGO_TARGET_DIR/$target/release/cterm-net" "$out_dir/$name"

@@ -135,7 +135,13 @@ final class MuxClient {
     }
 
     func connect(allowTakeover: Bool = true) {
-        guard !intentionallyDisconnected, state != .connecting, state != .displaced else { return }
+        guard !intentionallyDisconnected else { return }
+        switch state {
+        case .connecting, .bootstrapping, .attached, .displaced:
+            return
+        case .disconnected, .failed:
+            break
+        }
         allowTakeoverOnNextAttach = allowTakeover
         state = .connecting
         switch transport {
@@ -198,10 +204,10 @@ final class MuxClient {
 
     func disconnectForBackground() {
         guard !intentionallyDisconnected else { return }
-        isBackgroundSuspended = true
-        disconnectTransport()
         switch state {
         case .connecting, .bootstrapping, .attached:
+            isBackgroundSuspended = true
+            disconnectTransport()
             state = .disconnected
         case .disconnected, .displaced, .failed:
             break
@@ -211,8 +217,19 @@ final class MuxClient {
     func resumeFromBackground() {
         guard isBackgroundSuspended else { return }
         isBackgroundSuspended = false
-        guard !intentionallyDisconnected, state != .displaced else { return }
-        connect(allowTakeover: false)
+        guard !intentionallyDisconnected else { return }
+        switch state {
+        case .displaced, .failed:
+            return
+        case .disconnected, .connecting, .bootstrapping, .attached:
+            connect(allowTakeover: false)
+        }
+    }
+
+    func disconnectForRetry(reason: String) {
+        isBackgroundSuspended = false
+        disconnectTransport()
+        state = .failed(reason)
     }
 
     #if os(macOS)

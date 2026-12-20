@@ -199,14 +199,40 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
             return
         }
 
+        struct CellRun {
+            var startCol: Int
+            var text: String
+            var isBold: Bool
+            var fgKey: UInt32
+            var fgColor: UIColor
+        }
+
+        var colorCache: [UInt32: UIColor] = [:]
+        func cachedColor(_ rgb: GhosttyColorRgb) -> (UInt32, UIColor) {
+            let key = (UInt32(rgb.r) << 16) | (UInt32(rgb.g) << 8) | UInt32(rgb.b)
+            if let existing = colorCache[key] { return (key, existing) }
+            let color = UIColor(
+                red: CGFloat(rgb.r) / 255.0,
+                green: CGFloat(rgb.g) / 255.0,
+                blue: CGFloat(rgb.b) / 255.0,
+                alpha: 1.0
+            )
+            colorCache[key] = color
+            return (key, color)
+        }
+        let defaultFgKey = (UInt32(defaultFg.r) << 16) | (UInt32(defaultFg.g) << 8) | UInt32(defaultFg.b)
+        colorCache[defaultFgKey] = defaultFgColor
+
         var rowIdx = 0
         var codepoints = [UInt32](repeating: 0, count: 16)
+        var runs: [CellRun] = []
         while ghostty_render_state_row_iterator_next(rowIterator) {
             let rowY = CGFloat(rowIdx) * cellHeight
             if rowY > bounds.height { break }
 
             var cellsPtr: GhosttyRenderStateRowCells? = rowCells
             if ghostty_render_state_row_get(rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cellsPtr) == GHOSTTY_SUCCESS {
+                runs.removeAll(keepingCapacity: true)
                 var colIdx = 0
                 while ghostty_render_state_row_cells_next(rowCells) {
                     let cellX = CGFloat(colIdx) * cellWidth
@@ -214,12 +240,8 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
 
                     var bg = GhosttyColorRgb(r: 0, g: 0, b: 0)
                     if ghostty_render_state_row_cells_get(rowCells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bg) == GHOSTTY_SUCCESS {
-                        ctx.setFillColor(UIColor(
-                            red: CGFloat(bg.r) / 255.0,
-                            green: CGFloat(bg.g) / 255.0,
-                            blue: CGFloat(bg.b) / 255.0,
-                            alpha: 1.0
-                        ).cgColor)
+                        let (_, bgColor) = cachedColor(bg)
+                        ctx.setFillColor(bgColor.cgColor)
                         ctx.fill(CGRect(x: cellX, y: rowY, width: cellWidth, height: cellHeight))
                     }
 
@@ -243,39 +265,55 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
                             if !str.isEmpty && str != " " {
                                 var fg = defaultFg
                                 let hasFg = ghostty_render_state_row_cells_get(rowCells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &fg) == GHOSTTY_SUCCESS
-                                let fgColor = hasFg
-                                    ? UIColor(
-                                        red: CGFloat(fg.r) / 255.0,
-                                        green: CGFloat(fg.g) / 255.0,
-                                        blue: CGFloat(fg.b) / 255.0,
-                                        alpha: 1.0
-                                    )
-                                    : defaultFgColor
+                                let (fgKey, fgColor) = hasFg ? cachedColor(fg) : (defaultFgKey, defaultFgColor)
 
                                 var hasStyle = false
                                 var style = GhosttyStyle()
-                                var font = baseFont
+                                var isBold = false
                                 if ghostty_render_state_row_cells_get(rowCells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING, &hasStyle) == GHOSTTY_SUCCESS,
                                    hasStyle,
                                    ghostty_render_state_row_cells_get(rowCells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style) == GHOSTTY_SUCCESS {
-                                    if style.bold { font = boldFont }
+                                    isBold = style.bold
                                 }
 
-                                let attr = NSAttributedString(string: str, attributes: [
-                                    .font: font,
-                                    .foregroundColor: fgColor,
-                                ])
-                                let line = CTLineCreateWithAttributedString(attr)
-                                ctx.saveGState()
-                                ctx.textMatrix = .identity
-                                ctx.translateBy(x: cellX, y: rowY + fontAscent)
-                                ctx.scaleBy(x: 1, y: -1)
-                                CTLineDraw(line, ctx)
-                                ctx.restoreGState()
+                                // Batch contiguous single-column ASCII runs sharing style and color.
+                                if let lastIdx = runs.indices.last,
+                                   str.count == 1,
+                                   str.utf8.count == 1,
+                                   runs[lastIdx].startCol + runs[lastIdx].text.count == colIdx,
+                                   runs[lastIdx].isBold == isBold,
+                                   runs[lastIdx].fgKey == fgKey {
+                                    runs[lastIdx].text.append(str)
+                                } else {
+                                    runs.append(CellRun(
+                                        startCol: colIdx,
+                                        text: str,
+                                        isBold: isBold,
+                                        fgKey: fgKey,
+                                        fgColor: fgColor
+                                    ))
+                                }
                             }
                         }
                     }
                     colIdx += 1
+                }
+
+                if !runs.isEmpty {
+                    ctx.saveGState()
+                    ctx.textMatrix = .identity
+                    ctx.translateBy(x: 0, y: rowY + fontAscent)
+                    ctx.scaleBy(x: 1, y: -1)
+                    for run in runs {
+                        let attr = NSAttributedString(string: run.text, attributes: [
+                            .font: run.isBold ? boldFont : baseFont,
+                            .foregroundColor: run.fgColor,
+                        ])
+                        let line = CTLineCreateWithAttributedString(attr)
+                        ctx.textPosition = CGPoint(x: CGFloat(run.startCol) * cellWidth, y: 0)
+                        CTLineDraw(line, ctx)
+                    }
+                    ctx.restoreGState()
                 }
             }
             rowIdx += 1

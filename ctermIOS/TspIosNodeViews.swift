@@ -19,7 +19,7 @@ struct TspIosNodeView: View {
         switch node.kind {
         case "col", "section", "scroll":
             VStack(alignment: .leading, spacing: 6) {
-                if let title = node.props["title"]?.stringValue, !title.isEmpty {
+                if let title = node.props["title"]?.textValue, !title.isEmpty {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(TspIosPalette.muted)
@@ -35,7 +35,7 @@ struct TspIosNodeView: View {
         case "card":
             let isUser = node.role == "user" || node.props["tone"]?.stringValue == "user"
             VStack(alignment: .leading, spacing: 6) {
-                if let title = node.props["title"]?.stringValue, !title.isEmpty {
+                if let title = node.props["title"]?.textValue, !title.isEmpty {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(TspIosPalette.fg)
@@ -61,7 +61,7 @@ struct TspIosNodeView: View {
             EmptyView()
 
         case "text":
-            let text = node.props["text"]?.stringValue ?? ""
+            let text = node.props["text"]?.textValue ?? ""
             let tone = node.props["tone"]?.stringValue
             let isBold = node.props["bold"]?.boolValue == true
             let isMono = node.props["mono"]?.boolValue == true
@@ -71,7 +71,7 @@ struct TspIosNodeView: View {
                 .textSelection(.enabled)
 
         case "md":
-            let raw = node.props["text"]?.stringValue ?? ""
+            let raw = node.props["text"]?.textValue ?? ""
             TspIosMarkdownView(text: raw)
 
         case "code", "shell", "diff", "ansi":
@@ -90,7 +90,7 @@ struct TspIosNodeView: View {
             TspIosStatusView(node: node, document: document, surfaceID: surfaceID, session: session, isBusy: isBusy)
 
         case "badge":
-            let label = node.props["text"]?.stringValue ?? node.props["label"]?.stringValue ?? ""
+            let label = node.props["text"]?.textValue ?? node.props["label"]?.textValue ?? ""
             let tone = node.props["tone"]?.stringValue
             Text(label)
                 .font(.caption.weight(.medium))
@@ -116,7 +116,7 @@ struct TspIosNodeView: View {
             HStack(spacing: 8) {
                 if let items = node.props["items"]?.arrayValue {
                     ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                        let label = item["label"]?.stringValue ?? item["text"]?.stringValue ?? "Action"
+                        let label = item["label"]?.textValue ?? item["text"]?.textValue ?? "Action"
                         let action = item["action"]?.stringValue ?? item["id"]?.stringValue ?? label
                         let tone = item["tone"]?.stringValue
                         Button(label) {
@@ -141,7 +141,7 @@ struct TspIosNodeView: View {
 
         case "overlay":
             VStack(alignment: .leading, spacing: 8) {
-                if let title = node.props["title"]?.stringValue, !title.isEmpty {
+                if let title = node.props["title"]?.textValue, !title.isEmpty {
                     HStack {
                         Text(title)
                             .font(.headline)
@@ -167,7 +167,7 @@ struct TspIosNodeView: View {
             .shadow(radius: 16)
 
         case "toast":
-            let text = node.props["text"]?.stringValue ?? node.props["message"]?.stringValue ?? ""
+            let text = node.props["text"]?.textValue ?? node.props["message"]?.textValue ?? ""
             let tone = node.props["tone"]?.stringValue
             Text(text)
                 .font(.footnote.weight(.medium))
@@ -226,7 +226,7 @@ private struct TspIosCodeBlockView: View {
     @State private var copied = false
 
     private var codeText: String {
-        node.props["text"]?.stringValue ?? node.props["code"]?.stringValue ?? ""
+        node.props["text"]?.textValue ?? node.props["code"]?.textValue ?? ""
     }
 
     private var language: String? {
@@ -304,11 +304,11 @@ private struct TspIosToolCardView: View {
     }
 
     private var title: String {
-        node.props["title"]?.stringValue ?? node.props["name"]?.stringValue ?? "Tool"
+        node.props["title"]?.textValue ?? node.props["name"]?.textValue ?? "Tool"
     }
 
     private var summary: String? {
-        node.props["summary"]?.stringValue ?? node.props["subtitle"]?.stringValue
+        node.props["summary"]?.textValue ?? node.props["subtitle"]?.textValue
     }
 
     private var statusTone: String? {
@@ -368,7 +368,7 @@ private struct TspIosChecklistView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if let title = node.props["title"]?.stringValue, !title.isEmpty {
+            if let title = node.props["title"]?.textValue, !title.isEmpty {
                 Text(title)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(TspIosPalette.muted)
@@ -376,7 +376,7 @@ private struct TspIosChecklistView: View {
             if let items = node.props["items"]?.arrayValue {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     let done = item["done"]?.boolValue == true || item["status"]?.stringValue == "done"
-                    let label = item["label"]?.stringValue ?? item["text"]?.stringValue ?? ""
+                    let label = item["label"]?.textValue ?? item["text"]?.textValue ?? ""
                     HStack(spacing: 6) {
                         Image(systemName: done ? "checkmark.circle.fill" : "circle")
                             .font(.caption)
@@ -401,11 +401,11 @@ private struct TspIosAgentCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(node.props["name"]?.stringValue ?? node.props["title"]?.stringValue ?? "Agent")
+                Text(node.props["name"]?.textValue ?? node.props["title"]?.textValue ?? "Agent")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(TspIosPalette.accent)
                 Spacer()
-                if let state = node.props["state"]?.stringValue ?? node.props["status"]?.stringValue {
+                if let state = node.props["state"]?.textValue ?? node.props["status"]?.textValue {
                     Text(state)
                         .font(.caption)
                         .foregroundStyle(TspIosPalette.muted)
@@ -441,7 +441,7 @@ private struct TspIosStatusView: View {
                 ProgressView()
                     .controlSize(.mini)
             }
-            if let text = node.props["text"]?.stringValue ?? node.props["label"]?.stringValue, !text.isEmpty {
+            if let text = node.props["text"]?.textValue ?? node.props["label"]?.textValue, !text.isEmpty {
                 Text(text)
                     .font(.caption)
                     .foregroundStyle(TspIosPalette.color(forTone: node.props["tone"]?.stringValue ?? "muted"))
@@ -495,8 +495,8 @@ private struct TspIosListView: View {
             if let items = node.props["items"]?.arrayValue {
                 ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                     let itemKey = item["id"] ?? item["value"] ?? .number(Double(idx))
-                    let label = item["label"]?.stringValue ?? item["title"]?.stringValue ?? item["text"]?.stringValue ?? item.stringValue ?? "Item \(idx + 1)"
-                    let subtitle = item["subtitle"]?.stringValue ?? item["desc"]?.stringValue
+                    let label = item["label"]?.textValue ?? item["title"]?.textValue ?? item["text"]?.textValue ?? item.textValue ?? "Item \(idx + 1)"
+                    let subtitle = item["subtitle"]?.textValue ?? item["desc"]?.textValue
                     let isSelected = selectedValue == itemKey
                     Button {
                         session.sendSelect(surfaceId: surfaceID, nodeId: node.id, item: itemKey)
@@ -600,9 +600,9 @@ private struct TspIosItemView: View {
         let isChosen = tone == "accent" || tone == "success"
         let isHighlighted = parent?.props["selected"] == .string(node.id) || node.props["selected"]?.boolValue == true
         let isDisabled = node.props["disabled"]?.boolValue == true
-        let label = node.props["label"]?.stringValue ?? node.props["text"]?.stringValue ?? node.props["title"]?.stringValue ?? ""
-        let tag = node.props["value"]?.stringValue
-        let detail = node.props["detail"]?.stringValue ?? node.props["desc"]?.stringValue
+        let label = node.props["label"]?.textValue ?? node.props["text"]?.textValue ?? node.props["title"]?.textValue ?? ""
+        let tag = node.props["value"]?.textValue
+        let detail = node.props["detail"]?.textValue ?? node.props["desc"]?.textValue
 
         HStack(alignment: .center, spacing: 8) {
             Image(systemName: isCheck
@@ -659,7 +659,7 @@ private struct TspIosButtonView: View {
     let session: TspSession
 
     var body: some View {
-        let label = node.props["label"]?.stringValue ?? node.props["text"]?.stringValue ?? "Button"
+        let label = node.props["label"]?.textValue ?? node.props["text"]?.textValue ?? "Button"
         let action = node.props["action"]?.stringValue ?? node.id
         let tone = node.props["tone"]?.stringValue
         Button(label) {
@@ -701,8 +701,8 @@ private struct TspIosPickerView: View {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return orderedItems }
         return orderedItems.filter { item in
-            let label = (item["label"]?.stringValue ?? item["title"]?.stringValue ?? item["text"]?.stringValue ?? "").lowercased()
-            let sub = (item["subtitle"]?.stringValue ?? item["desc"]?.stringValue ?? "").lowercased()
+            let label = (item["label"]?.textValue ?? item["title"]?.textValue ?? item["text"]?.textValue ?? "").lowercased()
+            let sub = (item["subtitle"]?.textValue ?? item["desc"]?.textValue ?? "").lowercased()
             return label.contains(trimmed) || sub.contains(trimmed)
         }
     }
@@ -710,7 +710,7 @@ private struct TspIosPickerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(node.props["title"]?.stringValue ?? "Select")
+                Text(node.props["title"]?.textValue ?? "Select")
                     .font(.headline)
                     .foregroundStyle(TspIosPalette.fg)
                 Spacer()
@@ -756,8 +756,8 @@ private struct TspIosPickerView: View {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     ForEach(Array(filteredItems.enumerated()), id: \.offset) { idx, item in
                         let itemID = item["id"] ?? item["value"] ?? .number(Double(idx))
-                        let label = item["label"]?.stringValue ?? item["title"]?.stringValue ?? item["text"]?.stringValue ?? "Option"
-                        let subtitle = item["subtitle"]?.stringValue ?? item["desc"]?.stringValue
+                        let label = item["label"]?.textValue ?? item["title"]?.textValue ?? item["text"]?.textValue ?? "Option"
+                        let subtitle = item["subtitle"]?.textValue ?? item["desc"]?.textValue
                         let isSelected = node.props["selected"] == itemID
                         Button {
                             TspIosInteractions.pickerTap(itemID: itemID, node: node, surfaceID: surfaceID, session: session)
@@ -833,10 +833,10 @@ private struct TspIosFallbackNodeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            let summary = node.props["title"]?.stringValue
-                ?? node.props["label"]?.stringValue
-                ?? node.props["summary"]?.stringValue
-                ?? node.props["text"]?.stringValue
+            let summary = node.props["title"]?.textValue
+                ?? node.props["label"]?.textValue
+                ?? node.props["summary"]?.textValue
+                ?? node.props["text"]?.textValue
             if let summary, !summary.isEmpty {
                 if let action = node.props["action"]?.stringValue {
                     Button(summary) {
@@ -854,7 +854,7 @@ private struct TspIosFallbackNodeView: View {
             if let items = node.props["items"]?.arrayValue, !items.isEmpty {
                 ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                     let itemID = item["id"] ?? item["value"] ?? .number(Double(idx))
-                    let label = item["label"]?.stringValue ?? item["title"]?.stringValue ?? item["text"]?.stringValue ?? item.stringValue ?? "Item \(idx + 1)"
+                    let label = item["label"]?.textValue ?? item["title"]?.textValue ?? item["text"]?.textValue ?? item.textValue ?? "Item \(idx + 1)"
                     Button(label) {
                         session.sendSelect(surfaceId: surfaceID, nodeId: node.id, item: itemID)
                         session.sendActivate(surfaceId: surfaceID, nodeId: node.id, item: itemID)
