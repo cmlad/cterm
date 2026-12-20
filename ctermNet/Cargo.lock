@@ -535,8 +535,10 @@ name = "cterm-net"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "data-encoding",
  "getrandom 0.3.4",
+ "httparse",
  "iroh",
  "iroh-mdns-address-lookup",
  "iroh-relay",
@@ -545,9 +547,11 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing-subscriber",
  "url",
 ]
