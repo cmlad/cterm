@@ -37,9 +37,9 @@ private func subcommandHelp(_ command: String) -> String {
     case "new": "Usage: cterm new [--title T] [--cwd DIR] [--env K=V ...] [--keep-open] [--focus] [--link [--close-on-eof]] [--json] [-c CMD | -- ARGV...]"
     case "split": "Usage: cterm split [PANE] [right|down] [--ratio R] [--cwd DIR] [--env K=V ...] [--keep-open] [--focus] [--link [--close-on-eof]] [--json] [-c CMD | -- ARGV...]"
     case "attach": "Usage: cterm attach <PANE> [--close-on-eof]"
-    case "send": "Usage: cterm send <PANE> [--enter] [TEXT...]"
+    case "send": "Usage: cterm send <PANE> [--enter] [--json] [TEXT...]"
     case "read": "Usage: cterm read <PANE> [--scrollback] [--lines N] [--ansi] [--json]"
-    case "wait": "Usage: cterm wait <PANE> [--until exit|prompt|output|idle=MS] [--timeout SEC] [--json]"
+    case "wait": "Usage: cterm wait <PANE> [--until exit|prompt|output|idle=MS] [--since SEQ] [--timeout SEC] [--json]"
     case "focus": "Usage: cterm focus <PANE> [--json]"
     case "tab": "Usage: cterm tab rename [TAB] <TITLE> [--json]"
     case "close": "Usage: cterm close <PANE...> | --tab <TAB> [--json]"
@@ -68,9 +68,9 @@ Commands:
   new [options] [-c CMD | -- ARGV...]
   split [PANE] [right|down] [options] [-c CMD | -- ARGV...]
   attach <PANE> [--close-on-eof]
-  send <PANE> [--enter] [TEXT...]
+  send <PANE> [--enter] [--json] [TEXT...]
   read <PANE> [--scrollback] [--lines N] [--ansi] [--json]
-  wait <PANE> [--until exit|prompt|output|idle=MS] [--timeout SEC] [--json]
+  wait <PANE> [--until exit|prompt|output|idle=MS] [--since SEQ] [--timeout SEC] [--json]
   focus <PANE> [--json]
   tab rename [TAB] <TITLE> [--json]
   close <PANE...> | --tab <TAB> [--json]
@@ -84,6 +84,15 @@ private func parseEnvPair(_ raw: String) throws -> (String, String) {
     let key = String(raw[..<eq])
     let value = String(raw[raw.index(after: eq)...])
     return (key, value)
+}
+
+private func parsePositiveTimeout(_ raw: String) throws -> Double {
+    guard let sec = Double(raw), sec.isFinite, sec > 0, sec <= CliLimits.maxTimeoutSeconds else {
+        throw CliUsageError.message(
+            "--timeout requires a finite number of seconds between 0 and \(Int(CliLimits.maxTimeoutSeconds))"
+        )
+    }
+    return sec
 }
 
 private func parseAxis(_ raw: String) -> MuxSplitAxis? {
@@ -352,10 +361,10 @@ private func runOneshotCommand(conn: ControlConnection, args: [String]) throws -
             outputMode = .screen
             i += 1
         case "--timeout":
-            guard i + 1 < args.count, let sec = Double(args[i + 1]), sec > 0 else {
+            guard i + 1 < args.count else {
                 throw CliUsageError.message("--timeout requires a positive number of seconds")
             }
-            timeoutSeconds = sec
+            timeoutSeconds = try parsePositiveTimeout(args[i + 1])
             i += 2
         default:
             throw CliUsageError.message("Unknown option for run: \(arg)")
@@ -593,9 +602,16 @@ private func runAttach(conn: ControlConnection, args: [String]) throws -> Int32 
     return try conn.runLink(paneID: paneID, closeOnEOF: closeOnEOF)
 }
 
+private struct SendResultJSON: Encodable {
+    let ok: Bool
+    let paneID: String
+    let outputSeq: UInt64?
+}
+
 private func runSend(conn: ControlConnection, args: [String]) throws -> Int32 {
     var selector: String?
     var enter = false
+    var json = false
     var textParts: [String] = []
     var readFromStdin = false
 
@@ -608,6 +624,8 @@ private func runSend(conn: ControlConnection, args: [String]) throws -> Int32 {
                 throw usageHelpError("send")
             case "--enter":
                 enter = true
+            case "--json":
+                json = true
             default:
                 if arg.hasPrefix("-") {
                     throw CliUsageError.message("Unknown option for send: \(arg)")
@@ -618,6 +636,8 @@ private func runSend(conn: ControlConnection, args: [String]) throws -> Int32 {
             switch arg {
             case "--enter" where textParts.isEmpty:
                 enter = true
+            case "--json" where textParts.isEmpty:
+                json = true
             case "--":
                 textParts.append(contentsOf: args[(i + 1)...])
                 i = args.count
@@ -650,7 +670,10 @@ private func runSend(conn: ControlConnection, args: [String]) throws -> Int32 {
 
     let (manifest, panes) = try conn.list()
     let paneID = try PaneAddressResolver.resolvePane(selector, manifest: manifest, panes: panes)
-    try conn.sendInput(paneID: paneID, data: payload)
+    let outputSeq = try conn.sendInput(paneID: paneID, data: payload)
+    if json {
+        try printJSON(SendResultJSON(ok: true, paneID: paneID.rawValue.uuidString, outputSeq: outputSeq))
+    }
     return 0
 }
 
@@ -746,8 +769,10 @@ private func parseWaitCondition(_ raw: String) throws -> WaitCondition {
     if raw == "output" { return .output }
     if raw.hasPrefix("idle=") {
         let msStr = String(raw.dropFirst("idle=".count))
-        guard let ms = Int(msStr), ms > 0 else {
-            throw CliUsageError.message("Invalid --until '\(raw)': idle milliseconds must be a positive integer.")
+        guard let ms = Int(msStr), ms > 0, ms <= CliLimits.maxIdleMs else {
+            throw CliUsageError.message(
+                "Invalid --until '\(raw)': idle milliseconds must be between 1 and \(CliLimits.maxIdleMs)."
+            )
         }
         return .idle(ms: ms)
     }
@@ -757,6 +782,7 @@ private func parseWaitCondition(_ raw: String) throws -> WaitCondition {
 private func runWait(conn: ControlConnection, args: [String]) throws -> Int32 {
     var selector: String?
     var condition: WaitCondition = .exit
+    var sinceSeq: UInt64?
     var timeoutSeconds: Double?
     var json = false
 
@@ -770,11 +796,17 @@ private func runWait(conn: ControlConnection, args: [String]) throws -> Int32 {
             guard i + 1 < args.count else { throw CliUsageError.message("--until requires a condition") }
             condition = try parseWaitCondition(args[i + 1])
             i += 2
+        case "--since":
+            guard i + 1 < args.count, let seq = UInt64(args[i + 1]) else {
+                throw CliUsageError.message("--since requires a non-negative integer outputSeq")
+            }
+            sinceSeq = seq
+            i += 2
         case "--timeout":
-            guard i + 1 < args.count, let sec = Double(args[i + 1]), sec > 0 else {
+            guard i + 1 < args.count else {
                 throw CliUsageError.message("--timeout requires a positive number of seconds")
             }
-            timeoutSeconds = sec
+            timeoutSeconds = try parsePositiveTimeout(args[i + 1])
             i += 2
         case "--json":
             json = true
@@ -795,11 +827,15 @@ private func runWait(conn: ControlConnection, args: [String]) throws -> Int32 {
     guard let selector else {
         throw CliUsageError.message("wait requires an explicit <PANE> target.")
     }
+    if sinceSeq != nil && condition != .output {
+        throw CliUsageError.message("--since is only valid with --until output.")
+    }
     let (manifest, panes) = try conn.list()
     let paneID = try PaneAddressResolver.resolvePane(selector, manifest: manifest, panes: panes)
     let outcome = try conn.waitForCondition(
         paneID: paneID,
         condition: condition,
+        sinceSeq: sinceSeq,
         timeoutSeconds: timeoutSeconds
     )
 

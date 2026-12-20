@@ -109,9 +109,13 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             controller.window?.orderBack(nil)
             return
         }
-        controller.showWindow(nil)
         if makeKey {
+            controller.showWindow(nil)
             controller.window?.makeKeyAndOrderFront(nil)
+        } else if let keyWindow = NSApp.keyWindow {
+            controller.window?.order(.below, relativeTo: keyWindow.windowNumber)
+        } else {
+            controller.window?.orderFront(nil)
         }
     }
 
@@ -772,8 +776,8 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                 latestWorkspaceProjection = nil
             }
             beginTerminationDetachIfPossible()
-        case .workspaceSync(let syncedManifest, _):
-            applyWorkspaceSync(syncedManifest)
+        case .workspaceSync(let syncedManifest, _, let requestFocus):
+            applyWorkspaceSync(syncedManifest, requestFocus: requestFocus == true)
         case .paneBootstrapBegin(let paneID, let generation):
             surface(for: paneID)?.beginBootstrap(generation: generation)
         case .paneReset(let paneID, let generation):
@@ -855,12 +859,9 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         return true
     }
 
-    private func applyWorkspaceSync(_ syncedManifest: MuxWorkspaceManifest) {
+    private func applyWorkspaceSync(_ syncedManifest: MuxWorkspaceManifest, requestFocus: Bool) {
         latestWorkspaceProjection = nil
         exitedPaneIDs.formIntersection(Set(syncedManifest.paneIDs))
-        let previousActiveWindowID =
-            activeNonQuickWindowID(includeMain: false, fallbackToAny: false)
-            ?? lastSyncedActiveWindowID
 
         isRebuildingWorkspace = true
         defer { isRebuildingWorkspace = false }
@@ -897,9 +898,9 @@ final class MuxWorkspaceSession: MuxClientDelegate {
 
         let nextActiveWindowID = displayManifest.effectiveActiveWindowID
         lastSyncedActiveWindowID = nextActiveWindowID
-        if muxAttachReady,
+        if requestFocus,
+           muxAttachReady,
            let nextActiveWindowID,
-           nextActiveWindowID != previousActiveWindowID,
            let controller = windowControllers.values.first(where: {
                $0.muxWindowID == nextActiveWindowID && !$0.isQuickOmp
            }) {

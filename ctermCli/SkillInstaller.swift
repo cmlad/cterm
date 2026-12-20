@@ -94,8 +94,9 @@ cterm -H gpu-box close "$pane"
 ```
 
 Useful `read` and `wait` flags:
+- `cterm send <pane> [--enter] [--json] [TEXT...]` (`--json` returns `outputSeq` for `--since`)
 - `cterm read <pane> [--scrollback] [--lines N] [--ansi] [--json]`
-- `cterm wait <pane> [--until exit|prompt|output|idle=MS] [--timeout SEC] [--json]` (default: `--until exit`)
+- `cterm wait <pane> [--until exit|prompt|output|idle=MS] [--since SEQ] [--timeout SEC] [--json]` (default: `--until exit`)
 
 ## Workspace Management
 
@@ -109,7 +110,7 @@ cterm close --tab <tab>
 
 ## Notes & Pitfalls
 
-- **Synchronizing turn-based `send` → `wait` → `read`**: `cterm send` acknowledges PTY enqueueing, not child execution. After `send`, `wait --until idle=300` waits for at least one response byte before starting the quiet timer (so pre-send silence does not trigger early). Always have the sent command produce output (or a sentinel) when using `--until idle=MS` or `--until output`; for silent commands, synchronize on `--until exit` or `--until prompt` (when the shell emits OSC 133;A — note `cterm-mux` launches shells with `--shell-integration=none`).
+- **Synchronizing turn-based `send` → `wait` → `read`**: `cterm send` acknowledges PTY enqueueing, not child execution. `--until output` without `--since` waits for future output after subscription; pass `seq=$(cterm send "$pane" --enter --json 'cmd' | jq -r .outputSeq)` then `cterm wait "$pane" --until output --since "$seq"` to catch responses that arrive before `wait` subscribes. `--until idle=MS` ignores kernel PTY echo after `send` before timing silence, but raw PTY quiet is not proof of completion (userspace-echoing REPLs or slow multi-stage commands can pause mid-run) — use `--until exit`, a unique output sentinel, or `--until prompt` (when OSC 133;A is enabled; note `cterm-mux` launches shells with `--shell-integration=none`).
 - **Direct SSH prerequisite**: `cterm -H ssh:<host>` uses a 1-RTT BatchMode SSH proxy and requires `~/.local/bin/cterm-mux` already installed on the host (connect once in cTerm.app if missing).
 - **Paired `cterm-net` daemon upgrades**: Remote `cterm-mux` daemons reached only over `cterm-net` cannot be restarted remotely; if `cterm` reports an older daemon lacking the `"control"` capability, update and restart `cterm-mux` on the host itself (`File > Restart Server` on macOS, or `cterm-mux stop` on Linux).
 """

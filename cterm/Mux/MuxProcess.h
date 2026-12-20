@@ -40,6 +40,7 @@ int cterm_pty_resize(int master_fd, uint16_t rows, uint16_t columns,
                      uint16_t pixel_width, uint16_t pixel_height);
 pid_t cterm_pty_foreground_pid(int master_fd);
 int cterm_pty_password_input(int master_fd, bool *out_password);
+int cterm_pty_echo_enabled(int master_fd, bool *out_echo);
 int cterm_pty_wait(pid_t pid, int32_t *out_status, bool *out_exited);
 int cterm_pty_terminate(pid_t pid);
 int cterm_proc_info(

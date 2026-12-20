@@ -288,8 +288,12 @@ nonisolated final class MuxPane: @unchecked Sendable {
     private(set) var retainedPWD = ""
     private(set) var atPrompt = false
     private(set) var awaitingOutputAfterInput = false
+    private(set) var outputSequence: UInt64 = 0
     private(set) var lastOutputUptimeNs: UInt64
     private(set) var prePublishOverflowed = false
+    private var pendingEchoBytes = Data()
+    private var pendingEchoOffset = 0
+    private var expectOptionalEchoLF = false
     private var retainedProgress = ""
     private var retainedProgramStatuses: [String: String] = [:]
     /// Latest OSC 1337 SetUserVar per key (e.g. omp's `omp_session_file`), replayed into
@@ -327,6 +331,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
     var onDisplay: (@Sendable (MuxPaneID, Data) -> Void)?
     var onPtyOutput: (@Sendable (MuxPaneID, Data) -> Void)?
     var onPromptStart: (@Sendable (MuxPaneID) -> Void)?
+    var onOutputAfterInput: (@Sendable (MuxPaneID, UInt64) -> Void)?
     var onTspApplied: (@Sendable (MuxTspApplied) -> Void)?
     var onClipboardRequest: (@Sendable (MuxClipboardRequest, [Data]) -> Void)?
     var onExit: (@Sendable (MuxPaneID, Int32) -> Void)?
@@ -645,10 +650,19 @@ nonisolated final class MuxPane: @unchecked Sendable {
             let count = read(masterFD, &buffer, buffer.count)
             if count > 0 {
                 let data = Data(buffer.prefix(count))
-                lastOutputUptimeNs = DispatchTime.now().uptimeNanoseconds
-                awaitingOutputAfterInput = false
+                let nonEchoBytes = consumeKernelEchoPrefix(from: data)
+                var wokeAfterInput = false
+                if nonEchoBytes > 0 {
+                    outputSequence &+= UInt64(nonEchoBytes)
+                    lastOutputUptimeNs = DispatchTime.now().uptimeNanoseconds
+                    wokeAfterInput = awaitingOutputAfterInput
+                    awaitingOutputAfterInput = false
+                }
                 if published {
                     onPtyOutput?(id, data)
+                    if wokeAfterInput {
+                        onOutputAfterInput?(id, outputSequence)
+                    }
                 } else if capturePrePublish, !prePublishOverflowed {
                     if data.count <= MuxLimits.serverQueueBytes - prePublishBuffer.count {
                         prePublishBuffer.append(data)
@@ -746,6 +760,43 @@ nonisolated final class MuxPane: @unchecked Sendable {
         }
     }
 
+    private func consumeKernelEchoPrefix(from chunk: Data) -> Int {
+        guard !pendingEchoBytes.isEmpty || expectOptionalEchoLF else { return chunk.count }
+        var i = 0
+        while i < chunk.count {
+            let actual = chunk[chunk.startIndex + i]
+            if expectOptionalEchoLF {
+                expectOptionalEchoLF = false
+                if actual == 0x0A {
+                    i += 1
+                    continue
+                }
+            }
+            guard pendingEchoOffset < pendingEchoBytes.count else { break }
+            let expected = pendingEchoBytes[pendingEchoBytes.startIndex + pendingEchoOffset]
+            if actual == expected {
+                i += 1
+                pendingEchoOffset += 1
+                if expected == 0x0D {
+                    expectOptionalEchoLF = true
+                }
+            } else if expected == 0x0D && actual == 0x0A {
+                i += 1
+                pendingEchoOffset += 1
+            } else {
+                pendingEchoBytes.removeAll(keepingCapacity: false)
+                pendingEchoOffset = 0
+                expectOptionalEchoLF = false
+                break
+            }
+        }
+        if pendingEchoOffset >= pendingEchoBytes.count {
+            pendingEchoBytes.removeAll(keepingCapacity: false)
+            pendingEchoOffset = 0
+        }
+        return chunk.count - i
+    }
+
     func input(_ data: Data) -> InputResult {
         guard !closed else { return .closed }
         // User input is never worth terminating the shell. Report bounded
@@ -758,6 +809,19 @@ nonisolated final class MuxPane: @unchecked Sendable {
         if accepted {
             atPrompt = false
             awaitingOutputAfterInput = true
+            var echoEnabled = false
+            if cterm_pty_echo_enabled(masterFD, &echoEnabled) == 0, echoEnabled,
+               pendingEchoBytes.count - pendingEchoOffset + data.count <= 4096 {
+                if pendingEchoOffset > 0 {
+                    pendingEchoBytes.removeFirst(pendingEchoOffset)
+                    pendingEchoOffset = 0
+                }
+                pendingEchoBytes.append(data)
+            } else {
+                pendingEchoBytes.removeAll(keepingCapacity: false)
+                pendingEchoOffset = 0
+                expectOptionalEchoLF = false
+            }
         }
         return accepted ? .accepted : .backpressured
     }

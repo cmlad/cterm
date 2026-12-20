@@ -1206,6 +1206,31 @@ final class PaneTree<Leaf: NSView> {
         restoreFractions(second, node: branch.second)
     }
 
+    func applySplitFractionsIfChanged(from manifest: MuxPaneNode, tolerance: Double = 0.01) {
+        guard let root else { return }
+        var changed = false
+        updateFractionsIfChanged(manifest, node: root, tolerance: tolerance, changed: &changed)
+        if changed {
+            applyPendingFractions()
+        }
+    }
+
+    private func updateFractionsIfChanged(
+        _ manifest: MuxPaneNode,
+        node: Node,
+        tolerance: Double,
+        changed: inout Bool
+    ) {
+        guard case .split(_, let fraction, let first, let second) = manifest,
+              let branch = node as? BranchNode else { return }
+        if abs(branch.firstFraction - fraction) > tolerance {
+            branch.restoreFirstFraction(fraction)
+            changed = true
+        }
+        updateFractionsIfChanged(first, node: branch.first, tolerance: tolerance, changed: &changed)
+        updateFractionsIfChanged(second, node: branch.second, tolerance: tolerance, changed: &changed)
+    }
+
     /// Moves every divider still holding a restored ratio into place, outer splits first so each
     /// inner split works from its final size. Call once the tree is mounted at its real size; a
     /// no-op once applied, while zoomed (`restoreZoom` calls it again), or before the views have a size.

@@ -305,6 +305,17 @@ nonisolated indirect enum MuxPaneNode: Codable, Equatable, Sendable {
         }
     }
 
+    func hasSameTopology(as other: MuxPaneNode) -> Bool {
+        switch (self, other) {
+        case (.pane(let lhs), .pane(let rhs)):
+            return lhs == rhs
+        case (.split(let a1, _, let f1, let s1), .split(let a2, _, let f2, let s2)):
+            return a1 == a2 && f1.hasSameTopology(as: f2) && s1.hasSameTopology(as: s2)
+        default:
+            return false
+        }
+    }
+
     func removing(_ paneID: MuxPaneID) -> MuxPaneNode? {
         switch self {
         case .pane(let id): return id == paneID ? nil : self
@@ -571,7 +582,7 @@ nonisolated enum MuxMessage: Codable, Sendable {
     case displaced
     case detach(MuxWorkspaceManifest, baseRevision: UInt64? = nil)
     case layoutUpdate(MuxWorkspaceManifest, baseRevision: UInt64? = nil)
-    case workspaceSync(manifest: MuxWorkspaceManifest, revision: UInt64)
+    case workspaceSync(manifest: MuxWorkspaceManifest, revision: UInt64, requestFocus: Bool? = nil)
     case structuralCommit(MuxStructuralCommit)
     case structuralResult(id: UUID, manifest: MuxWorkspaceManifest, error: MuxErrorPayload?, revision: UInt64? = nil)
     case paneBootstrapBegin(paneID: MuxPaneID, generation: UInt64)
@@ -636,7 +647,7 @@ nonisolated enum MuxMessage: Codable, Sendable {
         paneID: MuxPaneID,
         manifest: MuxWorkspaceManifest
     )
-    case controlOk(requestID: UUID, manifest: MuxWorkspaceManifest?)
+    case controlOk(requestID: UUID, manifest: MuxWorkspaceManifest?, outputSeq: UInt64? = nil)
     case controlReadScreenResult(
         requestID: UUID,
         paneID: MuxPaneID,
@@ -652,8 +663,10 @@ nonisolated enum MuxMessage: Codable, Sendable {
         exitedStatus: Int32?,
         atPrompt: Bool,
         lastOutputAgeMs: Int,
-        awaitingOutputAfterInput: Bool? = nil
+        awaitingOutputAfterInput: Bool? = nil,
+        outputSeq: UInt64? = nil
     )
+    case controlOutputAfterInput(paneID: MuxPaneID, outputSeq: UInt64)
     case controlPromptStart(paneID: MuxPaneID)
     case controlPaneClosed(paneID: MuxPaneID, status: Int32?)
     case controlError(requestID: UUID, error: MuxErrorPayload)

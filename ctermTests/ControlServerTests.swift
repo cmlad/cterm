@@ -1072,6 +1072,68 @@ final class ControlServerTests: XCTestCase {
         XCTAssertTrue(readDelayed.stdout.contains("DELAYED:gamma"), "wait --until idle must wait for post-send response; screen was: \(readDelayed.stdout)")
         _ = try Self.runCLI(cliBin: cliBin, arguments: ["--socket", muxSock, "close", delayedPane], environment: env)
 
+        // Cycle 2 Finding 3a: Echo-enabled delayed child (normal kernel ECHO ON, 450ms delay)
+        // must NOT trigger early idle=150 on kernel echo.
+        let echoDelayedScript = #"IFS= read -r line; sleep 0.45; printf "ECHO_DELAYED:%s\n" "$line"; sleep 10"#
+        let echoDelayedNew = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "new", "--json", "--", "/bin/sh", "-c", echoDelayedScript],
+            environment: env
+        )
+        XCTAssertEqual(echoDelayedNew.status, 0, echoDelayedNew.stderr)
+        let echoDelayedPane = try XCTUnwrap((try JSONSerialization.jsonObject(with: Data(echoDelayedNew.stdout.utf8)) as? [String: Any])?["paneID"] as? String)
+        usleep(150_000)
+        let sendEchoDelayed = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "send", echoDelayedPane, "--enter", "delta"],
+            environment: env
+        )
+        XCTAssertEqual(sendEchoDelayed.status, 0, sendEchoDelayed.stderr)
+        let waitEchoDelayed = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "wait", echoDelayedPane, "--until", "idle=150", "--timeout", "5"],
+            environment: env
+        )
+        XCTAssertEqual(waitEchoDelayed.status, 0, waitEchoDelayed.stderr)
+        let readEchoDelayed = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "read", echoDelayedPane],
+            environment: env
+        )
+        XCTAssertTrue(
+            readEchoDelayed.stdout.contains("ECHO_DELAYED:delta"),
+            "wait --until idle must ignore kernel echo and wait for child response; screen was: \(readEchoDelayed.stdout)"
+        )
+        _ = try Self.runCLI(cliBin: cliBin, arguments: ["--socket", muxSock, "close", echoDelayedPane], environment: env)
+
+        // Cycle 2 Finding 3b: Fast output arriving BEFORE `wait` subscribes must be caught via `send --json` outputSeq + `--since`.
+        let fastScript = #"IFS= read -r line; printf "FAST_REPLY:%s\n" "$line"; sleep 10"#
+        let fastNew = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "new", "--json", "--", "/bin/sh", "-c", fastScript],
+            environment: env
+        )
+        XCTAssertEqual(fastNew.status, 0, fastNew.stderr)
+        let fastPane = try XCTUnwrap((try JSONSerialization.jsonObject(with: Data(fastNew.stdout.utf8)) as? [String: Any])?["paneID"] as? String)
+        usleep(150_000)
+        let sendFast = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "send", fastPane, "--enter", "--json", "epsilon"],
+            environment: env
+        )
+        XCTAssertEqual(sendFast.status, 0, sendFast.stderr)
+        let sendFastObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(sendFast.stdout.utf8)) as? [String: Any])
+        let sendSeq = try XCTUnwrap(sendFastObj["outputSeq"] as? NSNumber).uint64Value
+        // Let child print FAST_REPLY:epsilon BEFORE `wait` even connects/subscribes.
+        usleep(250_000)
+        let waitSince = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "wait", fastPane, "--until", "output", "--since", "\(sendSeq)", "--timeout", "3"],
+            environment: env
+        )
+        XCTAssertEqual(waitSince.status, 0, "wait --until output --since must catch pre-subscription output; stderr: \(waitSince.stderr)")
+        _ = try Self.runCLI(cliBin: cliBin, arguments: ["--socket", muxSock, "close", fastPane], environment: env)
+
         let quitRes = try Self.runCLI(
             cliBin: cliBin,
             arguments: ["--socket", muxSock, "send", pane2, "--enter", "quit"],
@@ -1223,7 +1285,7 @@ final class ControlServerTests: XCTestCase {
         // 2. CLI `split` adds split leaf live in AgentTab.
         let splitRes = try Self.runCLI(
             cliBin: cliBin,
-            arguments: ["--socket", muxSock, "split", agentPaneID, "right", "--json"],
+            arguments: ["--socket", muxSock, "split", agentPaneID, "right", "--ratio", "0.37", "--json"],
             environment: env
         )
         XCTAssertEqual(splitRes.status, 0, splitRes.stderr)
@@ -1264,6 +1326,29 @@ final class ControlServerTests: XCTestCase {
         XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
             selectedTabIndex() == 1
         })
+
+        // Cycle 2 Finding 6: Renaming the *selected* split tab whose measured AppKit ratio differs
+        // slightly from daemon's requested ratio (0.37) must NOT remount the tab or steal search firstResponder.
+        _ = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "open_search"])
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 3.0) {
+            firstResponderName() == "NSTextView"
+        })
+        let renameSelectedSplit = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "tab", "rename", agentTabID, "SelectedSplitRenamed"],
+            environment: env
+        )
+        XCTAssertEqual(renameSelectedSplit.status, 0, renameSelectedSplit.stderr)
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            let tabs = guiTabs()
+            return tabs.count == 2 && (tabs[1]["title"] as? String) == "SelectedSplitRenamed"
+        })
+        XCTAssertEqual(
+            firstResponderName(),
+            "NSTextView",
+            "Background rename of selected split tab with rounded ratio must not remount or steal first responder"
+        )
+        _ = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "close_search"])
 
         // 4. `cterm run --keep-open` stays visible in GUI after process exits.
         let keepRes = try Self.runCLI(
@@ -1570,6 +1655,44 @@ final class ControlServerTests: XCTestCase {
         XCTAssertEqual(relFound.status, 0, relFound.stderr)
         XCTAssertEqual(relFound.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "FROM_SUB_PATH")
 
+        // Cycle 2 Finding 8a: Hard execve failure (ENOEXEC) earlier in PATH must fail immediately
+        // instead of silently executing a different binary later in PATH.
+        let badDir = (workDir as NSString).appendingPathComponent("bad")
+        let goodDir = (workDir as NSString).appendingPathComponent("good")
+        try FileManager.default.createDirectory(atPath: badDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: goodDir, withIntermediateDirectories: true)
+        let badBin = (badDir as NSString).appendingPathComponent("mytool")
+        try Data([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]).write(to: URL(fileURLWithPath: badBin))
+        chmod(badBin, 0o755)
+        let goodBin = (goodDir as NSString).appendingPathComponent("mytool")
+        try "#!/bin/sh\necho WRONG_SECOND_BINARY\n".write(toFile: goodBin, atomically: true, encoding: .utf8)
+        chmod(goodBin, 0o755)
+
+        let hardErrRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "run", "--env", "PATH=\(badDir):\(goodDir)", "--", "mytool"],
+            environment: env
+        )
+        XCTAssertNotEqual(hardErrRes.status, 0, "ENOEXEC in earlier PATH dir must fail, not fall through")
+        XCTAssertFalse(hardErrRes.stdout.contains("WRONG_SECOND_BINARY"))
+        XCTAssertTrue(
+            hardErrRes.stderr.lowercased().contains("exec format"),
+            "Expected Exec format error, got: \(hardErrRes.stderr)"
+        )
+
+        // Cycle 2 Finding 8b: Exceeding CTERM_MAX_PATH_COMPONENTS (1024) reports explicit error instead of ENOENT.
+        let limitPath = ((0..<1026).map { "/tmp/nonexistent-dir-\($0)" } + [goodDir]).joined(separator: ":")
+        let limitRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "run", "--env", "PATH=\(limitPath)", "--", "mytool"],
+            environment: env
+        )
+        XCTAssertNotEqual(limitRes.status, 0)
+        XCTAssertFalse(
+            limitRes.stderr.lowercased().contains("no such file"),
+            "Exceeding PATH component limit must not silently report ENOENT; got: \(limitRes.stderr)"
+        )
+
         // Bounded large launch: 2000 PATH entries x long basename fails cleanly without daemon crash.
         let hugePath = (0..<2000).map { "/tmp/nonexistent-dir-\($0)" }.joined(separator: ":")
         let longCmd = String(repeating: "x", count: 800)
@@ -1581,6 +1704,159 @@ final class ControlServerTests: XCTestCase {
         XCTAssertNotEqual(hugeRes.status, 0)
         let lsStillWorks = try Self.runCLI(cliBin: cliBin, arguments: ["--socket", muxSock, "ls", "--json"], environment: env)
         XCTAssertEqual(lsStillWorks.status, 0, lsStillWorks.stderr)
+    }
+
+    /// Cycle 2 Findings 4 & 5: Numeric duration bounds reject overflow/non-finite inputs before spawning,
+    /// and a stalled transport proxy honors --timeout and SIGTERM promptly without hanging on close/write RPCs.
+    func testCliStalledTransportCancellationAndNumericDurationBounds() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        let cliBin = productsDir.appendingPathComponent("cTerm.app/Contents/Helpers/cterm")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
+        )
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: cliBin.path))
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-cli-stall-tr-\(runID).sock"
+        let netState = "/tmp/cterm-cli-stall-net-\(runID)"
+        let fakeNet = "/tmp/cterm-cli-stall-proxy-\(runID).py"
+        try FileManager.default.createDirectory(atPath: netState, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let muxProc = Process()
+        muxProc.executableURL = muxBin
+        muxProc.arguments = ["serve", "--socket", muxSock]
+        muxProc.standardOutput = FileHandle.nullDevice
+        muxProc.standardError = FileHandle.nullDevice
+        try muxProc.run()
+        defer {
+            if muxProc.isRunning { muxProc.terminate() }
+            unlink(muxSock)
+            unlink(fakeNet)
+            try? FileManager.default.removeItem(atPath: netState)
+        }
+        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
+            return XCTFail("cterm-mux failed to bind \(muxSock)")
+        }
+
+        let env = Self.cliBaseEnvironment(netStateDir: netState, netPath: fakeNet)
+
+        // 1. Numeric duration validation rejects huge/non-finite values BEFORE spawning any pane.
+        for badTimeout in ["1e100", "inf", "nan", "-1", "0"] {
+            let res = try Self.runCLI(
+                cliBin: cliBin,
+                arguments: ["--socket", muxSock, "run", "--timeout", badTimeout, "--", "/bin/echo", "nope"],
+                environment: env
+            )
+            XCTAssertEqual(res.status, 1, "Invalid timeout \(badTimeout) must fail cleanly without crashing")
+        }
+        let badIdle = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "wait", "@focused", "--until", "idle=9223372036854775807"],
+            environment: env
+        )
+        XCTAssertEqual(badIdle.status, 1, "Overflowing idle=MS must fail cleanly")
+        let lsAfterBad = try Self.runCLI(cliBin: cliBin, arguments: ["--socket", muxSock, "ls", "--json"], environment: env)
+        let arrAfterBad = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(lsAfterBad.stdout.utf8)) as? [[String: Any]])
+        XCTAssertTrue(arrAfterBad.isEmpty, "Invalid --timeout must be rejected before creating any pane")
+
+        // 2. Stand-in peer proxy that forwards the first 4 daemon frames (hello, attach, list, create/subscribe),
+        //    then freezes both directions to simulate a dead/stalled transport link.
+        let proxyScript = """
+        #!/usr/bin/env python3
+        import os, select, socket, struct, sys, time
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(\(String(reflecting: muxSock)))
+        in_fd = sys.stdin.fileno()
+        out_fd = sys.stdout.fileno()
+        s_fd = sock.fileno()
+        server_frames = 0
+        s_buf = b""
+        stalled = False
+        while True:
+            if stalled:
+                time.sleep(0.2)
+                continue
+            rlist, _, _ = select.select([in_fd, s_fd], [], [], 1.0)
+            if in_fd in rlist:
+                data = os.read(in_fd, 65536)
+                if not data:
+                    break
+                sock.sendall(data)
+            if s_fd in rlist:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                os.write(out_fd, data)
+                s_buf += data
+                while len(s_buf) >= 5:
+                    n = struct.unpack(">I", s_buf[:4])[0]
+                    if len(s_buf) < 5 + n:
+                        break
+                    s_buf = s_buf[5 + n:]
+                    server_frames += 1
+                    if server_frames >= 4:
+                        stalled = True
+                        break
+        """
+        try proxyScript.write(toFile: fakeNet, atomically: true, encoding: .utf8)
+        chmod(fakeNet, 0o755)
+        try MuxHostStore.save(
+            MuxHostRegistry(
+                pairedHosts: [MuxPeerHost(id: String(repeating: "cd", count: 32), name: "stallbox", addrs: [], sshHost: nil)],
+                recentSshHosts: []
+            ),
+            stateDirectory: netState
+        )
+
+        // 2a. `run --timeout 0.4` over stalled transport must exit 124 promptly (< 3s), NOT hang 30s on close RPC.
+        let runStart = Date()
+        let runRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["-H", "stallbox", "run", "--timeout", "0.4", "--", "/bin/sleep", "30"],
+            environment: env
+        )
+        let runElapsed = Date().timeIntervalSince(runStart)
+        XCTAssertEqual(runRes.status, 124, "stderr: \(runRes.stderr)")
+        XCTAssertLessThan(runElapsed, 3.0, "Stalled transport timeout must not block on 30s close RPC")
+
+        // 2b. `attach` over stalled transport receiving huge stdin must still exit immediately on SIGTERM.
+        let targetNew = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "new", "--json", "--", "/bin/sleep", "30"],
+            environment: env
+        )
+        XCTAssertEqual(targetNew.status, 0, targetNew.stderr)
+        let targetPane = try XCTUnwrap((try JSONSerialization.jsonObject(with: Data(targetNew.stdout.utf8)) as? [String: Any])?["paneID"] as? String)
+
+        let stdinPipe = Pipe()
+        let attachProc = Process()
+        attachProc.executableURL = cliBin
+        attachProc.arguments = ["-H", "stallbox", "attach", targetPane]
+        attachProc.environment = env
+        attachProc.standardInput = stdinPipe
+        attachProc.standardOutput = FileHandle.nullDevice
+        attachProc.standardError = FileHandle.nullDevice
+        try attachProc.run()
+        usleep(350_000)
+        // Flood stdin to fill the stalled socket send buffer.
+        let bigChunk = Data(repeating: 0x41, count: 65536)
+        DispatchQueue.global().async {
+            for _ in 0..<40 {
+                try? stdinPipe.fileHandleForWriting.write(contentsOf: bigChunk)
+            }
+        }
+        usleep(250_000)
+        let termStart = Date()
+        kill(attachProc.processIdentifier, SIGTERM)
+        attachProc.waitUntilExit()
+        let termElapsed = Date().timeIntervalSince(termStart)
+        try? stdinPipe.fileHandleForWriting.close()
+        XCTAssertEqual(attachProc.terminationStatus, 128 + SIGTERM, "Stalled attach must exit 128+SIGTERM")
+        XCTAssertLessThan(termElapsed, 2.5, "Stalled socket write in attach must not block SIGTERM handling")
     }
 
     /// Finding 7: `attach --close-on-eof` must handle both acknowledged close and daemon-rejected close

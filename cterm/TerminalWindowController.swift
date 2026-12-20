@@ -1241,8 +1241,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         nextTabs.reserveCapacity(manifest.tabs.count)
         for tabManifest in manifest.tabs {
             if let existingTab = existingTabsByID[tabManifest.id],
-               existingTab.paneTree.muxNode(paneID: { $0.paneID }) == tabManifest.root {
+               existingTab.paneTree.muxNode(paneID: { $0.paneID })?.hasSameTopology(as: tabManifest.root) == true {
                 existingTab.customTitle = tabManifest.customTitle
+                existingTab.paneTree.applySplitFractionsIfChanged(from: tabManifest.root)
                 let focused = surfacesByID[tabManifest.focusedPaneID] ?? existingTab.paneTree.leaves.first
                 existingTab.focusedSurface = focused
                 if let focused {

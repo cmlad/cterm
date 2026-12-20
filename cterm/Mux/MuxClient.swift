@@ -510,7 +510,7 @@ final class MuxClient {
             manifest = authoritative
             if let revision { manifestRevision = revision }
             return delegate?.muxClient(self, received: message) ?? true
-        case .workspaceSync(let synced, let revision):
+        case .workspaceSync(let synced, let revision, _):
             manifest = synced
             manifestRevision = revision
             return delegate?.muxClient(self, received: message) ?? true

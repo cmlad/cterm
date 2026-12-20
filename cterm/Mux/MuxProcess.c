@@ -278,7 +278,12 @@ static void exec_with_search_path(
     size_t cmd_len = strlen(cmd);
     int saved_errno = 0;
     const char *cursor = search_path ? search_path : "";
-    for (size_t component = 0; component < CTERM_MAX_PATH_COMPONENTS; ++component) {
+    bool exceeded_limit = false;
+    for (size_t component = 0; ; ++component) {
+        if (component >= CTERM_MAX_PATH_COMPONENTS) {
+            exceeded_limit = true;
+            break;
+        }
         const char *colon = strchr(cursor, ':');
         size_t seg_len = colon ? (size_t)(colon - cursor) : strlen(cursor);
 
@@ -305,8 +310,20 @@ static void exec_with_search_path(
         } else {
             execve(candidate_buf, prepared_argv, environment);
             int err = errno;
-            if (err != ENOENT && saved_errno == 0) {
-                saved_errno = err;
+            switch (err) {
+            case ENOENT:
+            case ENOTDIR:
+                break;
+            case EACCES:
+            case EISDIR:
+            case ELOOP:
+            case ENAMETOOLONG:
+                if (saved_errno == 0) saved_errno = err;
+                break;
+            default:
+                // Hard exec failure (e.g. ENOEXEC, E2BIG, ENOMEM, ETXTBSY): fail immediately
+                // rather than silently executing a different binary later in PATH.
+                child_failure(status_fd, 2, err);
             }
         }
 
@@ -314,6 +331,9 @@ static void exec_with_search_path(
         cursor = colon + 1;
     }
 
+    if (exceeded_limit) {
+        child_failure(status_fd, 2, saved_errno ? saved_errno : E2BIG);
+    }
     child_failure(status_fd, 2, saved_errno ? saved_errno : ENOENT);
 }
 
@@ -564,6 +584,14 @@ int cterm_pty_password_input(int master_fd, bool *out_password) {
     struct termios value;
     if (tcgetattr(master_fd, &value) < 0) return errno;
     *out_password = (value.c_lflag & ICANON) != 0 && (value.c_lflag & ECHO) == 0;
+    return 0;
+}
+
+int cterm_pty_echo_enabled(int master_fd, bool *out_echo) {
+    if (!out_echo) return EINVAL;
+    struct termios value;
+    if (tcgetattr(master_fd, &value) < 0) return errno;
+    *out_echo = (value.c_lflag & ECHO) != 0;
     return 0;
 }
 

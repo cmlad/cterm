@@ -30,6 +30,11 @@ extension MuxServer {
         return true
     }
 
+    var hasActiveEphemeralLeases: Bool {
+        !pendingEphemeralRetirements.isEmpty
+            || controlClients.values.contains { !$0.ephemeralPanes.isEmpty }
+    }
+
     func viewerSupportsWorkspaceSync() -> Bool {
         guard let gui = client else { return true }
         return gui.supportsWorkspaceSync
@@ -39,7 +44,8 @@ extension MuxServer {
         _ next: MuxWorkspaceManifest,
         requestID: UUID,
         to candidate: Client,
-        retiring: Set<MuxPaneID> = []
+        retiring: Set<MuxPaneID> = [],
+        requestFocus: Bool = false
     ) {
         guard manifestFitsProtocolFrame(next) else {
             sendControlError(
@@ -59,6 +65,8 @@ extension MuxServer {
             )
             return
         }
+        let previousDefer = deferControlDrain
+        deferControlDrain = true
         manifest = next
         manifestRevision &+= 1
         if !retiring.isEmpty {
@@ -66,10 +74,21 @@ extension MuxServer {
         }
         send(.controlOk(requestID: requestID, manifest: manifest), to: candidate)
         if let gui = client, gui.attached {
-            send(.workspaceSync(manifest: manifest, revision: manifestRevision), to: gui)
+            send(
+                .workspaceSync(
+                    manifest: manifest,
+                    revision: manifestRevision,
+                    requestFocus: requestFocus ? true : nil
+                ),
+                to: gui
+            )
         }
         if !retiring.isEmpty {
             scheduleIdleExitIfNeeded()
+        }
+        deferControlDrain = previousDefer
+        if !deferControlDrain {
+            drainPendingControlWork()
         }
     }
 
@@ -144,7 +163,7 @@ extension MuxServer {
         owner: Client,
         work: @escaping () -> Void
     ) {
-        if inFlightTransaction == nil && pendingEphemeralRetirements.isEmpty && pendingControlMutations.isEmpty {
+        if inFlightTransaction == nil && !deferControlDrain && pendingEphemeralRetirements.isEmpty && pendingControlMutations.isEmpty {
             work()
             return
         }
@@ -158,27 +177,36 @@ extension MuxServer {
             return
         }
         pendingControlMutations.append((owner: ObjectIdentifier(owner), work: work))
-        if inFlightTransaction == nil {
+        if inFlightTransaction == nil && !deferControlDrain {
             drainPendingControlWork()
         }
     }
 
     func drainPendingControlWork() {
-        guard inFlightTransaction == nil else { return }
-        if !pendingEphemeralRetirements.isEmpty {
-            let toRetire = pendingEphemeralRetirements.intersection(Set(panes.keys))
-            pendingEphemeralRetirements.removeAll()
-            if !toRetire.isEmpty {
-                manifest = manifest.removing(paneIDs: toRetire)
-                manifestRevision &+= 1
-                _ = retirePanes(toRetire)
-                if let gui = client, gui.attached, gui.supportsWorkspaceSync {
-                    send(.workspaceSync(manifest: manifest, revision: manifestRevision), to: gui)
+        guard inFlightTransaction == nil, !deferControlDrain else { return }
+        while inFlightTransaction == nil && !deferControlDrain {
+            if !pendingEphemeralRetirements.isEmpty {
+                let toRetire = pendingEphemeralRetirements.intersection(Set(panes.keys))
+                pendingEphemeralRetirements.removeAll()
+                if !toRetire.isEmpty {
+                    deferControlDrain = true
+                    manifest = manifest.removing(paneIDs: toRetire)
+                    manifestRevision &+= 1
+                    _ = retirePanes(toRetire)
+                    if let gui = client, gui.attached {
+                        if gui.supportsWorkspaceSync {
+                            send(.workspaceSync(manifest: manifest, revision: manifestRevision), to: gui)
+                        } else {
+                            // Defense-in-depth: force a legacy viewer to reconnect cleanly rather than keep dead panes.
+                            closeClient(gui)
+                        }
+                    }
+                    scheduleIdleExitIfNeeded()
+                    deferControlDrain = false
+                    continue
                 }
-                scheduleIdleExitIfNeeded()
             }
-        }
-        while inFlightTransaction == nil, !pendingControlMutations.isEmpty {
+            guard !pendingControlMutations.isEmpty else { break }
             let next = pendingControlMutations.removeFirst()
             guard let owner = controlClients[next.owner], !owner.closed else { continue }
             next.work()
@@ -231,6 +259,7 @@ extension MuxServer {
     private func launchControlPane(
         requestID: UUID,
         launch: MuxPaneLaunch,
+        focus: Bool,
         subscribe: Bool,
         ephemeral: Bool,
         from candidate: Client,
@@ -300,6 +329,7 @@ extension MuxServer {
                     windowID: committed?.windowID ?? initial.windowID,
                     tabID: committed?.tabID ?? initial.tabID,
                     committedManifest: committed?.manifest,
+                    focus: focus,
                     subscribe: subscribe,
                     ephemeral: ephemeral,
                     candidate: candidate
@@ -314,6 +344,7 @@ extension MuxServer {
         windowID: MuxWindowID,
         tabID: MuxTabID,
         committedManifest: MuxWorkspaceManifest?,
+        focus: Bool,
         subscribe: Bool,
         ephemeral: Bool,
         candidate: Client?
@@ -377,7 +408,14 @@ extension MuxServer {
             manifest: manifest
         ), to: candidate)
         if let gui = client, gui.attached {
-            send(.workspaceSync(manifest: manifest, revision: manifestRevision), to: gui)
+            send(
+                .workspaceSync(
+                    manifest: manifest,
+                    revision: manifestRevision,
+                    requestFocus: focus ? true : nil
+                ),
+                to: gui
+            )
             gui.pendingPanes.insert(pane.id)
             gui.bootstrapQueue.append(pane.id)
             startNextBootstrap(for: gui)
@@ -423,6 +461,7 @@ extension MuxServer {
         launchControlPane(
             requestID: requestID,
             launch: launch,
+            focus: focus,
             subscribe: subscribe,
             ephemeral: ephemeral,
             from: candidate,
@@ -523,6 +562,7 @@ extension MuxServer {
         launchControlPane(
             requestID: requestID,
             launch: launch,
+            focus: focus,
             subscribe: subscribe,
             ephemeral: ephemeral,
             from: candidate,
@@ -586,7 +626,7 @@ extension MuxServer {
             sendControlError(requestID: requestID, code: "notFound", message: "pane not found", to: candidate)
             return
         }
-        commitControlManifest(next, requestID: requestID, to: candidate)
+        commitControlManifest(next, requestID: requestID, to: candidate, requestFocus: true)
     }
 
     private func executeControlRenameTab(
@@ -653,13 +693,14 @@ extension MuxServer {
             sendControlError(requestID: requestID, code: "paneExited", message: "pane process has exited", to: candidate)
             return
         }
+        let seqBeforeSend = pane.outputSequence
         if data.isEmpty {
-            send(.controlOk(requestID: requestID, manifest: nil), to: candidate)
+            send(.controlOk(requestID: requestID, manifest: nil, outputSeq: seqBeforeSend), to: candidate)
             return
         }
         switch pane.input(data) {
         case .accepted:
-            send(.controlOk(requestID: requestID, manifest: nil), to: candidate)
+            send(.controlOk(requestID: requestID, manifest: nil, outputSeq: seqBeforeSend), to: candidate)
         case .backpressured:
             sendControlError(
                 requestID: requestID,
@@ -731,7 +772,8 @@ extension MuxServer {
             exitedStatus: pane.exitedStatus,
             atPrompt: pane.atPrompt,
             lastOutputAgeMs: pane.lastOutputAgeMs,
-            awaitingOutputAfterInput: pane.awaitingOutputAfterInput
+            awaitingOutputAfterInput: pane.awaitingOutputAfterInput,
+            outputSeq: pane.outputSequence
         ), to: candidate)
         if includeScreen,
            let screen = try? pane.readScreen(format: .vt, scrollback: false, lines: nil),

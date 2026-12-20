@@ -170,6 +170,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
     var pendingControlMutations: [(owner: ObjectIdentifier, work: () -> Void)] = []
     var pendingEphemeralRetirements = Set<MuxPaneID>()
     var inFlightTransaction: MuxWorkspaceTransaction?
+    /// True while a workspace commit is retiring panes and publishing results; prevents
+    /// subscriber backpressure (`closeClient`) from synchronously reentering pending work.
+    var deferControlDrain = false
     private var retentionTimer: DispatchSourceTimer?
     private var closingClients: [ObjectIdentifier: Client] = [:]
     private var metadataTimer: DispatchSourceTimer?
@@ -474,6 +477,16 @@ nonisolated final class MuxServer: @unchecked Sendable {
     }
 
     private func authorize(_ candidate: Client, kind: MuxAttachKind, token: UUID) {
+        if !candidate.supportsWorkspaceSync && hasActiveEphemeralLeases {
+            sendThenClose(
+                .attachRejected(MuxErrorPayload(
+                    code: "viewerUnsupported",
+                    message: "attached GUI must support workspaceSync while ephemeral control panes are active"
+                )),
+                to: candidate
+            )
+            return
+        }
         if kind == .resume, token != activeToken {
             sendThenClose(
                 .attachRejected(MuxErrorPayload(
@@ -685,7 +698,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
             },
             completion: { [weak self] result in
                 guard let self else { return }
-                self.inFlightTransaction = nil
+                self.deferControlDrain = true
                 switch result {
                 case .failure(let error):
                     for launch in commit.launches {
@@ -696,6 +709,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
                     let stagedPanes = staged.compactMap { $0.value as? MuxPane }
                     completion(.success(stagedPanes))
                 }
+                self.inFlightTransaction = nil
+                self.deferControlDrain = false
                 self.drainPendingControlWork()
             }
         )
@@ -800,7 +815,12 @@ nonisolated final class MuxServer: @unchecked Sendable {
     @discardableResult
     func retirePanes(_ ids: Set<MuxPaneID>, deferBootstrapAdvance: Bool = false) -> Bool {
         guard !ids.isEmpty else { return false }
+        let previousDefer = deferControlDrain
+        deferControlDrain = true
         var retiredActiveBootstrap = false
+        var notifications: [(Client, MuxPaneID, Int32?)] = []
+        // Remove all retiring panes from authoritative maps first so any subscriber
+        // backpressure disconnect triggered during notification never observes a split state.
         for id in ids {
             if let gui = client {
                 retiredActiveBootstrap = retireBootstrap(for: id, from: gui) || retiredActiveBootstrap
@@ -812,7 +832,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                     sub.subscribedPanes.remove(id)
                     sub.ephemeralPanes.remove(id)
                     if !sub.closed {
-                        send(.controlPaneClosed(paneID: id, status: exitStatus), to: sub)
+                        notifications.append((sub, id, exitStatus))
                     }
                 }
             }
@@ -820,9 +840,16 @@ nonisolated final class MuxServer: @unchecked Sendable {
             panes.removeValue(forKey: id)?.terminate()
             generations.removeValue(forKey: id)
         }
+        for (sub, id, exitStatus) in notifications where !sub.closed {
+            send(.controlPaneClosed(paneID: id, status: exitStatus), to: sub)
+        }
         if !deferBootstrapAdvance, retiredActiveBootstrap, let gui = client, !gui.closed {
             startNextBootstrap(for: gui)
             finishAttachIfReady(gui)
+        }
+        deferControlDrain = previousDefer
+        if !deferControlDrain {
+            drainPendingControlWork()
         }
         return retiredActiveBootstrap
     }
@@ -846,6 +873,16 @@ nonisolated final class MuxServer: @unchecked Sendable {
         pane.onPromptStart = { [weak self] id in
             guard let self, let subscribers = self.paneSubscribers[id] else { return }
             guard let frame = try? MuxFrameEncoder.control(.controlPromptStart(paneID: id)) else { return }
+            for subKey in subscribers {
+                guard let sub = self.controlClients[subKey], !sub.closed else { continue }
+                self.queueLiveEvent(.control(frame), to: sub)
+            }
+        }
+        pane.onOutputAfterInput = { [weak self] id, outputSeq in
+            guard let self, let subscribers = self.paneSubscribers[id] else { return }
+            guard let frame = try? MuxFrameEncoder.control(
+                .controlOutputAfterInput(paneID: id, outputSeq: outputSeq)
+            ) else { return }
             for subKey in subscribers {
                 guard let sub = self.controlClients[subKey], !sub.closed else { continue }
                 self.queueLiveEvent(.control(frame), to: sub)
@@ -1259,7 +1296,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
         }
     }
 
-    private func closeClient(_ candidate: Client?) {
+    func closeClient(_ candidate: Client?) {
         guard let candidate, !candidate.closed else { return }
         candidate.closed = true
         handshakingClients.removeValue(forKey: candidate.fd)

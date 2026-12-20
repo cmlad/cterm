@@ -1029,10 +1029,10 @@ final class MuxTests: XCTestCase {
         let reqID = UUID()
         try sendAll(try MuxFrameEncoder.control(.controlAttach(requestID: reqID)), fd: fd)
         let ok = try receiveMessages(fd: fd, decoder: &decoder) {
-            if case .controlOk(let id, _) = $0 { return id == reqID }
+            if case .controlOk(let id, _, _) = $0 { return id == reqID }
             return false
         }
-        XCTAssertTrue(ok.contains { if case .controlOk(let id, _) = $0 { return id == reqID }; return false })
+        XCTAssertTrue(ok.contains { if case .controlOk(let id, _, _) = $0 { return id == reqID }; return false })
         return (fd, decoder)
     }
 
@@ -1100,10 +1100,10 @@ final class MuxTests: XCTestCase {
         let renameReq = UUID()
         try sendAll(try MuxFrameEncoder.control(.controlRenameTab(requestID: renameReq, tabID: tab1ID, title: "CliRenamed")), fd: ctrlFD)
         let renameReply = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
-            if case .controlOk(let id, _) = $0 { return id == renameReq }
+            if case .controlOk(let id, _, _) = $0 { return id == renameReq }
             return false
         }
-        XCTAssertTrue(renameReply.contains { if case .controlOk(let id, _) = $0 { return id == renameReq }; return false })
+        XCTAssertTrue(renameReply.contains { if case .controlOk(let id, _, _) = $0 { return id == renameReq }; return false })
 
         // Barrier step 2: BEFORE reading workspaceSync on guiFD, GUI submits Cmd-T stamped with stale rev1
         // and the old untitled tab1 snapshot.
@@ -1196,18 +1196,18 @@ final class MuxTests: XCTestCase {
         let r1 = UUID()
         try sendAll(try MuxFrameEncoder.control(.controlRenameTab(requestID: r1, tabID: tab1, title: bigTitle1)), fd: ctrlFD)
         let r1Msgs = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
-            if case .controlOk(let id, _) = $0 { return id == r1 }
+            if case .controlOk(let id, _, _) = $0 { return id == r1 }
             if case .controlError(let id, _) = $0 { return id == r1 }
             return false
         }
-        XCTAssertTrue(r1Msgs.contains { if case .controlOk(let id, _) = $0 { return id == r1 }; return false })
+        XCTAssertTrue(r1Msgs.contains { if case .controlOk(let id, _, _) = $0 { return id == r1 }; return false })
 
         // Rename tab2 to another ~2 MiB -> aggregate manifest exceeds frame cap and MUST fail pre-commit.
         let bigTitle2 = String(repeating: "B", count: 2 * 1024 * 1024)
         let r2 = UUID()
         try sendAll(try MuxFrameEncoder.control(.controlRenameTab(requestID: r2, tabID: tab2, title: bigTitle2)), fd: ctrlFD)
         let r2Msgs = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
-            if case .controlOk(let id, _) = $0 { return id == r2 }
+            if case .controlOk(let id, _, _) = $0 { return id == r2 }
             if case .controlError(let id, _) = $0 { return id == r2 }
             return false
         }
@@ -1326,14 +1326,342 @@ final class MuxTests: XCTestCase {
         close(ctrlFD)
 
         let guiSync = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
-            if case .workspaceSync(let m, _) = $0 { return !m.paneIDs.contains(ephPane) }
+            if case .workspaceSync(let m, _, _) = $0 { return !m.paneIDs.contains(ephPane) }
             if case .displaced = $0 { return true }
             return false
         }
         XCTAssertFalse(guiSync.contains { if case .displaced = $0 { return true }; return false })
         XCTAssertTrue(guiSync.contains {
-            if case .workspaceSync(let m, _) = $0 { return m.paneIDs == [basePane] }
+            if case .workspaceSync(let m, _, _) = $0 { return m.paneIDs == [basePane] }
             return false
         })
+    }
+
+    /// Cycle 2 Finding 7: A legacy GUI without workspaceSync must be rejected when attaching during
+    /// an active ephemeral lease, whereas a modern workspaceSync GUI attaches and receives sync on release.
+    func testLegacyGuiAttachRejectedDuringActiveEphemeralLeaseAndModernGuiSyncsOnDisconnect() throws {
+        let daemon = try launchIsolatedDaemon()
+        defer {
+            if daemon.process.isRunning { daemon.process.terminate() }
+            try? FileManager.default.removeItem(at: daemon.directory)
+        }
+
+        // 1. Control client starts an ephemeral pane while headless.
+        var (ctrlFD, ctrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        let createReq = UUID()
+        let ephPane = MuxPaneID()
+        try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
+            requestID: createReq,
+            windowID: nil,
+            title: "lease",
+            launch: .init(
+                paneID: ephPane,
+                inheritWorkingDirectoryFrom: nil,
+                initialSize: .initial,
+                command: ["/bin/sleep", "30"]
+            ),
+            focus: false,
+            subscribe: true,
+            ephemeral: true
+        )), fd: ctrlFD)
+        _ = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
+            if case .controlCreateResult(let id, _, _, _, _) = $0 { return id == createReq }
+            return false
+        }
+
+        // 2. Legacy GUI (no workspaceSync capability) attempts attach -> must be rejected.
+        let legacyFD = try connectUnixSocket(path: daemon.socketPath, timeout: 5.0)
+        defer { close(legacyFD) }
+        var legacyDecoder = MuxFrameDecoder()
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major, capabilities: nil)), fd: legacyFD)
+        _ = try receiveMessages(fd: legacyFD, decoder: &legacyDecoder) {
+            if case .serverHello = $0 { return true }; return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: legacyFD)
+        let legacyReject = try receiveMessages(fd: legacyFD, decoder: &legacyDecoder) {
+            if case .attachRejected = $0 { return true }; return false
+        }
+        XCTAssertTrue(legacyReject.contains {
+            if case .attachRejected(let err) = $0 { return err.code == "viewerUnsupported" }
+            return false
+        }, "Legacy GUI must be rejected during an active ephemeral lease")
+
+        // 3. Modern GUI (with workspaceSync) attaches during the lease and receives sync when lease ends.
+        let guiFD = try connectUnixSocket(path: daemon.socketPath, timeout: 5.0)
+        defer { close(guiFD) }
+        var guiDecoder = MuxFrameDecoder()
+        try sendAll(try MuxFrameEncoder.control(
+            .clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync])
+        ), fd: guiFD)
+        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .serverHello = $0 { return true }; return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: guiFD)
+        let attachMsgs = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .attachManifest = $0 { return true }; return false
+        }
+        XCTAssertTrue(attachMsgs.contains {
+            if case .attachManifest(let m, _) = $0 { return m.paneIDs == [ephPane] }
+            return false
+        })
+
+        // Disconnect lease owner; modern GUI receives workspaceSync removing ephPane with requestFocus == nil.
+        close(ctrlFD)
+        let syncMsgs = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .workspaceSync(let m, _, _) = $0 { return m.paneIDs.isEmpty }
+            return false
+        }
+        XCTAssertTrue(syncMsgs.contains {
+            if case .workspaceSync(let m, _, let reqFocus) = $0 {
+                return m.paneIDs.isEmpty && reqFocus != true
+            }
+            return false
+        })
+    }
+
+    /// Cycle 2 Finding 1 & Finding 2: A backpressured subscriber closed during retirePanes must not
+    /// reenter a half-applied structuralCommit or publish workspaceSync before structuralResult,
+    /// and non-focusing vs focusing control mutations set workspaceSync.requestFocus accurately.
+    func testBackpressuredSubscriberDuringRetirementDoesNotReenterHalfAppliedCommit() throws {
+        let daemon = try launchIsolatedDaemon()
+        defer {
+            if daemon.process.isRunning { daemon.process.terminate() }
+            try? FileManager.default.removeItem(at: daemon.directory)
+        }
+
+        // 1. Attach modern GUI with 4 sleeping panes (3 to retire together, 1 anchor).
+        let guiFD = try connectUnixSocket(path: daemon.socketPath, timeout: 5.0)
+        defer { close(guiFD) }
+        var guiDecoder = MuxFrameDecoder()
+        try sendAll(try MuxFrameEncoder.control(
+            .clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync])
+        ), fd: guiFD)
+        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .serverHello = $0 { return true }; return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: guiFD)
+        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .attachReady = $0 { return true }; return false
+        }
+
+        let anchorPane = MuxPaneID()
+        let retirePanesList = [MuxPaneID(), MuxPaneID(), MuxPaneID()]
+        let allInitPanes = [anchorPane] + retirePanesList
+        let initCommit = UUID()
+        var initManifest = manifest(panes: allInitPanes)
+        // Give the anchor tab a 60 KiB title so controlListResult has an exact, large deterministic frame size.
+        initManifest.windows[0].tabs[0].customTitle = String(repeating: "a", count: 60_000)
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: initCommit,
+            manifest: initManifest,
+            launches: allInitPanes.map {
+                .init(paneID: $0, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"])
+            },
+            destroy: []
+        ))), fd: guiFD)
+        let initMsgs = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .structuralResult(let id, _, _, _) = $0 { return id == initCommit }
+            return false
+        }
+        let revAfterInitCandidates: [UInt64] = initMsgs.compactMap { msg in
+            if case .structuralResult(let id, _, let err, let rev) = msg, id == initCommit {
+                XCTAssertNil(err)
+                return rev
+            }
+            return nil
+        }
+        let revAfterInit = try XCTUnwrap(revAfterInitCandidates.last)
+        for paneID in allInitPanes {
+            let boot = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+                if case .paneBootstrapEnd(let id, _) = $0 { return id == paneID }
+                return false
+            }
+            if let gen = boot.compactMap({ msg -> UInt64? in
+                if case .paneBootstrapEnd(let id, let g) = msg, id == paneID { return g }
+                return nil
+            }).last {
+                try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: paneID, generation: gen)), fd: guiFD)
+            }
+        }
+
+        // 2. Control client A creates an ephemeral pane ephA and subscribes to all 3 retiring panes.
+        var (ctrlAFD, ctrlADecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        defer { close(ctrlAFD) }
+
+        let ephA = MuxPaneID()
+        let reqEph = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
+            requestID: reqEph,
+            windowID: nil,
+            title: "ephA",
+            launch: .init(paneID: ephA, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+            focus: false,
+            subscribe: false,
+            ephemeral: true
+        )), fd: ctrlAFD)
+        _ = try receiveMessages(fd: ctrlAFD, decoder: &ctrlADecoder) {
+            if case .controlCreateResult(let id, _, _, _, _) = $0 { return id == reqEph }
+            return false
+        }
+        var syncedManifest: MuxWorkspaceManifest?
+        var syncedRev: UInt64 = revAfterInit
+        let ephSync = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .workspaceSync(let m, let rev, let reqFocus) = $0 {
+                XCTAssertNotEqual(reqFocus, true, "Non-focusing createTab must not set requestFocus: true")
+                syncedManifest = m
+                syncedRev = rev
+                return true
+            }
+            return false
+        }
+        XCTAssertFalse(ephSync.isEmpty)
+        let ephBoot = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .paneBootstrapEnd(let id, _) = $0 { return id == ephA }
+            return false
+        }
+        if let gen = ephBoot.compactMap({ msg -> UInt64? in
+            if case .paneBootstrapEnd(let id, let g) = msg, id == ephA { return g }
+            return nil
+        }).last {
+            try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: ephA, generation: gen)), fd: guiFD)
+        }
+
+        for target in retirePanesList {
+            let subReq = UUID()
+            try sendAll(try MuxFrameEncoder.control(.controlSubscribe(requestID: subReq, paneID: target, includeScreen: false)), fd: ctrlAFD)
+            _ = try receiveMessages(fd: ctrlAFD, decoder: &ctrlADecoder) {
+                if case .controlSubscribeResult(let id, _, _, _, _, _, _) = $0 { return id == subReq }
+                return false
+            }
+        }
+
+        // Measure exact controlListResult wire frame size so we can fill ctrlA's 8 MiB server queue
+        // to within ~200 bytes of MuxLimits.serverQueueBytes (without overflowing early!).
+        let probeReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlList(requestID: probeReq)), fd: ctrlAFD)
+        let probeMsgs = try receiveMessages(fd: ctrlAFD, decoder: &ctrlADecoder) {
+            if case .controlListResult(let id, _, _) = $0 { return id == probeReq }
+            return false
+        }
+        let probeMsg = try XCTUnwrap(probeMsgs.first {
+            if case .controlListResult(let id, _, _) = $0 { return id == probeReq }
+            return false
+        })
+        let listFrameSize = try MuxFrameEncoder.control(probeMsg).count
+        let okFrameSize = try MuxFrameEncoder.control(.controlOk(requestID: UUID(), manifest: nil, outputSeq: 0)).count
+
+        // Stop reading ctrlAFD and saturate its server outbound queue right up to the edge
+        // (kernel AF_UNIX SO_SNDBUF absorbs 8192 bytes before EAGAIN).
+        let targetTotalBytes = MuxLimits.serverQueueBytes + 8192 - 200
+        let listCount = targetTotalBytes / listFrameSize
+        let remaining = targetTotalBytes - listCount * listFrameSize
+        let okCount = remaining / okFrameSize
+
+        var fillBatch = Data()
+        for _ in 0..<listCount {
+            fillBatch.append(try MuxFrameEncoder.control(.controlList(requestID: UUID())))
+        }
+        for _ in 0..<okCount {
+            fillBatch.append(try MuxFrameEncoder.control(.controlSend(requestID: UUID(), paneID: anchorPane, data: Data())))
+        }
+        try sendAll(fillBatch, fd: ctrlAFD)
+
+        // Open control client B and verify ctrlA is STILL alive (ephA still in manifest) before the commit.
+        var (ctrlBFD, ctrlBDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        defer { close(ctrlBFD) }
+        usleep(200_000)
+        let preCheck = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlList(requestID: preCheck)), fd: ctrlBFD)
+        let preList = try receiveMessages(fd: ctrlBFD, decoder: &ctrlBDecoder) {
+            if case .controlListResult(let id, _, _) = $0 { return id == preCheck }
+            return false
+        }
+        XCTAssertTrue(preList.contains {
+            if case .controlListResult(let id, let m, _) = $0 {
+                return id == preCheck && m.paneIDs.contains(ephA)
+            }
+            return false
+        }, "ctrlA must still be connected just below the 8 MiB queue cap before retirePanes fires")
+
+        // 3. GUI sends a structuralCommit destroying the 3 subscribed panes and launching replacementPane;
+        //    retirePanes sends 3x controlPaneClosed (~300 bytes > 200 bytes remaining) which overflows ctrlA
+        //    and triggers closeClient(ctrlA) RIGHT INSIDE retirePanes!
+        //    Simultaneously, control client B queues a focusing createTab behind the commit.
+        let replacementPane = MuxPaneID()
+        let currentM = try XCTUnwrap(syncedManifest)
+        var nextM = currentM.removing(paneIDs: Set(retirePanesList))
+        nextM.windows[0].tabs.append(.init(
+            id: MuxTabID(),
+            customTitle: "replacement",
+            root: .pane(replacementPane),
+            focusedPaneID: replacementPane,
+            zoomedPaneID: nil
+        ))
+        let replaceCommit = UUID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: replaceCommit,
+            manifest: nextM,
+            launches: [.init(paneID: replacementPane, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"])],
+            destroy: retirePanesList,
+            baseRevision: syncedRev
+        ))), fd: guiFD)
+
+        let queuedPane = MuxPaneID()
+        let queuedReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
+            requestID: queuedReq,
+            windowID: nil,
+            title: "queuedB",
+            launch: .init(paneID: queuedPane, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+            focus: true,
+            subscribe: false,
+            ephemeral: false
+        )), fd: ctrlBFD)
+
+        // Verify GUI receives structuralResult (error == nil) BEFORE any workspaceSync for ephA retirement or queuedB!
+        var seenStructuralResult = false
+        var seenEphRetiredSync = false
+        var seenQueuedSync = false
+        var workspaceSyncBeforeResult = false
+        let guiEvents = try receiveMessages(fd: guiFD, decoder: &guiDecoder) { msg in
+            switch msg {
+            case .structuralResult(let id, _, let err, _) where id == replaceCommit:
+                XCTAssertNil(err)
+                seenStructuralResult = true
+                return seenEphRetiredSync && seenQueuedSync
+            case .workspaceSync(let m, _, let reqFocus):
+                if !seenStructuralResult {
+                    workspaceSyncBeforeResult = true
+                }
+                if !m.paneIDs.contains(ephA) {
+                    seenEphRetiredSync = true
+                }
+                if m.paneIDs.contains(queuedPane) {
+                    XCTAssertEqual(reqFocus, true, "Focusing createTab must set requestFocus: true")
+                    seenQueuedSync = true
+                }
+                return seenStructuralResult && seenEphRetiredSync && seenQueuedSync
+            default:
+                return false
+            }
+        }
+        XCTAssertFalse(guiEvents.isEmpty)
+        XCTAssertTrue(seenStructuralResult, "GUI must receive structuralResult")
+        XCTAssertTrue(seenEphRetiredSync, "Backpressured ctrlA must have been closed by retirePanes and ephA retired")
+        XCTAssertFalse(workspaceSyncBeforeResult, "workspaceSync must never precede structuralResult during commit retirement")
+
+        // Verify control client B's queued create succeeded cleanly against a consistent post-retirement manifest.
+        let bReply = try receiveMessages(fd: ctrlBFD, decoder: &ctrlBDecoder) {
+            if case .controlCreateResult(let id, _, _, _, _) = $0 { return id == queuedReq }
+            if case .controlError(let id, _) = $0 { return id == queuedReq }
+            return false
+        }
+        XCTAssertTrue(bReply.contains {
+            if case .controlCreateResult(let id, _, _, let p, let m) = $0 {
+                return id == queuedReq && p == queuedPane && !m.paneIDs.contains(ephA)
+                    && Set(retirePanesList).isDisjoint(with: Set(m.paneIDs))
+            }
+            return false
+        }, "Queued mutation B must succeed against a consistent post-retirement manifest")
     }
 }
