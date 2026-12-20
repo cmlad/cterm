@@ -784,12 +784,13 @@ private struct TspIosPickerView: View {
         return items
     }
 
-    private var filteredItems: [TspValue] {
+    private var filteredItems: [(originalIndex: Int, item: TspValue)] {
+        let indexed = orderedItems.enumerated().map { (originalIndex: $0.offset, item: $0.element) }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return orderedItems }
-        return orderedItems.filter { item in
-            let label = (item["label"]?.textValue ?? item["title"]?.textValue ?? item["text"]?.textValue ?? "").lowercased()
-            let sub = (item["subtitle"]?.textValue ?? item["desc"]?.textValue ?? "").lowercased()
+        guard !trimmed.isEmpty else { return indexed }
+        return indexed.filter { entry in
+            let label = (entry.item["label"]?.textValue ?? entry.item["title"]?.textValue ?? entry.item["text"]?.textValue ?? "").lowercased()
+            let sub = (entry.item["subtitle"]?.textValue ?? entry.item["desc"]?.textValue ?? "").lowercased()
             return label.contains(trimmed) || sub.contains(trimmed)
         }
     }
@@ -837,8 +838,9 @@ private struct TspIosPickerView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(filteredItems.enumerated()), id: \.offset) { idx, item in
-                        let itemID = item["id"] ?? item["value"] ?? .number(Double(idx))
+                    ForEach(filteredItems, id: \.originalIndex) { entry in
+                        let item = entry.item
+                        let itemID = item["id"] ?? item["value"] ?? .number(Double(entry.originalIndex))
                         let label = item["label"]?.textValue ?? item["title"]?.textValue ?? item["text"]?.textValue ?? "Option"
                         let subtitle = item["subtitle"]?.textValue ?? item["desc"]?.textValue
                         let isSelected = node.props["selected"] == itemID

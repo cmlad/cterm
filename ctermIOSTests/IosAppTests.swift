@@ -941,8 +941,8 @@ final class IosAppTests: XCTestCase {
         coordinator.handleLocalChange(newText: "retry me", cursor: 8)
         coordinator.submit()
 
-        // Let initial edit + 2 retry timeouts expire (~3.8s total) without producer echo.
-        try await Task.sleep(for: .milliseconds(3_900))
+        // Let initial edit + 2 retry timeouts expire (~2.0s total) without producer echo.
+        try await Task.sleep(for: .milliseconds(2_300))
         let preRetryEvents = emittedEvents.count
         XCTAssertFalse(emittedPty.contains(Data([0x0D])), "CR must not be sent while producer never echoed draft")
 
