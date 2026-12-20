@@ -141,6 +141,17 @@ final class MuxClient {
         connect()
     }
 
+    func reattach() {
+        guard !intentionallyDisconnected, state == .displaced else { return }
+        disconnectTransport()
+        instance = nil
+        didStartDefault = false
+        startupAttemptsRemaining = 0
+        reconnectDelayMilliseconds = 100
+        state = .disconnected
+        connect()
+    }
+
     /// Stops the default local daemon serving this connection (ending every pane it owns) and
     /// reconnects once it has exited, which starts a fresh daemon from the current app bundle.
     func restartLocalDaemon() async throws {

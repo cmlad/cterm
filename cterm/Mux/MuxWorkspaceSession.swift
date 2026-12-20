@@ -43,6 +43,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
     private var isDetaching = false
     private var isRebuildingWorkspace = false
     private(set) var muxAttachReady = false
+    private var hasCompletedAttach = false
     private var tspTransfers: [String: Data] = [:]
     private var terminationDetachPending = false
     private var terminationDetachStarted = false
@@ -94,6 +95,14 @@ final class MuxWorkspaceSession: MuxClientDelegate {
 
     func connect() {
         muxClient.connect()
+    }
+
+    func reattach() {
+        guard muxClient.state == .displaced else { return }
+        for controller in windowControllers.values {
+            controller.setReattaching(true)
+        }
+        muxClient.reattach()
     }
 
     func formattedWindowTitle(_ title: String) -> String {
@@ -663,7 +672,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         let local = workspaceManifest()
         // A fresh attach (app launch) never restores quick omp windows. They still get hidden
         // mirrors (bootstrap needs one per pane); the exited-pane cleanup ends them once ready.
-        let prunesQuickOmp = local.windows.isEmpty
+        let prunesQuickOmp = local.windows.isEmpty && !hasCompletedAttach
         if prunesQuickOmp {
             exitedPaneIDs.formUnion(
                 manifest.windows.filter { $0.isQuickOmp == true }
@@ -707,6 +716,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
 
     func muxClientReady(_ client: MuxClient) {
         muxAttachReady = true
+        hasCompletedAttach = true
         onAttachReady?()
         // A quick omp window that survived a reconnect stays hidden until its hotkey.
         for controller in windowControllers.values where !controller.isQuickOmp {
@@ -1042,16 +1052,20 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         muxAttachReady = false
         invalidateMuxClipboardRequests()
         onAttachReady?()
-        let alert = NSAlert()
-        if let remoteHost {
-            alert.messageText = "The session on \(remoteHost) was opened by another client."
+        let message = if let remoteHost {
+            "The session on \(remoteHost) was opened by another client."
         } else {
-            alert.messageText = "This cTerm session was opened by another app instance."
+            "This session was opened by another client."
         }
-        alert.runModal()
-        if remoteHost != nil {
-            detachAndClose()
+        for controller in windowControllers.values {
+            if controller.isQuickOmp {
+                controller.window?.orderOut(nil)
+            }
+            controller.showDisplaced(message: message) { [weak self] in
+                self?.reattach()
+            }
         }
+        appDelegate.updateDockBadge()
     }
 
     private func invalidateMuxClipboardRequests(paneID: MuxPaneID? = nil) {

@@ -2515,6 +2515,142 @@ final class ControlServerTests: XCTestCase {
         XCTAssertEqual(runRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "VIA_REAL_CTERM_NET")
     }
 
+    func testDisplacedWindowShowsMessageWithoutTabsAndReattaches() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
+        )
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-e2e-displaced-mux-\(runID).sock"
+        let ctrlSock = "/tmp/cterm-e2e-displaced-ctrl-\(runID).sock"
+        let netStateDir = "/tmp/cterm-e2e-displaced-net-\(runID)"
+        let shotsDir: URL
+        if let envDir = ProcessInfo.processInfo.environment["CTERM_E2E_SHOTS_DIR"], !envDir.isEmpty {
+            shotsDir = URL(fileURLWithPath: envDir, isDirectory: true)
+        } else {
+            let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            shotsDir = repoRoot.appendingPathComponent(".build/e2e-shots", isDirectory: true)
+        }
+        try FileManager.default.createDirectory(at: shotsDir, withIntermediateDirectories: true)
+
+        let muxProc = Process()
+        muxProc.executableURL = muxBin
+        muxProc.arguments = ["serve", "--socket", muxSock]
+        muxProc.standardOutput = FileHandle.nullDevice
+        muxProc.standardError = FileHandle.nullDevice
+        try muxProc.run()
+
+        var cleanEnv = ProcessInfo.processInfo.environment
+        cleanEnv.removeValue(forKey: "CTERM_MUX_SOCKET")
+        cleanEnv.removeValue(forKey: "CTERM_CONTROL_SOCKET")
+        cleanEnv.removeValue(forKey: "TERN_PANE_SOCKET")
+        cleanEnv.removeValue(forKey: "TERN_BLOCK_ID")
+        cleanEnv["CTERM_NET_STATE_DIR"] = netStateDir
+
+        let appProc = Process()
+        appProc.executableURL = appBin
+        appProc.environment = cleanEnv
+        appProc.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
+        appProc.standardOutput = FileHandle.nullDevice
+        appProc.standardError = FileHandle.nullDevice
+
+        var displacerFD: Int32 = -1
+        defer {
+            if displacerFD >= 0 { close(displacerFD) }
+            if FileManager.default.fileExists(atPath: ctrlSock) {
+                _ = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "quit"])
+                usleep(250_000)
+            }
+            if appProc.isRunning { appProc.terminate() }
+            if muxProc.isRunning { muxProc.terminate() }
+            unlink(muxSock)
+            unlink(ctrlSock)
+            try? FileManager.default.removeItem(atPath: netStateDir)
+        }
+
+        XCTAssertTrue(Self.waitForFile(muxSock, timeoutSeconds: 5.0))
+        try appProc.run()
+        XCTAssertTrue(Self.waitForFile(ctrlSock, timeoutSeconds: 5.0))
+
+        // Wait for initial attach with 1 window and 1 tab.
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            guard let state = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"]),
+                  state["mux_ready"] as? Bool == true,
+                  let windows = state["windows"] as? [[String: Any]],
+                  windows.count == 1,
+                  let tabs = windows[0]["tabs"] as? [[String: Any]],
+                  tabs.count == 1 else { return false }
+            return true
+        })
+
+        // Connect a second GUI viewer to displace the running app.
+        displacerFD = try Self.connectUnixSocket(path: muxSock)
+        let hello = try MuxFrameEncoder.control(.clientHello(
+            major: MuxProtocolVersion.major,
+            capabilities: [MuxCapability.workspaceSync]
+        ))
+        let attach = try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID()))
+        for frame in [hello, attach] {
+            try frame.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var offset = 0
+                while offset < raw.count {
+                    let n = Darwin.write(displacerFD, base.advanced(by: offset), raw.count - offset)
+                    XCTAssertGreaterThan(n, 0)
+                    offset += n
+                }
+            }
+        }
+
+        // App must stay responsive (no modal alert), clear tabs, and show the displaced view.
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            guard let state = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"]),
+                  state["mux_ready"] as? Bool == false,
+                  let windows = state["windows"] as? [[String: Any]],
+                  windows.count == 1,
+                  let tabs = windows[0]["tabs"] as? [[String: Any]],
+                  tabs.isEmpty else { return false }
+            return true
+        })
+
+        let audit = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "audit", "target": "window"])
+        XCTAssertEqual(audit["ok"] as? Bool, true)
+        XCTAssertEqual(audit["clean"] as? Bool, true, "Displaced window audit failed: \(audit)")
+
+        let shotPath = shotsDir.appendingPathComponent("e2e-displaced.png").path
+        let shot = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "screenshot",
+            "target": "window",
+            "mode": "view",
+            "path": shotPath,
+        ])
+        XCTAssertEqual(shot["ok"] as? Bool, true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: shotPath))
+
+        // Click the "Reattach" button and verify the session reattaches with its tab restored.
+        let click = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "click",
+            "target": "window",
+            "node_id": "displaced.reattach",
+        ])
+        XCTAssertEqual(click["ok"] as? Bool, true, "Failed to click Reattach button: \(click)")
+
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            guard let state = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"]),
+                  state["mux_ready"] as? Bool == true,
+                  let windows = state["windows"] as? [[String: Any]],
+                  windows.count == 1,
+                  let tabs = windows[0]["tabs"] as? [[String: Any]],
+                  tabs.count == 1 else { return false }
+            return true
+        })
+    }
+
     private nonisolated static func waitForFile(_ path: String, timeoutSeconds: TimeInterval) -> Bool {
         waitForCondition(timeoutSeconds: timeoutSeconds) {
             FileManager.default.fileExists(atPath: path)

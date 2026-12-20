@@ -280,6 +280,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             try? startLocalSession(runtime: runtime)
             return
         }
+        if let localSession, localSession.muxClient.state == .displaced, localSession.windowControllers.isEmpty {
+            localSession.reattach()
+            return
+        }
         guard let localSession, localSession.structuralMutationEnabled else { return }
         localSession.createTerminalWindow(context: GHOSTTY_SURFACE_CONTEXT_WINDOW)
     }

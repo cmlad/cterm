@@ -53,6 +53,67 @@ private final class InactiveWindowDimmingView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+/// In-window placeholder shown when another client displaces this session.
+@MainActor
+private final class DisplacedSessionView: NSView {
+    private let messageLabel: NSTextField
+    private let reattachButton: NSButton
+    private let onReattach: () -> Void
+
+    init(message: String, onReattach: @escaping () -> Void) {
+        self.onReattach = onReattach
+        messageLabel = NSTextField(wrappingLabelWithString: message)
+        messageLabel.font = .systemFont(ofSize: 14, weight: .regular)
+        messageLabel.textColor = NSColor(white: 0.78, alpha: 1.0)
+        messageLabel.alignment = .center
+        messageLabel.maximumNumberOfLines = 0
+        messageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        reattachButton = NSButton(title: "Reattach", target: nil, action: nil)
+        reattachButton.bezelStyle = .rounded
+        reattachButton.controlSize = .large
+        reattachButton.keyEquivalent = "\r"
+        reattachButton.identifier = NSUserInterfaceItemIdentifier("displaced.reattach")
+
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+
+        reattachButton.target = self
+        reattachButton.action = #selector(reattachClicked)
+
+        let stack = NSStackView(views: [messageLabel, reattachButton])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 32),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -32),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func setReattaching(_ reattaching: Bool) {
+        reattachButton.isEnabled = !reattaching
+        reattachButton.title = reattaching ? "Reattaching…" : "Reattach"
+    }
+
+    @objc private func reattachClicked(_ sender: Any?) {
+        setReattaching(true)
+        onReattach()
+    }
+}
+
 /// Hosts mounted tab root views inside `TabHostView`s using manual frame sizing for
 /// the active tab only, so switching tabs is an O(1) `CALayer.isHidden` flip and
 /// resizing the window never lays out inactive tabs.
@@ -160,6 +221,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     private var preMaximizeWindowFrame: NSRect?
     private var tabHostViews: [ObjectIdentifier: TabHostView] = [:]
     private weak var lastActiveTab: TerminalTab?
+    private var displacedView: DisplacedSessionView?
+
+    var isDisplaced: Bool { displacedView != nil }
 
 
     var selectedTab: TerminalTab { tabs[selectedTabIndex] }
@@ -1128,6 +1192,50 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         requestRemoveSurface(surface)
     }
 
+    func showDisplaced(message: String, onReattach: @escaping () -> Void) {
+        cancelFocusDwell()
+        hideShortcutHints()
+        for tab in tabs {
+            for surface in tab.paneTree.leaves {
+                session.withdrawNotification(surfaceID: surface.id)
+                surface.owner = nil
+                surface.shutdown()
+            }
+            tab.focusedSurface = nil
+        }
+        for child in paneContainerController.children {
+            unmountPaneRoot(child)
+        }
+        for host in tabHostViews.values {
+            host.removeFromSuperview()
+        }
+        tabHostViews.removeAll()
+        tabContainerView.activeHostView = nil
+        tabs.removeAll()
+        selectedTabIndex = 0
+        lastActiveTab = nil
+
+        refreshTabBar()
+        window?.title = session.formattedWindowTitle("Disconnected")
+
+        displacedView?.removeFromSuperview()
+        let view = DisplacedSessionView(message: message, onReattach: onReattach)
+        view.translatesAutoresizingMaskIntoConstraints = false
+        tabContainerView.addSubview(view)
+        NSLayoutConstraint.activate([
+            view.topAnchor.constraint(equalTo: tabContainerView.topAnchor),
+            view.leadingAnchor.constraint(equalTo: tabContainerView.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: tabContainerView.trailingAnchor),
+            view.bottomAnchor.constraint(equalTo: tabContainerView.bottomAnchor),
+        ])
+        displacedView = view
+        window?.makeFirstResponder(view)
+    }
+
+    func setReattaching(_ reattaching: Bool) {
+        displacedView?.setReattaching(reattaching)
+    }
+
     func shutdown() {
         cancelFocusDwell()
         hideShortcutHints()
@@ -1823,6 +1931,14 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         if isQuickOmp {
             hideQuickOmp()
             return false
+        }
+        if isDisplaced {
+            if session.isSingleWindow {
+                session.detachAndClose()
+                return false
+            }
+            shutdown()
+            return true
         }
         if session.isSingleWindow {
             session.requestCloseWindow(self)
