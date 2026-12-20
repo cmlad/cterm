@@ -18,7 +18,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
     private struct PendingStructuralCommit {
         var id: UUID
         var launchSources: [MuxPaneID: MuxPaneID]
-        var recompute: (() -> MuxWorkspaceManifest?)?
+        var recompute: () -> MuxWorkspaceManifest?
         var retriesRemaining: Int
         var apply: (MuxWorkspaceManifest) -> Void
         var reject: () -> Void
@@ -40,7 +40,6 @@ final class MuxWorkspaceSession: MuxClientDelegate {
     private var paneInputBackpressureAlert: NSAlert?
 
     private var muxAttachmentID: UUID?
-    private var lastSyncedActiveWindowID: MuxWindowID?
     private var isDetaching = false
     private var isRebuildingWorkspace = false
     private(set) var muxAttachReady = false
@@ -501,7 +500,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
     private func submitStructuralChange(
         proposed: MuxWorkspaceManifest,
         launchSources: [MuxPaneID: MuxPaneID],
-        recompute: (() -> MuxWorkspaceManifest?)?,
+        recompute: @escaping () -> MuxWorkspaceManifest?,
         retriesRemaining: Int,
         apply: @escaping (MuxWorkspaceManifest) -> Void,
         reject: @escaping () -> Void
@@ -586,27 +585,23 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         }
     }
 
-    private func activeNonQuickWindowID(includeMain: Bool, fallbackToAny: Bool) -> MuxWindowID? {
+    private func activeNonQuickWindowID() -> MuxWindowID? {
         if let key = NSApp.keyWindow?.windowController as? TerminalWindowController,
            key.session === self, !key.isQuickOmp {
             return key.muxWindowID
         }
-        if includeMain,
-           let main = NSApp.mainWindow?.windowController as? TerminalWindowController,
+        if let main = NSApp.mainWindow?.windowController as? TerminalWindowController,
            main.session === self, !main.isQuickOmp {
             return main.muxWindowID
         }
-        if fallbackToAny {
-            return windowControllers.values.first(where: { !$0.isQuickOmp })?.muxWindowID
-        }
-        return nil
+        return windowControllers.values.first(where: { !$0.isQuickOmp })?.muxWindowID
     }
 
     func workspaceManifest() -> MuxWorkspaceManifest {
         let controllers = Array(windowControllers.values)
         return MuxWorkspaceManifest(
             windows: controllers.compactMap { $0.manifest() },
-            activeWindowID: activeNonQuickWindowID(includeMain: true, fallbackToAny: true)
+            activeWindowID: activeNonQuickWindowID()
         )
     }
 
@@ -675,7 +670,6 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                     .flatMap(\.tabs).flatMap { $0.root.paneIDs }
             )
         }
-        lastSyncedActiveWindowID = displayManifest.effectiveActiveWindowID
         let canReuseMirrors = !client.replacedServerInstance
             && !local.windows.isEmpty
             && local.windows == displayManifest.windows
@@ -754,13 +748,12 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                 flushWorkspaceProjection()
             } else if error?.code == "staleManifest",
                       pending.retriesRemaining > 0,
-                      let recompute = pending.recompute,
                       !isDetaching,
-                      let retried = recompute() {
+                      let retried = pending.recompute() {
                 submitStructuralChange(
                     proposed: retried,
                     launchSources: pending.launchSources,
-                    recompute: recompute,
+                    recompute: pending.recompute,
                     retriesRemaining: pending.retriesRemaining - 1,
                     apply: pending.apply,
                     reject: pending.reject
@@ -893,7 +886,6 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             return
         }
 
-        lastSyncedActiveWindowID = nextActiveWindowID
         if requestFocus,
            muxAttachReady,
            let nextActiveWindowID,

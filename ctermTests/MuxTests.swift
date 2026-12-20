@@ -1099,7 +1099,8 @@ final class MuxTests: XCTestCase {
             try? FileManager.default.removeItem(at: daemon.directory)
         }
 
-        var (guiFD, guiDecoder, _, rev0) = try openGuiConnection(socketPath: daemon.socketPath)
+        let (guiFD, initialGuiDecoder, _, rev0) = try openGuiConnection(socketPath: daemon.socketPath)
+        var guiDecoder = initialGuiDecoder
         defer { close(guiFD) }
 
         let pane1 = MuxPaneID()
@@ -1132,7 +1133,8 @@ final class MuxTests: XCTestCase {
         }
 
         // Barrier step 1: CLI renames tab1 to "CliRenamed" (bumping server to rev2).
-        var (ctrlFD, ctrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        let (ctrlFD, initialCtrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        var ctrlDecoder = initialCtrlDecoder
         defer { close(ctrlFD) }
         let renameReq = UUID()
         try sendAll(try MuxFrameEncoder.control(.controlRenameTab(requestID: renameReq, tabID: tab1ID, title: "CliRenamed")), fd: ctrlFD)
@@ -1206,7 +1208,8 @@ final class MuxTests: XCTestCase {
             try? FileManager.default.removeItem(at: daemon.directory)
         }
 
-        var (ctrlFD, ctrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        let (ctrlFD, initialCtrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        var ctrlDecoder = initialCtrlDecoder
         defer { close(ctrlFD) }
 
         func createTab(title: String?) throws -> MuxTabID {
@@ -1300,7 +1303,8 @@ final class MuxTests: XCTestCase {
         }
 
         // Attach GUI viewer with 1 pane.
-        var (guiFD, guiDecoder, _, _) = try openGuiConnection(socketPath: daemon.socketPath)
+        let (guiFD, initialGuiDecoder, _, _) = try openGuiConnection(socketPath: daemon.socketPath)
+        var guiDecoder = initialGuiDecoder
         defer { close(guiFD) }
         let basePane = MuxPaneID()
         try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
@@ -1324,7 +1328,8 @@ final class MuxTests: XCTestCase {
         }
 
         // Attach control connection, create an ephemeral pane, then send out-of-role `.attach`.
-        var (ctrlFD, ctrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        let (ctrlFD, initialCtrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        var ctrlDecoder = initialCtrlDecoder
         let createReq = UUID()
         let ephPane = MuxPaneID()
         try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
@@ -1376,7 +1381,8 @@ final class MuxTests: XCTestCase {
         }
 
         // 1. Control client starts an ephemeral pane while headless.
-        var (ctrlFD, ctrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        let (ctrlFD, initialCtrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        var ctrlDecoder = initialCtrlDecoder
         let createReq = UUID()
         let ephPane = MuxPaneID()
         try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
@@ -1416,7 +1422,8 @@ final class MuxTests: XCTestCase {
         }, "Legacy GUI must be rejected during an active ephemeral lease")
 
         // 3. Modern GUI (with workspaceSync) attaches during the lease and receives sync when lease ends.
-        var (guiFD, guiDecoder, attachedM, _) = try openGuiConnection(socketPath: daemon.socketPath)
+        let (guiFD, initialGuiDecoder, attachedM, _) = try openGuiConnection(socketPath: daemon.socketPath)
+        var guiDecoder = initialGuiDecoder
         defer { close(guiFD) }
         XCTAssertEqual(attachedM.paneIDs, [ephPane])
 
@@ -1436,9 +1443,11 @@ final class MuxTests: XCTestCase {
 
         // 4. Retiring an *unsubscribed* ephemeral pane via another client must clear its lease
         //    so a legacy GUI can attach while the original lease owner remains connected.
-        var (ownerFD, ownerDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        let (ownerFD, initialOwnerDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        var ownerDecoder = initialOwnerDecoder
         defer { close(ownerFD) }
-        var (closerFD, closerDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        let (closerFD, initialCloserDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        var closerDecoder = initialCloserDecoder
         defer { close(closerFD) }
         let unsubPane = MuxPaneID()
         let unsubReq = UUID()
@@ -1481,10 +1490,11 @@ final class MuxTests: XCTestCase {
         }
 
         // 1. Attach modern GUI with 4 sleeping panes (3 to retire together, 1 anchor).
-        var (guiFD, guiDecoder, _, _) = try openGuiConnection(
+        let (guiFD, initialGuiDecoder, _, _) = try openGuiConnection(
             socketPath: daemon.socketPath,
             awaitAttachReady: true
         )
+        var guiDecoder = initialGuiDecoder
         defer { close(guiFD) }
 
         let anchorPane = MuxPaneID()
@@ -1528,7 +1538,8 @@ final class MuxTests: XCTestCase {
         }
 
         // 2. Control client A creates an ephemeral pane ephA and subscribes to all 3 retiring panes.
-        var (ctrlAFD, ctrlADecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        let (ctrlAFD, initialCtrlADecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        var ctrlADecoder = initialCtrlADecoder
         defer { close(ctrlAFD) }
 
         let ephA = MuxPaneID()
@@ -1610,7 +1621,8 @@ final class MuxTests: XCTestCase {
         try sendAll(fillBatch, fd: ctrlAFD)
 
         // Open control client B and verify ctrlA is STILL alive (ephA still in manifest) before the commit.
-        var (ctrlBFD, ctrlBDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        let (ctrlBFD, initialCtrlBDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        var ctrlBDecoder = initialCtrlBDecoder
         defer { close(ctrlBFD) }
         usleep(200_000)
         let preCheck = UUID()

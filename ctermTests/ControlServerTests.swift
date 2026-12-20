@@ -821,8 +821,6 @@ final class ControlServerTests: XCTestCase {
     }
 
     private struct IsolatedCliDaemon {
-        let appBin: URL
-        let muxBin: URL
         let cliBin: URL
         let muxSock: String
         let muxProc: Process
@@ -863,8 +861,6 @@ final class ControlServerTests: XCTestCase {
             throw NSError(domain: "ControlServerTests", code: 1)
         }
         return IsolatedCliDaemon(
-            appBin: appBin,
-            muxBin: muxBin,
             cliBin: cliBin,
             muxSock: muxSock,
             muxProc: muxProc,
@@ -1583,20 +1579,14 @@ final class ControlServerTests: XCTestCase {
     /// Empty PATH="" searches child cwd only (no system fallback), relative PATH resolves after chdir,
     /// and a large PATH + long command stays bounded without crashing the daemon.
     func testCliPathResolutionEmptyRelativeAndBoundedLargeLaunch() throws {
-        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
-        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
-        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
-        let cliBin = productsDir.appendingPathComponent("cTerm.app/Contents/Helpers/cterm")
-        try XCTSkipUnless(
-            FileManager.default.isExecutableFile(atPath: appBin.path)
-                && FileManager.default.isExecutableFile(atPath: muxBin.path),
-            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
-        )
-        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: cliBin.path))
-
-        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
-        let muxSock = "/tmp/cterm-cli-path-\(runID).sock"
-        let workDir = "/tmp/cterm-cli-path-dir-\(runID)"
+        let d = try launchIsolatedCliDaemon(tag: "path")
+        let cliBin = d.cliBin
+        let muxSock = d.muxSock
+        let workDir = "/tmp/cterm-cli-path-dir-\(d.runID)"
+        defer {
+            d.stop()
+            try? FileManager.default.removeItem(atPath: workDir)
+        }
         let subDir = (workDir as NSString).appendingPathComponent("sub")
         try FileManager.default.createDirectory(atPath: subDir, withIntermediateDirectories: true)
 
@@ -1606,21 +1596,6 @@ final class ControlServerTests: XCTestCase {
         let subTool = (subDir as NSString).appendingPathComponent("subtool")
         try "#!/bin/sh\necho FROM_SUB_PATH\n".write(toFile: subTool, atomically: true, encoding: .utf8)
         chmod(subTool, 0o755)
-
-        let muxProc = Process()
-        muxProc.executableURL = muxBin
-        muxProc.arguments = ["serve", "--socket", muxSock]
-        muxProc.standardOutput = FileHandle.nullDevice
-        muxProc.standardError = FileHandle.nullDevice
-        try muxProc.run()
-        defer {
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
-            try? FileManager.default.removeItem(atPath: workDir)
-        }
-        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
-            return XCTFail("cterm-mux failed to bind \(muxSock)")
-        }
 
         let env = Self.cliBaseEnvironment()
 
@@ -1710,38 +1685,18 @@ final class ControlServerTests: XCTestCase {
     /// Numeric duration bounds reject overflow/non-finite inputs before spawning,
     /// and a stalled transport proxy honors --timeout and SIGTERM promptly without hanging on close/write RPCs.
     func testCliStalledTransportCancellationAndNumericDurationBounds() throws {
-        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
-        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
-        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
-        let cliBin = productsDir.appendingPathComponent("cTerm.app/Contents/Helpers/cterm")
-        try XCTSkipUnless(
-            FileManager.default.isExecutableFile(atPath: appBin.path)
-                && FileManager.default.isExecutableFile(atPath: muxBin.path),
-            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
-        )
-        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: cliBin.path))
-
-        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
-        let muxSock = "/tmp/cterm-cli-stall-tr-\(runID).sock"
+        let d = try launchIsolatedCliDaemon(tag: "stall-tr")
+        let cliBin = d.cliBin
+        let muxSock = d.muxSock
+        let runID = d.runID
         let netState = "/tmp/cterm-cli-stall-net-\(runID)"
         let fakeNet = "/tmp/cterm-cli-stall-proxy-\(runID).py"
-        try FileManager.default.createDirectory(atPath: netState, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-
-        let muxProc = Process()
-        muxProc.executableURL = muxBin
-        muxProc.arguments = ["serve", "--socket", muxSock]
-        muxProc.standardOutput = FileHandle.nullDevice
-        muxProc.standardError = FileHandle.nullDevice
-        try muxProc.run()
         defer {
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
+            d.stop()
             unlink(fakeNet)
             try? FileManager.default.removeItem(atPath: netState)
         }
-        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
-            return XCTFail("cterm-mux failed to bind \(muxSock)")
-        }
+        try FileManager.default.createDirectory(atPath: netState, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
         let env = Self.cliBaseEnvironment(netStateDir: netState, netPath: fakeNet)
 

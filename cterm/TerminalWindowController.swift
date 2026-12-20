@@ -908,7 +908,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         guard let sessionFile = source.ompSessionFile, !sessionFile.isEmpty else {
             return .error(kind: "not_agent", message: "Pane \(paneNumber) has no active omp session")
         }
-        guard var (workspace, windowIndex) = structuralProposal() else {
+        guard structuralProposal() != nil else {
             return .error(kind: "failed", message: "Workspace is not attached")
         }
 
@@ -955,16 +955,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 return .ok(block: newSurface.paneNumber, tab: insertAt + 1)
             }
 
-            let targetTab = tabs[tabIndex]
-            let targetTabID = targetTab.id
+            let targetTabID = tabs[tabIndex].id
             let sourcePaneID = source.paneID
             let axis: PaneTree<GhosttySurfaceView>.Axis =
                 direction == "down" ? .stacked : .sideBySide
             let muxAxis: MuxSplitAxis = axis == .sideBySide ? .sideBySide : .stacked
-            guard workspace.windows[windowIndex].tabs.contains(where: { $0.id == targetTabID }) else {
-                newSurface.shutdown()
-                return .error(kind: "not_found", message: "Source tab disappeared before split")
-            }
             let replacement = MuxPaneNode.split(
                 axis: muxAxis,
                 firstFraction: 0.5,
@@ -988,7 +983,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 return workspace
             }) { [weak self, weak source, newSurface] _ in
                 guard let self, let source,
-                      let tab = self.tabs.first(where: { $0.id == targetTab.id }) else {
+                      let tab = self.tabs.first(where: { $0.id == targetTabID }) else {
                     newSurface.shutdown()
                     return
                 }

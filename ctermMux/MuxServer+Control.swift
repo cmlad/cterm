@@ -65,30 +65,26 @@ extension MuxServer {
             )
             return
         }
-        let previousDefer = deferControlDrain
-        deferControlDrain = true
-        manifest = next
-        manifestRevision &+= 1
-        if !retiring.isEmpty {
-            _ = retirePanes(retiring)
-        }
-        send(.controlOk(requestID: requestID), to: candidate)
-        if let gui = client, gui.attached {
-            send(
-                .workspaceSync(
-                    manifest: manifest,
-                    revision: manifestRevision,
-                    requestFocus: requestFocus ? true : nil
-                ),
-                to: gui
-            )
-        }
-        if !retiring.isEmpty {
-            scheduleIdleExitIfNeeded()
-        }
-        deferControlDrain = previousDefer
-        if !deferControlDrain {
-            drainPendingControlWork()
+        withControlDrainDeferred {
+            manifest = next
+            manifestRevision &+= 1
+            if !retiring.isEmpty {
+                _ = retirePanes(retiring)
+            }
+            send(.controlOk(requestID: requestID), to: candidate)
+            if let gui = client, gui.attached {
+                send(
+                    .workspaceSync(
+                        manifest: manifest,
+                        revision: manifestRevision,
+                        requestFocus: requestFocus ? true : nil
+                    ),
+                    to: gui
+                )
+            }
+            if !retiring.isEmpty {
+                scheduleIdleExitIfNeeded()
+            }
         }
     }
 

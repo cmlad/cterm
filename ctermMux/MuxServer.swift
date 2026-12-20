@@ -698,20 +698,19 @@ nonisolated final class MuxServer: @unchecked Sendable {
             },
             completion: { [weak self] result in
                 guard let self else { return }
-                self.deferControlDrain = true
-                switch result {
-                case .failure(let error):
-                    for launch in commit.launches {
-                        self.requestedPaneSizes.removeValue(forKey: launch.paneID)
+                self.withControlDrainDeferred {
+                    switch result {
+                    case .failure(let error):
+                        for launch in commit.launches {
+                            self.requestedPaneSizes.removeValue(forKey: launch.paneID)
+                        }
+                        completion(.failure(error))
+                    case .success(let staged):
+                        let stagedPanes = staged.compactMap { $0.value as? MuxPane }
+                        completion(.success(stagedPanes))
                     }
-                    completion(.failure(error))
-                case .success(let staged):
-                    let stagedPanes = staged.compactMap { $0.value as? MuxPane }
-                    completion(.success(stagedPanes))
+                    self.inFlightTransaction = nil
                 }
-                self.inFlightTransaction = nil
-                self.deferControlDrain = false
-                self.drainPendingControlWork()
             }
         )
         inFlightTransaction = transaction
@@ -812,49 +811,56 @@ nonisolated final class MuxServer: @unchecked Sendable {
         return wasActive
     }
 
+    func withControlDrainDeferred<T>(_ body: () -> T) -> T {
+        let previous = deferControlDrain
+        deferControlDrain = true
+        let result = body()
+        deferControlDrain = previous
+        if !deferControlDrain && inFlightTransaction == nil {
+            drainPendingControlWork()
+        }
+        return result
+    }
+
     @discardableResult
     func retirePanes(_ ids: Set<MuxPaneID>, deferBootstrapAdvance: Bool = false) -> Bool {
         guard !ids.isEmpty else { return false }
-        let previousDefer = deferControlDrain
-        deferControlDrain = true
-        var retiredActiveBootstrap = false
-        var notifications: [(Client, MuxPaneID, Int32?)] = []
-        // Remove all retiring panes from authoritative maps first so any subscriber
-        // backpressure disconnect triggered during notification never observes a split state.
-        for id in ids {
-            if let gui = client {
-                retiredActiveBootstrap = retireBootstrap(for: id, from: gui) || retiredActiveBootstrap
-            }
-            let exitStatus = panes[id]?.exitedStatus
-            if let subscribers = paneSubscribers.removeValue(forKey: id) {
-                for subKey in subscribers {
-                    guard let sub = controlClients[subKey] else { continue }
-                    sub.subscribedPanes.remove(id)
-                    sub.ephemeralPanes.remove(id)
-                    if !sub.closed {
-                        notifications.append((sub, id, exitStatus))
+        return withControlDrainDeferred {
+            var retiredActiveBootstrap = false
+            var notifications: [(Client, MuxPaneID, Int32?)] = []
+            // Remove all retiring panes from authoritative maps first so any subscriber
+            // backpressure disconnect triggered during notification never observes a split state.
+            for id in ids {
+                if let gui = client {
+                    retiredActiveBootstrap = retireBootstrap(for: id, from: gui) || retiredActiveBootstrap
+                }
+                let exitStatus = panes[id]?.exitedStatus
+                if let subscribers = paneSubscribers.removeValue(forKey: id) {
+                    for subKey in subscribers {
+                        guard let sub = controlClients[subKey] else { continue }
+                        sub.subscribedPanes.remove(id)
+                        sub.ephemeralPanes.remove(id)
+                        if !sub.closed {
+                            notifications.append((sub, id, exitStatus))
+                        }
                     }
                 }
+                for ctrl in controlClients.values {
+                    ctrl.ephemeralPanes.remove(id)
+                }
+                pendingEphemeralRetirements.remove(id)
+                panes.removeValue(forKey: id)?.terminate()
+                generations.removeValue(forKey: id)
             }
-            for ctrl in controlClients.values {
-                ctrl.ephemeralPanes.remove(id)
+            for (sub, id, exitStatus) in notifications where !sub.closed {
+                send(.controlPaneClosed(paneID: id, status: exitStatus), to: sub)
             }
-            pendingEphemeralRetirements.remove(id)
-            panes.removeValue(forKey: id)?.terminate()
-            generations.removeValue(forKey: id)
+            if !deferBootstrapAdvance, retiredActiveBootstrap, let gui = client, !gui.closed {
+                startNextBootstrap(for: gui)
+                finishAttachIfReady(gui)
+            }
+            return retiredActiveBootstrap
         }
-        for (sub, id, exitStatus) in notifications where !sub.closed {
-            send(.controlPaneClosed(paneID: id, status: exitStatus), to: sub)
-        }
-        if !deferBootstrapAdvance, retiredActiveBootstrap, let gui = client, !gui.closed {
-            startNextBootstrap(for: gui)
-            finishAttachIfReady(gui)
-        }
-        deferControlDrain = previousDefer
-        if !deferControlDrain {
-            drainPendingControlWork()
-        }
-        return retiredActiveBootstrap
     }
 
     func installCallbacks(for pane: MuxPane) {
