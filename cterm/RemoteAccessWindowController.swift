@@ -10,6 +10,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     static func show() {
         let controller = shared ?? RemoteAccessWindowController()
         shared = controller
+        controller.isWindowOpen = true
         controller.refresh(startOfferIfHosting: true)
         controller.window?.center()
         controller.showWindow(nil)
@@ -68,6 +69,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private let linuxStatus = RemoteAccessWindowController.status()
 
     private var pairingTask: Task<Void, Never>?
+    private var offerGeneration: UInt64 = 0
+    private var isWindowOpen = false
     private var lastOfferDeniedLabel: String?
     private var swarmObserver: NSObjectProtocol?
 
@@ -367,21 +370,26 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func startLiveOffer() {
+        guard isWindowOpen else { return }
         pairingTask?.cancel()
+        offerGeneration &+= 1
+        let gen = offerGeneration
         lastOfferDeniedLabel = nil
         pairingTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let joined = try await self.access.startJoinOffer(
                     onCode: { [weak self] code in
-                        guard let self else { return }
+                        guard let self, self.offerGeneration == gen, self.isWindowOpen else { return }
                         self.showCode(code)
                         self.setStatus(self.macStatus, "Scan or paste this URL on another Mac on the same network. Single-use, valid for 10 minutes.")
                     },
                     onPending: { [weak self] pending in
-                        self?.confirmPendingJoin(pending)
+                        guard let self, self.offerGeneration == gen, self.isWindowOpen else { return }
+                        self.confirmPendingJoin(pending)
                     }
                 )
+                guard self.offerGeneration == gen else { return }
                 self.showCode(nil)
                 if let joined {
                     self.setStatus(self.macStatus, "Admitted \(joined.label) to the swarm. Click New Join Code to add another Mac.")
@@ -391,11 +399,14 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                     self.setStatus(self.macStatus, "Join code ended or expired. Click New Join Code to create another.")
                 }
             } catch {
+                guard self.offerGeneration == gen else { return }
                 self.showCode(nil)
                 self.setStatus(self.macStatus, error.localizedDescription)
             }
-            self.pairingTask = nil
-            self.refreshMembersOnly()
+            if self.offerGeneration == gen {
+                self.pairingTask = nil
+                self.refreshMembersOnly()
+            }
         }
     }
 
@@ -433,7 +444,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 result = error.localizedDescription
             }
             button.isEnabled = true
-            refresh(startOfferIfHosting: true)
+            refresh(startOfferIfHosting: isWindowOpen)
             setStatus(status, result)
         }
     }
@@ -571,6 +582,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        isWindowOpen = false
+        offerGeneration &+= 1
         pairingTask?.cancel()
         pairingTask = nil
         access.cancelPairing()

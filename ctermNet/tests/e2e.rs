@@ -636,3 +636,62 @@ async fn swarm_interrupted_cutover_recovery_and_post_cutover_fail_closed() {
     }
     assert!(!marker.exists(), "corrupt swarm.log must fail closed even with legacy authorized_devices");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_host_started_before_relay_init_recovers_without_restart() {
+    // Models Stage 2 -> Stage 3 migration: serving host installs genesis and starts serving
+    // BEFORE `relay init-swarm` runs on the relay. The watcher receives retryable 503 (NOT 403)
+    // and recovers automatically once Stage 3 activates genesis on the relay — no host restart.
+    let world = World::new().await;
+    let host = world.machine("host", false);
+    let client = world.machine("client", false);
+    let host_key = host.node_key().unwrap();
+
+    let genesis = swarm::create_genesis(
+        &host_key,
+        "host",
+        true,
+        RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
+        vec![MemberRecord {
+            id: id(&client),
+            label: "client".into(),
+            role: Role::Admin,
+            serves: false,
+        }],
+    )
+    .unwrap();
+    let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
+    swarm::install_verified_log(&host, &gbytes).unwrap();
+    swarm::install_verified_log(&client, &gbytes).unwrap();
+
+    // Stage 2: host starts serving BEFORE relay has swarm.enabled / swarm.log!
+    let short_lease = LeaseConfig {
+        ttl: Duration::from_millis(800),
+        heartbeat: Duration::from_millis(200),
+    };
+    world.host_with_lease(host.clone(), short_lease).await;
+
+    // Wait long enough for the host's watcher to hit the uninitialized relay multiple times.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Stage 3: activate genesis on relay WITHOUT restarting the host.
+    relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
+
+    // Give watcher a moment to connect and emit LeaseValid, then verify client dials cleanly.
+    let mut connected = None;
+    for _ in 0..30 {
+        if let Ok(stream) = dial::connect(client.clone(), id(&host), &[], Duration::from_secs(5)).await {
+            connected = Some(stream);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut stream = connected.expect("host must recover and admit sessions once relay activates genesis");
+    stream.send.write_all(b"ok").await.unwrap();
+    let mut buf = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), stream.recv.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"ok");
+}

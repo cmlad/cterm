@@ -449,15 +449,37 @@ impl ControlClient {
         &self,
         state: &StateDir,
         initial_entries: Vec<SignedEntry>,
+        target_epoch: u64,
+        target_tip_hash: &str,
+        has_more: bool,
+        timeout: Duration,
+    ) -> Result<VerifiedSwarm, ControlError> {
+        let local = load_state_swarm(state)?
+            .ok_or_else(|| anyhow!("swarm mode is not enabled on this machine"))?;
+        self.catch_up_from(
+            state,
+            local,
+            initial_entries,
+            target_epoch,
+            target_tip_hash,
+            has_more,
+            Instant::now() + timeout,
+        )
+        .await
+    }
+
+    async fn catch_up_from(
+        &self,
+        state: &StateDir,
+        mut local: VerifiedSwarm,
+        initial_entries: Vec<SignedEntry>,
         mut target_epoch: u64,
         target_tip_hash: &str,
         mut has_more: bool,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<VerifiedSwarm, ControlError> {
-        let deadline = Instant::now() + timeout;
+        let start_epoch = local.epoch;
         let mut target_tip_hash = target_tip_hash.to_string();
-        let mut local = load_state_swarm(state)?
-            .ok_or_else(|| anyhow!("swarm mode is not enabled on this machine"))?;
 
         apply_entries_in_place(&mut local, &initial_entries)?;
 
@@ -504,6 +526,10 @@ impl ControlClient {
             )));
         }
 
+        // Fast path: unchanged epoch needs no lock or disk re-verification.
+        if local.epoch == start_epoch {
+            return Ok(local);
+        }
         let persisted = save_state_swarm_monotonic(state, &local)?;
         Ok(persisted)
     }
@@ -525,8 +551,7 @@ impl ControlClient {
             )));
         }
         let resp: LogResp = serde_json::from_slice(&body).context("parsing log response")?;
-        let rem = remaining_timeout(deadline, "swarm pull catch-up")?;
-        self.catch_up_to(state, resp.entries, resp.epoch, &resp.tip_hash, resp.has_more, rem)
+        self.catch_up_from(state, local, resp.entries, resp.epoch, &resp.tip_hash, resp.has_more, deadline)
             .await
     }
 
@@ -564,9 +589,8 @@ impl ControlClient {
             return Err(ControlError::Transport(anyhow!("relay freshness nonce mismatch")));
         }
 
-        let rem = remaining_timeout(deadline, "freshness catch-up")?;
         let verified = self
-            .catch_up_to(state, resp.entries, resp.epoch, &resp.tip_hash, resp.has_more, rem)
+            .catch_up_from(state, local, resp.entries, resp.epoch, &resp.tip_hash, resp.has_more, deadline)
             .await?;
 
         let self_id = state.node_key()?.public();
@@ -959,7 +983,11 @@ pub mod server {
     const MAX_PENDING_CHALLENGES: usize = 4096;
     const MAX_CHALLENGES_PER_ID: usize = 32;
     const MAX_PREAUTH_CONNECTIONS: usize = 64;
+    const MAX_ACTIVE_WATCHES: usize = 128;
     const PREAUTH_IO_TIMEOUT: Duration = Duration::from_secs(10);
+    const WATCH_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+    const WATCH_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+    const WATCH_CATCHUP_BATCH: usize = 64;
 
     struct RelaySwarmInner {
         state: Option<VerifiedSwarm>,
@@ -1030,6 +1058,12 @@ pub mod server {
             let verified = swarm::verify_log(&bytes, None)?;
             guard.state = Some(verified);
             Ok(())
+        }
+
+        pub async fn is_initialized(&self) -> Result<bool> {
+            self.reload_if_needed().await?;
+            let guard = self.inner.read().await;
+            Ok(guard.state.is_some())
         }
 
         pub async fn is_active_member(&self, id: &EndpointId) -> Result<bool> {
@@ -1194,6 +1228,7 @@ pub mod server {
         let bound = listener.local_addr()?;
         let acceptor = TlsAcceptor::from(Arc::new(tls));
         let preauth_sem = Arc::new(tokio::sync::Semaphore::new(MAX_PREAUTH_CONNECTIONS));
+        let watch_sem = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_WATCHES));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(async move {
             loop {
@@ -1211,6 +1246,7 @@ pub mod server {
                 let _ = tcp.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let store = store.clone();
+                let watch_sem = watch_sem.clone();
                 let mut conn_shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
                     let tls_stream = tokio::select! {
@@ -1222,7 +1258,7 @@ pub mod server {
                     };
                     tokio::select! {
                         _ = conn_shutdown.changed() => {}
-                        res = handle_connection(tls_stream, store, permit) => {
+                        res = handle_connection(tls_stream, store, permit, watch_sem) => {
                             if let Err(err) = res {
                                 eprintln!("cterm-net relay control: {err:#}");
                             }
@@ -1254,6 +1290,7 @@ pub mod server {
         mut tls: tokio_rustls::server::TlsStream<TcpStream>,
         store: Arc<RelaySwarmStore>,
         preauth_permit: tokio::sync::OwnedSemaphorePermit,
+        watch_sem: Arc<tokio::sync::Semaphore>,
     ) -> Result<()> {
         let intake_deadline = Instant::now() + PREAUTH_IO_TIMEOUT;
         let head_rem = intake_deadline.saturating_duration_since(Instant::now());
@@ -1299,6 +1336,16 @@ pub mod server {
             let Ok(id) = req_obj.id.parse::<EndpointId>() else {
                 return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad id\"}").await;
             };
+            if !store.is_initialized().await.unwrap_or(false) {
+                // Retryable 503 during Stage 2->3 migration cutover before relay genesis is activated.
+                return write_json_response(
+                    &mut tls,
+                    503,
+                    "Service Unavailable",
+                    b"{\"error\":\"swarm not yet initialized on relay\"}",
+                )
+                .await;
+            }
             if !store.is_active_member(&id).await.unwrap_or(false) {
                 return write_json_response(&mut tls, 403, "Forbidden", b"{\"error\":\"not an active member\"}").await;
             }
@@ -1403,8 +1450,17 @@ pub mod server {
                 if !upgrade_ok {
                     return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"missing upgrade header\"}").await;
                 }
+                let Ok(watch_permit) = watch_sem.try_acquire_owned() else {
+                    return write_json_response(
+                        &mut tls,
+                        503,
+                        "Service Unavailable",
+                        b"{\"error\":\"too many active watch streams\"}",
+                    )
+                    .await;
+                };
                 let since = parse_since(query);
-                handle_watch(tls, leftover, store, caller, since).await
+                handle_watch(tls, leftover, store, caller, since, watch_permit).await
             }
             _ => write_json_response(&mut tls, 404, "Not Found", b"{\"error\":\"not found\"}").await,
         }
@@ -1421,15 +1477,27 @@ pub mod server {
         0
     }
 
+    async fn write_watch_frame<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> Result<()> {
+        tokio::time::timeout(WATCH_WRITE_TIMEOUT, async {
+            writer.write_all(bytes).await?;
+            writer.flush().await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(|_| anyhow!("watch stream write timed out"))??;
+        Ok(())
+    }
+
     async fn handle_watch(
         mut tls: tokio_rustls::server::TlsStream<TcpStream>,
         leftover: Vec<u8>,
         store: Arc<RelaySwarmStore>,
         caller: EndpointId,
         since: u64,
+        _watch_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<()> {
-        // Subscribe BEFORE snapshotting so no committed entry is missed.
-        let (mut rx, catchup, mut last_sent_epoch) = {
+        // Subscribe BEFORE reading catch-up so no committed entry is missed.
+        let (mut rx, mut cursor, target_epoch) = {
             let guard = store.inner.read().await;
             let Some(current) = guard.state.as_ref() else {
                 return Ok(());
@@ -1439,36 +1507,60 @@ pub mod server {
             }
             let rx = guard.tx.subscribe();
             let start = (since as usize).min(current.entries.len());
-            let catchup: Vec<SignedEntry> = current.entries[start..].to_vec();
-            (rx, catchup, current.epoch)
+            (rx, start, current.epoch)
         };
 
         let upgrade_head = format!(
             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {WATCH_UPGRADE_PROTO}\r\n\r\n"
         );
-        tls.write_all(upgrade_head.as_bytes()).await?;
-        tls.flush().await?;
+        write_watch_frame(&mut tls, upgrade_head.as_bytes()).await?;
 
         let (read_half, mut write_half) = tokio::io::split(tls);
         let mut reader = BufReader::new(std::io::Cursor::new(leftover).chain(read_half));
 
-        for entry in catchup {
-            let line = format!("{}\n", serde_json::to_string(&WatchServerMsg::Entry { entry })?);
-            write_half.write_all(line.as_bytes()).await?;
+        // Stream catch-up in bounded batches rather than cloning the entire history at once.
+        let mut last_sent_epoch = since;
+        while cursor < target_epoch as usize {
+            let batch: Vec<SignedEntry> = {
+                let guard = store.inner.read().await;
+                let Some(current) = guard.state.as_ref() else {
+                    return Ok(());
+                };
+                let end = (cursor + WATCH_CATCHUP_BATCH).min(target_epoch as usize).min(current.entries.len());
+                if cursor >= end {
+                    break;
+                }
+                current.entries[cursor..end].to_vec()
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let mut chunk = Vec::new();
+            for entry in batch {
+                if let Some(ep) = entry_epoch(&entry) {
+                    last_sent_epoch = last_sent_epoch.max(ep);
+                }
+                serde_json::to_writer(&mut chunk, &WatchServerMsg::Entry { entry })?;
+                chunk.push(b'\n');
+                cursor += 1;
+            }
+            write_watch_frame(&mut write_half, &chunk).await?;
         }
-        write_half.flush().await?;
 
         let mut line_buf = Vec::new();
+        let mut idle_deadline = tokio::time::Instant::now() + WATCH_IDLE_TIMEOUT;
         loop {
             tokio::select! {
+                _ = tokio::time::sleep_until(idle_deadline) => {
+                    return Ok(());
+                }
                 recv = rx.recv() => {
                     match recv {
                         Ok(entry) => {
                             if let Some(ep) = entry_epoch(&entry) && ep > last_sent_epoch {
                                 last_sent_epoch = ep;
                                 let line = format!("{}\n", serde_json::to_string(&WatchServerMsg::Entry { entry })?);
-                                write_half.write_all(line.as_bytes()).await?;
-                                write_half.flush().await?;
+                                write_watch_frame(&mut write_half, line.as_bytes()).await?;
                                 if !store.is_active_member(&caller).await.unwrap_or(false) {
                                     return Ok(());
                                 }
@@ -1485,17 +1577,18 @@ pub mod server {
                     if line.is_empty() {
                         continue;
                     }
+                    idle_deadline = tokio::time::Instant::now() + WATCH_IDLE_TIMEOUT;
                     let msg: WatchClientMsg = serde_json::from_str(&line)?;
                     match msg {
                         WatchClientMsg::Ping { nonce } => {
-                            // Flush any pending broadcast entries before pong so client tip matches.
+                            let mut pending_out = Vec::new();
                             loop {
                                 match rx.try_recv() {
                                     Ok(entry) => {
                                         if let Some(ep) = entry_epoch(&entry) && ep > last_sent_epoch {
                                             last_sent_epoch = ep;
-                                            let s = format!("{}\n", serde_json::to_string(&WatchServerMsg::Entry { entry })?);
-                                            write_half.write_all(s.as_bytes()).await?;
+                                            serde_json::to_writer(&mut pending_out, &WatchServerMsg::Entry { entry })?;
+                                            pending_out.push(b'\n');
                                         }
                                     }
                                     Err(broadcast::error::TryRecvError::Empty) => break,
@@ -1511,15 +1604,17 @@ pub mod server {
                                 (cur.is_member(&caller), cur.epoch, cur.tip_hash_hex())
                             };
                             if !is_member {
-                                write_half.flush().await?;
+                                if !pending_out.is_empty() {
+                                    let _ = write_watch_frame(&mut write_half, &pending_out).await;
+                                }
                                 return Ok(());
                             }
-                            let pong = format!(
-                                "{}\n",
-                                serde_json::to_string(&WatchServerMsg::Pong { nonce, epoch, tip_hash })?
-                            );
-                            write_half.write_all(pong.as_bytes()).await?;
-                            write_half.flush().await?;
+                            serde_json::to_writer(
+                                &mut pending_out,
+                                &WatchServerMsg::Pong { nonce, epoch, tip_hash },
+                            )?;
+                            pending_out.push(b'\n');
+                            write_watch_frame(&mut write_half, &pending_out).await?;
                         }
                     }
                 }

@@ -347,10 +347,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard let code = RemoteAccessWindowController.promptJoinSwarmCode() else { return }
         Task { @MainActor in
             do {
-                let status = try await RemoteAccess.shared.joinSwarm(code: code)
-                if let first = status.peerHosts.first {
-                    connectToPeerHost(first)
-                }
+                _ = try await RemoteAccess.shared.joinSwarm(code: code)
+                ensureConnectPanelController().present()
             } catch {
                 let failure = NSAlert(error: error)
                 failure.messageText = "Could Not Join Swarm"

@@ -93,6 +93,7 @@ final class RemoteAccess {
 
     private(set) var latestSwarmStatus: SwarmStatus?
     private(set) var lastSwarmError: String?
+    private var reconcilingServes = false
 
     var localName: String { Host.current().localizedName ?? ProcessInfo.processInfo.hostName }
 
@@ -215,6 +216,24 @@ final class RemoteAccess {
         latestSwarmStatus = incoming
         lastSwarmError = nil
         NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
+
+        // Reconcile local hosting preference if a previous `set-serves` commit failed while offline.
+        if incoming.stale != true,
+           incoming.self_role == "admin",
+           let committedServes = incoming.self_serves,
+           committedServes != hostingEnabled,
+           !reconcilingServes {
+            reconcilingServes = true
+            let desired = hostingEnabled
+            Task { @MainActor [weak self] in
+                defer { self?.reconcilingServes = false }
+                guard let self, self.isSwarmEnabled, self.hostingEnabled == desired else { return }
+                if let out = try? await self.net(["swarm", "set-serves", desired ? "true" : "false"]),
+                   let updated = try? JSONDecoder().decode(SwarmStatus.self, from: Data(out.utf8)) {
+                    self.applySwarmStatus(updated)
+                }
+            }
+        }
     }
 
     private func handleSwarmRevoked(_ message: String) {
@@ -387,6 +406,7 @@ final class RemoteAccess {
             }
             try? await Task.sleep(for: .milliseconds(50))
         }
+        throw RemoteAccessError("cterm-net serve did not publish listen addresses within 3 seconds.")
     }
 
     private func startServe() throws {
