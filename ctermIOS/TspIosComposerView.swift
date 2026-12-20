@@ -95,6 +95,10 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
             action()
         } else {
             afterAckActions.append(action)
+            if pendingLocalExpectedTexts.isEmpty && !hasUnsentLocalEdit && lastSyncedProgramText != currentLocalText {
+                pendingEditRetries = 0
+                sendCoalescedEdit()
+            }
         }
     }
 
@@ -283,6 +287,7 @@ struct TspIosComposerView: View {
                     coordinatorBinding: $coordinator,
                     hasLocalText: $hasLocalText
                 )
+                .id("\(surfaceID):\(node.id)")
                 .frame(minHeight: 38, maxHeight: 120)
             }
             .background(TspIosPalette.editorBg)
@@ -371,14 +376,16 @@ private final class ComposerUITextView: UITextView {
     var onInsertNewline: (() -> Void)?
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        for press in presses {
-            if let key = press.key, key.keyCode == .keyboardReturnOrEnter {
-                if key.modifierFlags.contains(.shift) {
-                    onInsertNewline?()
-                } else {
-                    onSubmit?()
+        if markedTextRange == nil {
+            for press in presses {
+                if let key = press.key, key.keyCode == .keyboardReturnOrEnter {
+                    if key.modifierFlags.contains(.shift) {
+                        onInsertNewline?()
+                    } else {
+                        onSubmit?()
+                    }
+                    return
                 }
-                return
             }
         }
         super.pressesBegan(presses, with: event)

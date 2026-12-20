@@ -208,6 +208,7 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
         struct CellRun {
             var startCol: Int
             var text: String
+            var isAscii: Bool
             var isBold: Bool
             var fgKey: UInt32
             var fgColor: UIColor
@@ -283,9 +284,10 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
                                 }
 
                                 // Batch contiguous single-column ASCII runs sharing style and color.
+                                let isAscii = (str.count == 1 && str.utf8.count == 1)
                                 if let lastIdx = runs.indices.last,
-                                   str.count == 1,
-                                   str.utf8.count == 1,
+                                   isAscii,
+                                   runs[lastIdx].isAscii,
                                    runs[lastIdx].startCol + runs[lastIdx].text.count == colIdx,
                                    runs[lastIdx].isBold == isBold,
                                    runs[lastIdx].fgKey == fgKey {
@@ -294,6 +296,7 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
                                     runs.append(CellRun(
                                         startCol: colIdx,
                                         text: str,
+                                        isAscii: isAscii,
                                         isBold: isBold,
                                         fgKey: fgKey,
                                         fgColor: fgColor
@@ -314,7 +317,7 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
                         let font = run.isBold ? boldFont : baseFont
                         let ctFont = font as CTFont
                         let utf16 = Array(run.text.utf16)
-                        if run.text.utf8.count == utf16.count, !utf16.isEmpty {
+                        if run.isAscii, !utf16.isEmpty {
                             var glyphs = [CGGlyph](repeating: 0, count: utf16.count)
                             if CTFontGetGlyphsForCharacters(ctFont, utf16, &glyphs, utf16.count) {
                                 let positions = Self.glyphPositions(

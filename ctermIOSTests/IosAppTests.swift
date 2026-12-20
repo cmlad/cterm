@@ -891,6 +891,37 @@ final class IosAppTests: XCTestCase {
         XCTAssertEqual(run2[0].x, 40.0 * cellWidth, accuracy: 0.0001)
         XCTAssertEqual(run2[39].x, 79.0 * cellWidth, accuracy: 0.0001)
     }
+
+    @MainActor
+    func testComposerSubmitAfterRetryExhaustionResyncsAndSendsCR() async throws {
+        var emittedPty: [Data] = []
+        let session = TspSession(role: .mirror) { data in
+            emittedPty.append(data)
+        }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"sf":"main","mode":"screen","listen":true,"app":"omp"}"#.utf8),
+            updateSequence: 1,
+            transient: false
+        ))
+
+        let coordinator = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: session)
+        coordinator.applyProgramText("", cursor: 0)
+        coordinator.handleLocalChange(newText: "retry me", cursor: 8)
+        coordinator.submit()
+
+        // Let initial edit + 2 retry timeouts expire (~3.8s total) without producer echo.
+        try await Task.sleep(for: .milliseconds(3_900))
+        let preRetryCount = emittedPty.count
+        XCTAssertFalse(emittedPty.contains(Data([0x0D])), "CR must not be sent while producer never echoed draft")
+
+        // User taps Send again without editing text: must re-emit ev:edit and send CR once echoed.
+        coordinator.submit()
+        XCTAssertGreaterThan(emittedPty.count, preRetryCount, "Retry submit must re-emit ev:edit")
+        XCTAssertFalse(emittedPty.contains(Data([0x0D])), "CR must wait for producer echo")
+
+        coordinator.applyProgramText("retry me", cursor: 8)
+        XCTAssertTrue(emittedPty.contains(Data([0x0D])), "CR must be sent once producer echoes the resynced draft")
+    }
 }
 
 // MARK: - Test Helpers
