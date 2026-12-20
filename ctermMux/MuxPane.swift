@@ -334,7 +334,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
     var onDisplay: (@Sendable (MuxPaneID, Data) -> Void)?
     var onPtyOutput: (@Sendable (MuxPaneID, Data) -> Void)?
     var onPromptStart: (@Sendable (MuxPaneID) -> Void)?
-    var onOutputAfterInput: (@Sendable (MuxPaneID, UInt64) -> Void)?
+    var onNonEchoOutput: (@Sendable (MuxPaneID, UInt64) -> Void)?
     var onTspApplied: (@Sendable (MuxTspApplied) -> Void)?
     var onClipboardRequest: (@Sendable (MuxClipboardRequest, [Data]) -> Void)?
     var onExit: (@Sendable (MuxPaneID, Int32) -> Void)?
@@ -654,17 +654,15 @@ nonisolated final class MuxPane: @unchecked Sendable {
             if count > 0 {
                 let data = Data(buffer.prefix(count))
                 let nonEchoBytes = consumeKernelEchoPrefix(from: data)
-                var wokeAfterInput = false
                 if nonEchoBytes > 0 {
                     outputSequence &+= UInt64(nonEchoBytes)
                     lastOutputUptimeNs = DispatchTime.now().uptimeNanoseconds
-                    wokeAfterInput = awaitingOutputAfterInput
                     awaitingOutputAfterInput = false
                 }
                 if published {
                     onPtyOutput?(id, data)
-                    if wokeAfterInput {
-                        onOutputAfterInput?(id, outputSequence)
+                    if nonEchoBytes > 0 {
+                        onNonEchoOutput?(id, outputSequence)
                     }
                 } else if capturePrePublish, !prePublishOverflowed {
                     if data.count <= MuxLimits.serverQueueBytes - prePublishBuffer.count {
@@ -802,7 +800,13 @@ nonisolated final class MuxPane: @unchecked Sendable {
             }
             guard pendingEchoOffset < pendingEchoBytes.count else { break }
             let expected = pendingEchoBytes[pendingEchoBytes.startIndex + pendingEchoOffset]
-            if actual == expected {
+            if (expected == 0x7F || expected == 0x08) && actual == 0x08 {
+                // Canonical ECHOE erases with `\b \b` (0x08 0x20 0x08).
+                i += 1
+                pendingEchoOffset += 1
+                pendingEchoExpansion = Data([0x20, 0x08])
+                pendingEchoExpansionOffset = 0
+            } else if actual == expected {
                 i += 1
                 pendingEchoOffset += 1
                 if expected == 0x0D {
@@ -811,11 +815,11 @@ nonisolated final class MuxPane: @unchecked Sendable {
             } else if expected == 0x0D && actual == 0x0A {
                 i += 1
                 pendingEchoOffset += 1
-            } else if (expected == 0x7F || expected == 0x08) && actual == 0x08 {
-                // Canonical ECHOE erases with `\b \b` (0x08 0x20 0x08).
+            } else if expected == 0x0A && actual == 0x0D {
+                // ONLCR translates echoed LF (0x0A) into CRLF (0x0D 0x0A).
                 i += 1
                 pendingEchoOffset += 1
-                pendingEchoExpansion = Data([0x20, 0x08])
+                pendingEchoExpansion = Data([0x0A])
                 pendingEchoExpansionOffset = 0
             } else if expected == 0x7F && actual == 0x5E {
                 // ECHOCTL renders DEL as `^?`.

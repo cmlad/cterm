@@ -40,12 +40,18 @@ private final class DelayedLaunches: @unchecked Sendable {
 }
 
 final class MuxTests: XCTestCase {
-    private var leftoverMessages: [Int32: [MuxMessage]] = [:]
-
-    override func tearDown() {
-        leftoverMessages.removeAll()
-        super.tearDown()
+    private struct TestMuxReceiver {
+        var decoder = MuxFrameDecoder()
+        var leftovers: [MuxMessage] = []
     }
+
+    private func closeIfOpen(_ fd: inout Int32) {
+        if fd >= 0 {
+            close(fd)
+            fd = -1
+        }
+    }
+
     func testEndpointResolutionDistinguishesDefaultAndOverride() throws {
         let home = "/tmp/cterm-endpoint-test"
         let expected = home + "/Library/Application Support/cterm/mux-v1.sock"
@@ -412,7 +418,7 @@ final class MuxTests: XCTestCase {
         }
         defer { close(fd) }
         try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)), fd: fd)
-        var decoder = MuxFrameDecoder()
+        var decoder = TestMuxReceiver()
         let helloMessages = try receiveMessages(fd: fd, decoder: &decoder) {
             if case .serverHello = $0 { return true }
             return false
@@ -434,25 +440,27 @@ final class MuxTests: XCTestCase {
         })
         XCTAssertFalse(initial.contains { if case .attachReady = $0 { return true }; return false })
 
-        let staleFD = try connectUnixSocket(path: socketPath, timeout: 1)
-        var staleDecoder = MuxFrameDecoder()
-        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)), fd: staleFD)
-        _ = try receiveMessages(fd: staleFD, decoder: &staleDecoder) {
-            if case .serverHello = $0 { return true }
-            return false
+        do {
+            let staleFD = try connectUnixSocket(path: socketPath, timeout: 1)
+            defer { close(staleFD) }
+            var staleDecoder = TestMuxReceiver()
+            try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)), fd: staleFD)
+            _ = try receiveMessages(fd: staleFD, decoder: &staleDecoder) {
+                if case .serverHello = $0 { return true }
+                return false
+            }
+            try sendAll(try MuxFrameEncoder.control(
+                .attach(kind: .resume, token: UUID())
+            ), fd: staleFD)
+            let staleReply = try receiveMessages(fd: staleFD, decoder: &staleDecoder) {
+                if case .attachRejected = $0 { return true }
+                return false
+            }
+            XCTAssertTrue(staleReply.contains {
+                if case .attachRejected(let error) = $0 { return error.code == "displaced" }
+                return false
+            })
         }
-        try sendAll(try MuxFrameEncoder.control(
-            .attach(kind: .resume, token: UUID())
-        ), fd: staleFD)
-        let staleReply = try receiveMessages(fd: staleFD, decoder: &staleDecoder) {
-            if case .attachRejected = $0 { return true }
-            return false
-        }
-        XCTAssertTrue(staleReply.contains {
-            if case .attachRejected(let error) = $0 { return error.code == "displaced" }
-            return false
-        })
-        close(staleFD)
 
         let firstPane = MuxPaneID()
         let firstManifest = manifest(panes: [firstPane])
@@ -596,7 +604,7 @@ final class MuxTests: XCTestCase {
         }.last)
         let replacementFD = try connectUnixSocket(path: socketPath, timeout: 1)
         defer { close(replacementFD) }
-        var replacementDecoder = MuxFrameDecoder()
+        var replacementDecoder = TestMuxReceiver()
         try sendAll(
             try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)),
             fd: replacementFD
@@ -663,7 +671,7 @@ final class MuxTests: XCTestCase {
         // attachment token instead of leaving two sockets attached.
         let resumedFD = try connectUnixSocket(path: socketPath, timeout: 1)
         defer { close(resumedFD) }
-        var resumedDecoder = MuxFrameDecoder()
+        var resumedDecoder = TestMuxReceiver()
         try sendAll(
             try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)),
             fd: resumedFD
@@ -743,26 +751,23 @@ final class MuxTests: XCTestCase {
 
     private func receiveMessages(
         fd: Int32,
-        decoder: inout MuxFrameDecoder,
+        decoder receiver: inout TestMuxReceiver,
         until complete: (MuxMessage) -> Bool
     ) throws -> [MuxMessage] {
         let deadline = Date().addingTimeInterval(2)
         var messages: [MuxMessage] = []
-        if var queued = leftoverMessages.removeValue(forKey: fd) {
-            while !queued.isEmpty {
-                let message = queued.removeFirst()
-                messages.append(message)
-                if complete(message) {
-                    if !queued.isEmpty { leftoverMessages[fd] = queued }
-                    return messages
-                }
+        while !receiver.leftovers.isEmpty {
+            let message = receiver.leftovers.removeFirst()
+            messages.append(message)
+            if complete(message) {
+                return messages
             }
         }
         var bytes = [UInt8](repeating: 0, count: 64 * 1024)
         while Date() < deadline {
             let count = recv(fd, &bytes, bytes.count, 0)
             if count > 0 {
-                let frames = try decoder.append(Data(bytes.prefix(count)))
+                let frames = try receiver.decoder.append(Data(bytes.prefix(count)))
                 var decoded: [MuxMessage] = []
                 for frame in frames {
                     guard frame.tag == MuxFrameTag.control.rawValue else { continue }
@@ -772,7 +777,7 @@ final class MuxTests: XCTestCase {
                     messages.append(message)
                     if complete(message) {
                         if idx + 1 < decoded.count {
-                            leftoverMessages[fd] = Array(decoded[(idx + 1)...])
+                            receiver.leftovers.append(contentsOf: decoded[(idx + 1)...])
                         }
                         return messages
                     }
@@ -1043,9 +1048,9 @@ final class MuxTests: XCTestCase {
         return (process, socketPath, directory)
     }
 
-    private func openControlConnection(socketPath: String) throws -> (fd: Int32, decoder: MuxFrameDecoder) {
+    private func openControlConnection(socketPath: String) throws -> (fd: Int32, decoder: TestMuxReceiver) {
         let fd = try connectUnixSocket(path: socketPath, timeout: 2)
-        var decoder = MuxFrameDecoder()
+        var decoder = TestMuxReceiver()
         try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)), fd: fd)
         _ = try receiveMessages(fd: fd, decoder: &decoder) {
             if case .serverHello = $0 { return true }
@@ -1065,9 +1070,9 @@ final class MuxTests: XCTestCase {
         socketPath: String,
         capabilities: [String]? = [MuxCapability.workspaceSync],
         awaitAttachReady: Bool = false
-    ) throws -> (fd: Int32, decoder: MuxFrameDecoder, manifest: MuxWorkspaceManifest, revision: UInt64?) {
+    ) throws -> (fd: Int32, decoder: TestMuxReceiver, manifest: MuxWorkspaceManifest, revision: UInt64?) {
         let fd = try connectUnixSocket(path: socketPath, timeout: 5.0)
-        var decoder = MuxFrameDecoder()
+        var decoder = TestMuxReceiver()
         try sendAll(try MuxFrameEncoder.control(
             .clientHello(major: MuxProtocolVersion.major, capabilities: capabilities)
         ), fd: fd)
@@ -1270,16 +1275,55 @@ final class MuxTests: XCTestCase {
         XCTAssertEqual(listedManifest.windows[0].tabs[0].customTitle?.count, bigTitle1.count)
         XCTAssertEqual(listedManifest.windows[0].tabs[1].customTitle, "small-2")
 
-        let (guiFD, _, attachedM, attachedRev) = try openGuiConnection(socketPath: daemon.socketPath)
+        let (guiFD, initialGuiDecoder, attachedM, attachedRev) = try openGuiConnection(socketPath: daemon.socketPath)
+        var guiDecoder = initialGuiDecoder
         defer { close(guiFD) }
         XCTAssertEqual(attachedM.paneIDs.count, 2)
+        // Complete pane bootstrap so per-pane replies like `.paneResizeApplied` are delivered live.
+        for _ in attachedM.paneIDs {
+            let boot = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+                if case .paneBootstrapEnd = $0 { return true }
+                return false
+            }
+            for msg in boot {
+                if case .paneBootstrapEnd(let paneID, let gen) = msg {
+                    try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: paneID, generation: gen)), fd: guiFD)
+                }
+            }
+        }
+        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .attachReady = $0 { return true }
+            return false
+        }
 
-        // Same-pane-set GUI `.layoutUpdate` that pushes the manifest over the frame headroom cap
-        // must be ignored so the workspace remains listable.
-        var oversizedLayout = attachedM
-        oversizedLayout.windows[0].tabs[1].customTitle = String(repeating: "C", count: 1_800_000)
-        try sendAll(try MuxFrameEncoder.control(.layoutUpdate(oversizedLayout, baseRevision: attachedRev)), fd: guiFD)
-        usleep(100_000)
+        // Same-pane-set GUI `.layoutUpdate` with ASCII control chars that JSON-escape 6x (`\u0001`)
+        // to exceed the 3.5 MiB headroom cap (~3.9 MB JSON from 650 KB UTF-8, still < 4 MiB wire
+        // frame limit) must be caught by the *6 pre-check and rejected.
+        var oversizedEscapedLayout = attachedM
+        oversizedEscapedLayout.windows[0].tabs[0].customTitle = "small-1"
+        oversizedEscapedLayout.windows[0].tabs[1].customTitle = String(repeating: "\u{0001}", count: 650_000)
+        try sendAll(try MuxFrameEncoder.control(.layoutUpdate(oversizedEscapedLayout, baseRevision: attachedRev)), fd: guiFD)
+        // Deterministic server-side ordering barrier on the same GUI socket: paneResize is processed
+        // strictly after layoutUpdate on MuxServer's single queue.
+        let barrierPane = try XCTUnwrap(attachedM.paneIDs.first)
+        let barrierSize = MuxPaneSize(
+            rows: 25,
+            columns: 81,
+            cellWidthPixels: 16,
+            cellHeightPixels: 32,
+            cellWidthPoints: 8,
+            cellHeightPoints: 16
+        )
+        try sendAll(try MuxFrameEncoder.control(.paneResize(paneID: barrierPane, size: barrierSize)), fd: guiFD)
+        let resizeAck = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+            if case .paneResizeApplied(let id, let sz) = $0 { return id == barrierPane && sz == barrierSize }
+            return false
+        }
+        XCTAssertTrue(resizeAck.contains {
+            if case .paneResizeApplied(let id, let sz) = $0 { return id == barrierPane && sz == barrierSize }
+            return false
+        })
+
         let listReq2 = UUID()
         try sendAll(try MuxFrameEncoder.control(.controlList(requestID: listReq2)), fd: ctrlFD)
         let listMsgs2 = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
@@ -1291,6 +1335,31 @@ final class MuxTests: XCTestCase {
             return nil
         }.last)
         XCTAssertEqual(listedManifest2.windows[0].tabs[1].customTitle, "small-2")
+
+        // Same escaped oversized manifest sent on `.detach` must also be rejected; wait for server
+        // EOF on guiFD as a deterministic barrier proving `.detach` completed before listing.
+        try sendAll(try MuxFrameEncoder.control(.detach(oversizedEscapedLayout, baseRevision: attachedRev)), fd: guiFD)
+        var eofBuf = [UInt8](repeating: 0, count: 64)
+        let eofDeadline = Date().addingTimeInterval(2.0)
+        var sawEOF = false
+        while Date() < eofDeadline {
+            let n = recv(guiFD, &eofBuf, eofBuf.count, 0)
+            if n == 0 { sawEOF = true; break }
+            if n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK { sawEOF = true; break }
+        }
+        XCTAssertTrue(sawEOF, "Server must close guiFD after processing .detach")
+
+        let listReq3 = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlList(requestID: listReq3)), fd: ctrlFD)
+        let listMsgs3 = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
+            if case .controlListResult(let id, _, _) = $0 { return id == listReq3 }
+            return false
+        }
+        let listedManifest3 = try XCTUnwrap(listMsgs3.compactMap { msg -> MuxWorkspaceManifest? in
+            if case .controlListResult(let id, let m, _) = msg, id == listReq3 { return m }
+            return nil
+        }.last)
+        XCTAssertEqual(listedManifest3.windows[0].tabs[1].customTitle, "small-2")
     }
 
     /// A control connection sending `.attach` must be rejected without displacing
@@ -1328,7 +1397,9 @@ final class MuxTests: XCTestCase {
         }
 
         // Attach control connection, create an ephemeral pane, then send out-of-role `.attach`.
-        let (ctrlFD, initialCtrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        let (rawCtrlFD, initialCtrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        var ctrlFD = rawCtrlFD
+        defer { closeIfOpen(&ctrlFD) }
         var ctrlDecoder = initialCtrlDecoder
         let createReq = UUID()
         let ephPane = MuxPaneID()
@@ -1357,7 +1428,7 @@ final class MuxTests: XCTestCase {
         })
 
         // Close control socket; ephemeral pane must be retired and GUI viewer must receive workspaceSync (not displaced!).
-        close(ctrlFD)
+        closeIfOpen(&ctrlFD)
 
         let guiSync = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
             if case .workspaceSync(let m, _, _) = $0 { return !m.paneIDs.contains(ephPane) }
@@ -1381,7 +1452,9 @@ final class MuxTests: XCTestCase {
         }
 
         // 1. Control client starts an ephemeral pane while headless.
-        let (ctrlFD, initialCtrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        let (rawCtrlFD, initialCtrlDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        var ctrlFD = rawCtrlFD
+        defer { closeIfOpen(&ctrlFD) }
         var ctrlDecoder = initialCtrlDecoder
         let createReq = UUID()
         let ephPane = MuxPaneID()
@@ -1407,7 +1480,7 @@ final class MuxTests: XCTestCase {
         // 2. Legacy GUI (no workspaceSync capability) attempts attach -> must be rejected.
         let legacyFD = try connectUnixSocket(path: daemon.socketPath, timeout: 5.0)
         defer { close(legacyFD) }
-        var legacyDecoder = MuxFrameDecoder()
+        var legacyDecoder = TestMuxReceiver()
         try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major, capabilities: nil)), fd: legacyFD)
         _ = try receiveMessages(fd: legacyFD, decoder: &legacyDecoder) {
             if case .serverHello = $0 { return true }; return false
@@ -1422,24 +1495,25 @@ final class MuxTests: XCTestCase {
         }, "Legacy GUI must be rejected during an active ephemeral lease")
 
         // 3. Modern GUI (with workspaceSync) attaches during the lease and receives sync when lease ends.
-        let (guiFD, initialGuiDecoder, attachedM, _) = try openGuiConnection(socketPath: daemon.socketPath)
-        var guiDecoder = initialGuiDecoder
-        defer { close(guiFD) }
-        XCTAssertEqual(attachedM.paneIDs, [ephPane])
+        do {
+            let (guiFD, initialGuiDecoder, attachedM, _) = try openGuiConnection(socketPath: daemon.socketPath)
+            var guiDecoder = initialGuiDecoder
+            defer { close(guiFD) }
+            XCTAssertEqual(attachedM.paneIDs, [ephPane])
 
-        // Disconnect lease owner; modern GUI receives workspaceSync removing ephPane with requestFocus == nil.
-        close(ctrlFD)
-        let syncMsgs = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
-            if case .workspaceSync(let m, _, _) = $0 { return m.paneIDs.isEmpty }
-            return false
-        }
-        XCTAssertTrue(syncMsgs.contains {
-            if case .workspaceSync(let m, _, let reqFocus) = $0 {
-                return m.paneIDs.isEmpty && reqFocus != true
+            // Disconnect lease owner; modern GUI receives workspaceSync removing ephPane with requestFocus == nil.
+            closeIfOpen(&ctrlFD)
+            let syncMsgs = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
+                if case .workspaceSync(let m, _, _) = $0 { return m.paneIDs.isEmpty }
+                return false
             }
-            return false
-        })
-        close(guiFD)
+            XCTAssertTrue(syncMsgs.contains {
+                if case .workspaceSync(let m, _, let reqFocus) = $0 {
+                    return m.paneIDs.isEmpty && reqFocus != true
+                }
+                return false
+            })
+        }
 
         // 4. Retiring an *unsubscribed* ephemeral pane via another client must clear its lease
         //    so a legacy GUI can attach while the original lease owner remains connected.

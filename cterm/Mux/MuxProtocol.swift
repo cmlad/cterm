@@ -667,7 +667,7 @@ nonisolated enum MuxMessage: Codable, Sendable {
         awaitingOutputAfterInput: Bool,
         outputSeq: UInt64
     )
-    case controlOutputAfterInput(paneID: MuxPaneID, outputSeq: UInt64)
+    case controlOutput(paneID: MuxPaneID, outputSeq: UInt64)
     case controlPromptStart(paneID: MuxPaneID)
     case controlPaneClosed(paneID: MuxPaneID, status: Int32?)
     case controlError(requestID: UUID, error: MuxErrorPayload)

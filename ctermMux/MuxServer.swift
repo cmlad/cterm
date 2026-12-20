@@ -816,7 +816,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
         deferControlDrain = true
         let result = body()
         deferControlDrain = previous
-        if !deferControlDrain && inFlightTransaction == nil {
+        if !deferControlDrain {
             drainPendingControlWork()
         }
         return result
@@ -839,7 +839,6 @@ nonisolated final class MuxServer: @unchecked Sendable {
                     for subKey in subscribers {
                         guard let sub = controlClients[subKey] else { continue }
                         sub.subscribedPanes.remove(id)
-                        sub.ephemeralPanes.remove(id)
                         if !sub.closed {
                             notifications.append((sub, id, exitStatus))
                         }
@@ -887,10 +886,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 self.queueLiveEvent(.control(frame), to: sub)
             }
         }
-        pane.onOutputAfterInput = { [weak self] id, outputSeq in
+        pane.onNonEchoOutput = { [weak self] id, outputSeq in
             guard let self, let subscribers = self.paneSubscribers[id] else { return }
             guard let frame = try? MuxFrameEncoder.control(
-                .controlOutputAfterInput(paneID: id, outputSeq: outputSeq)
+                .controlOutput(paneID: id, outputSeq: outputSeq)
             ) else { return }
             for subKey in subscribers {
                 guard let sub = self.controlClients[subKey], !sub.closed else { continue }
@@ -1037,7 +1036,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
         var estimatedBytes = candidateManifest.windows.count * 256
         for window in candidateManifest.windows {
             for tab in window.tabs {
-                estimatedBytes += 256 + (tab.customTitle?.utf8.count ?? 0) * 2
+                // JSON can expand a single ASCII control byte to 6 bytes (`\u00XX`).
+                estimatedBytes += 256 + (tab.customTitle?.utf8.count ?? 0) * 6
                 estimatedBytes += tab.root.paneIDs.count * 128
             }
         }

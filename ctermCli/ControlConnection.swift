@@ -1319,24 +1319,57 @@ nonisolated final class ControlConnection {
                                 bytes: Data(prefix)
                             )
                             socketWriteQueue.append(frame)
-                            socketWriteQueue.flushOnce(fd: sockFD)
                         }
-                        // Drain queued input before reporting a clean detach so bytes preceding Ctrl-]
-                        // are never silently discarded on socket backpressure.
-                        let drainDeadlineNs = cliDeadlineNs(afterSeconds: 2.0)
-                        while socketWriteQueue.pendingBytes > 0 && !socketWriteQueue.broken {
-                            let now = cliMonotonicNowNs()
-                            if now >= drainDeadlineNs {
+                        // Send an ordered zero-byte controlSend barrier behind all prior paneInput
+                        // frames and wait for cterm-mux to acknowledge it (while watching for any
+                        // preceding paneInputBackpressure error) so input buffered in a local or
+                        // remote proxy is never dropped on detach.
+                        let syncReqID = UUID()
+                        let syncFrame = try MuxFrameEncoder.control(
+                            .controlSend(requestID: syncReqID, paneID: paneID, data: Data())
+                        )
+                        socketWriteQueue.append(syncFrame)
+                        socketWriteQueue.flushOnce(fd: sockFD)
+
+                        let syncDeadlineNs = cliDeadlineNs(afterSeconds: 2.0)
+                        while true {
+                            try drainPaneDisplayFrames(for: paneID) { _ in }
+                            while !pendingControlMessages.isEmpty {
+                                let msg = pendingControlMessages.removeFirst()
+                                switch msg {
+                                case .error(let err) where err.code == "paneInputBackpressure":
+                                    FileHandle.standardError.write(Data("cterm: \(err.message)\n".utf8))
+                                    return 1
+                                case .controlOk(let reqID, _) where reqID == syncReqID:
+                                    return 0
+                                case .controlError(let reqID, let err) where reqID == syncReqID:
+                                    if err.code == "paneExited" || err.code == "notFound" {
+                                        return 0
+                                    }
+                                    FileHandle.standardError.write(Data("cterm: \(err.message)\n".utf8))
+                                    return 1
+                                default:
+                                    continue
+                                }
+                            }
+                            if socketWriteQueue.broken || eofReached {
                                 FileHandle.standardError.write(
                                     Data("cterm: detached before queued input could be delivered to cterm-mux\n".utf8)
                                 )
                                 return 1
                             }
-                            let waitMs = Int32(min(UInt64(Int32.max), (drainDeadlineNs - now) / 1_000_000 + 1))
+                            let now = cliMonotonicNowNs()
+                            if now >= syncDeadlineNs {
+                                FileHandle.standardError.write(
+                                    Data("cterm: detached before queued input could be delivered to cterm-mux\n".utf8)
+                                )
+                                return 1
+                            }
+                            let waitMs = Int32(min(UInt64(Int32.max), (syncDeadlineNs - now) / 1_000_000 + 1))
                             let drainPolled = try pollControlEvents(
-                                watchSocket: false,
+                                watchSocket: true,
                                 watchStdin: false,
-                                stdoutQueue: stdoutQueue,
+                                stdoutQueue: nil,
                                 socketWriteQueue: socketWriteQueue,
                                 sigPipe: sigPipe,
                                 timeoutMs: waitMs
@@ -1346,13 +1379,6 @@ nonisolated final class ControlConnection {
                             }
                             socketWriteQueue.flushOnce(fd: sockFD)
                         }
-                        if socketWriteQueue.broken {
-                            FileHandle.standardError.write(
-                                Data("cterm: detached before queued input could be delivered to cterm-mux\n".utf8)
-                            )
-                            return 1
-                        }
-                        return 0
                     }
                     if !chunk.isEmpty {
                         let frame = try MuxFrameEncoder.paneBytes(
@@ -1423,31 +1449,20 @@ nonisolated final class ControlConnection {
         var observedSeq = sub.outputSeq
 
         while true {
-            var receivedBytes: UInt64 = 0
-            try drainPaneDisplayFrames(for: paneID) { receivedBytes &+= UInt64($0.count) }
-            if receivedBytes > 0 && !waitingForOutputAfterInput {
-                observedSeq &+= receivedBytes
-                switch condition {
-                case .output:
-                    if sinceSeq == nil || observedSeq > sinceSeq! {
-                        return WaitOutcome(exitCode: 0, reason: "output", paneExitStatus: nil)
-                    }
-                case .idle(let ms):
-                    idleDeadlineNs = cliDeadlineNs(afterMilliseconds: ms)
-                case .exit, .prompt:
-                    break
-                }
-            }
+            // Drain raw PTY display frames so the receive buffer stays bounded, but drive
+            // sequence and idle transitions strictly from daemon-authored `.controlOutput`
+            // notifications so kernel echo from other clients never advances `observedSeq`.
+            try drainPaneDisplayFrames(for: paneID) { _ in }
 
             while !pendingControlMessages.isEmpty {
                 let msg = pendingControlMessages.removeFirst()
                 switch msg {
-                case .controlOutputAfterInput(let id, let outputSeq) where id == paneID:
+                case .controlOutput(let id, let outputSeq) where id == paneID:
                     waitingForOutputAfterInput = false
                     if outputSeq > observedSeq { observedSeq = outputSeq }
                     switch condition {
                     case .output:
-                        if sinceSeq == nil || outputSeq > sinceSeq! {
+                        if sinceSeq == nil || observedSeq > sinceSeq! {
                             return WaitOutcome(exitCode: 0, reason: "output", paneExitStatus: nil)
                         }
                     case .idle(let ms):
