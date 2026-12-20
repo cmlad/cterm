@@ -1208,7 +1208,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         window?.close()
     }
 
-    func applyWorkspaceSync(_ manifest: MuxWindowManifest) throws {
+    func applyWorkspaceSync(_ manifest: MuxWindowManifest, requestFocus: Bool = false) throws {
         var surfacesByID: [MuxPaneID: GhosttySurfaceView] = [:]
         var existingTabsByID: [MuxTabID: TerminalTab] = [:]
         for tab in tabs {
@@ -1308,7 +1308,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                     responderDetached = currentResponder == nil
                 }
                 let focusChanged = focused !== previousFocusedSurface
-                if (focusChanged || responderDetached), window?.firstResponder !== focused {
+                if (focusChanged || responderDetached || requestFocus), window?.firstResponder !== focused {
                     if focused.tspOverlayView?.focusNativeEditorIfEligible() == true {
                         focused.markFocusedForTspEditor()
                     } else {

@@ -229,6 +229,7 @@ nonisolated enum ControlConnectionError: LocalizedError {
     case captureFailed(String)
     case disconnected(String)
     case timeout(String)
+    case interrupted(Int32)
     case io(Int32)
 
     var errorDescription: String? {
@@ -240,6 +241,7 @@ nonisolated enum ControlConnectionError: LocalizedError {
         case .captureFailed(let msg): msg
         case .disconnected(let msg): msg
         case .timeout(let msg): msg
+        case .interrupted(let sig): "Interrupted by signal \(sig)."
         case .io(let code): String(cString: strerror(code))
         }
     }
@@ -492,13 +494,21 @@ nonisolated final class ControlConnection {
 
     // MARK: - Low-level framing & I/O
 
-    private func writeAll(_ data: Data, timeoutMs: Int = 15_000) throws {
+    private func writeAll(
+        _ data: Data,
+        timeoutMs: Int = 15_000,
+        deadlineNs explicitDeadlineNs: UInt64? = nil,
+        sigPipe: SignalPipe? = nil
+    ) throws {
         guard sockFD >= 0 else { throw ControlConnectionError.disconnected(formattedDisconnectReason()) }
-        let deadlineNs = cliMonotonicNowNs() &+ UInt64(max(1, timeoutMs)) &* 1_000_000
+        let deadlineNs = explicitDeadlineNs ?? cliDeadlineNs(afterMilliseconds: timeoutMs)
         try data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var offset = 0
             while offset < raw.count {
+                if let sig = sigPipe?.drainSignal() {
+                    throw ControlConnectionError.interrupted(sig)
+                }
                 let n = Darwin.send(sockFD, base.advanced(by: offset), raw.count - offset, 0)
                 if n > 0 {
                     offset += n
@@ -512,14 +522,29 @@ nonisolated final class ControlConnection {
                     }
                     let remainingMs = Int32(min(UInt64(Int32.max), (deadlineNs - now) / 1_000_000 + 1))
                     var fds: [pollfd] = [pollfd(fd: sockFD, events: Int16(POLLOUT), revents: 0)]
+                    let stderrIndex: Int?
                     if proxyStderrFD >= 0 {
+                        stderrIndex = fds.count
                         fds.append(pollfd(fd: proxyStderrFD, events: Int16(POLLIN), revents: 0))
+                    } else {
+                        stderrIndex = nil
+                    }
+                    let sigIndex: Int?
+                    if let sigPipe {
+                        sigIndex = fds.count
+                        fds.append(pollfd(fd: sigPipe.readFD, events: Int16(POLLIN), revents: 0))
+                    } else {
+                        sigIndex = nil
                     }
                     let ready = fds.withUnsafeMutableBufferPointer { buf in
                         poll(buf.baseAddress, nfds_t(buf.count), remainingMs)
                     }
                     if ready < 0, errno == EINTR { continue }
-                    if fds.count > 1, (fds[1].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                    if let sigIndex, (fds[sigIndex].revents & Int16(POLLIN)) != 0,
+                       let sig = sigPipe?.drainSignal() {
+                        throw ControlConnectionError.interrupted(sig)
+                    }
+                    if let stderrIndex, (fds[stderrIndex].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
                         drainProxyStderr()
                     }
                     if (fds[0].revents & Int16(POLLERR | POLLHUP)) != 0 {
@@ -768,8 +793,13 @@ nonisolated final class ControlConnection {
         }
     }
 
-    private func awaitReply(requestID: UUID, timeoutMs: Int = 30_000) throws -> MuxMessage {
-        let deadline = cliMonotonicNowNs() &+ UInt64(max(1, timeoutMs)) &* 1_000_000
+    private func awaitReply(
+        requestID: UUID,
+        timeoutMs: Int = 30_000,
+        deadlineNs explicitDeadlineNs: UInt64? = nil,
+        sigPipe: SignalPipe? = nil
+    ) throws -> MuxMessage {
+        let deadline = explicitDeadlineNs ?? cliDeadlineNs(afterMilliseconds: timeoutMs)
         var deferred: [MuxMessage] = []
         defer {
             if !deferred.isEmpty {
@@ -777,6 +807,9 @@ nonisolated final class ControlConnection {
             }
         }
         while true {
+            if let sig = sigPipe?.drainSignal() {
+                throw ControlConnectionError.interrupted(sig)
+            }
             while !pendingControlMessages.isEmpty {
                 let msg = pendingControlMessages.removeFirst()
                 if let msgReqID = Self.replyRequestID(of: msg) {
@@ -799,8 +832,11 @@ nonisolated final class ControlConnection {
             if now >= deadline {
                 throw ControlConnectionError.timeout("Timed out waiting for cterm-mux response.")
             }
-            let waitMs = Int(min(UInt64(Int32.max), (deadline - now) / 1_000_000 + 1))
-            _ = try pollForInput(timeoutMs: waitMs)
+            let waitMs = Int32(min(UInt64(Int32.max), (deadline - now) / 1_000_000 + 1))
+            let polled = try pollControlEvents(watchSocket: true, sigPipe: sigPipe, timeoutMs: waitMs)
+            if let sig = polled.signal {
+                throw ControlConnectionError.interrupted(sig)
+            }
         }
     }
 
@@ -926,6 +962,24 @@ nonisolated final class ControlConnection {
         lines: Int?,
         timeoutMs: Int = 30_000
     ) throws -> (data: Data, rows: UInt16, columns: UInt16, scrollbackRows: Int, exitedStatus: Int32?) {
+        try readScreenInternal(
+            paneID: paneID,
+            format: format,
+            scrollback: scrollback,
+            lines: lines,
+            deadlineNs: cliDeadlineNs(afterMilliseconds: timeoutMs),
+            sigPipe: nil
+        )
+    }
+
+    private func readScreenInternal(
+        paneID: MuxPaneID,
+        format: MuxScreenFormat,
+        scrollback: Bool,
+        lines: Int?,
+        deadlineNs: UInt64,
+        sigPipe: SignalPipe?
+    ) throws -> (data: Data, rows: UInt16, columns: UInt16, scrollbackRows: Int, exitedStatus: Int32?) {
         let reqID = UUID()
         let frame = try MuxFrameEncoder.control(.controlReadScreen(
             requestID: reqID,
@@ -934,8 +988,8 @@ nonisolated final class ControlConnection {
             scrollback: scrollback,
             lines: lines
         ))
-        try writeAll(frame, timeoutMs: min(timeoutMs, 15_000))
-        let reply = try awaitReply(requestID: reqID, timeoutMs: timeoutMs)
+        try writeAll(frame, deadlineNs: deadlineNs, sigPipe: sigPipe)
+        let reply = try awaitReply(requestID: reqID, deadlineNs: deadlineNs, sigPipe: sigPipe)
         guard case .controlReadScreenResult(_, _, let data, let rows, let columns, let scrollbackRows, let exited) = reply else {
             throw ControlConnectionError.protocolError("Unexpected reply to controlReadScreen.")
         }
@@ -1043,24 +1097,19 @@ nonisolated final class ControlConnection {
                         try drainPaneDisplayFrames(for: paneID, handler: emitChunk)
                         flushPendingCR()
                         if mode == .screen {
-                            let screenTimeoutMs: Int
-                            if let deadlineNs {
-                                let now = cliMonotonicNowNs()
-                                if now >= deadlineNs {
-                                    if !keepOpen { close() }
-                                    return OneshotResult(exitCode: 124, output: captured, timedOut: true)
-                                }
-                                screenTimeoutMs = Int(min(UInt64(30_000), (deadlineNs - now) / 1_000_000 + 1))
-                            } else {
-                                screenTimeoutMs = 30_000
+                            let screenDeadlineNs = deadlineNs ?? cliDeadlineNs(afterSeconds: 30)
+                            if cliMonotonicNowNs() >= screenDeadlineNs {
+                                if !keepOpen { close() }
+                                return OneshotResult(exitCode: 124, output: captured, timedOut: true)
                             }
                             do {
-                                let screen = try readScreen(
+                                let screen = try readScreenInternal(
                                     paneID: paneID,
                                     format: .plain,
                                     scrollback: true,
                                     lines: nil,
-                                    timeoutMs: screenTimeoutMs
+                                    deadlineNs: screenDeadlineNs,
+                                    sigPipe: sigPipe
                                 )
                                 if let stdoutQueue {
                                     stdoutQueue.append(screen.data)
@@ -1070,6 +1119,9 @@ nonisolated final class ControlConnection {
                                 } else {
                                     captured = screen.data
                                 }
+                            } catch ControlConnectionError.interrupted(let sig) {
+                                if !keepOpen { close() }
+                                return OneshotResult(exitCode: 128 + sig, output: captured, timedOut: false)
                             } catch ControlConnectionError.timeout {
                                 if !keepOpen { close() }
                                 return OneshotResult(exitCode: 124, output: captured, timedOut: true)
@@ -1097,6 +1149,12 @@ nonisolated final class ControlConnection {
                     }
                     return OneshotResult(exitCode: 1, output: captured, timedOut: false)
                 }
+            }
+
+            if let sig = sigPipe?.drainSignal() {
+                flushPendingCR()
+                if !keepOpen { close() }
+                return OneshotResult(exitCode: 128 + sig, output: captured, timedOut: false)
             }
 
             if let status = exitedStatus, (stdoutQueue?.pendingBytes ?? 0) == 0 {
@@ -1263,6 +1321,37 @@ nonisolated final class ControlConnection {
                             socketWriteQueue.append(frame)
                             socketWriteQueue.flushOnce(fd: sockFD)
                         }
+                        // Drain queued input before reporting a clean detach so bytes preceding Ctrl-]
+                        // are never silently discarded on socket backpressure.
+                        let drainDeadlineNs = cliDeadlineNs(afterSeconds: 2.0)
+                        while socketWriteQueue.pendingBytes > 0 && !socketWriteQueue.broken {
+                            let now = cliMonotonicNowNs()
+                            if now >= drainDeadlineNs {
+                                FileHandle.standardError.write(
+                                    Data("cterm: detached before queued input could be delivered to cterm-mux\n".utf8)
+                                )
+                                return 1
+                            }
+                            let waitMs = Int32(min(UInt64(Int32.max), (drainDeadlineNs - now) / 1_000_000 + 1))
+                            let drainPolled = try pollControlEvents(
+                                watchSocket: false,
+                                watchStdin: false,
+                                stdoutQueue: stdoutQueue,
+                                socketWriteQueue: socketWriteQueue,
+                                sigPipe: sigPipe,
+                                timeoutMs: waitMs
+                            )
+                            if let sig = drainPolled.signal {
+                                return 128 + sig
+                            }
+                            socketWriteQueue.flushOnce(fd: sockFD)
+                        }
+                        if socketWriteQueue.broken {
+                            FileHandle.standardError.write(
+                                Data("cterm: detached before queued input could be delivered to cterm-mux\n".utf8)
+                            )
+                            return 1
+                        }
                         return 0
                     }
                     if !chunk.isEmpty {
@@ -1331,13 +1420,18 @@ nonisolated final class ControlConnection {
             idleDeadlineNs = cliDeadlineNs(afterMilliseconds: remainingMs)
         }
 
+        var observedSeq = sub.outputSeq
+
         while true {
-            var sawOutput = false
-            try drainPaneDisplayFrames(for: paneID) { _ in sawOutput = true }
-            if sawOutput && !waitingForOutputAfterInput {
+            var receivedBytes: UInt64 = 0
+            try drainPaneDisplayFrames(for: paneID) { receivedBytes &+= UInt64($0.count) }
+            if receivedBytes > 0 && !waitingForOutputAfterInput {
+                observedSeq &+= receivedBytes
                 switch condition {
                 case .output:
-                    return WaitOutcome(exitCode: 0, reason: "output", paneExitStatus: nil)
+                    if sinceSeq == nil || observedSeq > sinceSeq! {
+                        return WaitOutcome(exitCode: 0, reason: "output", paneExitStatus: nil)
+                    }
                 case .idle(let ms):
                     idleDeadlineNs = cliDeadlineNs(afterMilliseconds: ms)
                 case .exit, .prompt:
@@ -1350,6 +1444,7 @@ nonisolated final class ControlConnection {
                 switch msg {
                 case .controlOutputAfterInput(let id, let outputSeq) where id == paneID:
                     waitingForOutputAfterInput = false
+                    if outputSeq > observedSeq { observedSeq = outputSeq }
                     switch condition {
                     case .output:
                         if sinceSeq == nil || outputSeq > sinceSeq! {

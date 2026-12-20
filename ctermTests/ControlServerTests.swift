@@ -1353,6 +1353,18 @@ final class ControlServerTests: XCTestCase {
             "NSTextView",
             "Background rename of selected split tab with rounded ratio must not remount or steal first responder"
         )
+
+        // Explicit `cterm focus` on the already-focused pane while search is open MUST restore
+        // the target pane's input responder instead of leaving keystrokes in the search field.
+        let explicitFocusRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "focus", splitPaneID],
+            environment: env
+        )
+        XCTAssertEqual(explicitFocusRes.status, 0, explicitFocusRes.stderr)
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 3.0) {
+            firstResponderName() == "GhosttySurfaceView"
+        }, "Explicit focus must restore target pane responder even when search field was open; got: \(String(describing: firstResponderName()))")
         _ = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "close_search"])
 
         // 4. `cterm run --keep-open` stays visible in GUI after process exits.
@@ -1663,17 +1675,23 @@ final class ControlServerTests: XCTestCase {
             "Expected Exec format error, got: \(hardErrRes.stderr)"
         )
 
-        // Exceeding CTERM_MAX_PATH_COMPONENTS (1024) reports an explicit error instead of ENOENT.
-        let limitPath = ((0..<1026).map { "/tmp/nonexistent-dir-\($0)" } + [goodDir]).joined(separator: ":")
+        // Exceeding CTERM_MAX_PATH_COMPONENTS (1024) reports explicit E2BIG even when an earlier
+        // candidate produced EACCES.
+        let noExecDir = (workDir as NSString).appendingPathComponent("noexec")
+        try FileManager.default.createDirectory(atPath: noExecDir, withIntermediateDirectories: true)
+        let noExecTool = (noExecDir as NSString).appendingPathComponent("mytool")
+        try "#!/bin/sh\necho NO_PERM\n".write(toFile: noExecTool, atomically: true, encoding: .utf8)
+        chmod(noExecTool, 0o644)
+        let limitPath = ([noExecDir] + (0..<1026).map { "/tmp/nonexistent-dir-\($0)" } + [goodDir]).joined(separator: ":")
         let limitRes = try Self.runCLI(
             cliBin: cliBin,
             arguments: ["--socket", muxSock, "run", "--env", "PATH=\(limitPath)", "--", "mytool"],
             environment: env
         )
         XCTAssertNotEqual(limitRes.status, 0)
-        XCTAssertFalse(
-            limitRes.stderr.lowercased().contains("no such file"),
-            "Exceeding PATH component limit must not silently report ENOENT; got: \(limitRes.stderr)"
+        XCTAssertTrue(
+            limitRes.stderr.lowercased().contains("argument list too long"),
+            "Exceeding PATH component limit must report E2BIG; got: \(limitRes.stderr)"
         )
 
         // Bounded large launch: 2000 PATH entries x long basename fails cleanly without daemon crash.
@@ -1840,6 +1858,67 @@ final class ControlServerTests: XCTestCase {
         try? stdinPipe.fileHandleForWriting.close()
         XCTAssertEqual(attachProc.terminationStatus, 128 + SIGTERM, "Stalled attach must exit 128+SIGTERM")
         XCTAssertLessThan(termElapsed, 2.5, "Stalled socket write in attach must not block SIGTERM handling")
+
+        // 2c. `run --screen` when peer forwards paneExit then withholds controlReadScreenResult must
+        //     honor SIGTERM promptly (128+SIGTERM) and retire its ephemeral lease on disconnect.
+        let screenStallNet = "/tmp/cterm-cli-screenstall-\(runID).py"
+        defer { unlink(screenStallNet) }
+        let screenStallScript = """
+        #!/usr/bin/env python3
+        import os, select, socket, struct, sys, time
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(\(String(reflecting: muxSock)))
+        in_fd = sys.stdin.fileno()
+        out_fd = sys.stdout.fileno()
+        s_fd = sock.fileno()
+        c_buf = b""
+        stalled = False
+        while True:
+            if stalled:
+                time.sleep(0.2)
+                continue
+            rlist, _, _ = select.select([in_fd, s_fd], [], [], 1.0)
+            if in_fd in rlist:
+                data = os.read(in_fd, 65536)
+                if not data:
+                    break
+                c_buf += data
+                if b"controlReadScreen" in c_buf:
+                    # Withhold controlReadScreen so CLI blocks awaiting screen reply after paneExit.
+                    stalled = True
+                    continue
+                sock.sendall(data)
+            if s_fd in rlist:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                os.write(out_fd, data)
+        """
+        try screenStallScript.write(toFile: screenStallNet, atomically: true, encoding: .utf8)
+        chmod(screenStallNet, 0o755)
+        let screenEnv = Self.cliBaseEnvironment(netStateDir: netState, netPath: screenStallNet)
+        let screenProc = Process()
+        screenProc.executableURL = cliBin
+        screenProc.arguments = ["-H", "stallbox", "run", "--screen", "--", "/bin/echo", "SCREEN_HI"]
+        screenProc.environment = screenEnv
+        screenProc.standardOutput = FileHandle.nullDevice
+        screenProc.standardError = FileHandle.nullDevice
+        try screenProc.run()
+        usleep(400_000)
+        let screenTermStart = Date()
+        kill(screenProc.processIdentifier, SIGTERM)
+        screenProc.waitUntilExit()
+        let screenTermElapsed = Date().timeIntervalSince(screenTermStart)
+        XCTAssertEqual(screenProc.terminationStatus, 128 + SIGTERM, "Stalled run --screen must exit 128+SIGTERM")
+        XCTAssertLessThan(screenTermElapsed, 2.5, "Stalled run --screen must not hang waiting for screen RPC on SIGTERM")
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 4.0) {
+            guard let ls = try? Self.runCLI(cliBin: cliBin, arguments: ["--socket", muxSock, "ls", "--json"], environment: env),
+                  let arr = (try? JSONSerialization.jsonObject(with: Data(ls.stdout.utf8))) as? [[String: Any]] else {
+                return false
+            }
+            // Only targetPane from 2b remains; screenProc's ephemeral pane must be retired.
+            return arr.count == 1 && (arr[0]["paneID"] as? String) == targetPane
+        })
     }
 
     /// `attach --close-on-eof` must handle both acknowledged close and daemon-rejected close

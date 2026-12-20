@@ -836,6 +836,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
                     }
                 }
             }
+            for ctrl in controlClients.values {
+                ctrl.ephemeralPanes.remove(id)
+            }
             pendingEphemeralRetirements.remove(id)
             panes.removeValue(forKey: id)?.terminate()
             generations.removeValue(forKey: id)
@@ -1024,8 +1027,23 @@ nonisolated final class MuxServer: @unchecked Sendable {
         return encoded.count <= MuxLimits.frameBytes - 512 * 1024
     }
 
+    private func manifestMayExceedFrameHeadroom(_ candidateManifest: MuxWorkspaceManifest) -> Bool {
+        var estimatedBytes = candidateManifest.windows.count * 256
+        for window in candidateManifest.windows {
+            for tab in window.tabs {
+                estimatedBytes += 256 + (tab.customTitle?.utf8.count ?? 0) * 2
+                estimatedBytes += tab.root.paneIDs.count * 128
+            }
+        }
+        return estimatedBytes > (MuxLimits.frameBytes - 512 * 1024) / 2
+    }
+
     func validLayout(_ next: MuxWorkspaceManifest) -> Bool {
-        (try? MuxManifestValidator.validate(next)) == Set(panes.keys)
+        guard (try? MuxManifestValidator.validate(next)) == Set(panes.keys) else { return false }
+        if manifestMayExceedFrameHeadroom(next) {
+            return manifestFitsProtocolFrame(next)
+        }
+        return true
     }
 
     @discardableResult

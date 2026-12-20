@@ -316,7 +316,7 @@ static void exec_with_search_path(
     }
 
     if (exceeded_limit) {
-        child_failure(status_fd, 2, saved_errno ? saved_errno : E2BIG);
+        child_failure(status_fd, 2, E2BIG);
     }
     child_failure(status_fd, 2, saved_errno ? saved_errno : ENOENT);
 }

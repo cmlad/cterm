@@ -294,6 +294,9 @@ nonisolated final class MuxPane: @unchecked Sendable {
     private var pendingEchoBytes = Data()
     private var pendingEchoOffset = 0
     private var expectOptionalEchoLF = false
+    /// Remaining expected bytes for a multi-byte canonical echo expansion (e.g. `^C` or `\b \b`).
+    private var pendingEchoExpansion = Data()
+    private var pendingEchoExpansionOffset = 0
     private var retainedProgress = ""
     private var retainedProgramStatuses: [String: String] = [:]
     /// Latest OSC 1337 SetUserVar per key (e.g. omp's `omp_session_file`), replayed into
@@ -760,11 +763,36 @@ nonisolated final class MuxPane: @unchecked Sendable {
         }
     }
 
+    private func resetPendingEcho() {
+        pendingEchoBytes.removeAll(keepingCapacity: false)
+        pendingEchoOffset = 0
+        expectOptionalEchoLF = false
+        pendingEchoExpansion.removeAll(keepingCapacity: false)
+        pendingEchoExpansionOffset = 0
+    }
+
     private func consumeKernelEchoPrefix(from chunk: Data) -> Int {
-        guard !pendingEchoBytes.isEmpty || expectOptionalEchoLF else { return chunk.count }
+        guard !pendingEchoBytes.isEmpty || expectOptionalEchoLF || pendingEchoExpansionOffset < pendingEchoExpansion.count else {
+            return chunk.count
+        }
         var i = 0
         while i < chunk.count {
             let actual = chunk[chunk.startIndex + i]
+            if pendingEchoExpansionOffset < pendingEchoExpansion.count {
+                let exp = pendingEchoExpansion[pendingEchoExpansion.startIndex + pendingEchoExpansionOffset]
+                if actual == exp {
+                    i += 1
+                    pendingEchoExpansionOffset += 1
+                    if pendingEchoExpansionOffset >= pendingEchoExpansion.count {
+                        pendingEchoExpansion.removeAll(keepingCapacity: false)
+                        pendingEchoExpansionOffset = 0
+                    }
+                    continue
+                } else {
+                    resetPendingEcho()
+                    break
+                }
+            }
             if expectOptionalEchoLF {
                 expectOptionalEchoLF = false
                 if actual == 0x0A {
@@ -783,10 +811,26 @@ nonisolated final class MuxPane: @unchecked Sendable {
             } else if expected == 0x0D && actual == 0x0A {
                 i += 1
                 pendingEchoOffset += 1
+            } else if (expected == 0x7F || expected == 0x08) && actual == 0x08 {
+                // Canonical ECHOE erases with `\b \b` (0x08 0x20 0x08).
+                i += 1
+                pendingEchoOffset += 1
+                pendingEchoExpansion = Data([0x20, 0x08])
+                pendingEchoExpansionOffset = 0
+            } else if expected == 0x7F && actual == 0x5E {
+                // ECHOCTL renders DEL as `^?`.
+                i += 1
+                pendingEchoOffset += 1
+                pendingEchoExpansion = Data([0x3F])
+                pendingEchoExpansionOffset = 0
+            } else if expected < 0x20 && expected != 0x09 && expected != 0x0A && expected != 0x0D && actual == 0x5E {
+                // ECHOCTL renders control bytes 0x01..0x1F as `^@`..`^_`.
+                i += 1
+                pendingEchoOffset += 1
+                pendingEchoExpansion = Data([expected &+ 0x40])
+                pendingEchoExpansionOffset = 0
             } else {
-                pendingEchoBytes.removeAll(keepingCapacity: false)
-                pendingEchoOffset = 0
-                expectOptionalEchoLF = false
+                resetPendingEcho()
                 break
             }
         }
@@ -810,17 +854,18 @@ nonisolated final class MuxPane: @unchecked Sendable {
             atPrompt = false
             awaitingOutputAfterInput = true
             var echoEnabled = false
-            if cterm_pty_echo_enabled(masterFD, &echoEnabled) == 0, echoEnabled,
-               pendingEchoBytes.count - pendingEchoOffset + data.count <= 4096 {
+            if cterm_pty_echo_enabled(masterFD, &echoEnabled) == 0, echoEnabled {
                 if pendingEchoOffset > 0 {
                     pendingEchoBytes.removeFirst(pendingEchoOffset)
                     pendingEchoOffset = 0
                 }
-                pendingEchoBytes.append(data)
+                if pendingEchoBytes.count + data.count <= 65_536 {
+                    pendingEchoBytes.append(data)
+                } else {
+                    resetPendingEcho()
+                }
             } else {
-                pendingEchoBytes.removeAll(keepingCapacity: false)
-                pendingEchoOffset = 0
-                expectOptionalEchoLF = false
+                resetPendingEcho()
             }
         }
         return accepted ? .accepted : .backpressured

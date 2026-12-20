@@ -40,6 +40,12 @@ private final class DelayedLaunches: @unchecked Sendable {
 }
 
 final class MuxTests: XCTestCase {
+    private var leftoverMessages: [Int32: [MuxMessage]] = [:]
+
+    override func tearDown() {
+        leftoverMessages.removeAll()
+        super.tearDown()
+    }
     func testEndpointResolutionDistinguishesDefaultAndOverride() throws {
         let home = "/tmp/cterm-endpoint-test"
         let expected = home + "/Library/Application Support/cterm/mux-v1.sock"
@@ -742,15 +748,34 @@ final class MuxTests: XCTestCase {
     ) throws -> [MuxMessage] {
         let deadline = Date().addingTimeInterval(2)
         var messages: [MuxMessage] = []
+        if var queued = leftoverMessages.removeValue(forKey: fd) {
+            while !queued.isEmpty {
+                let message = queued.removeFirst()
+                messages.append(message)
+                if complete(message) {
+                    if !queued.isEmpty { leftoverMessages[fd] = queued }
+                    return messages
+                }
+            }
+        }
         var bytes = [UInt8](repeating: 0, count: 64 * 1024)
         while Date() < deadline {
             let count = recv(fd, &bytes, bytes.count, 0)
             if count > 0 {
-                for frame in try decoder.append(Data(bytes.prefix(count))) {
+                let frames = try decoder.append(Data(bytes.prefix(count)))
+                var decoded: [MuxMessage] = []
+                for frame in frames {
                     guard frame.tag == MuxFrameTag.control.rawValue else { continue }
-                    let message = try MuxFrameEncoder.decodeControl(frame.payload)
+                    decoded.append(try MuxFrameEncoder.decodeControl(frame.payload))
+                }
+                for (idx, message) in decoded.enumerated() {
                     messages.append(message)
-                    if complete(message) { return messages }
+                    if complete(message) {
+                        if idx + 1 < decoded.count {
+                            leftoverMessages[fd] = Array(decoded[(idx + 1)...])
+                        }
+                        return messages
+                    }
                 }
                 continue
             }
@@ -1242,9 +1267,27 @@ final class MuxTests: XCTestCase {
         XCTAssertEqual(listedManifest.windows[0].tabs[0].customTitle?.count, bigTitle1.count)
         XCTAssertEqual(listedManifest.windows[0].tabs[1].customTitle, "small-2")
 
-        let (guiFD, _, attachedM, _) = try openGuiConnection(socketPath: daemon.socketPath)
+        let (guiFD, _, attachedM, attachedRev) = try openGuiConnection(socketPath: daemon.socketPath)
         defer { close(guiFD) }
         XCTAssertEqual(attachedM.paneIDs.count, 2)
+
+        // Same-pane-set GUI `.layoutUpdate` that pushes the manifest over the frame headroom cap
+        // must be ignored so the workspace remains listable.
+        var oversizedLayout = attachedM
+        oversizedLayout.windows[0].tabs[1].customTitle = String(repeating: "C", count: 1_800_000)
+        try sendAll(try MuxFrameEncoder.control(.layoutUpdate(oversizedLayout, baseRevision: attachedRev)), fd: guiFD)
+        usleep(100_000)
+        let listReq2 = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlList(requestID: listReq2)), fd: ctrlFD)
+        let listMsgs2 = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
+            if case .controlListResult(let id, _, _) = $0 { return id == listReq2 }
+            return false
+        }
+        let listedManifest2 = try XCTUnwrap(listMsgs2.compactMap { msg -> MuxWorkspaceManifest? in
+            if case .controlListResult(let id, let m, _) = msg, id == listReq2 { return m }
+            return nil
+        }.last)
+        XCTAssertEqual(listedManifest2.windows[0].tabs[1].customTitle, "small-2")
     }
 
     /// A control connection sending `.attach` must be rejected without displacing
@@ -1389,6 +1432,42 @@ final class MuxTests: XCTestCase {
             }
             return false
         })
+        close(guiFD)
+
+        // 4. Retiring an *unsubscribed* ephemeral pane via another client must clear its lease
+        //    so a legacy GUI can attach while the original lease owner remains connected.
+        var (ownerFD, ownerDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        defer { close(ownerFD) }
+        var (closerFD, closerDecoder) = try openControlConnection(socketPath: daemon.socketPath)
+        defer { close(closerFD) }
+        let unsubPane = MuxPaneID()
+        let unsubReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
+            requestID: unsubReq,
+            windowID: nil,
+            title: "unsub-lease",
+            launch: .init(paneID: unsubPane, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+            focus: false,
+            subscribe: false,
+            ephemeral: true
+        )), fd: ownerFD)
+        _ = try receiveMessages(fd: ownerFD, decoder: &ownerDecoder) {
+            if case .controlCreateResult(let id, _, _, _) = $0 { return id == unsubReq }
+            return false
+        }
+        let closeReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlClose(requestID: closeReq, paneIDs: [unsubPane])), fd: closerFD)
+        _ = try receiveMessages(fd: closerFD, decoder: &closerDecoder) {
+            if case .controlOk(let id, _) = $0 { return id == closeReq }
+            return false
+        }
+        // Owner is still connected, but lease is cleared -> legacy GUI attach must succeed.
+        let (legacyOkFD, _, legacyOkM, _) = try openGuiConnection(
+            socketPath: daemon.socketPath,
+            capabilities: nil
+        )
+        defer { close(legacyOkFD) }
+        XCTAssertTrue(legacyOkM.paneIDs.isEmpty)
     }
 
     /// A backpressured subscriber closed during retirePanes must not reenter a half-applied

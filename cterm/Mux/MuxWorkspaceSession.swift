@@ -870,10 +870,12 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             controller.close()
         }
 
+        let nextActiveWindowID = displayManifest.effectiveActiveWindowID
         do {
             for windowManifest in displayManifest.windows {
                 if let existing = windowControllers.values.first(where: { $0.muxWindowID == windowManifest.id }) {
-                    try existing.applyWorkspaceSync(windowManifest)
+                    let focusThisWindow = requestFocus && windowManifest.id == nextActiveWindowID
+                    try existing.applyWorkspaceSync(windowManifest, requestFocus: focusThisWindow)
                 } else {
                     let controller = try TerminalWindowController(
                         runtime: runtime,
@@ -891,7 +893,6 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             return
         }
 
-        let nextActiveWindowID = displayManifest.effectiveActiveWindowID
         lastSyncedActiveWindowID = nextActiveWindowID
         if requestFocus,
            muxAttachReady,
