@@ -12,7 +12,7 @@ nonisolated enum MuxProtocolVersion {
     /// `cterm-mux <major>.<build>`. `Scripts/ship.sh` bumps the build whenever cterm-mux sources
     /// change: connecting installs the new binary on remote hosts, and a remote server still running
     /// an older build shows `*`.
-    static let daemonBuildTag = "cterm-mux 1.3"
+    static let daemonBuildTag = "cterm-mux 1.4"
 }
 
 nonisolated enum MuxCapability {
