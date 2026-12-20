@@ -483,10 +483,18 @@ pub(crate) async fn accept(state: &StateDir, conn: Connection) -> Result<()> {
                             offer.write(state)?;
                             Ok(Claim::Claimed(label, serves))
                         }
-                        OfferState::Committed { remote: r, label, epoch } if r == remote => {
+                        OfferState::Committed { remote: r, label, epoch }
+                        | OfferState::Done { remote: r, label, epoch }
+                            if r == remote =>
+                        {
                             Ok(Claim::AlreadyCommitted(label, epoch))
                         }
-                        OfferState::Pending { remote: r, .. } if r == remote => Ok(Claim::Wait),
+                        OfferState::Pending { remote: r, .. }
+                        | OfferState::Committing { remote: r, .. }
+                            if r == remote =>
+                        {
+                            Ok(Claim::Wait)
+                        }
                         _ => Ok(Claim::Denied),
                     }
                 })?;
@@ -557,8 +565,10 @@ pub(crate) async fn accept(state: &StateDir, conn: Connection) -> Result<()> {
             }
             Ok(())
         });
+        conn.close(0u32.into(), b"");
+        return Ok(());
     }
-    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     Ok(())
 }
 

@@ -68,6 +68,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private let linuxStatus = RemoteAccessWindowController.status()
 
     private var pairingTask: Task<Void, Never>?
+    private var lastOfferDeniedLabel: String?
     private var swarmObserver: NSObjectProtocol?
 
     private init() {
@@ -367,29 +368,34 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
 
     private func startLiveOffer() {
         pairingTask?.cancel()
-        pairingTask = Task {
+        lastOfferDeniedLabel = nil
+        pairingTask = Task { [weak self] in
+            guard let self else { return }
             do {
-                let joined = try await access.startJoinOffer(
+                let joined = try await self.access.startJoinOffer(
                     onCode: { [weak self] code in
-                        self?.showCode(code)
-                        self?.setStatus(self!.macStatus, "Scan or paste this URL on another Mac on the same network. Single-use, valid for 10 minutes.")
+                        guard let self else { return }
+                        self.showCode(code)
+                        self.setStatus(self.macStatus, "Scan or paste this URL on another Mac on the same network. Single-use, valid for 10 minutes.")
                     },
                     onPending: { [weak self] pending in
                         self?.confirmPendingJoin(pending)
                     }
                 )
-                showCode(nil)
+                self.showCode(nil)
                 if let joined {
-                    setStatus(macStatus, "Admitted \(joined.label) to the swarm. Click New Join Code to add another Mac.")
+                    self.setStatus(self.macStatus, "Admitted \(joined.label) to the swarm. Click New Join Code to add another Mac.")
+                } else if let deniedLabel = self.lastOfferDeniedLabel {
+                    self.setStatus(self.macStatus, "Denied join request from \(deniedLabel) and invalidated the join code.")
                 } else {
-                    setStatus(macStatus, "Join code ended or expired. Click New Join Code to create another.")
+                    self.setStatus(self.macStatus, "Join code ended or expired. Click New Join Code to create another.")
                 }
             } catch {
-                showCode(nil)
-                setStatus(macStatus, error.localizedDescription)
+                self.showCode(nil)
+                self.setStatus(self.macStatus, error.localizedDescription)
             }
-            pairingTask = nil
-            refreshMembersOnly()
+            self.pairingTask = nil
+            self.refreshMembersOnly()
         }
     }
 
@@ -401,6 +407,9 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         alert.addButton(withTitle: "Deny")
         let response = alert.runModal()
         let approve = (response == .alertFirstButtonReturn)
+        if !approve {
+            lastOfferDeniedLabel = pending.label
+        }
         Task {
             do {
                 try await access.decideJoinOffer(secret: pending.secret, id: pending.id, approve: approve)

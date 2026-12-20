@@ -957,6 +957,7 @@ pub mod server {
 
     const CHALLENGE_TTL: Duration = Duration::from_secs(30);
     const MAX_PENDING_CHALLENGES: usize = 4096;
+    const MAX_CHALLENGES_PER_ID: usize = 32;
     const MAX_PREAUTH_CONNECTIONS: usize = 64;
     const PREAUTH_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1042,6 +1043,21 @@ pub mod server {
             let mut map = self.challenges.lock().expect("challenge lock");
             let now = Instant::now();
             map.retain(|_, (_, at)| now.duration_since(*at) <= CHALLENGE_TTL);
+
+            // Enforce per-EndpointId cap by evicting the oldest pending challenge(s) for `id`,
+            // so flooding one known public key cannot exhaust the global table for other members.
+            let id_count = map.values().filter(|(entry_id, _)| *entry_id == id).count();
+            if id_count >= MAX_CHALLENGES_PER_ID {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .filter(|(_, (entry_id, _))| *entry_id == id)
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+
             if map.len() >= MAX_PENDING_CHALLENGES {
                 bail!("too many pending auth challenges");
             }
@@ -1286,7 +1302,18 @@ pub mod server {
             if !store.is_active_member(&id).await.unwrap_or(false) {
                 return write_json_response(&mut tls, 403, "Forbidden", b"{\"error\":\"not an active member\"}").await;
             }
-            let challenge = store.issue_challenge(id)?;
+            let challenge = match store.issue_challenge(id) {
+                Ok(c) => c,
+                Err(_) => {
+                    return write_json_response(
+                        &mut tls,
+                        429,
+                        "Too Many Requests",
+                        b"{\"error\":\"too many pending challenges\"}",
+                    )
+                    .await;
+                }
+            };
             let resp = serde_json::to_vec(&ChallengeResp { challenge })?;
             return write_json_response(&mut tls, 200, "OK", &resp).await;
         }
@@ -1680,5 +1707,63 @@ mod tests {
             .unwrap();
         let line = read_watch_line(&mut reader, &mut buf).await.unwrap().unwrap();
         assert_eq!(line, "{\"op\":\"pong\",\"nonce\":\"abc\",\"epoch\":2,\"tip_hash\":\"00\"}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn per_id_challenge_cap_evicts_oldest_without_blocking_other_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay_dir = dir.path().join("relay");
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let ca = relay::root(&relay_dir, ip).unwrap();
+        let m1 = StateDir::open(dir.path().join("m1")).unwrap();
+        let m2 = StateDir::open(dir.path().join("m2")).unwrap();
+        let k1 = m1.node_key().unwrap();
+        let k2 = m2.node_key().unwrap();
+        let relay_url: RelayUrl = "https://127.0.0.1:40000".parse().unwrap();
+        let genesis = swarm::create_genesis(
+            &k1,
+            "m1",
+            true,
+            swarm::RelayInfo::from_der(relay_url, &ca),
+            vec![swarm::MemberRecord {
+                id: k2.public(),
+                label: "m2".into(),
+                role: swarm::Role::Admin,
+                serves: false,
+            }],
+        )
+        .unwrap();
+        relay::init_swarm(&relay_dir, &swarm::serialize_log(&genesis.entries).unwrap()).unwrap();
+
+        let store = server::RelaySwarmStore::open(&relay_dir).unwrap();
+        let first_ch = store.issue_challenge(k1.public()).unwrap();
+        for _ in 0..64 {
+            store.issue_challenge(k1.public()).unwrap();
+        }
+        // Oldest challenge for m1 was evicted.
+        let sig = k1.sign(&auth_sign_message(
+            &HEXLOWER.decode(first_ch.as_bytes()).unwrap(),
+            "GET",
+            "/v1/swarm/log?since=0",
+            b"",
+        ));
+        let mut headers = HashMap::new();
+        headers.insert("x-cterm-id".into(), k1.public().to_string());
+        headers.insert("x-cterm-challenge".into(), first_ch);
+        headers.insert("x-cterm-sig".into(), BASE64URL_NOPAD.encode(&sig.to_bytes()));
+        assert!(store.verify_auth(&headers, "GET", "/v1/swarm/log?since=0", b"").await.is_err());
+
+        // m2 is completely unaffected and can still authenticate.
+        let ch2 = store.issue_challenge(k2.public()).unwrap();
+        let sig2 = k2.sign(&auth_sign_message(
+            &HEXLOWER.decode(ch2.as_bytes()).unwrap(),
+            "GET",
+            "/v1/swarm/log?since=0",
+            b"",
+        ));
+        headers.insert("x-cterm-id".into(), k2.public().to_string());
+        headers.insert("x-cterm-challenge".into(), ch2);
+        headers.insert("x-cterm-sig".into(), BASE64URL_NOPAD.encode(&sig2.to_bytes()));
+        assert!(store.verify_auth(&headers, "GET", "/v1/swarm/log?since=0", b"").await.is_ok());
     }
 }

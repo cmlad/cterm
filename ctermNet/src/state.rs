@@ -276,7 +276,7 @@ pub(crate) fn read_private(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 /// Replaces `path` atomically with `bytes`, mode `0600`, fsyncing both file and parent directory.
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut rand = [0u8; 8];
     getrandom::fill(&mut rand).map_err(|err| anyhow!("random temp suffix: {err}"))?;
     let name = path

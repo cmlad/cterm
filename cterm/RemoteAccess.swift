@@ -159,7 +159,7 @@ final class RemoteAccess {
         }
         try process.run()
         if let stdin, let inPipe {
-            inPipe.fileHandleForWriting.write(stdin)
+            try? inPipe.fileHandleForWriting.write(contentsOf: stdin)
             try? inPipe.fileHandleForWriting.close()
         }
         let errData = LockedBytes()
@@ -761,6 +761,7 @@ final class RemoteAccess {
             let built = MigrationState(relayAdminHost: relayHost, linuxTargets: targets, genesisLog: genesisText)
             let stateData = try JSONEncoder().encode(built)
             try stateData.write(to: URL(fileURLWithPath: migrationStatePath), options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: migrationStatePath)
             relayAdminHost = relayHost
             state = built
         }

@@ -275,18 +275,23 @@ fn read_input_bytes(path: Option<&str>) -> Result<Vec<u8>> {
 }
 
 fn parse_member_spec(spec: &str) -> Result<MemberRecord> {
-    let parts: Vec<&str> = spec.splitn(4, ':').collect();
-    if parts.len() != 4 {
-        bail!("--member must be ID:LABEL:ROLE:SERVES, got {spec:?}");
-    }
-    let id: EndpointId = parts[0].parse().context("member ID")?;
-    let label = parts[1].to_string();
-    let role = match parts[2] {
+    let (id_str, rest) = spec
+        .split_once(':')
+        .ok_or_else(|| anyhow!("--member must be ID:LABEL:ROLE:SERVES, got {spec:?}"))?;
+    let (rest, serves_str) = rest
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("--member must be ID:LABEL:ROLE:SERVES, got {spec:?}"))?;
+    let (label_str, role_str) = rest
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("--member must be ID:LABEL:ROLE:SERVES, got {spec:?}"))?;
+    let id: EndpointId = id_str.parse().context("member ID")?;
+    let label = label_str.to_string();
+    let role = match role_str {
         "admin" => Role::Admin,
         "member" => Role::Member,
         other => bail!("invalid role {other:?} (expected admin or member)"),
     };
-    let serves: bool = parts[3].parse().context("member serves (true/false)")?;
+    let serves: bool = serves_str.parse().context("member serves (true/false)")?;
     Ok(MemberRecord { id, label, role, serves })
 }
 
@@ -303,7 +308,8 @@ async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
             let verified = swarm::create_genesis(&key, &label, serves, RelayInfo::from_der(url, &ca), extra)?;
             let bytes = swarm::serialize_log(&verified.entries)?;
             if let Some(out) = args.get("out") {
-                std::fs::write(out, &bytes).with_context(|| format!("writing {out}"))?;
+                cterm_net::state::write_private(std::path::Path::new(out), &bytes)
+                    .with_context(|| format!("writing {out}"))?;
             } else {
                 use std::io::Write;
                 std::io::stdout().write_all(&bytes)?;

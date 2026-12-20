@@ -379,6 +379,13 @@ async fn swarm_inflight_kick_and_independent_lease_teardown() {
         .unwrap();
     let push_closed = tokio::time::timeout(Duration::from_secs(3), recovered.conn.closed()).await;
     assert!(push_closed.is_ok(), "active session must close promptly when peer is kicked");
+
+    // 4. Outbound dial denial: an active member dialing a kicked (and offline) peer fails closed with Denied.
+    let outbound = dial::connect(mac1.clone(), id(&mac3), &[], Duration::from_secs(5)).await;
+    assert!(
+        matches!(outbound, Err(DialError::Denied(_))),
+        "outbound dial to kicked offline peer must fail with DialError::Denied"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
