@@ -68,7 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let runtime = try GhosttyRuntime()
             self.runtime = runtime
 
-            let forkServer = OmpForkServer { [weak self] request in
+            let initialSshHost = Self.parseSshArgument(CommandLine.arguments)
+            let localEndpoint = initialSshHost == nil ? (try? MuxEndpoint.resolve()) : nil
+            let forkSocketPath = OmpForkServer.socketPath(for: localEndpoint, isolated: noActivate)
+            let forkServer = OmpForkServer(socketPath: forkSocketPath) { [weak self] request in
                 self?.handleForkRequest(request) ?? .error(kind: "failed", message: "cTerm is shutting down")
             }
             do {
@@ -93,7 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 }
             }
 
-            if let initialSshHost = Self.parseSshArgument(CommandLine.arguments) {
+            if let initialSshHost {
                 connectToRemoteServer(host: initialSshHost)
             } else {
                 try startLocalSession(runtime: runtime)

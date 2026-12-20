@@ -336,6 +336,21 @@ nonisolated final class ControlConnection {
         }
     }
 
+    var defaultLocalForkSocketPath: String? {
+        #if os(macOS)
+        if case .local(let endpoint) = resolvedHost, endpoint.isDefault {
+            let candidate = (endpoint.parentDirectory as NSString).appendingPathComponent("fork-v1.sock")
+            if candidate.utf8.count <= 96 { return candidate }
+            #if CTERM_DEV
+            return "/tmp/cterm-dev-fork-\(getuid()).sock"
+            #else
+            return "/tmp/cterm-fork-\(getuid()).sock"
+            #endif
+        }
+        #endif
+        return nil
+    }
+
     private func openTransport(environment: [String: String]) throws {
         switch resolvedHost {
         case .local(let endpoint):

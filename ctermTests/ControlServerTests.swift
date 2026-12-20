@@ -2657,6 +2657,152 @@ final class ControlServerTests: XCTestCase {
         }
     }
 
+    func testOmpForkSocketSplitsPaneEndToEnd() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
+        )
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-e2e-fork-mux-\(runID).sock"
+        let ctrlSock = "/tmp/cterm-e2e-fork-ctrl-\(runID).sock"
+        let envDumpPath = "/tmp/cterm-e2e-fork-env-\(runID).txt"
+        let netStateDir = "/tmp/cterm-e2e-fork-net-\(runID)"
+
+        let muxProc = Process()
+        muxProc.executableURL = muxBin
+        muxProc.arguments = ["serve", "--socket", muxSock]
+        muxProc.standardOutput = FileHandle.nullDevice
+        muxProc.standardError = FileHandle.nullDevice
+        try muxProc.run()
+
+        var cleanEnv = ProcessInfo.processInfo.environment
+        cleanEnv.removeValue(forKey: "CTERM_MUX_SOCKET")
+        cleanEnv.removeValue(forKey: "CTERM_CONTROL_SOCKET")
+        cleanEnv.removeValue(forKey: "TERN_PANE_SOCKET")
+        cleanEnv.removeValue(forKey: "TERN_PANE")
+        cleanEnv.removeValue(forKey: "TERN_BLOCK_ID")
+        cleanEnv["CTERM_NET_STATE_DIR"] = netStateDir
+
+        let appProc = Process()
+        appProc.executableURL = appBin
+        appProc.environment = cleanEnv
+        appProc.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
+        appProc.standardOutput = FileHandle.nullDevice
+        appProc.standardError = FileHandle.nullDevice
+
+        defer {
+            if FileManager.default.fileExists(atPath: ctrlSock) {
+                _ = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "quit"])
+                usleep(250_000)
+            }
+            if appProc.isRunning { appProc.terminate() }
+            if muxProc.isRunning { muxProc.terminate() }
+            unlink(muxSock)
+            unlink(ctrlSock)
+            unlink(envDumpPath)
+            try? FileManager.default.removeItem(atPath: netStateDir)
+        }
+
+        XCTAssertTrue(Self.waitForFile(muxSock, timeoutSeconds: 5.0))
+        try appProc.run()
+        XCTAssertTrue(Self.waitForFile(ctrlSock, timeoutSeconds: 5.0))
+
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            guard let state = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"]),
+                  state["mux_ready"] as? Bool == true,
+                  let windows = state["windows"] as? [[String: Any]],
+                  windows.count == 1,
+                  let tabs = windows[0]["tabs"] as? [[String: Any]],
+                  tabs.count == 1 else { return false }
+            return true
+        })
+
+        // Dump the pane's TERN_* env vars to a file and emit omp's OSC 1337 SetUserVar.
+        let fakeSession = "/tmp/fake-omp-session-\(runID).jsonl"
+        let encodedSession = Data(fakeSession.utf8).base64EncodedString()
+        let cmd = "printf 'TERM_PROGRAM=%s\\nTERN_PANE_SOCKET=%s\\nTERN_PANE=%s\\n' \"$TERM_PROGRAM\" \"$TERN_PANE_SOCKET\" \"$TERN_PANE\" > '\(envDumpPath)'; printf '\\033]1337;SetUserVar=omp_session_file=\(encodedSession)\\007'\n"
+        _ = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "send_pty", "text": cmd])
+
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            guard let text = try? String(contentsOfFile: envDumpPath, encoding: .utf8) else { return false }
+            return text.contains("TERN_PANE=")
+        })
+
+        let envText = try String(contentsOfFile: envDumpPath, encoding: .utf8)
+        var vars: [String: String] = [:]
+        for line in envText.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 { vars[String(parts[0])] = String(parts[1]) }
+        }
+        XCTAssertEqual(vars["TERM_PROGRAM"], "tern")
+        let forkSock = try XCTUnwrap(vars["TERN_PANE_SOCKET"])
+        XCTAssertFalse(forkSock.isEmpty)
+        let paneNumber = try XCTUnwrap(vars["TERN_PANE"].flatMap(Int.init))
+
+        // Give the GUI a brief moment to process the OSC 1337 SetUserVar frame.
+        _ = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 2000])
+
+        // Connect to TERN_PANE_SOCKET and run omp's hello + fork handshake.
+        let fd = try Self.connectUnixSocket(path: forkSock)
+        defer { close(fd) }
+
+        func sendForkFrame(_ obj: [String: Any]) throws {
+            let data = OmpForkWire.encodeFrame(obj)
+            try data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var offset = 0
+                while offset < data.count {
+                    let n = Darwin.send(fd, base.advanced(by: offset), data.count - offset, 0)
+                    XCTAssertGreaterThan(n, 0)
+                    offset += n
+                }
+            }
+        }
+        func readForkFrame() throws -> [String: Any] {
+            func readExact(_ count: Int) throws -> Data {
+                var out = Data(count: count)
+                var offset = 0
+                while offset < count {
+                    let n = out.withUnsafeMutableBytes { raw in
+                        Darwin.recv(fd, raw.baseAddress!.advanced(by: offset), count - offset, 0)
+                    }
+                    XCTAssertGreaterThan(n, 0)
+                    offset += n
+                }
+                return out
+            }
+            let header = try readExact(4)
+            let len = UInt32(header[0]) | (UInt32(header[1]) << 8) | (UInt32(header[2]) << 16) | (UInt32(header[3]) << 24)
+            let payload = try readExact(Int(len))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: payload, options: []) as? [String: Any])
+        }
+
+        try sendForkFrame(["hello": [:]])
+        let welcome = try readForkFrame()
+        XCTAssertEqual((welcome["welcome"] as? [String: Any])?["ops"] as? [String], ["fork"])
+
+        try sendForkFrame(["id": 1, "fork": ["block": paneNumber]])
+        let forkReply = try readForkFrame()
+        XCTAssertEqual(forkReply["id"] as? Int, 1)
+        let forkBody = try XCTUnwrap(forkReply["fork"] as? [String: Any])
+        let okBody = try XCTUnwrap(forkBody["ok"] as? [String: Any], "Expected ok reply, got: \(forkBody)")
+        XCTAssertNotNil(okBody["block"] as? Int)
+
+        // Verify the tab now has 2 panes.
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            guard let state = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"]),
+                  let windows = state["windows"] as? [[String: Any]],
+                  let tabs = windows.first?["tabs"] as? [[String: Any]],
+                  let panes = tabs.first?["panes"] as? [[String: Any]] else { return false }
+            return panes.count == 2
+        })
+    }
+
     private nonisolated static func waitForCondition(timeoutSeconds: TimeInterval, predicate: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {

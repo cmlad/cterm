@@ -1030,7 +1030,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 first: .pane(sourcePaneID),
                 second: .pane(paneID)
             )
-            session.proposeStructuralChange(proposal: { [weak self] in
+            session.proposeStructuralChange(
+                launchSources: [paneID: sourcePaneID],
+                proposal: { [weak self] in
                 guard var (workspace, windowIndex) = self?.structuralProposal(),
                       let manifestTabIndex = workspace.windows[windowIndex].tabs.firstIndex(
                         where: { $0.id == targetTabID }

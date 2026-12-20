@@ -143,6 +143,7 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
     private let queue: DispatchQueue
     private let handler: @MainActor @Sendable (OmpForkRequest) -> OmpForkResponse
     private var listenFD: Int32 = -1
+    private var didBindSocket = false
     private var acceptSource: DispatchSourceRead?
     private var clients: [Int32: ClientConnection] = [:]
 
@@ -174,6 +175,29 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
     }
 
     static func defaultSocketPath() -> String {
+        ephemeralSocketPath()
+    }
+
+    /// Stable path for the default local cTerm instance so `TERN_PANE_SOCKET` baked into
+    /// long-lived `cterm-mux` panes survives `cTerm.app` relaunches. Isolated (`--no-activate`)
+    /// and non-default mux instances use a PID-scoped temp socket so they never disturb the live app.
+    static func socketPath(for endpoint: MuxEndpoint?, isolated: Bool) -> String {
+        guard !isolated, let endpoint, endpoint.isDefault else {
+            return ephemeralSocketPath()
+        }
+        let candidate = (endpoint.parentDirectory as NSString).appendingPathComponent("fork-v1.sock")
+        // macOS sockaddr_un.sun_path holds 104 bytes including trailing NUL.
+        if candidate.utf8.count <= 96 {
+            return candidate
+        }
+        #if CTERM_DEV
+        return "/tmp/cterm-dev-fork-\(getuid()).sock"
+        #else
+        return "/tmp/cterm-fork-\(getuid()).sock"
+        #endif
+    }
+
+    static func ephemeralSocketPath() -> String {
         let name = "cterm-fork-\(getpid()).sock"
         let tempCandidate = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent(name).path
@@ -190,6 +214,15 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
         let pathBytes = Array(socketPath.utf8CString)
         guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
             throw ServerError.socketPathTooLong(socketPath)
+        }
+
+        let parentDir = (socketPath as NSString).deletingLastPathComponent
+        if !parentDir.isEmpty && parentDir != "/" {
+            try? FileManager.default.createDirectory(
+                atPath: parentDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
         }
 
         unlink(socketPath)
@@ -223,6 +256,7 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
 
         queue.sync {
             self.listenFD = fd
+            self.didBindSocket = true
             let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
             source.setEventHandler { [weak self] in
                 self?.acceptPendingClients()
@@ -252,7 +286,10 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
                 close(self.listenFD)
                 self.listenFD = -1
             }
-            unlink(self.socketPath)
+            if self.didBindSocket {
+                self.didBindSocket = false
+                unlink(self.socketPath)
+            }
         }
         if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
             body()

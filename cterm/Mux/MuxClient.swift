@@ -55,6 +55,10 @@ final class MuxClient {
         if case .unixSocket(let ep) = transport { return ep.isDefault }
         return false
     }
+    var isLocalUnixSocket: Bool {
+        if case .unixSocket = transport { return true }
+        return false
+    }
     var sshHost: String? {
         if case .ssh(let host) = transport { return host }
         return nil

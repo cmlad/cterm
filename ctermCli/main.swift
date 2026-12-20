@@ -170,12 +170,15 @@ private struct CommonLaunchOptions {
         }
     }
 
-    func makePaneLaunch(initialSize: MuxPaneSize = .initial) -> MuxPaneLaunch {
+    func makePaneLaunch(
+        initialSize: MuxPaneSize = .initial,
+        forkSocketPath: String? = nil
+    ) -> MuxPaneLaunch {
         MuxPaneLaunch(
             paneID: MuxPaneID(),
             inheritWorkingDirectoryFrom: nil,
             initialSize: initialSize,
-            forkSocketPath: nil,
+            forkSocketPath: forkSocketPath,
             workingDirectory: cwd,
             command: command,
             shellCommand: shellCommand,
@@ -484,7 +487,10 @@ private func runNew(conn: ControlConnection, args: [String]) throws -> Int32 {
     }
     try common.validateCommand(required: false)
 
-    let launch = common.makePaneLaunch(initialSize: link ? cliTerminalWindowSize() : .initial)
+    let launch = common.makePaneLaunch(
+        initialSize: link ? cliTerminalWindowSize() : .initial,
+        forkSocketPath: conn.defaultLocalForkSocketPath
+    )
     let (manifest, _) = try conn.list()
     let windowID = PaneAddressResolver.defaultWindowID(manifest: manifest)
     let created = try conn.createTab(
@@ -558,7 +564,10 @@ private func runSplit(conn: ControlConnection, args: [String]) throws -> Int32 {
     let (manifest, panes) = try conn.list()
     let targetPaneID = try PaneAddressResolver.resolvePane(selector, manifest: manifest, panes: panes)
 
-    let launch = common.makePaneLaunch(initialSize: link ? cliTerminalWindowSize() : .initial)
+    let launch = common.makePaneLaunch(
+        initialSize: link ? cliTerminalWindowSize() : .initial,
+        forkSocketPath: conn.defaultLocalForkSocketPath
+    )
     let created = try conn.splitPane(
         targetPaneID: targetPaneID,
         axis: axis,

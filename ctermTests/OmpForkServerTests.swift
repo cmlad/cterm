@@ -24,6 +24,37 @@ final class OmpForkServerTests: XCTestCase {
         let cmd = OmpForkCommand.shellCommand(sessionFile: "/tmp/it's a dir/session.jsonl")
         XCTAssertEqual(cmd, " 'omp' --fork '/tmp/it'\\''s a dir/session.jsonl'\n")
     }
+
+    func testSocketPathUsesStableSiblingForDefaultEndpointAndEphemeralWhenIsolated() {
+        let defaultEndpoint = MuxEndpoint(socketPath: "/tmp/cterm-stable-dir/mux-v1.sock", isDefault: true)
+        let stable = OmpForkServer.socketPath(for: defaultEndpoint, isolated: false)
+        XCTAssertEqual(stable, "/tmp/cterm-stable-dir/fork-v1.sock")
+
+        let isolated = OmpForkServer.socketPath(for: defaultEndpoint, isolated: true)
+        XCTAssertNotEqual(isolated, stable)
+        XCTAssertTrue(isolated.contains("\(getpid())"))
+
+        let customEndpoint = MuxEndpoint(socketPath: "/tmp/custom-mux.sock", isDefault: false)
+        let custom = OmpForkServer.socketPath(for: customEndpoint, isolated: false)
+        XCTAssertNotEqual(custom, "/tmp/fork-v1.sock")
+        XCTAssertTrue(custom.contains("\(getpid())"))
+    }
+
+    func testUnstartedServerStopDoesNotUnlinkExistingSocket() throws {
+        let sockPath = "/tmp/cterm-fork-unstarted-\(getpid())-\(Int.random(in: 1000...9999)).sock"
+        defer { unlink(sockPath) }
+
+        let active = OmpForkServer(socketPath: sockPath) { _ in .error(kind: "not_found", message: "") }
+        try active.start()
+        defer { active.stop() }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sockPath))
+
+        do {
+            let unstarted = OmpForkServer(socketPath: sockPath) { _ in .error(kind: "not_found", message: "") }
+            unstarted.stop()
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sockPath))
+    }
     @MainActor
     func testUnixSocketWelcomeAndForkRoundTrip() async throws {
         let sockPath = "/tmp/cterm-fork-test-\(getpid())-\(Int.random(in: 1000...9999)).sock"
