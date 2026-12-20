@@ -59,9 +59,10 @@ nonisolated struct MigrationLinuxTarget: Codable, Equatable, Sendable {
     let id: String
 }
 
-nonisolated struct MigrationPlan: Codable, Equatable, Sendable {
+nonisolated struct MigrationState: Codable, Equatable, Sendable {
     let relayAdminHost: String
     let linuxTargets: [MigrationLinuxTarget]
+    let genesisLog: String
 }
 
 /// Remote access from this Mac: its identity and relay, swarm membership, letting swarm peers in
@@ -99,18 +100,21 @@ final class RemoteAccess {
         (MuxPeerTransport.stateDirectory as NSString).appendingPathComponent(name)
     }
 
-    private var migrationPlanPath: String { statePath("migration-plan.json") }
-    private var migrationGenesisPath: String { statePath("migration-genesis.log") }
+    private var migrationStatePath: String { statePath("migration-state.json") }
+
+    private func loadMigrationState() -> MigrationState? {
+        guard let data = FileManager.default.contents(atPath: migrationStatePath) else { return nil }
+        return try? JSONDecoder().decode(MigrationState.self, from: data)
+    }
 
     var isSwarmEnabled: Bool {
         FileManager.default.fileExists(atPath: statePath("swarm.enabled"))
     }
 
-    /// Mode precedence: an in-progress migration takes priority over `swarm.enabled` so an
-    /// interrupted cutover always offers Resume Migration cleanly.
+    /// Mode precedence: a valid atomic `migration-state.json` takes priority over `swarm.enabled`
+    /// so an interrupted cutover always offers Resume Migration with its full target list + genesis.
     var migrationMode: MigrationMode {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: migrationPlanPath) || fm.fileExists(atPath: migrationGenesisPath) {
+        if loadMigrationState() != nil {
             return .migrationInProgress
         }
         if isSwarmEnabled {
@@ -589,7 +593,11 @@ final class RemoteAccess {
 
     /// Fresh relay setup: installs `cterm-net`, creates CA, starts `cterm-relay`, probes TCP 40000
     /// and 40001, creates genesis locally, installs genesis on relay over SSH, and activates swarm.
+    /// Rejected immediately if this Mac is already enrolled in a swarm (relay replacement is out of scope).
     func setUpRelay(sshHost rawHost: String, ip rawIP: String, onStatus: @escaping (String) -> Void) async throws -> String? {
+        if isSwarmEnabled || migrationMode == .migrationInProgress {
+            throw RemoteAccessError("This Mac is already enrolled in a swarm. Replacing the relay is not supported.")
+        }
         let host = try MuxHostValidation.validateSshHost(rawHost)
         let typedIP = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
         onStatus("Finding \(host)'s address…")
@@ -680,7 +688,8 @@ final class RemoteAccess {
         return peer
     }
 
-    /// Resumable 3-stage migration cutover persisted in `migration-plan.json` + `migration-genesis.log`.
+    /// Resumable 3-stage migration cutover persisted in one atomic `migration-state.json` record
+    /// (relay SSH host + Linux targets + exact genesis log) written before switching any node.
     func migrateToSwarm(
         relayHost rawRelayHost: String? = nil,
         linuxSshHosts rawLinuxHosts: [String]? = nil,
@@ -688,38 +697,42 @@ final class RemoteAccess {
     ) async throws -> SwarmStatus {
         let fm = FileManager.default
 
-        // Stage 1: Load or construct migration plan, upgrade binaries, verify port 40001, persist genesis.
-        let existingPlan: MigrationPlan? = fm.contents(atPath: migrationPlanPath)
-            .flatMap { try? JSONDecoder().decode(MigrationPlan.self, from: $0) }
-
-        let relayHost: String
-        if let existingPlan {
-            relayHost = existingPlan.relayAdminHost
+        // Stage 1: Load existing atomic cutover record or build & atomically persist a new one.
+        let state: MigrationState
+        if let existing = loadMigrationState() {
+            onStatus("Verifying staged migration genesis…")
+            _ = try await net(["swarm", "verify"], stdin: Data(existing.genesisLog.utf8))
+            try await installNet(on: existing.relayAdminHost, onStatus: onStatus)
+            onStatus("Restarting relay on \(existing.relayAdminHost) to expose control port \(Self.relayControlPort)…")
+            _ = try await Self.ssh(existing.relayAdminHost, "systemctl --user restart cterm-relay && systemctl --user is-active cterm-relay")
+            guard let relayStr = relayURL, let parsedRelay = URL(string: relayStr), let relayIP = parsedRelay.host else {
+                throw RemoteAccessError("Relay URL is missing or invalid; configure the relay first.")
+            }
+            onStatus("Checking TCP \(Self.relayControlPort) on \(relayIP)…")
+            guard await Self.tcpReachable(relayIP, port: Self.relayControlPort) else {
+                throw RemoteAccessError("TCP \(Self.relayControlPort) on \(relayIP) is not reachable. Open TCP \(Self.relayControlPort) alongside TCP/UDP \(Self.relayPort) on \(existing.relayAdminHost) (for example `sudo ufw allow \(Self.relayControlPort)/tcp`) and in your cloud firewall, then click Resume again.")
+            }
+            state = existing
         } else {
             let candidate = rawRelayHost?.trimmingCharacters(in: .whitespacesAndNewlines)
             let chosen = (candidate?.isEmpty == false ? candidate : nil) ?? relayAdminHost
             guard let chosen else {
                 throw RemoteAccessError("Enter the relay's SSH host to migrate.")
             }
-            relayHost = try MuxHostValidation.validateSshHost(chosen)
-        }
+            let relayHost = try MuxHostValidation.validateSshHost(chosen)
 
-        try await installNet(on: relayHost, onStatus: onStatus)
-        onStatus("Restarting relay on \(relayHost) to expose control port \(Self.relayControlPort)…")
-        _ = try await Self.ssh(relayHost, "systemctl --user restart cterm-relay && systemctl --user is-active cterm-relay")
+            try await installNet(on: relayHost, onStatus: onStatus)
+            onStatus("Restarting relay on \(relayHost) to expose control port \(Self.relayControlPort)…")
+            _ = try await Self.ssh(relayHost, "systemctl --user restart cterm-relay && systemctl --user is-active cterm-relay")
 
-        guard let relayStr = relayURL, let parsedRelay = URL(string: relayStr), let relayIP = parsedRelay.host else {
-            throw RemoteAccessError("Relay URL is missing or invalid; configure the relay first.")
-        }
-        onStatus("Checking TCP \(Self.relayControlPort) on \(relayIP)…")
-        guard await Self.tcpReachable(relayIP, port: Self.relayControlPort) else {
-            throw RemoteAccessError("TCP \(Self.relayControlPort) on \(relayIP) is not reachable. Open TCP \(Self.relayControlPort) alongside TCP/UDP \(Self.relayPort) on \(relayHost) (for example `sudo ufw allow \(Self.relayControlPort)/tcp`) and in your cloud firewall, then click Migrate again.")
-        }
+            guard let relayStr = relayURL, let parsedRelay = URL(string: relayStr), let relayIP = parsedRelay.host else {
+                throw RemoteAccessError("Relay URL is missing or invalid; configure the relay first.")
+            }
+            onStatus("Checking TCP \(Self.relayControlPort) on \(relayIP)…")
+            guard await Self.tcpReachable(relayIP, port: Self.relayControlPort) else {
+                throw RemoteAccessError("TCP \(Self.relayControlPort) on \(relayIP) is not reachable. Open TCP \(Self.relayControlPort) alongside TCP/UDP \(Self.relayPort) on \(relayHost) (for example `sudo ufw allow \(Self.relayControlPort)/tcp`) and in your cloud firewall, then click Migrate again.")
+            }
 
-        let plan: MigrationPlan
-        if let existingPlan {
-            plan = existingPlan
-        } else {
             let hostList: [String]
             if let rawLinuxHosts {
                 hostList = try rawLinuxHosts
@@ -737,52 +750,42 @@ final class RemoteAccess {
                 try Self.requireNodeID(hid)
                 targets.append(MigrationLinuxTarget(sshHost: h, id: hid))
             }
-            plan = MigrationPlan(relayAdminHost: relayHost, linuxTargets: targets)
-        }
 
-        if fm.fileExists(atPath: migrationGenesisPath) {
-            onStatus("Verifying staged migration genesis…")
-            _ = try await net(["swarm", "verify", "--in", migrationGenesisPath])
-        } else {
             onStatus("Creating swarm genesis plan…")
             var initArgs = ["swarm", "init", "--label", localName]
             if hostingEnabled { initArgs.append("--serves") }
-            for t in plan.linuxTargets {
+            for t in targets {
                 initArgs.append(contentsOf: ["--member", "\(t.id):\(t.sshHost):member:true"])
             }
-            initArgs.append(contentsOf: ["--out", migrationGenesisPath])
-            _ = try await net(initArgs)
+            let genesisText = try await net(initArgs) + "\n"
+            let built = MigrationState(relayAdminHost: relayHost, linuxTargets: targets, genesisLog: genesisText)
+            let stateData = try JSONEncoder().encode(built)
+            try stateData.write(to: URL(fileURLWithPath: migrationStatePath), options: .atomic)
+            relayAdminHost = relayHost
+            state = built
         }
-
-        let planData = try JSONEncoder().encode(plan)
-        try planData.write(to: URL(fileURLWithPath: migrationPlanPath), options: .atomic)
-        relayAdminHost = plan.relayAdminHost
 
         // Stage 2: Disable legacy admission on all serving nodes (Linux hosts + this Mac).
-        guard let genesisData = fm.contents(atPath: migrationGenesisPath) else {
-            throw RemoteAccessError("Staged migration-genesis.log is missing.")
-        }
-        let genesisText = String(decoding: genesisData, as: UTF8.self)
-        for target in plan.linuxTargets {
+        for target in state.linuxTargets {
             onStatus("Switching \(target.sshHost) to swarm mode…")
             _ = try await Self.ssh(
                 target.sshHost,
                 "\(Self.remoteNet) swarm install-log && systemctl --user restart cterm-net && systemctl --user is-active cterm-net",
-                stdin: genesisText
+                stdin: state.genesisLog
             )
         }
         onStatus("Switching this Mac to swarm mode…")
-        _ = try await net(["swarm", "install-log", "--in", migrationGenesisPath])
+        _ = try await net(["swarm", "install-log"], stdin: Data(state.genesisLog.utf8))
         if hostingEnabled {
             try await restartServe()
         }
 
-        // Stage 3: Commit genesis on relay and verify LIVE non-cached activation before deleting plan.
-        onStatus("Activating swarm on relay \(plan.relayAdminHost)…")
+        // Stage 3: Commit genesis on relay and verify LIVE non-cached activation before deleting state.
+        onStatus("Activating swarm on relay \(state.relayAdminHost)…")
         _ = try await Self.ssh(
-            plan.relayAdminHost,
+            state.relayAdminHost,
             "\(Self.remoteNet) relay init-swarm && systemctl --user restart cterm-relay && systemctl --user is-active cterm-relay",
-            stdin: genesisText
+            stdin: state.genesisLog
         )
         onStatus("Verifying live swarm connectivity with relay…")
         let verifiedOut = try await net(["swarm", "status", "--refresh", "--strict", "--timeout", "5000"])
@@ -791,8 +794,7 @@ final class RemoteAccess {
         }
 
         // Only delete resumable migration state after live non-cached verification succeeds.
-        try? fm.removeItem(atPath: migrationPlanPath)
-        try? fm.removeItem(atPath: migrationGenesisPath)
+        try? fm.removeItem(atPath: migrationStatePath)
         applySwarmStatus(status)
         startSwarmWatcher()
         return status

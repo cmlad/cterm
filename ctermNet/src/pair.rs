@@ -9,18 +9,18 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use data_encoding::HEXLOWER;
 use iroh::{EndpointAddr, EndpointId, endpoint::Connection};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::{
-    control::ControlClient,
+    control::{ControlClient, ControlError},
     endpoint::{self, PAIR_ALPN, Relay},
     state::{StateDir, read_private, sanitize_label, write_private},
     swarm::{
-        self, MemberRecord, Role, VerifiedSwarm, install_verified_log, load_state_swarm,
-        propose_add_member, serialize_log,
+        self, MAX_ENTRY_BYTES, MemberRecord, Role, SignedEntry, VerifiedSwarm,
+        install_verified_log, load_state_swarm, propose_add_member, serialize_log,
     },
 };
 
@@ -29,7 +29,7 @@ pub const OFFER_TTL: Duration = Duration::from_secs(10 * 60);
 /// Wrong secrets an offer takes before it is withdrawn.
 const MAX_FAILURES: u32 = 5;
 const MAX_REQUEST_LINE: usize = 4096;
-const MAX_REPLY_LINE: usize = 4 * 1024 * 1024;
+const MAX_ENTRY_LINE: usize = MAX_ENTRY_BYTES + 4096;
 const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -153,9 +153,14 @@ struct JoinRequest {
 struct JoinReply {
     status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    swarm_log_b64: Option<String>,
+    total_entries: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JoinEntryChunk {
+    entry: SignedEntry,
 }
 
 fn now() -> u64 {
@@ -361,7 +366,7 @@ pub(crate) async fn accept(state: &StateDir, conn: Connection) -> Result<()> {
         Err(_) => {
             let _ = send_reply(
                 &mut send,
-                &JoinReply { status: "denied".into(), swarm_log_b64: None, message: Some("bad request".into()) },
+                &JoinReply { status: "denied".into(), total_entries: None, message: Some("bad request".into()) },
             )
             .await;
             let _ = send.finish();
@@ -429,13 +434,13 @@ pub(crate) async fn accept(state: &StateDir, conn: Connection) -> Result<()> {
             if sleep_backoff {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            send_reply(&mut send, &JoinReply { status: "denied".into(), swarm_log_b64: None, message: None }).await?;
+            send_reply(&mut send, &JoinReply { status: "denied".into(), total_entries: None, message: None }).await?;
             let _ = send.finish();
             let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
             return Ok(());
         }
         AcceptAction::Busy => {
-            send_reply(&mut send, &JoinReply { status: "busy".into(), swarm_log_b64: None, message: None }).await?;
+            send_reply(&mut send, &JoinReply { status: "busy".into(), total_entries: None, message: None }).await?;
             let _ = send.finish();
             let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
             return Ok(());
@@ -443,7 +448,7 @@ pub(crate) async fn accept(state: &StateDir, conn: Connection) -> Result<()> {
         AcceptAction::ResendCommitted { label, epoch } => (label, epoch),
         AcceptAction::RecoverCommitting { label, serves } => {
             let Some(epoch) = recover_or_commit(state, &my_secret, remote, &label, serves).await? else {
-                send_reply(&mut send, &JoinReply { status: "denied".into(), swarm_log_b64: None, message: None }).await?;
+                send_reply(&mut send, &JoinReply { status: "denied".into(), total_entries: None, message: None }).await?;
                 let _ = send.finish();
                 let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
                 return Ok(());
@@ -499,7 +504,7 @@ pub(crate) async fn accept(state: &StateDir, conn: Connection) -> Result<()> {
                 }
             };
             let Some((label, serves, maybe_epoch)) = claimed else {
-                send_reply(&mut send, &JoinReply { status: "denied".into(), swarm_log_b64: None, message: None }).await?;
+                send_reply(&mut send, &JoinReply { status: "denied".into(), total_entries: None, message: None }).await?;
                 let _ = send.finish();
                 let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
                 return Ok(());
@@ -508,7 +513,7 @@ pub(crate) async fn accept(state: &StateDir, conn: Connection) -> Result<()> {
                 (label, ep)
             } else {
                 let Some(ep) = commit_and_mark(state, &my_secret, remote, &label, serves).await? else {
-                    send_reply(&mut send, &JoinReply { status: "denied".into(), swarm_log_b64: None, message: None }).await?;
+                    send_reply(&mut send, &JoinReply { status: "denied".into(), total_entries: None, message: None }).await?;
                     let _ = send.finish();
                     let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
                     return Ok(());
@@ -518,19 +523,22 @@ pub(crate) async fn accept(state: &StateDir, conn: Connection) -> Result<()> {
         }
     };
 
-    // Send committed swarm.log and wait for explicit "ack\n".
+    // Stream committed swarm.log as bounded per-entry NDJSON lines so history of any length transfers safely.
     let verified = load_state_swarm(state)?
         .ok_or_else(|| anyhow!("swarm.log missing after commit"))?;
-    let log_bytes = serialize_log(&verified.entries)?;
     send_reply(
         &mut send,
         &JoinReply {
             status: "ok".into(),
-            swarm_log_b64: Some(BASE64URL_NOPAD.encode(&log_bytes)),
+            total_entries: Some(verified.entries.len()),
             message: None,
         },
     )
     .await?;
+    for entry in &verified.entries {
+        let line = format!("{}\n", serde_json::to_string(&JoinEntryChunk { entry: entry.clone() })?);
+        send.write_all(line.as_bytes()).await?;
+    }
     let _ = send.finish();
 
     if let Ok(Some(ack)) = read_line_limited(&mut reader, 64, IO_TIMEOUT).await
@@ -606,9 +614,16 @@ async fn commit_and_mark(
         .await
     {
         Ok(v) => v,
-        Err(err) => {
-            eprintln!("cterm-net: swarm join commit failed: {err}");
+        Err(ControlError::Revoked(msg)) => {
+            eprintln!("cterm-net: swarm join commit refused: {msg}");
             let _ = remove_if_secret_matches(state, my_secret);
+            return Ok(None);
+        }
+        Err(err) => {
+            // Ambiguous transport/timeout error: the relay may have durably committed the entry
+            // before dropping the response. Preserve `Committing` state in `pairing.json` so a
+            // retry by the same EndpointId reconciles against relay history idempotently.
+            eprintln!("cterm-net: swarm join commit outcome ambiguous (preserving recovery state): {err}");
             return Ok(None);
         }
     };
@@ -666,7 +681,7 @@ pub async fn join(
     send.write_all(req_line.as_bytes()).await?;
 
     let mut reader = BufReader::new(recv);
-    let reply_line = read_line_limited(&mut reader, MAX_REPLY_LINE, APPROVAL_WAIT_TIMEOUT + IO_TIMEOUT)
+    let reply_line = read_line_limited(&mut reader, MAX_REQUEST_LINE, APPROVAL_WAIT_TIMEOUT + IO_TIMEOUT)
         .await
         .context("reading pairing reply")?;
     let Some(reply_line) = reply_line else {
@@ -680,12 +695,21 @@ pub async fn join(
         endpoint.close().await;
         return Ok(None);
     }
-    let log_b64 = reply
-        .swarm_log_b64
-        .ok_or_else(|| anyhow!("host reply missing swarm_log_b64"))?;
-    let log_bytes = BASE64URL_NOPAD
-        .decode(log_b64.as_bytes())
-        .context("decoding swarm_log_b64")?;
+    let total_entries = reply
+        .total_entries
+        .filter(|&n| n > 0)
+        .ok_or_else(|| anyhow!("host reply missing total_entries"))?;
+    let mut entries = Vec::with_capacity(total_entries);
+    for _ in 0..total_entries {
+        let chunk_line = read_line_limited(&mut reader, MAX_ENTRY_LINE, IO_TIMEOUT)
+            .await
+            .context("reading swarm log entry chunk")?
+            .ok_or_else(|| anyhow!("unexpected EOF reading swarm log entry chunk"))?;
+        let chunk: JoinEntryChunk =
+            serde_json::from_str(&chunk_line).context("parsing swarm log entry chunk")?;
+        entries.push(chunk.entry);
+    }
+    let log_bytes = serialize_log(&entries)?;
     let verified = swarm::verify_log(&log_bytes, None).context("verifying returned swarm.log")?;
     if verified.admission_signers.get(&self_id) != Some(&code.id) {
         conn.close(1u32.into(), b"admission signer mismatch");

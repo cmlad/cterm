@@ -80,6 +80,9 @@ impl SessionGate {
         if should_replace {
             g.latest = Some(verified);
         }
+        if !g.lease_valid {
+            return false;
+        }
         let Some(latest) = g.latest.as_ref() else {
             return false;
         };
@@ -331,4 +334,62 @@ async fn serve_mux(
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     eprintln!("cterm-net: {remote} detached");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swarm::{MemberRecord, RelayInfo, Role, create_genesis};
+    use iroh::SecretKey;
+
+    #[test]
+    fn session_gate_denies_admission_when_watcher_lease_expired_even_if_freshness_succeeds() {
+        let host_key = SecretKey::generate();
+        let peer_key = SecretKey::generate();
+        let relay = RelayInfo::from_der("https://127.0.0.1:40000".parse().unwrap(), &[1, 2, 3]);
+        let swarm = create_genesis(
+            &host_key,
+            "host",
+            true,
+            relay,
+            vec![MemberRecord {
+                id: peer_key.public(),
+                label: "peer".into(),
+                role: Role::Admin,
+                serves: true,
+            }],
+        )
+        .unwrap();
+
+        let gate = SessionGate::new(host_key.public(), Some(swarm.clone()));
+        assert!(gate.merge_and_admit(
+            swarm.clone(),
+            peer_key.public(),
+            Instant::now(),
+            Duration::from_secs(30)
+        ));
+
+        // Simulate /watch stalling and firing LeaseExpired while one-shot freshness still succeeds.
+        gate.on_watcher_event(LeaseEvent::Revoked(RevokeReason::LeaseExpired(
+            "watch stalled".into(),
+        )));
+        assert!(
+            !gate.merge_and_admit(
+                swarm.clone(),
+                peer_key.public(),
+                Instant::now(),
+                Duration::from_secs(30)
+            ),
+            "serve must refuse new sessions while watcher lease is expired"
+        );
+
+        // Once /watch recovers and emits LeaseValid, admission is restored.
+        gate.on_watcher_event(LeaseEvent::LeaseValid);
+        assert!(gate.merge_and_admit(
+            swarm,
+            peer_key.public(),
+            Instant::now(),
+            Duration::from_secs(30)
+        ));
+    }
 }

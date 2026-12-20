@@ -254,21 +254,54 @@ async fn read_http_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Pars
     Ok(ParsedResponse { status, body, leftover: Vec::new() })
 }
 
+/// Cancel-safe NDJSON line reader: preserves partial bytes in `buf` if the future is dropped
+/// mid-frame by `tokio::select!`.
 async fn read_watch_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
 ) -> Result<Option<String>> {
-    buf.clear();
-    let mut limited = reader.take((MAX_WATCH_LINE_BYTES + 1) as u64);
-    let n = limited.read_until(b'\n', buf).await?;
-    if n == 0 {
-        return Ok(None);
+    loop {
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+            let line = std::str::from_utf8(&line_bytes).context("watch line is not UTF-8")?;
+            return Ok(Some(line.trim().to_string()));
+        }
+        if buf.len() >= MAX_WATCH_LINE_BYTES {
+            bail!("watch NDJSON line exceeds {MAX_WATCH_LINE_BYTES} bytes");
+        }
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            let line_bytes = std::mem::take(buf);
+            let line = std::str::from_utf8(&line_bytes).context("watch line is not UTF-8")?;
+            return Ok(Some(line.trim().to_string()));
+        }
+        let remaining_cap = MAX_WATCH_LINE_BYTES - buf.len();
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            if nl > remaining_cap {
+                bail!("watch NDJSON line exceeds {MAX_WATCH_LINE_BYTES} bytes");
+            }
+            buf.extend_from_slice(&avail[..=nl]);
+            reader.consume(nl + 1);
+        } else {
+            let avail_len = avail.len();
+            let take = avail_len.min(remaining_cap);
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            if take < avail_len {
+                bail!("watch NDJSON line exceeds {MAX_WATCH_LINE_BYTES} bytes");
+            }
+        }
     }
-    if buf.len() > MAX_WATCH_LINE_BYTES {
-        bail!("watch NDJSON line exceeds {MAX_WATCH_LINE_BYTES} bytes");
-    }
-    let line = std::str::from_utf8(buf).context("watch line is not UTF-8")?;
-    Ok(Some(line.trim().to_string()))
+}
+
+fn remaining_timeout(deadline: Instant, what: &str) -> Result<Duration, ControlError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| ControlError::Transport(anyhow!("{what} timed out")))
 }
 
 // ---------------------------------------------------------------------------
@@ -304,25 +337,33 @@ impl ControlClient {
         Ok(Self { host, port, server_name, tls, key })
     }
 
-    async fn connect_tls(
+    async fn connect_tls_by(
         &self,
-        timeout: Duration,
-    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-        let tcp = tokio::time::timeout(timeout, TcpStream::connect((self.host.as_str(), self.port)))
+        deadline: Instant,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ControlError> {
+        let tcp_rem = remaining_timeout(deadline, "relay control connect")?;
+        let tcp = tokio::time::timeout(tcp_rem, TcpStream::connect((self.host.as_str(), self.port)))
             .await
-            .map_err(|_| anyhow!("relay control {}:{} timed out", self.host, self.port))?
+            .map_err(|_| {
+                ControlError::Transport(anyhow!(
+                    "relay control {}:{} timed out",
+                    self.host,
+                    self.port
+                ))
+            })?
             .with_context(|| format!("connecting to relay control {}:{}", self.host, self.port))?;
         let _ = tcp.set_nodelay(true);
+        let tls_rem = remaining_timeout(deadline, "relay control TLS handshake")?;
         let connector = TlsConnector::from(self.tls.clone());
-        let tls = tokio::time::timeout(timeout, connector.connect(self.server_name.clone(), tcp))
+        let tls = tokio::time::timeout(tls_rem, connector.connect(self.server_name.clone(), tcp))
             .await
-            .map_err(|_| anyhow!("relay control TLS handshake timed out"))?
+            .map_err(|_| ControlError::Transport(anyhow!("relay control TLS handshake timed out")))?
             .context("relay control TLS handshake")?;
         Ok(tls)
     }
 
-    async fn fetch_challenge(&self, timeout: Duration) -> Result<Vec<u8>, ControlError> {
-        let mut tls = self.connect_tls(timeout).await?;
+    async fn fetch_challenge_by(&self, deadline: Instant) -> Result<Vec<u8>, ControlError> {
+        let mut tls = self.connect_tls_by(deadline).await?;
         let req_body = serde_json::to_vec(&ChallengeReq { id: self.key.public().to_string() })
             .context("serializing challenge request")?;
         let req = format!(
@@ -331,7 +372,8 @@ impl ControlClient {
             self.port,
             req_body.len()
         );
-        tokio::time::timeout(timeout, async {
+        let rem = remaining_timeout(deadline, "challenge request")?;
+        tokio::time::timeout(rem, async {
             tls.write_all(req.as_bytes()).await?;
             tls.write_all(&req_body).await?;
             tls.flush().await?;
@@ -359,18 +401,18 @@ impl ControlClient {
         })
     }
 
-    async fn authed_request(
+    async fn authed_request_by(
         &self,
         method: &str,
         path_and_query: &str,
         body: &[u8],
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<(u16, Vec<u8>), ControlError> {
-        let challenge = self.fetch_challenge(timeout).await?;
+        let challenge = self.fetch_challenge_by(deadline).await?;
         let sig = self
             .key
             .sign(&auth_sign_message(&challenge, method, path_and_query, body));
-        let mut tls = self.connect_tls(timeout).await?;
+        let mut tls = self.connect_tls_by(deadline).await?;
         let req = format!(
             "{method} {path_and_query} HTTP/1.1\r\nHost: {}:{}\r\nX-Cterm-Id: {}\r\nX-Cterm-Challenge: {}\r\nX-Cterm-Sig: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.host,
@@ -380,7 +422,8 @@ impl ControlClient {
             BASE64URL_NOPAD.encode(&sig.to_bytes()),
             body.len()
         );
-        let resp = tokio::time::timeout(timeout, async {
+        let rem = remaining_timeout(deadline, path_and_query)?;
+        let resp = tokio::time::timeout(rem, async {
             tls.write_all(req.as_bytes()).await?;
             if !body.is_empty() {
                 tls.write_all(body).await?;
@@ -400,23 +443,27 @@ impl ControlClient {
     }
 
     /// Shared paginated catch-up helper used by `freshness_check`, `pull`, and `409` rebase.
+    /// Enforces a single end-to-end deadline and advances `(target_epoch, target_tip_hash)`
+    /// monotonically if concurrent commits land on the relay between pages.
     pub async fn catch_up_to(
         &self,
         state: &StateDir,
         initial_entries: Vec<SignedEntry>,
-        target_epoch: u64,
+        mut target_epoch: u64,
         target_tip_hash: &str,
         mut has_more: bool,
         timeout: Duration,
     ) -> Result<VerifiedSwarm, ControlError> {
+        let deadline = Instant::now() + timeout;
+        let mut target_tip_hash = target_tip_hash.to_string();
         let mut local = load_state_swarm(state)?
             .ok_or_else(|| anyhow!("swarm mode is not enabled on this machine"))?;
 
-        local = apply_entries(local, &initial_entries)?;
+        apply_entries_in_place(&mut local, &initial_entries)?;
 
         while has_more || local.epoch < target_epoch {
             let path = format!("/v1/swarm/log?since={}", local.epoch);
-            let (status, body) = self.authed_request("GET", &path, b"", timeout).await?;
+            let (status, body) = self.authed_request_by("GET", &path, b"", deadline).await?;
             if status != 200 {
                 return Err(ControlError::Transport(anyhow!(
                     "GET {path} returned HTTP {status}: {}",
@@ -424,8 +471,17 @@ impl ControlClient {
                 )));
             }
             let resp: LogResp = serde_json::from_slice(&body).context("parsing log response")?;
+            if resp.epoch < target_epoch {
+                return Err(ControlError::Transport(anyhow!(
+                    "relay rolled back epoch from {target_epoch} to {}",
+                    resp.epoch
+                )));
+            }
+            target_epoch = resp.epoch;
+            target_tip_hash = resp.tip_hash;
+
             let before = local.epoch;
-            local = apply_entries(local, &resp.entries)?;
+            apply_entries_in_place(&mut local, &resp.entries)?;
             has_more = resp.has_more;
             if local.epoch == before && (has_more || local.epoch < target_epoch) {
                 return Err(ControlError::Transport(anyhow!(
@@ -457,10 +513,11 @@ impl ControlClient {
         state: &StateDir,
         timeout: Duration,
     ) -> Result<VerifiedSwarm, ControlError> {
+        let deadline = Instant::now() + timeout;
         let local = load_state_swarm(state)?
             .ok_or_else(|| anyhow!("swarm mode is not enabled on this machine"))?;
         let path = format!("/v1/swarm/log?since={}", local.epoch);
-        let (status, body) = self.authed_request("GET", &path, b"", timeout).await?;
+        let (status, body) = self.authed_request_by("GET", &path, b"", deadline).await?;
         if status != 200 {
             return Err(ControlError::Transport(anyhow!(
                 "GET {path} returned HTTP {status}: {}",
@@ -468,7 +525,8 @@ impl ControlClient {
             )));
         }
         let resp: LogResp = serde_json::from_slice(&body).context("parsing log response")?;
-        self.catch_up_to(state, resp.entries, resp.epoch, &resp.tip_hash, resp.has_more, timeout)
+        let rem = remaining_timeout(deadline, "swarm pull catch-up")?;
+        self.catch_up_to(state, resp.entries, resp.epoch, &resp.tip_hash, resp.has_more, rem)
             .await
     }
 
@@ -480,6 +538,7 @@ impl ControlClient {
         remote: Option<EndpointId>,
         timeout: Duration,
     ) -> Result<(VerifiedSwarm, Instant), ControlError> {
+        let deadline = Instant::now() + timeout;
         let local = load_state_swarm(state)?
             .ok_or_else(|| anyhow!("swarm mode is not enabled on this machine"))?;
         let nonce = random_hex(16)?;
@@ -491,7 +550,7 @@ impl ControlClient {
 
         let sent_at = Instant::now();
         let (status, body) = self
-            .authed_request("POST", "/v1/swarm/freshness", &req_body, timeout)
+            .authed_request_by("POST", "/v1/swarm/freshness", &req_body, deadline)
             .await?;
         if status != 200 {
             return Err(ControlError::Transport(anyhow!(
@@ -505,8 +564,9 @@ impl ControlClient {
             return Err(ControlError::Transport(anyhow!("relay freshness nonce mismatch")));
         }
 
+        let rem = remaining_timeout(deadline, "freshness catch-up")?;
         let verified = self
-            .catch_up_to(state, resp.entries, resp.epoch, &resp.tip_hash, resp.has_more, timeout)
+            .catch_up_to(state, resp.entries, resp.epoch, &resp.tip_hash, resp.has_more, rem)
             .await?;
 
         let self_id = state.node_key()?.public();
@@ -529,6 +589,7 @@ impl ControlClient {
         timeout: Duration,
         mut build: impl FnMut(&VerifiedSwarm) -> Result<Option<SignedEntry>>,
     ) -> Result<VerifiedSwarm, ControlError> {
+        let deadline = Instant::now() + timeout;
         for _ in 0..16 {
             let local = load_state_swarm(state)?
                 .ok_or_else(|| anyhow!("swarm mode is not enabled on this machine"))?;
@@ -537,7 +598,7 @@ impl ControlClient {
             };
             let body = serde_json::to_vec(&entry).context("serializing commit entry")?;
             let (status, resp_body) = self
-                .authed_request("POST", "/v1/swarm/commit", &body, timeout)
+                .authed_request_by("POST", "/v1/swarm/commit", &body, deadline)
                 .await?;
             match status {
                 200 => {
@@ -557,7 +618,8 @@ impl ControlClient {
                 409 => {
                     let _conflict: CommitResp = serde_json::from_slice(&resp_body)
                         .context("parsing 409 conflict response")?;
-                    let _ = self.pull(state, timeout).await?;
+                    let rem = remaining_timeout(deadline, "commit rebase pull")?;
+                    let _ = self.pull(state, rem).await?;
                 }
                 code => {
                     return Err(ControlError::Transport(anyhow!(
@@ -575,12 +637,13 @@ impl ControlClient {
         since: u64,
         timeout: Duration,
     ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Vec<u8>), ControlError> {
+        let deadline = Instant::now() + timeout;
         let path_and_query = format!("/v1/swarm/watch?since={since}");
-        let challenge = self.fetch_challenge(timeout).await?;
+        let challenge = self.fetch_challenge_by(deadline).await?;
         let sig = self
             .key
             .sign(&auth_sign_message(&challenge, "GET", &path_and_query, b""));
-        let mut tls = self.connect_tls(timeout).await?;
+        let mut tls = self.connect_tls_by(deadline).await?;
         let req = format!(
             "GET {path_and_query} HTTP/1.1\r\nHost: {}:{}\r\nConnection: Upgrade\r\nUpgrade: {WATCH_UPGRADE_PROTO}\r\nX-Cterm-Id: {}\r\nX-Cterm-Challenge: {}\r\nX-Cterm-Sig: {}\r\n\r\n",
             self.host,
@@ -589,7 +652,8 @@ impl ControlClient {
             HEXLOWER.encode(&challenge),
             BASE64URL_NOPAD.encode(&sig.to_bytes()),
         );
-        let resp = tokio::time::timeout(timeout, async {
+        let rem = remaining_timeout(deadline, "watch upgrade")?;
+        let resp = tokio::time::timeout(rem, async {
             tls.write_all(req.as_bytes()).await?;
             tls.flush().await?;
             read_http_response(&mut tls).await
@@ -610,7 +674,7 @@ impl ControlClient {
     }
 }
 
-fn apply_entries(mut local: VerifiedSwarm, entries: &[SignedEntry]) -> Result<VerifiedSwarm> {
+fn apply_entries_in_place(local: &mut VerifiedSwarm, entries: &[SignedEntry]) -> Result<()> {
     for entry in entries {
         let payload_bytes = BASE64URL_NOPAD
             .decode(entry.payload_b64.as_bytes())
@@ -620,9 +684,9 @@ fn apply_entries(mut local: VerifiedSwarm, entries: &[SignedEntry]) -> Result<Ve
         if payload.epoch <= local.epoch {
             continue;
         }
-        local = verify_next_entry(&local, entry)?;
+        local.apply_next_entry_in_place(entry.clone())?;
     }
-    Ok(local)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -819,10 +883,11 @@ pub fn spawn_lease_watcher(
                         };
                         match msg {
                             WatchServerMsg::Entry { entry } => {
-                                match apply_entries(current.clone(), &[entry]) {
-                                    Ok(next) => {
-                                        if next.epoch > current.epoch {
-                                            match save_state_swarm_monotonic(&state, &next) {
+                                let prev_epoch = current.epoch;
+                                match apply_entries_in_place(&mut current, &[entry]) {
+                                    Ok(()) => {
+                                        if current.epoch > prev_epoch {
+                                            match save_state_swarm_monotonic(&state, &current) {
                                                 Ok(saved) => current = saved,
                                                 Err(_) => break false,
                                             }
@@ -892,6 +957,8 @@ pub mod server {
 
     const CHALLENGE_TTL: Duration = Duration::from_secs(30);
     const MAX_PENDING_CHALLENGES: usize = 4096;
+    const MAX_PREAUTH_CONNECTIONS: usize = 64;
+    const PREAUTH_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
     struct RelaySwarmInner {
         state: Option<VerifiedSwarm>,
@@ -1110,6 +1177,7 @@ pub mod server {
             .with_context(|| format!("binding relay control listener on {listen}"))?;
         let bound = listener.local_addr()?;
         let acceptor = TlsAcceptor::from(Arc::new(tls));
+        let preauth_sem = Arc::new(tokio::sync::Semaphore::new(MAX_PREAUTH_CONNECTIONS));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(async move {
             loop {
@@ -1120,6 +1188,10 @@ pub mod server {
                         Err(_) => continue,
                     }
                 };
+                let Ok(permit) = preauth_sem.clone().try_acquire_owned() else {
+                    drop(tcp);
+                    continue;
+                };
                 let _ = tcp.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let store = store.clone();
@@ -1127,14 +1199,14 @@ pub mod server {
                 tokio::spawn(async move {
                     let tls_stream = tokio::select! {
                         _ = conn_shutdown.changed() => return,
-                        res = acceptor.accept(tcp) => match res {
-                            Ok(s) => s,
-                            Err(_) => return,
+                        res = tokio::time::timeout(PREAUTH_IO_TIMEOUT, acceptor.accept(tcp)) => match res {
+                            Ok(Ok(s)) => s,
+                            _ => return,
                         }
                     };
                     tokio::select! {
                         _ = conn_shutdown.changed() => {}
-                        res = handle_connection(tls_stream, store) => {
+                        res = handle_connection(tls_stream, store, permit) => {
                             if let Err(err) = res {
                                 eprintln!("cterm-net relay control: {err:#}");
                             }
@@ -1165,8 +1237,13 @@ pub mod server {
     async fn handle_connection(
         mut tls: tokio_rustls::server::TlsStream<TcpStream>,
         store: Arc<RelaySwarmStore>,
+        preauth_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<()> {
-        let (head, leftover) = read_head_bytes(&mut tls).await?;
+        let intake_deadline = Instant::now() + PREAUTH_IO_TIMEOUT;
+        let head_rem = intake_deadline.saturating_duration_since(Instant::now());
+        let (head, leftover) = tokio::time::timeout(head_rem, read_head_bytes(&mut tls))
+            .await
+            .map_err(|_| anyhow!("HTTP header read timed out"))??;
         let mut header_slots = [httparse::EMPTY_HEADER; 32];
         let mut req = httparse::Request::new(&mut header_slots);
         match req.parse(&head).context("parsing HTTP request")? {
@@ -1193,7 +1270,10 @@ pub mod server {
 
         // Unauthenticated challenge issuance (still checks active membership).
         if method == "POST" && path == "/v1/auth/challenge" {
-            let body = read_exact_body(&mut tls, leftover, content_length).await?;
+            let body_rem = intake_deadline.saturating_duration_since(Instant::now());
+            let body = tokio::time::timeout(body_rem, read_exact_body(&mut tls, leftover, content_length))
+                .await
+                .map_err(|_| anyhow!("HTTP body read timed out"))??;
             let req_obj: ChallengeReq = match serde_json::from_slice(&body) {
                 Ok(r) => r,
                 Err(_) => {
@@ -1215,7 +1295,10 @@ pub mod server {
         let body = if path == "/v1/swarm/watch" {
             Vec::new()
         } else {
-            read_exact_body(&mut tls, leftover.clone(), content_length).await?
+            let body_rem = intake_deadline.saturating_duration_since(Instant::now());
+            tokio::time::timeout(body_rem, read_exact_body(&mut tls, leftover.clone(), content_length))
+                .await
+                .map_err(|_| anyhow!("HTTP body read timed out"))??
         };
         let caller = match store
             .verify_auth(&headers, &method, &path_and_query, &body)
@@ -1227,6 +1310,8 @@ pub mod server {
                 return write_json_response(&mut tls, 403, "Forbidden", &err_body).await;
             }
         };
+        // Release pre-auth concurrency slot once caller is authenticated.
+        drop(preauth_permit);
 
         match (method.as_str(), path) {
             ("POST", "/v1/swarm/commit") => {
@@ -1538,5 +1623,62 @@ mod tests {
         let caught_up = client.pull(&founder_state, Duration::from_secs(5)).await.unwrap();
         assert_eq!(caught_up.epoch, 4);
         assert_eq!(caught_up.tip_hash, tip.tip_hash);
+
+        // Concurrent commit between pagination pages: catch_up_to starts with an older target_epoch (4)
+        // while the relay has already moved ahead to epoch 6; it must advance cleanly without rejecting
+        // the healthy relay as stale.
+        let mut tip2 = tip.clone();
+        for i in 3..5 {
+            let p = SecretKey::generate().public();
+            let entry = swarm::propose_add_member(
+                &tip2,
+                &founder_key,
+                swarm::MemberRecord {
+                    id: p,
+                    label: format!("node-{i}"),
+                    role: swarm::Role::Member,
+                    serves: true,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            tip2 = verify_next_entry(&tip2, &entry).unwrap();
+            assert!(matches!(
+                store.commit_entry(founder_key.public(), entry).await.unwrap(),
+                server::CommitOutcome::Committed { .. }
+            ));
+        }
+        let advanced = client
+            .catch_up_to(&founder_state, vec![], 4, &tip.tip_hash_hex(), true, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(advanced.epoch, 6);
+        assert_eq!(advanced.tip_hash, tip2.tip_hash);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watch_line_reader_is_cancel_safe_across_fragmentation() {
+        let (mut writer, reader_raw) = tokio::io::duplex(256);
+        let mut reader = BufReader::new(reader_raw);
+        let mut buf = Vec::new();
+
+        // Send only the first half of an NDJSON frame.
+        writer.write_all(b"{\"op\":\"pong\",\"nonce\":\"abc").await.unwrap();
+
+        // Simulate tokio::select! cancelling read_watch_line before the newline arrives.
+        let first = tokio::time::timeout(
+            Duration::from_millis(30),
+            read_watch_line(&mut reader, &mut buf),
+        )
+        .await;
+        assert!(first.is_err(), "partial frame must not resolve before newline");
+
+        // Now send the rest of the frame; the next read_watch_line must return the intact line.
+        writer
+            .write_all(b"\",\"epoch\":2,\"tip_hash\":\"00\"}\n")
+            .await
+            .unwrap();
+        let line = read_watch_line(&mut reader, &mut buf).await.unwrap().unwrap();
+        assert_eq!(line, "{\"op\":\"pong\",\"nonce\":\"abc\",\"epoch\":2,\"tip_hash\":\"00\"}");
     }
 }

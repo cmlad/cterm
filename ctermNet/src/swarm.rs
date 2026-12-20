@@ -209,73 +209,72 @@ fn verify_genesis(entry: &SignedEntry) -> Result<VerifiedSwarm> {
     })
 }
 
-/// Validates a single transition from `prev` to `next`.
-pub fn verify_next_entry(prev: &VerifiedSwarm, next: &SignedEntry) -> Result<VerifiedSwarm> {
-    let (payload_bytes, payload) = decode_and_verify_sig(next)?;
-    if payload.swarm_id != prev.swarm_id {
-        bail!("swarm_id mismatch: expected {}, got {}", prev.swarm_id, payload.swarm_id);
-    }
-    let expected_epoch = prev.epoch.checked_add(1).ok_or_else(|| anyhow!("epoch overflow"))?;
-    if payload.epoch != expected_epoch {
-        bail!("epoch mismatch: expected {expected_epoch}, got {}", payload.epoch);
-    }
-    let expected_prev_hash = prev.tip_hash_hex();
-    if payload.prev_hash != expected_prev_hash {
-        bail!("prev_hash mismatch at epoch {}", payload.epoch);
-    }
-    if payload.relay != prev.relay {
-        bail!("relay config is immutable after genesis (epoch {})", payload.epoch);
-    }
-    match prev.members.get(&payload.signer) {
-        Some(m) if m.role == Role::Admin => {}
-        _ => bail!("signer {} is not an active admin in epoch {}", payload.signer, prev.epoch),
-    }
-    let (members, revoked) = validate_member_sets(&payload)?;
-
-    // Monotonic revocation: prev.revoked ⊆ revoked.
-    for id in &prev.revoked {
-        if !revoked.contains(id) {
-            bail!("revoked id {id} cannot be un-revoked at epoch {}", payload.epoch);
+impl VerifiedSwarm {
+    /// Validates and applies `next` in place without cloning the existing entry prefix (O(1) per entry).
+    pub fn apply_next_entry_in_place(&mut self, next: SignedEntry) -> Result<()> {
+        let (payload_bytes, payload) = decode_and_verify_sig(&next)?;
+        if payload.swarm_id != self.swarm_id {
+            bail!("swarm_id mismatch: expected {}, got {}", self.swarm_id, payload.swarm_id);
         }
-    }
-    // Every removed member must be added to revoked; surviving members keep immutable roles.
-    for (id, prev_m) in &prev.members {
-        match members.get(id) {
-            None => {
-                if !revoked.contains(id) {
-                    bail!("removed member {id} must be added to revoked at epoch {}", payload.epoch);
-                }
-            }
-            Some(new_m) => {
-                if new_m.role != prev_m.role {
-                    bail!("member {id} role is immutable at epoch {}", payload.epoch);
-                }
+        let expected_epoch = self.epoch.checked_add(1).ok_or_else(|| anyhow!("epoch overflow"))?;
+        if payload.epoch != expected_epoch {
+            bail!("epoch mismatch: expected {expected_epoch}, got {}", payload.epoch);
+        }
+        let expected_prev_hash = self.tip_hash_hex();
+        if payload.prev_hash != expected_prev_hash {
+            bail!("prev_hash mismatch at epoch {}", payload.epoch);
+        }
+        if payload.relay != self.relay {
+            bail!("relay config is immutable after genesis (epoch {})", payload.epoch);
+        }
+        match self.members.get(&payload.signer) {
+            Some(m) if m.role == Role::Admin => {}
+            _ => bail!("signer {} is not an active admin in epoch {}", payload.signer, self.epoch),
+        }
+        let (members, revoked) = validate_member_sets(&payload)?;
+
+        for id in &self.revoked {
+            if !revoked.contains(id) {
+                bail!("revoked id {id} cannot be un-revoked at epoch {}", payload.epoch);
             }
         }
-    }
-
-    let tip_hash = *blake3::hash(&payload_bytes).as_bytes();
-    let mut admission_signers = prev.admission_signers.clone();
-    for id in members.keys() {
-        if !prev.members.contains_key(id) {
-            admission_signers.insert(*id, payload.signer);
+        for (id, prev_m) in &self.members {
+            match members.get(id) {
+                None => {
+                    if !revoked.contains(id) {
+                        bail!("removed member {id} must be added to revoked at epoch {}", payload.epoch);
+                    }
+                }
+                Some(new_m) => {
+                    if new_m.role != prev_m.role {
+                        bail!("member {id} role is immutable at epoch {}", payload.epoch);
+                    }
+                }
+            }
         }
+
+        for id in members.keys() {
+            if !self.members.contains_key(id) {
+                self.admission_signers.insert(*id, payload.signer);
+            }
+        }
+        self.epoch = payload.epoch;
+        self.tip_hash = *blake3::hash(&payload_bytes).as_bytes();
+        self.members = members;
+        self.revoked = revoked;
+        self.entries.push(next);
+        Ok(())
     }
-    let mut entries = prev.entries.clone();
-    entries.push(next.clone());
-    Ok(VerifiedSwarm {
-        swarm_id: prev.swarm_id,
-        epoch: payload.epoch,
-        tip_hash,
-        relay: prev.relay.clone(),
-        members,
-        revoked,
-        entries,
-        admission_signers,
-    })
 }
 
-/// Parses and verifies a complete NDJSON `swarm.log`.
+/// Validates a single transition from `prev` to `next`.
+pub fn verify_next_entry(prev: &VerifiedSwarm, next: &SignedEntry) -> Result<VerifiedSwarm> {
+    let mut cloned = prev.clone();
+    cloned.apply_next_entry_in_place(next.clone())?;
+    Ok(cloned)
+}
+
+/// Parses and verifies a complete NDJSON `swarm.log` in O(N) time without prefix cloning.
 pub fn verify_log(bytes: &[u8], pinned_swarm_id: Option<EndpointId>) -> Result<VerifiedSwarm> {
     let text = std::str::from_utf8(bytes).context("swarm.log is not valid UTF-8")?;
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -295,7 +294,7 @@ pub fn verify_log(bytes: &[u8], pinned_swarm_id: Option<EndpointId>) -> Result<V
             bail!("swarm.log entry exceeds MAX_ENTRY_BYTES");
         }
         let next: SignedEntry = serde_json::from_str(line).context("parsing swarm.log entry")?;
-        state = verify_next_entry(&state, &next)?;
+        state.apply_next_entry_in_place(next)?;
     }
     Ok(state)
 }

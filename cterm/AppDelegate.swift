@@ -344,17 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Asks for a `v=2` join URL shown on a hosting Mac's Remote Access window and joins the swarm.
     private func joinSwarmPrompt() {
-        let alert = NSAlert()
-        alert.messageText = "Join Existing Swarm"
-        alert.informativeText = "On a hosting Mac in the swarm, open File › Remote Access… and paste its join URL here. Both Macs must be on the same network."
-        alert.addButton(withTitle: "Join")
-        alert.addButton(withTitle: "Cancel")
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
-        field.placeholderString = "cterm://pair?v=2&…"
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let code = field.stringValue
+        guard let code = RemoteAccessWindowController.promptJoinSwarmCode() else { return }
         Task { @MainActor in
             do {
                 let status = try await RemoteAccess.shared.joinSwarm(code: code)

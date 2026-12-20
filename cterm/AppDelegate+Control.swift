@@ -168,6 +168,9 @@ extension AppDelegate {
     }
 
     private func handleControlConnectPanel(_ command: [String: Any]) async -> [String: Any] {
+        guard noActivate else {
+            return ["ok": false, "error": "connect_panel is only available under --no-activate"]
+        }
         switch command["op"] as? String {
         case "open":
             let panel = ensureConnectPanelController()

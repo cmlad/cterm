@@ -477,12 +477,39 @@ async fn swarm_offer_burn_cancel_recovery_and_already_enabled_reject() {
     pair::cancel_offer(&mac1).unwrap();
     assert!(pair::join(rejectee.clone(), &code2, "rejectee", false).await.unwrap().is_none());
 
-    // 3. Crash-mid-commit recovery: simulate `pairing.json` left in `committing` after relay commit
-    //    succeeded (or before commit). Retrying by the same EndpointId recovers idempotently
-    //    without duplicate epochs or a second prompt.
+    // 3. Ambiguous relay commit error path: stop relay right when joiner is approved so the real
+    //    `commit_and_mark` path hits a transport error. Verify `pairing.json` is preserved in
+    //    `committing` state (NOT deleted), then restart relay and commit joiner (simulating
+    //    response-lost-after-write), and verify joiner's retry recovers idempotently without
+    //    re-prompting or minting a duplicate epoch.
+    let mut world = world;
     let joiner = Arc::new(StateDir::open(world.dir.path().join("joiner")).unwrap());
     let code3 = loopback_code(pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap());
-    // Manually commit joiner on relay (simulating crash right after relay commit, before reply).
+    let secret3 = code3.secret.clone();
+    world.stop_relay();
+    let h3 = mac1.clone();
+    let s3 = secret3.clone();
+    let approve_task = tokio::spawn(async move {
+        let h_dec = h3.clone();
+        let s_dec = s3.clone();
+        pair::wait_offer(&h3, &s3, move |remote, _, _| {
+            pair::decide_offer(&h_dec, &s_dec, remote, true).unwrap();
+        })
+        .await
+        .unwrap()
+    });
+    // First attempt gets denied because relay transport failed during commit.
+    assert!(pair::join(joiner.clone(), &code3, "joiner", false).await.unwrap().is_none());
+    assert!(
+        mac1.path("pairing.json").exists(),
+        "ambiguous commit transport error must preserve pairing.json in committing state"
+    );
+    let saved_state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(mac1.path("pairing.json")).unwrap()).unwrap();
+    assert_eq!(saved_state["state"]["kind"], "committing");
+
+    // Bring relay back and simulate that the earlier commit had durably landed on the relay.
+    world.restart_relay().await;
     let key1 = mac1.node_key().unwrap();
     let client1 = ControlClient::from_state(&mac1).unwrap();
     let committed = client1
@@ -496,20 +523,11 @@ async fn swarm_offer_burn_cancel_recovery_and_already_enabled_reject() {
         .await
         .unwrap();
     assert_eq!(committed.epoch, 2);
-    // Write `committing` state into pairing.json as if host crashed mid-commit.
-    let committing_json = serde_json::json!({
-        "secret": code3.secret,
-        "expires": u64::MAX / 2,
-        "label": "mac1",
-        "failures": 0,
-        "state": { "kind": "committing", "remote": id(&joiner).to_string(), "label": "joiner", "serves": false }
-    });
-    std::fs::write(mac1.path("pairing.json"), serde_json::to_vec(&committing_json).unwrap()).unwrap();
-    std::fs::set_permissions(mac1.path("pairing.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
 
     // Joiner retries with same EndpointId -> recovers without prompt or duplicate epoch!
     let recovered = pair::join(joiner.clone(), &code3, "joiner", false).await.unwrap().unwrap();
     assert_eq!(recovered.epoch, 2, "must not mint a duplicate epoch on recovery");
+    assert_eq!(approve_task.await.unwrap(), Some((id(&joiner), "joiner".to_string())));
 
     // 4. Joining onto an already-swarm-enabled node is rejected immediately.
     let code4 = loopback_code(pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap());

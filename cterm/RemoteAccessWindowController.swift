@@ -47,6 +47,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     // Relay setup
     private let relayHostField = NSTextField()
     private let relayButton = NSButton(title: "Set Up", target: nil, action: nil)
+    private var relaySetupRow: NSStackView?
     private let relayStatus = RemoteAccessWindowController.status()
 
     // Hosting + immediate join QR/URL + Swarm Members
@@ -162,12 +163,16 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
 
         let stack = Self.column(spacing: 20, [
             migrationSection,
-            Self.column(spacing: 8, [
-                Self.heading("Swarm Relay"),
-                Self.note("A Linux server all swarm nodes reach. Needs TCP/UDP \(RemoteAccess.relayPort) and TCP \(RemoteAccess.relayControlPort) open."),
-                Self.row(relayHostField, relayButton),
-                relayStatus,
-            ]),
+            {
+                let row = Self.row(relayHostField, relayButton)
+                relaySetupRow = row
+                return Self.column(spacing: 8, [
+                    Self.heading("Swarm Relay"),
+                    Self.note("A Linux server all swarm nodes reach. Needs TCP/UDP \(RemoteAccess.relayPort) and TCP \(RemoteAccess.relayControlPort) open."),
+                    row,
+                    relayStatus,
+                ])
+            }(),
             Self.column(spacing: 8, [
                 Self.heading("This Mac & Join Code"),
                 Self.note("When hosting is on, a single-use join QR code and URL appear immediately. Joining requires explicit confirmation on this Mac."),
@@ -263,6 +268,10 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             secondarySshBox.isHidden = true
         }
 
+        let enrolledOrMigrating = (mode == .swarmActive || mode == .migrationInProgress)
+        relaySetupRow?.isHidden = enrolledOrMigrating
+        relayHostField.isEnabled = !enrolledOrMigrating
+        relayButton.isEnabled = !enrolledOrMigrating
         joinSwarmButton.isHidden = (mode == .swarmActive)
         newCodeButton.isHidden = !(mode == .swarmActive && access.hostingEnabled && pairingCode == nil)
 
@@ -454,7 +463,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         startLiveOffer()
     }
 
-    @objc private func promptJoinSwarm() {
+    /// Single shared join prompt used by both File › Remote Access… and File › Connect to Server….
+    static func promptJoinSwarmCode() -> String? {
         let alert = NSAlert()
         alert.messageText = "Join Existing Swarm"
         alert.informativeText = "Open File › Remote Access… on a hosting Mac in the swarm and paste its join URL here. Both Macs must be on the same network."
@@ -464,8 +474,12 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         field.placeholderString = "cterm://pair?v=2&…"
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let code = field.stringValue
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return field.stringValue
+    }
+
+    @objc private func promptJoinSwarm() {
+        guard let code = Self.promptJoinSwarmCode() else { return }
         run(joinSwarmButton, status: macStatus) { [access] _ in
             let status = try await access.joinSwarm(code: code)
             return "Joined swarm (epoch \(status.epoch ?? 0)). Open File › Connect to Server… to see all servers."
@@ -477,7 +491,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let name = sender.toolTip ?? String(id.prefix(12))
         let alert = NSAlert()
         alert.messageText = "Kick “\(name)” from the Swarm?"
-        alert.informativeText = "This permanently revokes \(name) (\(id.prefix(16))…) across every node in the swarm—even if it is currently offline. Nobody will be able to connect to it and it will not be able to connect to anyone."
+        alert.informativeText = "This permanently revokes \(name)’s cterm-net identity (\(id.prefix(16))…) across every node in the swarm—even if it is currently offline—so no future cterm-net connections can be made to or from it. It does not undo commands previously run via shell access."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Kick")
         alert.addButton(withTitle: "Cancel")
