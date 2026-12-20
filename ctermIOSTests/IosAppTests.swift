@@ -440,12 +440,32 @@ final class IosAppTests: XCTestCase {
         XCTAssertTrue(emittedPayloads[1].contains(#""ev":"select""#))
         XCTAssertTrue(emittedPayloads[1].contains(#""item":"s2""#))
 
-        // Picker confirm and footer action emit their exact action IDs.
+        // Picker confirm, footer action, and close action emit their exact action IDs.
         TspIosInteractions.pickerConfirm(node: pickerNode, surfaceID: "main", session: session)
         TspIosInteractions.pickerFooterAction(actID: "new_session", node: pickerNode, surfaceID: "main", session: session)
-        XCTAssertEqual(emittedPayloads.count, 4)
+        TspIosInteractions.pickerClose(node: pickerNode, surfaceID: "main", session: session)
+
+        // Picker with explicit esc-bound action uses that action id on Close.
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"main","s":2,"ops":[
+              ["add","pick_esc","main",null,{"id":"pick_esc","k":"picker","p":{"actions":[{"id":"dismiss_modal","label":"Dismiss","keys":["esc"]}]}}]
+            ]}
+            """#.utf8),
+            updateSequence: 2,
+            transient: false
+        ))
+        if let escPicker = surface.document.node("pick_esc") {
+            TspIosInteractions.pickerClose(node: escPicker, surfaceID: "main", session: session)
+        } else {
+            XCTFail("Expected pick_esc node")
+        }
+
+        XCTAssertEqual(emittedPayloads.count, 6)
         XCTAssertTrue(emittedPayloads[2].contains(#""act":"delete_confirm""#))
         XCTAssertTrue(emittedPayloads[3].contains(#""act":"new_session""#))
+        XCTAssertTrue(emittedPayloads[4].contains(#""ev":"action""#) && emittedPayloads[4].contains(#""act":"close""#))
+        XCTAssertTrue(emittedPayloads[5].contains(#""ev":"action""#) && emittedPayloads[5].contains(#""act":"dismiss_modal""#))
     }
 
     @MainActor
@@ -646,6 +666,230 @@ final class IosAppTests: XCTestCase {
         client.disconnectForRetry(reason: "terminal error")
         client.connect(allowTakeover: true)
         XCTAssertEqual(dialCount, 2)
+    }
+
+    @MainActor
+    func testJoinSwarmControllerPublishesCommittedJoinEvenWhenCancelledMidCommit() async {
+        let committedStatus = SwarmStatus(
+            stale: false,
+            swarm_id: "swarm-committed",
+            epoch: 2,
+            self_id: "ios-self",
+            servers: []
+        )
+
+        // Case 1: Join commits on disk during cancellation settlement -> single owner publishes onJoined.
+        var published: [SwarmStatus] = []
+        let controller = JoinSwarmController { _, _ in
+            // Simulate in-flight commit that finishes even after task cancellation.
+            try? await Task.sleep(for: .milliseconds(30))
+            return committedStatus
+        }
+        controller.startJoin(code: "cterm://pair?v=2", label: "iPhone") { status in
+            published.append(status)
+        }
+        XCTAssertTrue(controller.isJoining)
+        controller.cancelJoin()
+        XCTAssertTrue(controller.isCancelling)
+        await controller.waitForSettlement()
+        XCTAssertFalse(controller.isJoining)
+        XCTAssertFalse(controller.isCancelling)
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertEqual(published.count, 1)
+        XCTAssertEqual(published.first?.swarm_id, "swarm-committed")
+
+        // Case 2: Cancelled before commit -> no error and no join published.
+        var published2: [SwarmStatus] = []
+        let controller2 = JoinSwarmController { _, _ in
+            throw CtermNetError.cancelled
+        }
+        controller2.startJoin(code: "cterm://pair?v=2", label: "iPhone") { status in
+            published2.append(status)
+        }
+        controller2.cancelJoin()
+        await controller2.waitForSettlement()
+        XCTAssertFalse(controller2.isJoining)
+        XCTAssertNil(controller2.errorMessage)
+        XCTAssertTrue(published2.isEmpty)
+    }
+
+    @MainActor
+    func testMuxClientBackgroundDuringReconnectBackoffSuppressesRedialAndResumesWithoutTakeover() async throws {
+        let host = MuxPeerHost(id: "peer-backoff", name: "Backoff Mac", addrs: [], sshHost: nil)
+        let instance1 = UUID()
+        let client = MuxClient(peer: host)
+        var dialCount = 0
+        var harness1: SocketPairHarness? = try SocketPairHarness()
+        let harness2 = try SocketPairHarness()
+        client.peerDialer = { _ in
+            dialCount += 1
+            if dialCount == 1 {
+                return harness1!.clientDialResult()
+            } else {
+                return harness2.clientDialResult()
+            }
+        }
+
+        client.connect(allowTakeover: true)
+        let hello1 = try await harness1!.readControl()
+        guard case .clientHello = hello1 else { return XCTFail("Expected clientHello") }
+        try harness1!.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: instance1, build: "test", capabilities: nil))
+        let attach1 = try await harness1!.readControl()
+        guard case .attach(let kind1, _) = attach1 else { return XCTFail("Expected attach") }
+        XCTAssertEqual(kind1, .newOrReplace)
+        try harness1!.sendControl(.attachManifest(.empty, revision: 1))
+        try harness1!.sendControl(.attachReady)
+        try await waitUntil {
+            if case .attached(instance1) = client.state { return true }
+            return false
+        }
+
+        // Drop transport to trigger automatic reconnect backoff (.disconnected state with pending reconnectTask).
+        harness1 = nil
+        try await waitUntil {
+            if case .disconnected = client.state { return true }
+            return false
+        }
+
+        // Background immediately during backoff: must suspend reconnect and NOT redial in background.
+        client.disconnectForBackground()
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(dialCount, 1, "Reconnect timer must not redial while backgrounded")
+
+        // Foregrounding must start exactly one resume attempt with .resume (never takeover).
+        client.resumeFromBackground()
+        let hello2 = try await harness2.readControl()
+        guard case .clientHello = hello2 else { return XCTFail("Expected clientHello on resume") }
+        try harness2.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: instance1, build: "test", capabilities: nil))
+        let attach2 = try await harness2.readControl()
+        guard case .attach(let kind2, _) = attach2 else { return XCTFail("Expected attach on resume") }
+        XCTAssertEqual(kind2, .resume)
+        XCTAssertEqual(dialCount, 2)
+        client.disconnectPermanently()
+    }
+
+    @MainActor
+    func testComposerUTF16EditPreservesSurrogatePairsAndCursor() {
+        func applyUTF16Edit(old: String, edit: (from: Int, to: Int, text: String)) -> String {
+            let oldNS = old as NSString
+            let prefix = oldNS.substring(to: edit.from)
+            let suffix = oldNS.substring(from: edit.to)
+            return prefix + edit.text + suffix
+        }
+
+        // Shared high surrogate: 😀 (D83D DE00) -> 😁 (D83D DE01)
+        let e1 = TspIosComposerCoordinator.computeUTF16Edit(old: "😀", new: "😁")
+        XCTAssertEqual(e1.from, 0)
+        XCTAssertEqual(e1.to, 2)
+        XCTAssertEqual(e1.text, "😁")
+        XCTAssertEqual(applyUTF16Edit(old: "😀", edit: e1), "😁")
+
+        // Shared low surrogate: U+1F600 (D83D DE00) -> U+1FA00 (D83E DE00)
+        let e2 = TspIosComposerCoordinator.computeUTF16Edit(old: "\u{1F600}", new: "\u{1FA00}")
+        XCTAssertEqual(e2.from, 0)
+        XCTAssertEqual(e2.to, 2)
+        XCTAssertEqual(e2.text, "\u{1FA00}")
+        XCTAssertEqual(applyUTF16Edit(old: "\u{1F600}", edit: e2), "\u{1FA00}")
+
+        // Embedded emoji replacement preserves surrounding UTF-16 offsets
+        let e3 = TspIosComposerCoordinator.computeUTF16Edit(old: "hi 😀!", new: "hi 😁!")
+        XCTAssertEqual(e3.from, 3)
+        XCTAssertEqual(e3.to, 5)
+        XCTAssertEqual(e3.text, "😁")
+        XCTAssertEqual(applyUTF16Edit(old: "hi 😀!", edit: e3), "hi 😁!")
+    }
+
+    @MainActor
+    func testTspInitialPresentationWithPendingScrollAndUnanchoredReveal() throws {
+        let session = TspSession(role: .mirror, writePty: { _ in })
+        var acks: [(UInt64, Bool)] = []
+        session.onRendered = { (_: String, _: UInt64, seq: UInt64, consumed: Bool) in
+            acks.append((seq, consumed))
+        }
+
+        // Open surface and apply frame with pending scroll("top") BEFORE first presentation.
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"sf":"main","mode":"screen","listen":true,"app":"omp"}"#.utf8),
+            updateSequence: 1,
+            transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"main","s":1,"ops":[
+              ["add","main","main",null,{"id":"main","k":"col","p":{}}],
+              ["add","m1","main",null,{"id":"m1","k":"text","p":{"text":"Hello"}}],
+              ["add","dock","main",null,{"id":"dock","k":"col","p":{}}],
+              ["add","d1","dock",null,{"id":"d1","k":"text","p":{"text":"Docked"}}],
+              ["scroll","main","top"]
+            ]}
+            """#.utf8),
+            updateSequence: 2,
+            transient: false
+        ))
+
+        guard let surface = session.activeSurface else {
+            return XCTFail("Expected active surface")
+        }
+        let layout = TspIosSurfaceView.layoutRegions(in: surface.document)
+        let initialTarget = TspIosSurfaceView.resolveTransientScroll(in: surface.document, layout: layout)
+        XCTAssertEqual(initialTarget, .top("m1"))
+
+        var scrolledTargets: [TspIosSurfaceView.TransientScrollTarget] = []
+        let consumed1 = TspIosSurfaceView.executePresentationAndAck(
+            session: session,
+            surfaceID: surface.id,
+            incarnation: surface.incarnation,
+            sequence: surface.highestAppliedUpdateSequence,
+            transientTarget: initialTarget,
+            pinnedToBottom: true,
+            cols: 80,
+            cellW: 8,
+            cellH: 17,
+            performScroll: { scrolledTargets.append($0) }
+        )
+        XCTAssertTrue(consumed1)
+        XCTAssertEqual(scrolledTargets, [.top("m1")])
+        XCTAssertEqual(acks.count, 1)
+        XCTAssertEqual(acks[0].0, 2)
+        XCTAssertTrue(acks[0].1, "First ack must carry consumedTransients == true for initial pending scroll")
+        XCTAssertNil(surface.document.pendingScroll)
+
+        // Now apply a reveal targeting a node NOT in scrollIDs (e.g. dock child "d1"): must NOT be marked consumed.
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"f;{"sf":"main","s":2,"ops":[["reveal","d1"]]}"#.utf8),
+            updateSequence: 3,
+            transient: false
+        ))
+        let unanchoredTarget = TspIosSurfaceView.resolveTransientScroll(in: surface.document, layout: layout)
+        XCTAssertNil(unanchoredTarget)
+        let consumed2 = TspIosSurfaceView.executePresentationAndAck(
+            session: session,
+            surfaceID: surface.id,
+            incarnation: surface.incarnation,
+            sequence: surface.highestAppliedUpdateSequence,
+            transientTarget: unanchoredTarget,
+            pinnedToBottom: false,
+            cols: 80,
+            cellW: 8,
+            cellH: 17,
+            performScroll: { scrolledTargets.append($0) }
+        )
+        XCTAssertFalse(consumed2)
+        XCTAssertEqual(acks.count, 2)
+        XCTAssertEqual(acks[1].0, 3)
+        XCTAssertFalse(acks[1].1, "Unanchored reveal must not be acknowledged as consumed")
+    }
+
+    @MainActor
+    func testTerminalGlyphPositionsAlignToFixedCellWidthGrid() {
+        let cellWidth: CGFloat = 8.0
+        let run1 = GhosttyTerminalUIView.glyphPositions(startCol: 0, count: 40, cellWidth: cellWidth)
+        let run2 = GhosttyTerminalUIView.glyphPositions(startCol: 40, count: 40, cellWidth: cellWidth)
+        XCTAssertEqual(run1.count, 40)
+        XCTAssertEqual(run1[0].x, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(run1[39].x, 39.0 * cellWidth, accuracy: 0.0001)
+        XCTAssertEqual(run2[0].x, 40.0 * cellWidth, accuracy: 0.0001)
+        XCTAssertEqual(run2[39].x, 79.0 * cellWidth, accuracy: 0.0001)
     }
 }
 

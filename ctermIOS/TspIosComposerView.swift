@@ -112,10 +112,9 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         session?.sendRawPty(Data([0x03]))
     }
 
-    private func sendCoalescedEdit() {
-        guard let session else { return }
-        let oldNS = lastSyncedProgramText as NSString
-        let newNS = currentLocalText as NSString
+    static func computeUTF16Edit(old: String, new: String) -> (from: Int, to: Int, text: String) {
+        let oldNS = old as NSString
+        let newNS = new as NSString
         let oldLen = oldNS.length
         let newLen = newNS.length
 
@@ -124,6 +123,11 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         while prefix < minLen && oldNS.character(at: prefix) == newNS.character(at: prefix) {
             prefix += 1
         }
+        // Never split a UTF-16 surrogate pair at the prefix boundary.
+        if prefix > 0, isHighSurrogate(oldNS.character(at: prefix - 1)) {
+            prefix -= 1
+        }
+
         var oldSuffix = oldLen
         var newSuffix = newLen
         while oldSuffix > prefix && newSuffix > prefix
@@ -131,15 +135,37 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
             oldSuffix -= 1
             newSuffix -= 1
         }
+        // Never split a UTF-16 surrogate pair at the suffix boundary.
+        if ((oldSuffix < oldLen && isLowSurrogate(oldNS.character(at: oldSuffix)))
+            || (newSuffix < newLen && isLowSurrogate(newNS.character(at: newSuffix)))),
+           oldSuffix < oldLen, newSuffix < newLen {
+            oldSuffix += 1
+            newSuffix += 1
+        }
 
         let inserted = newNS.substring(with: NSRange(location: prefix, length: newSuffix - prefix))
+        return (prefix, oldSuffix, inserted)
+    }
+
+    private static func isHighSurrogate(_ unit: unichar) -> Bool {
+        unit >= 0xD800 && unit <= 0xDBFF
+    }
+
+    private static func isLowSurrogate(_ unit: unichar) -> Bool {
+        unit >= 0xDC00 && unit <= 0xDFFF
+    }
+
+    private func sendCoalescedEdit() {
+        guard let session else { return }
+        let oldLen = (lastSyncedProgramText as NSString).length
+        let edit = Self.computeUTF16Edit(old: lastSyncedProgramText, new: currentLocalText)
         pendingLocalExpectedTexts.append(currentLocalText)
         session.sendEdit(
             surfaceId: surfaceID,
             nodeId: nodeID,
-            from: prefix,
-            to: oldSuffix,
-            text: inserted,
+            from: edit.from,
+            to: edit.to,
+            text: edit.text,
             cursor: currentLocalCursor,
             len: oldLen
         )

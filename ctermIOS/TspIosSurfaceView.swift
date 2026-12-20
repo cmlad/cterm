@@ -12,7 +12,6 @@ struct TspIosSurfaceView: View {
     @State private var lastReportedCols = 80
     @State private var lastCellW: Double = 8
     @State private var lastCellH: Double = 17
-    @State private var executedTransientSequence: UInt64 = 0
 
     var body: some View {
         let _ = tspRevision
@@ -21,10 +20,9 @@ struct TspIosSurfaceView: View {
             let presentedSurfaceID = surface.id
             let presentedIncarnation = surface.incarnation
             let presentedSequence = surface.highestAppliedUpdateSequence
-            let pendingRevealTarget = doc.pendingReveal?.id
-            let pendingScrollCommand = doc.pendingScroll
             let isBusy = hasBusyIndicator(in: doc)
             let layout = Self.layoutRegions(in: doc)
+            let transientTarget = Self.resolveTransientScroll(in: doc, layout: layout)
 
             ZStack(alignment: .bottom) {
                 TspIosPalette.canvasBg.ignoresSafeArea()
@@ -58,41 +56,44 @@ struct TspIosSurfaceView: View {
                                     }
                                 }
                             )
-                            .onChange(of: presentedSequence) { _, newSeq in
-                                var executedTransient = false
-                                if let revealID = pendingRevealTarget {
-                                    withAnimation(.easeOut(duration: 0.15)) {
-                                        proxy.scrollTo(revealID, anchor: .center)
-                                    }
-                                    executedTransient = true
-                                } else if let scroll = pendingScrollCommand {
-                                    switch scroll.amount {
-                                    case "top":
-                                        pinnedToBottom = false
-                                        if let firstID = layout.scrollIDs.first {
-                                            proxy.scrollTo(firstID, anchor: .top)
-                                            executedTransient = true
+                            .background(
+                                PresentationAckHook(
+                                    isActivePane: isActivePane,
+                                    surfaceID: presentedSurfaceID,
+                                    incarnation: presentedIncarnation,
+                                    sequence: presentedSequence
+                                ) {
+                                    guard isActivePane else { return }
+                                    let consumed = Self.executePresentationAndAck(
+                                        session: pane.tspSession,
+                                        surfaceID: presentedSurfaceID,
+                                        incarnation: presentedIncarnation,
+                                        sequence: presentedSequence,
+                                        transientTarget: transientTarget,
+                                        pinnedToBottom: pinnedToBottom,
+                                        cols: lastReportedCols,
+                                        cellW: lastCellW,
+                                        cellH: lastCellH,
+                                        performScroll: { action in
+                                            switch action {
+                                            case .reveal(let id):
+                                                withAnimation(.easeOut(duration: 0.15)) {
+                                                    proxy.scrollTo(id, anchor: .center)
+                                                }
+                                            case .top(let id):
+                                                pinnedToBottom = false
+                                                proxy.scrollTo(id, anchor: .top)
+                                            case .bottom:
+                                                pinnedToBottom = true
+                                                proxy.scrollTo("__tsp_bottom_anchor__", anchor: .bottom)
+                                            case .node(let id):
+                                                proxy.scrollTo(id, anchor: .center)
+                                            }
                                         }
-                                    case "bottom":
-                                        pinnedToBottom = true
-                                        proxy.scrollTo("__tsp_bottom_anchor__", anchor: .bottom)
-                                        executedTransient = true
-                                    default:
-                                        if !scroll.id.isEmpty {
-                                            proxy.scrollTo(scroll.id, anchor: .center)
-                                            executedTransient = true
-                                        }
-                                    }
-                                } else if pinnedToBottom {
-                                    proxy.scrollTo("__tsp_bottom_anchor__", anchor: .bottom)
+                                    )
+                                    _ = consumed
                                 }
-                                if executedTransient {
-                                    executedTransientSequence = newSeq
-                                }
-                            }
-                            .onAppear {
-                                proxy.scrollTo("__tsp_bottom_anchor__", anchor: .bottom)
-                            }
+                            )
 
                             if !pinnedToBottom {
                                 Button {
@@ -168,26 +169,6 @@ struct TspIosSurfaceView: View {
                     .padding(.bottom, 72)
                 }
             }
-            .background(
-                PresentationAckHook(
-                    isActivePane: isActivePane,
-                    surfaceID: presentedSurfaceID,
-                    incarnation: presentedIncarnation,
-                    sequence: presentedSequence,
-                    consumedTransients: executedTransientSequence == presentedSequence
-                ) { consumed in
-                    guard isActivePane else { return }
-                    pane.tspSession.didDrawFrame(
-                        cols: lastReportedCols,
-                        cellW: lastCellW,
-                        cellH: lastCellH,
-                        consumedTransients: consumed,
-                        presentedSurfaceID: presentedSurfaceID,
-                        presentedIncarnation: presentedIncarnation,
-                        presentedSequence: presentedSequence
-                    )
-                }
-            )
             .onGeometryChange(for: CGSize.self) { proxy in
                 proxy.size
             } action: { newSize in
@@ -222,6 +203,72 @@ struct TspIosSurfaceView: View {
         var dockIDs: [String] = []
         var overlayIDs: [String] = []
         var toastIDs: [String] = []
+    }
+
+    enum TransientScrollTarget: Equatable {
+        case reveal(String)
+        case top(String)
+        case bottom
+        case node(String)
+    }
+
+    static func resolveTransientScroll(
+        in doc: TspDocument,
+        layout: RootLayout
+    ) -> TransientScrollTarget? {
+        if let reveal = doc.pendingReveal, layout.scrollIDs.contains(reveal.id) {
+            return .reveal(reveal.id)
+        }
+        if let scroll = doc.pendingScroll {
+            switch scroll.amount {
+            case "top":
+                if let firstID = layout.scrollIDs.first {
+                    return .top(firstID)
+                }
+            case "bottom":
+                return .bottom
+            default:
+                if !scroll.id.isEmpty, layout.scrollIDs.contains(scroll.id) {
+                    return .node(scroll.id)
+                }
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    static func executePresentationAndAck(
+        session: TspSession,
+        surfaceID: String,
+        incarnation: UInt64,
+        sequence: UInt64,
+        transientTarget: TransientScrollTarget?,
+        pinnedToBottom: Bool,
+        cols: Int,
+        cellW: Double,
+        cellH: Double,
+        performScroll: (TransientScrollTarget) -> Void
+    ) -> Bool {
+        let consumed: Bool
+        if let target = transientTarget {
+            performScroll(target)
+            consumed = true
+        } else {
+            if pinnedToBottom {
+                performScroll(.bottom)
+            }
+            consumed = false
+        }
+        session.didDrawFrame(
+            cols: cols,
+            cellW: cellW,
+            cellH: cellH,
+            consumedTransients: consumed,
+            presentedSurfaceID: surfaceID,
+            presentedIncarnation: incarnation,
+            presentedSequence: sequence
+        )
+        return consumed
     }
 
     static func layoutRegions(in doc: TspDocument) -> RootLayout {
@@ -276,11 +323,10 @@ private struct PresentationAckHook: UIViewRepresentable {
     let surfaceID: String
     let incarnation: UInt64
     let sequence: UInt64
-    let consumedTransients: Bool
-    let onPresented: (Bool) -> Void
+    let onPresented: () -> Void
 
     final class Coordinator {
-        var lastToken: (String, UInt64, UInt64, Bool)?
+        var lastToken: (String, UInt64, UInt64)?
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -293,17 +339,19 @@ private struct PresentationAckHook: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
-        guard isActivePane else { return }
-        let token = (surfaceID, incarnation, sequence, consumedTransients)
+        guard isActivePane else {
+            context.coordinator.lastToken = nil
+            return
+        }
+        let token = (surfaceID, incarnation, sequence)
         if let last = context.coordinator.lastToken, last == token {
             return
         }
         context.coordinator.lastToken = token
-        let consumedSnapshot = consumedTransients
         CATransaction.begin()
         CATransaction.setCompletionBlock {
             Task { @MainActor in
-                onPresented(consumedSnapshot)
+                onPresented()
             }
         }
         CATransaction.commit()

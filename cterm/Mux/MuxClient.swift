@@ -98,6 +98,7 @@ final class MuxClient {
     private var peerTakeError: (() -> (denied: Bool, message: String)?)?
     private var allowTakeoverOnNextAttach = false
     private var isBackgroundSuspended = false
+    private var reconnectTask: Task<Void, Never>?
     #if os(macOS)
     private var detachedReapers: [pid_t: DispatchSourceProcess] = [:]
     private var sshConnectTask: Task<Void, Never>?
@@ -209,7 +210,13 @@ final class MuxClient {
             isBackgroundSuspended = true
             disconnectTransport()
             state = .disconnected
-        case .disconnected, .displaced, .failed:
+        case .disconnected:
+            if reconnectTask != nil {
+                isBackgroundSuspended = true
+                reconnectTask?.cancel()
+                reconnectTask = nil
+            }
+        case .displaced, .failed:
             break
         }
     }
@@ -791,12 +798,15 @@ final class MuxClient {
         state = .disconnected
         let delay = reconnectDelayMilliseconds
         reconnectDelayMilliseconds = min(2_000, reconnectDelayMilliseconds * 2)
-        Task { @MainActor [weak self] in
+        reconnectTask?.cancel()
+        reconnectTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(delay))
             guard let self,
+                  !Task.isCancelled,
                   !self.intentionallyDisconnected,
                   !self.isBackgroundSuspended,
                   state == .disconnected else { return }
+            self.reconnectTask = nil
             #if os(iOS)
             connect(allowTakeover: false)
             #else
@@ -806,6 +816,7 @@ final class MuxClient {
     }
 
     private func disconnectTransport() {
+        reconnectTask?.cancel(); reconnectTask = nil
         #if os(macOS)
         sshConnectTask?.cancel(); sshConnectTask = nil
         #endif

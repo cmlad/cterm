@@ -581,6 +581,25 @@ enum TspIosInteractions {
         session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: act)
     }
 
+    static func pickerCloseAction(for node: TspNode) -> String {
+        for act in node.props["actions"]?.arrayValue ?? [] {
+            let keys = act["keys"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            if keys.contains(where: { $0.lowercased() == "esc" || $0.lowercased() == "escape" }),
+               let id = act["id"]?.stringValue, !id.isEmpty {
+                return id
+            }
+        }
+        return "close"
+    }
+
+    static func pickerClose(node: TspNode, surfaceID: String, session: TspSession) {
+        session.sendAction(
+            surfaceId: surfaceID,
+            nodeId: node.id,
+            rawAction: pickerCloseAction(for: node)
+        )
+    }
+
     static func pickerFooterAction(actID: String, node: TspNode, surfaceID: String, session: TspSession) {
         session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: actID)
     }
@@ -715,11 +734,7 @@ private struct TspIosPickerView: View {
                     .foregroundStyle(TspIosPalette.fg)
                 Spacer()
                 Button("Close") {
-                    if let closeAct = node.props["closeAction"]?.stringValue {
-                        session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: closeAct)
-                    } else {
-                        session.sendRawPty(Data([0x1B]))
-                    }
+                    TspIosInteractions.pickerClose(node: node, surfaceID: surfaceID, session: session)
                 }
                 .font(.subheadline)
                 .foregroundStyle(TspIosPalette.muted)

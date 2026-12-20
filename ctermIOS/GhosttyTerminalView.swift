@@ -133,6 +133,12 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
         reportGridSizeIfNeeded()
     }
 
+    static func glyphPositions(startCol: Int, count: Int, cellWidth: CGFloat) -> [CGPoint] {
+        (0..<count).map { offset in
+            CGPoint(x: CGFloat(startCol + offset) * cellWidth, y: 0)
+        }
+    }
+
     private func reportGridSizeIfNeeded() {
         guard bounds.width > 0, bounds.height > 0 else { return }
         let cols = UInt16(max(10, Int(floor(bounds.width / cellWidth))))
@@ -305,8 +311,24 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
                     ctx.translateBy(x: 0, y: rowY + fontAscent)
                     ctx.scaleBy(x: 1, y: -1)
                     for run in runs {
+                        let font = run.isBold ? boldFont : baseFont
+                        let ctFont = font as CTFont
+                        let utf16 = Array(run.text.utf16)
+                        if run.text.utf8.count == utf16.count, !utf16.isEmpty {
+                            var glyphs = [CGGlyph](repeating: 0, count: utf16.count)
+                            if CTFontGetGlyphsForCharacters(ctFont, utf16, &glyphs, utf16.count) {
+                                let positions = Self.glyphPositions(
+                                    startCol: run.startCol,
+                                    count: utf16.count,
+                                    cellWidth: cellWidth
+                                )
+                                ctx.setFillColor(run.fgColor.cgColor)
+                                CTFontDrawGlyphs(ctFont, glyphs, positions, utf16.count, ctx)
+                                continue
+                            }
+                        }
                         let attr = NSAttributedString(string: run.text, attributes: [
-                            .font: run.isBold ? boldFont : baseFont,
+                            .font: font,
                             .foregroundColor: run.fgColor,
                         ])
                         let line = CTLineCreateWithAttributedString(attr)

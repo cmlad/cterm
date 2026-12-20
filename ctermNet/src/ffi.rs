@@ -614,7 +614,10 @@ pub extern "C" fn cterm_net_cancel_op(op_id: u64) {
     let mut table = ops().lock().expect("ops mutex");
     if let Some(slot) = table.get(&op_id) {
         slot.abort.abort();
-        if slot.is_dial || slot.receiver.is_some() {
+        // Only dial handles are cleaned up here (they are never passed to cterm_net_wait_op).
+        // Async ops keep their receiver slot so cterm_net_wait_op waits for the spawned task
+        // to finish its current synchronous poll (e.g. installing swarm.log) before returning.
+        if slot.is_dial {
             table.remove(&op_id);
         }
     }
@@ -864,12 +867,12 @@ mod tests {
             },
         );
 
-        // Trigger lease revocation on the established stream while downstream is idle.
-        lease_tx.send(Some("swarm freshness lease expired".to_string())).expect("send revoke");
-
         let mut client_sock = unsafe { StdUnix::from_raw_fd(fds[0]) };
         client_sock.set_nonblocking(false).expect("blocking");
         client_sock.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+
+        // Trigger lease revocation on the established stream while downstream is idle.
+        lease_tx.send(Some("swarm freshness lease expired".to_string())).expect("send revoke");
         let mut buf = [0u8; 16];
         let n = client_sock.read(&mut buf).expect("read eof");
         assert_eq!(n, 0, "expected EOF on lease revocation");
@@ -883,7 +886,39 @@ mod tests {
         let msg = unsafe { CStr::from_ptr(err_msg) }.to_str().unwrap().to_string();
         assert!(msg.contains("lease expired"), "unexpected message: {msg}");
         unsafe { cterm_net_string_free(err_msg) };
-
         cterm_net_cancel_op(handle_id);
+    }
+
+    #[test]
+    fn ffi_cancel_during_synchronous_commit_waits_for_task_settlement() {
+        let dir = tempdir().expect("tempdir");
+        let committed_marker = dir.path().join("committed");
+        let marker_for_task = committed_marker.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+
+        let op_id = register_async_op(async move {
+            let _ = started_tx.send(());
+            // Simulate synchronous disk commit (e.g. pair::install_verified_log) followed by an await.
+            std::thread::sleep(Duration::from_millis(60));
+            std::fs::write(&marker_for_task, b"ok").expect("write marker");
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            OpOutcome::Json("{}".to_string())
+        })
+        .expect("register op");
+
+        // Wait until the task has entered its synchronous commit section, then cancel BEFORE wait_op.
+        started_rx.recv_timeout(Duration::from_secs(2)).expect("task started");
+        cterm_net_cancel_op(op_id);
+
+        let mut out_json: *mut c_char = std::ptr::null_mut();
+        let mut out_err: *mut c_char = std::ptr::null_mut();
+        let code = unsafe { cterm_net_wait_op(op_id, &mut out_json, &mut out_err) };
+        assert_eq!(code, CTERM_NET_ERR_CANCELLED);
+        // wait_op must not return until the synchronous commit section has finished.
+        assert!(committed_marker.exists(), "wait_op returned before synchronous commit settled");
+        if !out_err.is_null() {
+            unsafe { cterm_net_string_free(out_err) };
+        }
+        assert!(!ops().lock().expect("ops mutex").contains_key(&op_id));
     }
 }

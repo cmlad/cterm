@@ -1,5 +1,61 @@
+import Observation
 import SwiftUI
 import UIKit
+
+@MainActor
+@Observable
+final class JoinSwarmController {
+    typealias JoinAction = @Sendable (_ code: String, _ label: String) async throws -> SwarmStatus
+
+    private(set) var isJoining = false
+    private(set) var isCancelling = false
+    var errorMessage: String?
+
+    @ObservationIgnored private let joinAction: JoinAction
+    @ObservationIgnored private var joinTask: Task<Void, Never>?
+
+    init(joinAction: @escaping JoinAction = { code, label in
+        try await CtermNetBridge.joinSwarm(code: code, label: label)
+    }) {
+        self.joinAction = joinAction
+    }
+
+    func startJoin(code: String, label: String, onJoined: @escaping (SwarmStatus) -> Void) {
+        guard !isJoining else { return }
+        errorMessage = nil
+        isJoining = true
+        isCancelling = false
+        let action = joinAction
+        joinTask = Task { [weak self] in
+            defer {
+                self?.isJoining = false
+                self?.isCancelling = false
+                self?.joinTask = nil
+            }
+            do {
+                let status = try await action(code, label)
+                onJoined(status)
+            } catch CtermNetError.cancelled {
+                // Cancelled before commit; CtermNetBridge.joinSwarm already reconciled local state
+                // after the Rust operation settled.
+            } catch is CancellationError {
+                // Same as above.
+            } catch {
+                self?.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func cancelJoin() {
+        guard isJoining, !isCancelling else { return }
+        isCancelling = true
+        joinTask?.cancel()
+    }
+
+    func waitForSettlement() async {
+        await joinTask?.value
+    }
+}
 
 struct JoinSwarmView: View {
     let initialError: String?
@@ -9,10 +65,7 @@ struct JoinSwarmView: View {
     @State private var joinCode = ""
     @State private var deviceLabel = UIDevice.current.name
     @State private var nodeFingerprint: String = ""
-    @State private var isJoining = false
-    @State private var errorMessage: String?
-    @State private var joinAttemptID = UUID()
-    @State private var joinTask: Task<Void, Never>?
+    @State private var controller = JoinSwarmController()
 
     var body: some View {
         NavigationStack {
@@ -23,7 +76,7 @@ struct JoinSwarmView: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .lineLimit(2...5)
-                        .disabled(isJoining)
+                        .disabled(controller.isJoining)
 
                     Button {
                         if let pasted = UIPasteboard.general.string {
@@ -32,12 +85,12 @@ struct JoinSwarmView: View {
                     } label: {
                         Label("Paste from Clipboard", systemImage: "doc.on.clipboard")
                     }
-                    .disabled(isJoining)
+                    .disabled(controller.isJoining)
                 }
 
                 Section("This Device") {
                     TextField("Device Name", text: $deviceLabel)
-                        .disabled(isJoining)
+                        .disabled(controller.isJoining)
 
                     if !nodeFingerprint.isEmpty {
                         HStack {
@@ -51,12 +104,14 @@ struct JoinSwarmView: View {
                     }
                 }
 
-                if isJoining {
+                if controller.isJoining {
                     Section {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 10) {
                                 ProgressView()
-                                Text("Waiting for approval on your Mac…")
+                                Text(controller.isCancelling
+                                     ? "Cancelling…"
+                                     : "Waiting for approval on your Mac…")
                                     .font(.subheadline.weight(.medium))
                             }
                             if !nodeFingerprint.isEmpty {
@@ -65,14 +120,15 @@ struct JoinSwarmView: View {
                                     .foregroundStyle(TspIosPalette.accent)
                             }
                             Button("Cancel", role: .destructive) {
-                                cancelJoin()
+                                controller.cancelJoin()
                             }
+                            .disabled(controller.isCancelling)
                         }
                         .padding(.vertical, 4)
                     }
                 }
 
-                if let errorMessage, !errorMessage.isEmpty {
+                if let errorMessage = controller.errorMessage, !errorMessage.isEmpty {
                     Section {
                         Text(errorMessage)
                             .font(.footnote)
@@ -80,7 +136,7 @@ struct JoinSwarmView: View {
                     }
                 }
 
-                if !isJoining {
+                if !controller.isJoining {
                     Section {
                         Button {
                             startJoin()
@@ -95,15 +151,15 @@ struct JoinSwarmView: View {
             }
             .navigationTitle("Join Swarm")
             .onAppear {
-                if errorMessage == nil { errorMessage = initialError }
+                if controller.errorMessage == nil { controller.errorMessage = initialError }
                 loadNodeFingerprint()
             }
             .onDisappear {
-                cancelJoin()
+                controller.cancelJoin()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .background {
-                    cancelJoin()
+                    controller.cancelJoin()
                 }
             }
         }
@@ -114,7 +170,7 @@ struct JoinSwarmView: View {
             let fullID = try CtermNetBridge.nodeID()
             nodeFingerprint = CtermNetBridge.fingerprintPrefix(nodeID: fullID)
         } catch {
-            errorMessage = error.localizedDescription
+            controller.errorMessage = error.localizedDescription
         }
     }
 
@@ -124,50 +180,6 @@ struct JoinSwarmView: View {
             ? UIDevice.current.name
             : deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else { return }
-
-        errorMessage = nil
-        isJoining = true
-        joinTask?.cancel()
-        let attemptID = UUID()
-        joinAttemptID = attemptID
-        joinTask = Task {
-            do {
-                let status = try await CtermNetBridge.joinSwarm(code: code, label: label)
-                guard joinAttemptID == attemptID else { return }
-                isJoining = false
-                joinTask = nil
-                onJoined(status)
-            } catch CtermNetError.cancelled {
-                guard joinAttemptID == attemptID else { return }
-                isJoining = false
-                joinTask = nil
-            } catch is CancellationError {
-                guard joinAttemptID == attemptID else { return }
-                isJoining = false
-                joinTask = nil
-            } catch {
-                guard joinAttemptID == attemptID else { return }
-                isJoining = false
-                joinTask = nil
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func cancelJoin() {
-        let wasJoining = isJoining
-        joinAttemptID = UUID()
-        joinTask?.cancel()
-        joinTask = nil
-        isJoining = false
-        if wasJoining {
-            // Reconcile local state in case pair::join already persisted swarm.log before cancel took effect.
-            Task {
-                if let state = try? await CtermNetBridge.swarmState(refresh: false),
-                   case .joined(let status) = state {
-                    onJoined(status)
-                }
-            }
-        }
+        controller.startJoin(code: code, label: label, onJoined: onJoined)
     }
 }
