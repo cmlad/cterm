@@ -185,6 +185,14 @@ private final class NonBlockingSocketWriteQueue {
     var pendingBytes: Int { buffer.count - offset }
     var isBackpressured: Bool { pendingBytes >= Self.backpressureLimit }
 
+    func takePending() -> Data {
+        guard offset < buffer.count else { return Data() }
+        let remaining = Data(buffer[offset...])
+        buffer.removeAll(keepingCapacity: false)
+        offset = 0
+        return remaining
+    }
+
     func append(_ data: Data) {
         guard !data.isEmpty, !broken else { return }
         if offset > 0 && offset == buffer.count {
@@ -1053,6 +1061,19 @@ nonisolated final class ControlConnection {
         var pendingCR = false
         var exitedStatus: Int32?
 
+        let origStdinFlags = fcntl(STDIN_FILENO, F_GETFL)
+        if origStdinFlags >= 0 {
+            _ = fcntl(STDIN_FILENO, F_SETFL, origStdinFlags | O_NONBLOCK)
+        }
+        defer {
+            if origStdinFlags >= 0 {
+                _ = fcntl(STDIN_FILENO, F_SETFL, origStdinFlags)
+            }
+        }
+        let socketWriteQueue = NonBlockingSocketWriteQueue()
+        var stdinEOF = origStdinFlags < 0
+        var stdinBuf = [UInt8](repeating: 0, count: 16384)
+
         func emitChunk(_ chunk: Data) throws {
             guard !chunk.isEmpty, mode != .screen else { return }
             let processed: Data
@@ -1118,6 +1139,10 @@ nonisolated final class ControlConnection {
                                 return OneshotResult(exitCode: 124, output: captured, timedOut: true)
                             }
                             do {
+                                let remainingInput = socketWriteQueue.takePending()
+                                if !remainingInput.isEmpty {
+                                    try writeAll(remainingInput, deadlineNs: screenDeadlineNs, sigPipe: sigPipe)
+                                }
                                 let screen = try readScreenInternal(
                                     paneID: paneID,
                                     format: .plain,
@@ -1147,6 +1172,10 @@ nonisolated final class ControlConnection {
                     case .controlPaneClosed(let id, _) where id == paneID:
                         flushPendingCR()
                         throw ControlConnectionError.captureFailed("Pane was closed before the command exited.")
+                    case .error(let err) where err.code == "paneInputBackpressure":
+                        FileHandle.standardError.write(Data("cterm: \(err.message)\n".utf8))
+                        if !keepOpen { close() }
+                        return OneshotResult(exitCode: 1, output: captured, timedOut: false)
                     default:
                         continue
                     }
@@ -1166,6 +1195,15 @@ nonisolated final class ControlConnection {
                 }
             }
 
+            if exitedStatus == nil {
+                socketWriteQueue.flushOnce(fd: sockFD)
+                if socketWriteQueue.broken {
+                    if !keepOpen { close() }
+                    drainProxyStderrBriefly()
+                    throw ControlConnectionError.disconnected(formattedDisconnectReason())
+                }
+            }
+
             if let sig = sigPipe?.drainSignal() {
                 flushPendingCR()
                 if !keepOpen { close() }
@@ -1180,6 +1218,15 @@ nonisolated final class ControlConnection {
                         closeTimeoutMs = now >= deadlineNs ? 100 : Int(min(UInt64(2_000), (deadlineNs - now) / 1_000_000 + 1))
                     } else {
                         closeTimeoutMs = 2_000
+                    }
+                    let remainingInput = socketWriteQueue.takePending()
+                    if !remainingInput.isEmpty {
+                        do {
+                            try writeAll(remainingInput, timeoutMs: min(closeTimeoutMs, 2_000))
+                        } catch {
+                            close()
+                            return OneshotResult(exitCode: status, output: captured, timedOut: false)
+                        }
                     }
                     closeEphemeralIgnoringNotFound(paneID, timeoutMs: closeTimeoutMs)
                 }
@@ -1206,7 +1253,9 @@ nonisolated final class ControlConnection {
 
             let polled = try pollControlEvents(
                 watchSocket: exitedStatus == nil && !(stdoutQueue?.isBackpressured ?? false),
+                watchStdin: exitedStatus == nil && !stdinEOF && !socketWriteQueue.isBackpressured,
                 stdoutQueue: stdoutQueue,
+                socketWriteQueue: exitedStatus == nil ? socketWriteQueue : nil,
                 sigPipe: sigPipe,
                 timeoutMs: pollTimeoutMs
             )
@@ -1216,6 +1265,20 @@ nonisolated final class ControlConnection {
                     close()
                 }
                 return OneshotResult(exitCode: 128 + sig, output: captured, timedOut: false)
+            }
+            if polled.stdinReady && exitedStatus == nil {
+                let n = read(STDIN_FILENO, &stdinBuf, stdinBuf.count)
+                if n > 0 {
+                    let frame = try MuxFrameEncoder.paneBytes(
+                        tag: .paneInput,
+                        paneID: paneID,
+                        bytes: Data(stdinBuf.prefix(n))
+                    )
+                    socketWriteQueue.append(frame)
+                    socketWriteQueue.flushOnce(fd: sockFD)
+                } else if n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    stdinEOF = true
+                }
             }
         }
     }

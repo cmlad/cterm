@@ -46,7 +46,7 @@ New tabs and splits do **not** steal focus by default; pass `--focus` to opt in.
 
 ## One-Shot Execution (`cterm run`)
 
-Run a command in a fresh ephemeral tab or split, stream its raw PTY output from byte 0, propagate the child's exact exit code (`124` on `--timeout`), and clean up the pane automatically on exit (unless `--keep-open` is passed):
+Run a command in a fresh ephemeral tab or split, stream its raw PTY output from byte 0, forward stdin to the pane's PTY (without closing the pane on stdin EOF), propagate the child's exact exit code (`124` on `--timeout`), and clean up the pane automatically on exit (unless `--keep-open` is passed):
 
 ```sh
 # Direct argv (no shell-profile side effects; strict --cwd)
@@ -110,6 +110,7 @@ cterm close --tab <tab>
 
 ## Notes & Pitfalls
 
+- **Interactive prompts during `cterm run`**: `cterm run` allocates a real PTY, so tools like `brew`, `apt`, or `ssh` see `isatty(0) == true` and may pause on `[y/n]` prompts. Either pipe answers (`printf 'y\n' | cterm run -- ...` / `yes | cterm run -- ...`), pass non-interactive flags/env (e.g. `NONINTERACTIVE=1` for Homebrew), or answer a live/backgrounded `cterm run` pane **without stopping it** via `cterm send`: pass `--title <name>` on `cterm run` so you can run `cterm -H <host> send <name> --enter y`, or locate its pane ID with `cterm -H <host> ls` and run `cterm -H <host> send <pane-id> --enter y`.
 - **Direct argv `PATH` (`--`)**: `cterm run -- <cmd> ...` executes directly using the daemon's `PATH` without sourcing shell profiles; on Linux hosts, tools installed only in `~/.local/bin`, conda, cargo, etc. need `-c` or absolute paths.
 - **Synchronizing turn-based `send` → `wait` → `read`**: `cterm send` acknowledges PTY enqueueing, not child execution. `--until output` without `--since` waits for future output after subscription; pass `seq=$(cterm send "$pane" --enter --json 'cmd' | jq -r .outputSeq)` then `cterm wait "$pane" --until output --since "$seq"` to catch responses that arrive before `wait` subscribes. `--until idle=MS` ignores standard canonical kernel PTY echo after `send` before timing silence, but raw PTY quiet is not proof of completion (very large pastes, custom line disciplines, userspace-echoing REPLs, or slow multi-stage commands can still satisfy quiet/output early) — use `--until exit`, a unique output sentinel, or `--until prompt` (`--until prompt` works only if your shell emits OSC 133).
 - **Direct SSH prerequisite**: `cterm -H ssh:<host>` uses a 1-RTT BatchMode SSH proxy and requires `~/.local/bin/cterm-mux` already installed on the host (connect once in cTerm.app if missing).

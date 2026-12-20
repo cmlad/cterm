@@ -2870,6 +2870,149 @@ final class ControlServerTests: XCTestCase {
         }
     }
 
+    func testCliRunStdinForwardingAndOutOfBandSend() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        let cliBin = productsDir.appendingPathComponent("cTerm.app/Contents/Helpers/cterm")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: muxBin.path)
+                && FileManager.default.isExecutableFile(atPath: cliBin.path),
+            "Built cterm-mux / cterm CLI not found next to test bundle at \(productsDir.path)"
+        )
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-cli-stdin-\(runID).sock"
+
+        var cleanEnv = ProcessInfo.processInfo.environment
+        cleanEnv.removeValue(forKey: "CTERM_MUX_SOCKET")
+        cleanEnv.removeValue(forKey: "CTERM_CONTROL_SOCKET")
+        cleanEnv.removeValue(forKey: "CTERM_PANE_ID")
+        cleanEnv.removeValue(forKey: "TERN_PANE_SOCKET")
+        cleanEnv.removeValue(forKey: "TERN_BLOCK_ID")
+
+        let muxProc = Process()
+        muxProc.executableURL = muxBin
+        muxProc.environment = cleanEnv
+        muxProc.arguments = ["serve", "--socket", muxSock]
+        muxProc.standardOutput = FileHandle.nullDevice
+        muxProc.standardError = FileHandle.nullDevice
+        try muxProc.run()
+        defer {
+            if muxProc.isRunning { muxProc.terminate() }
+            unlink(muxSock)
+        }
+
+        let socketDeadline = Date().addingTimeInterval(5)
+        while !FileManager.default.fileExists(atPath: muxSock) && Date() < socketDeadline {
+            usleep(20_000)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: muxSock), "cterm-mux socket did not appear")
+
+        func runCli(_ args: [String], stdinData: Data? = nil) throws -> (status: Int32, stdout: String, stderr: String) {
+            let proc = Process()
+            proc.executableURL = cliBin
+            proc.environment = cleanEnv
+            proc.arguments = ["--socket", muxSock] + args
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+            let inPipe = Pipe()
+            if stdinData != nil {
+                proc.standardInput = inPipe
+            } else {
+                proc.standardInput = FileHandle.nullDevice
+            }
+            try proc.run()
+            if let stdinData {
+                inPipe.fileHandleForWriting.write(stdinData)
+                inPipe.fileHandleForWriting.closeFile()
+            }
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            return (
+                proc.terminationStatus,
+                String(decoding: outData, as: UTF8.self),
+                String(decoding: errData, as: UTF8.self)
+            )
+        }
+
+        // 1. Immediate EOF (/dev/null stdin) succeeds without hanging.
+        let eofResult = try runCli(["run", "--timeout", "10", "--", "/bin/echo", "ok"])
+        XCTAssertEqual(eofResult.status, 0, "stderr: \(eofResult.stderr)")
+        XCTAssertTrue(eofResult.stdout.contains("ok"), "stdout: \(eofResult.stdout)")
+
+        // 2. Piped stdin is forwarded to the pane's PTY.
+        let pipedResult = try runCli(
+            ["run", "--timeout", "10", "--", "/bin/sh", "-c", "read ans; echo got:$ans"],
+            stdinData: Data("y\n".utf8)
+        )
+        XCTAssertEqual(pipedResult.status, 0, "stderr: \(pipedResult.stderr)")
+        XCTAssertTrue(pipedResult.stdout.contains("got:y"), "stdout: \(pipedResult.stdout)")
+
+        // 3. Out-of-band `cterm send` unblocks a live ephemeral `cterm run` pane.
+        let promptProc = Process()
+        promptProc.executableURL = cliBin
+        promptProc.environment = cleanEnv
+        promptProc.arguments = [
+            "--socket", muxSock,
+            "run", "--title", "prompt-test", "--timeout", "15",
+            "--", "/bin/sh", "-c", "printf 'Proceed? [y/n] '; read ans; echo ans:$ans"
+        ]
+        let promptOut = Pipe()
+        let promptErr = Pipe()
+        promptProc.standardInput = FileHandle.nullDevice
+        promptProc.standardOutput = promptOut
+        promptProc.standardError = promptErr
+        try promptProc.run()
+        defer {
+            if promptProc.isRunning { promptProc.terminate() }
+        }
+
+        var streamed = Data()
+        let readFD = promptOut.fileHandleForReading.fileDescriptor
+        let origFlags = fcntl(readFD, F_GETFL)
+        _ = fcntl(readFD, F_SETFL, origFlags | O_NONBLOCK)
+        let promptDeadline = Date().addingTimeInterval(5)
+        var buf = [UInt8](repeating: 0, count: 1024)
+        while Date() < promptDeadline {
+            let n = read(readFD, &buf, buf.count)
+            if n > 0 {
+                streamed.append(contentsOf: buf.prefix(n))
+                if String(decoding: streamed, as: UTF8.self).contains("Proceed? [y/n]") {
+                    break
+                }
+            } else {
+                usleep(20_000)
+            }
+        }
+        _ = fcntl(readFD, F_SETFL, origFlags)
+        XCTAssertTrue(
+            String(decoding: streamed, as: UTF8.self).contains("Proceed? [y/n]"),
+            "Did not observe prompt in streamed stdout: \(String(decoding: streamed, as: UTF8.self))"
+        )
+
+        let sendResult = try runCli(["send", "prompt-test", "--enter", "y"])
+        XCTAssertEqual(sendResult.status, 0, "cterm send failed: \(sendResult.stderr)")
+
+        let restOut = promptOut.fileHandleForReading.readDataToEndOfFile()
+        let errOut = promptErr.fileHandleForReading.readDataToEndOfFile()
+        streamed.append(restOut)
+        promptProc.waitUntilExit()
+
+        XCTAssertEqual(promptProc.terminationStatus, 0, "stderr: \(String(decoding: errOut, as: UTF8.self))")
+        XCTAssertTrue(
+            String(decoding: streamed, as: UTF8.self).contains("ans:y"),
+            "stdout: \(String(decoding: streamed, as: UTF8.self))"
+        )
+
+        // Ephemeral pane should be cleaned up on exit.
+        let lsResult = try runCli(["ls"])
+        XCTAssertEqual(lsResult.status, 0)
+        XCTAssertFalse(lsResult.stdout.contains("prompt-test"), "ephemeral pane remained: \(lsResult.stdout)")
+    }
+
     private nonisolated static func readJSONLine(from fd: Int32) throws -> [String: Any] {
         var buf = Data()
         var ch: UInt8 = 0
