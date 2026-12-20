@@ -7,7 +7,7 @@ enum QuickOmp {
 
     static var directory: URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("tmp/adhoc", isDirectory: true)
+            .appendingPathComponent("temp/adhoc", isDirectory: true)
     }
 
     /// Creates `directory`, then returns the shell input that runs `omp` (or `omp -r`, its session
