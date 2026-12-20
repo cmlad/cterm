@@ -761,7 +761,12 @@ pub fn spawn_lease_watcher(
             // Check local swarm state before connecting and publish any epoch persisted by another process.
             let local = match load_state_swarm(&state) {
                 Ok(Some(v)) => v,
-                Ok(None) => return,
+                Ok(None) => {
+                    on_event(LeaseEvent::Revoked(RevokeReason::LeaseExpired(
+                        "swarm.enabled marker disappeared".into(),
+                    )));
+                    return;
+                }
                 Err(err) => {
                     if !lease_expired_emitted {
                         lease_expired_emitted = true;
@@ -775,7 +780,12 @@ pub fn spawn_lease_watcher(
             };
             let self_id = match state.node_key() {
                 Ok(k) => k.public(),
-                Err(_) => return,
+                Err(err) => {
+                    on_event(LeaseEvent::Revoked(RevokeReason::LeaseExpired(format!(
+                        "node.key unreadable: {err:#}"
+                    ))));
+                    return;
+                }
             };
             if local.epoch > last_published_epoch {
                 last_published_epoch = local.epoch;

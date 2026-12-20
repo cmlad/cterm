@@ -786,3 +786,64 @@ async fn swarm_serve_closes_raw_peer_when_disk_kick_persisted_during_reconnect()
     );
     ep_peer.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_serve_fails_closed_when_local_key_unreadable_on_reconnect() {
+    let mut world = World::new().await;
+    let host = world.machine("host", false);
+    let peer = world.machine("peer", false);
+    let host_key = host.node_key().unwrap();
+
+    let genesis = swarm::create_genesis(
+        &host_key,
+        "host",
+        true,
+        RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
+        vec![MemberRecord {
+            id: id(&peer),
+            label: "peer".into(),
+            role: Role::Admin,
+            serves: false,
+        }],
+    )
+    .unwrap();
+    let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
+    swarm::install_verified_log(&host, &gbytes).unwrap();
+    swarm::install_verified_log(&peer, &gbytes).unwrap();
+    relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
+
+    let long_lease = LeaseConfig {
+        ttl: Duration::from_secs(30),
+        heartbeat: Duration::from_millis(300),
+    };
+    world.host_with_lease(host.clone(), long_lease).await;
+
+    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(host.path("serve-addrs"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    let ep_peer = endpoint::bind(&peer, &[], Relay::Off).await.unwrap();
+    let addr_host =
+        EndpointAddr::new(id(&host)).with_ip_addr(([127, 0, 0, 1], serve_addrs[0].port()).into());
+    let conn = ep_peer.connect(addr_host, MUX_ALPN).await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"hi").await.unwrap();
+    let mut b = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut b))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&b, b"hi");
+
+    // Corrupt local node.key permissions/contents so node_key() fails when watcher reconnects.
+    std::fs::write(host.path("node.key"), b"short").unwrap();
+    world.restart_relay().await;
+
+    let closed = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+    assert!(
+        closed.is_ok(),
+        "host must fail closed and close active raw peer when node.key becomes unreadable on reconnect"
+    );
+    ep_peer.close().await;
+}

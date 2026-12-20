@@ -617,6 +617,9 @@ final class RemoteAccess {
         if isSwarmEnabled || migrationMode == .migrationInProgress {
             throw RemoteAccessError("This Mac is already enrolled in a swarm. Replacing the relay is not supported.")
         }
+        if migrationMode == .provisioningMac {
+            throw RemoteAccessError("This Mac already manages a legacy relay. Use Migrate to Swarm instead of Set Up.")
+        }
         let host = try MuxHostValidation.validateSshHost(rawHost)
         let typedIP = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
         onStatus("Finding \(host)'s address…")

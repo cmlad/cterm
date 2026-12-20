@@ -273,10 +273,10 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             secondarySshBox.isHidden = true
         }
 
-        let enrolledOrMigrating = (mode == .swarmActive || mode == .migrationInProgress)
-        relaySetupRow?.isHidden = enrolledOrMigrating
-        relayHostField.isEnabled = !enrolledOrMigrating
-        relayButton.isEnabled = !enrolledOrMigrating
+        let disableFreshRelaySetup = (mode == .swarmActive || mode == .migrationInProgress || mode == .provisioningMac)
+        relaySetupRow?.isHidden = disableFreshRelaySetup
+        relayHostField.isEnabled = !disableFreshRelaySetup
+        relayButton.isEnabled = !disableFreshRelaySetup
         joinSwarmButton.isHidden = (mode == .swarmActive)
         newCodeButton.isHidden = !(mode == .swarmActive && access.hostingEnabled && pairingCode == nil)
 
@@ -382,10 +382,11 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 let joined = try await self.access.startJoinOffer(
                     onCode: { [weak self] code in
                         guard let self else { return }
-                        guard self.offerGeneration == gen, self.isWindowOpen else {
+                        guard self.isWindowOpen else {
                             self.access.cancelPairing()
                             return
                         }
+                        guard self.offerGeneration == gen else { return }
                         self.showCode(code)
                         self.setStatus(self.macStatus, "Scan or paste this URL on another Mac on the same network. Single-use, valid for 10 minutes.")
                     },
@@ -439,7 +440,12 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func run(_ button: NSButton, status: NSTextField, _ work: @escaping @MainActor (@escaping (String) -> Void) async throws -> String) {
+    private func run(
+        _ button: NSButton,
+        status: NSTextField,
+        startOfferAfter: Bool = false,
+        _ work: @escaping @MainActor (@escaping (String) -> Void) async throws -> String
+    ) {
         button.isEnabled = false
         Task {
             let result: String
@@ -449,14 +455,14 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 result = error.localizedDescription
             }
             button.isEnabled = true
-            refresh(startOfferIfHosting: isWindowOpen)
+            refresh(startOfferIfHosting: startOfferAfter && isWindowOpen)
             setStatus(status, result)
         }
     }
 
     @objc private func setUpRelay() {
         let host = relayHostField.stringValue
-        run(relayButton, status: relayStatus) { [access] progress in
+        run(relayButton, status: relayStatus, startOfferAfter: true) { [access] progress in
             let warning = try await access.setUpRelay(sshHost: host, ip: "", onStatus: progress)
             return warning ?? "Relay and swarm ready: \(access.relayURL ?? host)."
         }
@@ -469,7 +475,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             pairingTask = nil
             showCode(nil)
         }
-        run(hostingCheckbox, status: macStatus) { [access] _ in
+        run(hostingCheckbox, status: macStatus, startOfferAfter: enabled) { [access] _ in
             try await access.setHostingEnabled(enabled)
             guard enabled else { return "Hosting disabled. Other nodes can no longer connect to this Mac." }
             return await Task.detached { RemoteAccess.firewallWarning() }.value
@@ -540,7 +546,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         case .secondaryMac:
             promptJoinSwarm()
         case .migrationInProgress:
-            run(migrationPrimaryButton, status: migrationStatus) { [access] progress in
+            run(migrationPrimaryButton, status: migrationStatus, startOfferAfter: true) { [access] progress in
                 let status = try await access.migrateToSwarm(onStatus: progress)
                 return "Migration complete (epoch \(status.epoch ?? 1))."
             }
@@ -556,7 +562,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             alert.addButton(withTitle: "Migrate")
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
-            run(migrationPrimaryButton, status: migrationStatus) { [access] progress in
+            run(migrationPrimaryButton, status: migrationStatus, startOfferAfter: true) { [access] progress in
                 let status = try await access.migrateToSwarm(onStatus: progress)
                 return "Migration complete (epoch \(status.epoch ?? 1)). Secondary Macs can now join using the QR/URL below."
             }
@@ -576,7 +582,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        run(secondaryRunMigrateButton, status: migrationStatus) { [access] progress in
+        run(secondaryRunMigrateButton, status: migrationStatus, startOfferAfter: true) { [access] progress in
             let status = try await access.migrateToSwarm(
                 relayHost: relayHost,
                 linuxSshHosts: linuxHosts,

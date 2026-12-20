@@ -301,9 +301,12 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         return Err(err).with_context(|| format!("replacing {}", path.display()));
     }
     if let Some(parent) = path.parent()
-        && let Ok(dir) = fs::File::open(parent)
+        && !parent.as_os_str().is_empty()
     {
-        let _ = dir.sync_all();
+        let dir = fs::File::open(parent)
+            .with_context(|| format!("opening parent dir {}", parent.display()))?;
+        dir.sync_all()
+            .with_context(|| format!("fsyncing parent dir {}", parent.display()))?;
     }
     Ok(())
 }
