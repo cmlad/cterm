@@ -11,6 +11,7 @@ set -euo pipefail
 # Patches/ghostty-tsp.patch changed since the last build, so Release never links stale ones.
 # Rebuilds the bundled Linux cterm-mux when its sources changed since the last build; if
 # daemonBuildTag was not bumped since then, bumps it in its own commit so remote hosts update.
+# Without Docker, omits Linux cterm-mux if it needs a rebuild.
 # Rebuilds cterm-net (ctermNet/, Rust) when its sources changed since the last build.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -62,9 +63,18 @@ mux_out="$ROOT/.build/linux-mux"
 mux_hash="$(Scripts/build-linux-mux.sh --source-hash)"
 mux_stale=0
 for arch in x86_64 arm64; do
-  [ "$(cat "$mux_out/cterm-mux-linux-$arch.source" 2>/dev/null)" = "$mux_hash" ] || mux_stale=1
+  binary="$mux_out/cterm-mux-linux-$arch"
+  if [ ! -f "$binary" ] || [ "$(cat "$binary.source" 2>/dev/null)" != "$mux_hash" ]; then
+    mux_stale=1
+  fi
 done
-if [ "$mux_stale" = 1 ]; then
+mux_skipped=0
+if [ "$mux_stale" = 1 ] && ! command -v docker >/dev/null 2>&1; then
+  echo "==> Docker is unavailable; continuing without bundled Linux cterm-mux"
+  mux_skipped=1
+  DERIVED="$DERIVED-no-linux-mux"
+  APP="$DERIVED/Build/Products/Release/cTerm.app"
+elif [ "$mux_stale" = 1 ]; then
   protocol="cterm/Mux/MuxProtocol.swift"
   tag="$(grep 'static let daemonBuildTag = ' "$protocol" | cut -d'"' -f2)"
   if [ "$(cat "$mux_out/cterm-mux-linux-x86_64.version" 2>/dev/null)" = "$tag" ]; then
@@ -105,7 +115,7 @@ fi
 echo "==> Building Release"
 log="$ROOT/.build/ship-build.log"
 xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Release \
-  -derivedDataPath "$DERIVED" build >"$log" 2>&1 || {
+  -derivedDataPath "$DERIVED" CTERM_SKIP_LINUX_MUX="$mux_skipped" build >"$log" 2>&1 || {
   grep -E "error:" "$log" | tail -20 >&2
   echo "Build failed; full log: $log" >&2
   exit 1
@@ -115,7 +125,9 @@ echo "==> Installing to $INSTALL"
 rsync -a --delete "$APP/" "$INSTALL/"
 codesign --verify --deep "$INSTALL"
 echo "==> Installed $(git rev-parse --short HEAD) ($branch); relaunch cTerm to use it"
-if [ "$mux_stale" = 1 ]; then
+if [ "$mux_skipped" = 1 ]; then
+  echo "==> No Linux cterm-mux bundled; Linux hosts need a compatible cterm-mux already installed"
+elif [ "$mux_stale" = 1 ]; then
   cat <<EOF
 
 !!! RESTART REQUIRED: cterm-mux changed ($(grep 'static let daemonBuildTag = ' cterm/Mux/MuxProtocol.swift | cut -d'"' -f2)).
