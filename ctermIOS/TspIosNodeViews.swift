@@ -784,8 +784,13 @@ private struct TspIosPickerView: View {
         return items
     }
 
+    private var isInlineAutocomplete: Bool {
+        !TspSession.isModalOverlayNode(node)
+    }
+
     private var filteredItems: [(originalIndex: Int, item: TspValue)] {
         let indexed = orderedItems.enumerated().map { (originalIndex: $0.offset, item: $0.element) }
+        guard !isInlineAutocomplete else { return indexed }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return indexed }
         return indexed.filter { entry in
@@ -796,17 +801,19 @@ private struct TspIosPickerView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(node.props["title"]?.textValue ?? "Select")
-                    .font(.headline)
-                    .foregroundStyle(TspIosPalette.fg)
-                Spacer()
-                Button("Close") {
-                    TspIosInteractions.pickerClose(node: node, surfaceID: surfaceID, session: session)
+        VStack(alignment: .leading, spacing: isInlineAutocomplete ? 6 : 10) {
+            if !isInlineAutocomplete {
+                HStack {
+                    Text(node.props["title"]?.textValue ?? "Select")
+                        .font(.headline)
+                        .foregroundStyle(TspIosPalette.fg)
+                    Spacer()
+                    Button("Close") {
+                        TspIosInteractions.pickerClose(node: node, surfaceID: surfaceID, session: session)
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(TspIosPalette.muted)
                 }
-                .font(.subheadline)
-                .foregroundStyle(TspIosPalette.muted)
             }
 
             if let confirmObj = node.props["confirm"]?.objectValue,
@@ -831,10 +838,12 @@ private struct TspIosPickerView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
-            TextField("Filter…", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
+            if !isInlineAutocomplete {
+                TextField("Filter…", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            }
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
@@ -873,7 +882,7 @@ private struct TspIosPickerView: View {
                     }
                 }
             }
-            .frame(maxHeight: 320)
+            .frame(maxHeight: isInlineAutocomplete ? 180 : 320)
 
             if let actionDefs = node.props["actions"]?.arrayValue, !actionDefs.isEmpty {
                 Divider().background(TspIosPalette.border)

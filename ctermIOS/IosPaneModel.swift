@@ -10,6 +10,7 @@ final class IosPaneModel: Identifiable {
     private(set) var title: String?
     private(set) var executableBasename: String?
     private(set) var exitedStatus: Int32?
+    var isExited: Bool { exitedStatus != nil }
     private(set) var terminalRevision: UInt64 = 0
     private(set) var tspRevision: UInt64 = 0
     private(set) var isBootstrapped = false
@@ -265,6 +266,7 @@ final class IosPaneModel: Identifiable {
 
     @discardableResult
     func sendTerminalInput(_ data: Data) -> Bool {
+        guard !isExited else { return false }
         guard !data.isEmpty else { return true }
         let accepted = onSendInput?(data) ?? false
         if !accepted {

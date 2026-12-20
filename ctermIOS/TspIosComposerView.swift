@@ -13,7 +13,7 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
     private var hasUnsentLocalEdit = false
     private var pendingEditRetries = 0
     private var pendingEditTimeout: Task<Void, Never>?
-    private var afterAckActions: [() -> Void] = []
+    private var pendingSubmit = false
     private var isSyncingFromProgram = false
     var isInsertingLiteralNewline = false
     var onLocalTextPresenceChanged: ((Bool) -> Void)?
@@ -45,14 +45,14 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
                     hasUnsentLocalEdit = false
                     sendCoalescedEdit()
                 } else {
-                    flushAfterAckActions()
+                    flushPendingSubmit()
                 }
             }
             return
         }
 
         // Program replaced text with something other than our expected draft echo:
-        // discard held Submit actions so we never send Enter against stale or cleared text.
+        // discard held Submit so we never send Enter against stale or cleared text.
         // When programText == lastSyncedProgramText, the producer has not changed text, so
         // preserve any recoverable local draft (e.g. after edit-retry exhaustion).
         if programText != lastSyncedProgramText {
@@ -64,7 +64,7 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
             pendingEditTimeout = nil
             lastSyncedProgramText = programText
             if !exactMatch {
-                afterAckActions.removeAll()
+                pendingSubmit = false
                 currentLocalText = programText
                 let targetCursor = min(cursor ?? (programText as NSString).length, (programText as NSString).length)
                 currentLocalCursor = max(0, targetCursor)
@@ -76,7 +76,7 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
                 }
                 onLocalTextPresenceChanged?(!programText.isEmpty)
             } else {
-                flushAfterAckActions()
+                flushPendingSubmit()
             }
         }
     }
@@ -92,11 +92,12 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         sendCoalescedEdit()
     }
 
-    func whenEditsAcknowledged(_ action: @escaping () -> Void) {
+    func submit() {
         if pendingLocalExpectedTexts.isEmpty && !hasUnsentLocalEdit && lastSyncedProgramText == currentLocalText {
-            action()
+            performSubmit()
         } else {
-            afterAckActions.append(action)
+            // Coalesce repeated Send taps for the same pending draft into a single Enter.
+            pendingSubmit = true
             if pendingLocalExpectedTexts.isEmpty && !hasUnsentLocalEdit && lastSyncedProgramText != currentLocalText {
                 pendingEditRetries = 0
                 sendCoalescedEdit()
@@ -104,14 +105,12 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         }
     }
 
-    func submit() {
-        whenEditsAcknowledged { [weak self] in
-            guard let self, let session = self.session else { return }
-            if session.acceptSelectedAutocomplete() {
-                return
-            }
-            session.sendRawPty(Data([0x0D]))
+    private func performSubmit() {
+        guard let session else { return }
+        if session.acceptSelectedAutocomplete() {
+            return
         }
+        session.sendRawPty(Data([0x0D]))
     }
 
     func interrupt() {
@@ -194,7 +193,7 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
                 self.pendingLocalExpectedTexts.removeAll()
                 self.hasUnsentLocalEdit = false
                 self.pendingEditRetries = 0
-                self.afterAckActions.removeAll()
+                self.pendingSubmit = false
             }
         }
     }
@@ -215,13 +214,10 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         scheduleRetryTimeout()
     }
 
-    private func flushAfterAckActions() {
-        guard !afterAckActions.isEmpty else { return }
-        let actions = afterAckActions
-        afterAckActions.removeAll()
-        for action in actions {
-            action()
-        }
+    private func flushPendingSubmit() {
+        guard pendingSubmit else { return }
+        pendingSubmit = false
+        performSubmit()
     }
 
     // MARK: - UITextViewDelegate

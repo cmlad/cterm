@@ -4,18 +4,26 @@ import SwiftUI
 @MainActor
 @Observable
 final class AppCoordinator {
+    typealias Loader = @Sendable () async throws -> SwarmState
+
     var swarmState: SwarmState?
     var isLoading = true
     var errorMessage: String?
+
+    @ObservationIgnored private let loader: Loader
+
+    init(loader: @escaping Loader = { try await CtermNetBridge.swarmState(refresh: false) }) {
+        self.loader = loader
+    }
 
     func loadInitialState() async {
         isLoading = true
         errorMessage = nil
         do {
-            swarmState = try await CtermNetBridge.swarmState(refresh: false)
+            swarmState = try await loader()
         } catch {
             errorMessage = error.localizedDescription
-            swarmState = .unjoined
+            swarmState = nil
         }
         isLoading = false
     }
@@ -50,11 +58,24 @@ struct CtermIOSApp: App {
                                 onStatusUpdated: { coordinator.updateSwarmStatus($0) }
                             )
                         }
-                    case .unjoined, .none:
+                    case .unjoined:
                         JoinSwarmView(
                             initialError: coordinator.errorMessage,
                             onJoined: { coordinator.didJoinSwarm($0) }
                         )
+                    case .none:
+                        ContentUnavailableView {
+                            Label("Swarm Status Unavailable", systemImage: "exclamationmark.triangle")
+                        } description: {
+                            Text(coordinator.errorMessage ?? "Could not read local swarm state.")
+                        } actions: {
+                            Button("Retry") {
+                                Task { await coordinator.loadInitialState() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(TspIosPalette.canvasBg)
                     }
                 }
             }

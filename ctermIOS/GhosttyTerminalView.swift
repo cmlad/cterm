@@ -6,7 +6,6 @@ import UIKit
 struct GhosttyTerminalView: UIViewRepresentable {
     let pane: IosPaneModel
     let revision: UInt64
-    let isActive: Bool
     let onResize: (MuxPaneSize) -> Void
 
     func makeUIView(context: Context) -> GhosttyTerminalUIView {
@@ -39,9 +38,6 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
 
     private lazy var accessoryBar: TerminalAccessoryBar = {
         let bar = TerminalAccessoryBar(frame: CGRect(x: 0, y: 0, width: 320, height: 42))
-        bar.onSendData = { [weak self] data in
-            self?.pane?.sendTerminalInput(data)
-        }
         bar.onSendKey = { [weak self] key in
             self?.sendSpecialKey(key)
         }
@@ -54,8 +50,8 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
         return bar
     }()
 
-    override var inputAccessoryView: UIView? { accessoryBar }
-    override var canBecomeFirstResponder: Bool { true }
+    override var inputAccessoryView: UIView? { pane?.isExited == true ? nil : accessoryBar }
+    override var canBecomeFirstResponder: Bool { pane?.isExited != true }
     var hasText: Bool { true }
     var autocorrectionType: UITextAutocorrectionType = .no
     var autocapitalizationType: UITextAutocapitalizationType = .none
@@ -107,6 +103,9 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
         let changed = self.pane !== pane
         self.pane = pane
         self.onResize = onResize
+        if pane.isExited, isFirstResponder {
+            resignFirstResponder()
+        }
         if changed {
             lastReportedSize = nil
             reportGridSizeIfNeeded()
@@ -409,7 +408,7 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
     }
 
     override func paste(_ sender: Any?) {
-        guard let pane, let str = UIPasteboard.general.string, !str.isEmpty else { return }
+        guard let pane, !pane.isExited, let str = UIPasteboard.general.string, !str.isEmpty else { return }
         switch pane.encodePaste(str, allowUnsafe: false) {
         case .encoded(let data):
             pane.sendTerminalInput(data)
@@ -542,7 +541,6 @@ extension GhosttyTerminalUIView: UIGestureRecognizerDelegate {
 }
 
 private final class TerminalAccessoryBar: UIInputView {
-    var onSendData: ((Data) -> Void)?
     var onSendKey: ((GhosttyKey) -> Void)?
     var onToggleCtrl: ((Bool) -> Void)?
     var onDismissKeyboard: (() -> Void)?

@@ -116,6 +116,22 @@ struct TspIosSurfaceView: View {
                         }
                     }
 
+                    if !layout.inlineOverlayIDs.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(layout.inlineOverlayIDs, id: \.self) { childID in
+                                TspIosNodeView(
+                                    nodeID: childID,
+                                    document: doc,
+                                    surfaceID: surface.id,
+                                    session: pane.tspSession,
+                                    isBusy: isBusy
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 6)
+                    }
+
                     if !layout.dockIDs.isEmpty {
                         Divider().background(TspIosPalette.border)
                         VStack(alignment: .leading, spacing: 4) {
@@ -130,6 +146,8 @@ struct TspIosSurfaceView: View {
                             }
                         }
                         .background(TspIosPalette.canvasBg)
+                        .disabled(pane.isExited)
+                        .opacity(pane.isExited ? 0.5 : 1.0)
                     }
                 }
 
@@ -201,6 +219,7 @@ struct TspIosSurfaceView: View {
     struct RootLayout: Equatable {
         var scrollIDs: [String] = []
         var dockIDs: [String] = []
+        var inlineOverlayIDs: [String] = []
         var overlayIDs: [String] = []
         var toastIDs: [String] = []
     }
@@ -249,32 +268,34 @@ struct TspIosSurfaceView: View {
         cellH: Double,
         performScroll: (TransientScrollTarget) -> Void
     ) -> Bool {
+        guard let surface = session.activeSurface,
+              surface.id == surfaceID,
+              surface.incarnation == incarnation,
+              surface.highestAppliedUpdateSequence == sequence else {
+            // A newer frame or surface superseded this callback; do not execute stale scrolls,
+            // clear newer transient requests, or acknowledge a superseded sequence.
+            return false
+        }
         let consumed: Bool
         if let target = transientTarget {
             performScroll(target)
             consumed = true
-            // Consume only the specific executed request on the mirror document so later
-            // unrelated updates do not replay it, without clearing a newer request.
-            if let surface = session.activeSurface,
-               surface.id == surfaceID,
-               surface.incarnation == incarnation {
-                switch target {
-                case .reveal(let id):
-                    if surface.document.pendingReveal?.id == id {
-                        surface.document.pendingReveal = nil
-                    }
-                case .top:
-                    if surface.document.pendingScroll?.amount == "top" {
-                        surface.document.pendingScroll = nil
-                    }
-                case .bottom:
-                    if surface.document.pendingScroll?.amount == "bottom" {
-                        surface.document.pendingScroll = nil
-                    }
-                case .node(let id):
-                    if surface.document.pendingScroll?.id == id {
-                        surface.document.pendingScroll = nil
-                    }
+            switch target {
+            case .reveal(let id):
+                if surface.document.pendingReveal?.id == id {
+                    surface.document.pendingReveal = nil
+                }
+            case .top:
+                if surface.document.pendingScroll?.amount == "top" {
+                    surface.document.pendingScroll = nil
+                }
+            case .bottom:
+                if surface.document.pendingScroll?.amount == "bottom" {
+                    surface.document.pendingScroll = nil
+                }
+            case .node(let id):
+                if surface.document.pendingScroll?.id == id {
+                    surface.document.pendingScroll = nil
                 }
             }
         } else {
@@ -310,8 +331,10 @@ struct TspIosSurfaceView: View {
                     guard let child = doc.node(childID), !child.isHidden else { continue }
                     if child.kind == "toast" || child.props["layer"]?.stringValue == "toast" {
                         layout.toastIDs.append(childID)
-                    } else {
+                    } else if TspSession.isModalOverlayNode(child) {
                         layout.overlayIDs.append(childID)
+                    } else {
+                        layout.inlineOverlayIDs.append(childID)
                     }
                 }
             }
@@ -351,15 +374,22 @@ private struct PresentationAckHook: UIViewRepresentable {
 
     final class Coordinator {
         var lastToken: (String, UInt64, UInt64)?
+        var isMounted = true
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UIView {
+        context.coordinator.isMounted = true
         let view = UIView(frame: .zero)
         view.isHidden = true
         view.isUserInteractionEnabled = false
         return view
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.isMounted = false
+        coordinator.lastToken = nil
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
@@ -372,12 +402,13 @@ private struct PresentationAckHook: UIViewRepresentable {
             return
         }
         context.coordinator.lastToken = token
-        CATransaction.begin()
-        CATransaction.setCompletionBlock {
-            Task { @MainActor in
-                onPresented()
-            }
+        let coordinator = context.coordinator
+        let callback = onPresented
+        DispatchQueue.main.async {
+            guard coordinator.isMounted,
+                  let current = coordinator.lastToken,
+                  current == token else { return }
+            callback()
         }
-        CATransaction.commit()
     }
 }

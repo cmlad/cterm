@@ -87,21 +87,39 @@ struct PanePagerView: View {
     @ViewBuilder
     private func paneContent(for pane: IosPaneModel) -> some View {
         let _ = pane.tspRevision
-        if pane.tspSession.activeSurface != nil {
-            TspIosSurfaceView(
-                pane: pane,
-                tspRevision: pane.tspRevision,
-                isActivePane: pane.id == session.activePaneID
-            ) { size in
-                session.requestResize(paneID: pane.id, size: size)
+        VStack(spacing: 0) {
+            if let status = pane.exitedStatus {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(TspIosPalette.warning)
+                    Text("Process exited (status \(status)) — read-only")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(TspIosPalette.fg)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(TspIosPalette.cardBg)
+                .overlay(alignment: .bottom) {
+                    Divider().background(TspIosPalette.border)
+                }
             }
-        } else {
-            GhosttyTerminalView(
-                pane: pane,
-                revision: pane.terminalRevision,
-                isActive: pane.id == session.activePaneID
-            ) { size in
-                session.requestResize(paneID: pane.id, size: size)
+
+            if pane.tspSession.activeSurface != nil {
+                TspIosSurfaceView(
+                    pane: pane,
+                    tspRevision: pane.tspRevision,
+                    isActivePane: pane.id == session.activePaneID
+                ) { size in
+                    session.requestResize(paneID: pane.id, size: size)
+                }
+            } else {
+                GhosttyTerminalView(
+                    pane: pane,
+                    revision: pane.terminalRevision
+                ) { size in
+                    session.requestResize(paneID: pane.id, size: size)
+                }
             }
         }
     }

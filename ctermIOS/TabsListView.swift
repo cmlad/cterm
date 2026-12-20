@@ -7,12 +7,14 @@ final class TabsLoadController {
     typealias Loader = @Sendable () async throws -> [HostTabSummary]
 
     private(set) var tabs: [HostTabSummary] = []
+    private(set) var hasLoadedOnce = false
     private(set) var isLoading = true
     private(set) var errorMessage: String?
 
     @ObservationIgnored private let loader: Loader
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var interruptedInitialLoad = false
 
     init(
         host: MuxPeerHost,
@@ -27,12 +29,14 @@ final class TabsLoadController {
         let gen = generation
         isLoading = true
         errorMessage = nil
+        interruptedInitialLoad = false
         let loader = self.loader
         let task = Task { @MainActor [weak self] in
             do {
                 let fetched = try await loader()
                 guard let self, gen == self.generation, !Task.isCancelled else { return }
                 self.tabs = fetched
+                self.hasLoadedOnce = true
                 self.isLoading = false
                 self.activeTask = nil
             } catch is CancellationError {
@@ -59,10 +63,20 @@ final class TabsLoadController {
     }
 
     func cancel() {
+        if !hasLoadedOnce && activeTask != nil {
+            interruptedInitialLoad = true
+        }
         generation &+= 1
         activeTask?.cancel()
         activeTask = nil
         isLoading = false
+    }
+
+    func resumeIfNeeded() {
+        if interruptedInitialLoad && !hasLoadedOnce {
+            interruptedInitialLoad = false
+            triggerLoad()
+        }
     }
 }
 
@@ -99,6 +113,16 @@ struct TabsListView: View {
                     ProgressView()
                     Text("Connecting to \(host.name)…")
                         .foregroundStyle(.secondary)
+                }
+            } else if !controller.hasLoadedOnce && controller.errorMessage == nil {
+                ContentUnavailableView {
+                    Label("Not Connected", systemImage: "arrow.clockwise")
+                } description: {
+                    Text("Connection to \(host.name) was paused before tabs loaded.")
+                } actions: {
+                    Button("Load Tabs") {
+                        controller.triggerLoad()
+                    }
                 }
             } else if controller.tabs.isEmpty && controller.errorMessage == nil {
                 ContentUnavailableView(
@@ -157,6 +181,8 @@ struct TabsListView: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
                 controller.cancel()
+            } else if newPhase == .active && selectedTab == nil {
+                controller.resumeIfNeeded()
             }
         }
     }

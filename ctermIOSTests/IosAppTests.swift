@@ -1107,6 +1107,192 @@ final class IosAppTests: XCTestCase {
         _ = await firstLoad.value
         XCTAssertEqual(tabsController.tabs.map { $0.title }, ["New"], "Stale overlapping load must not overwrite newer tabs")
     }
+
+    @MainActor
+    func testNonmodalCaretMentionPickerStaysInlineAndDrivesAtToAtTildeUpdate() throws {
+        var emittedEvents: [String] = []
+        let session = TspSession(role: .mirror) { _ in }
+        session.onMirrorInteraction = { _, _, payload in
+            emittedEvents.append(String(decoding: payload, as: UTF8.self))
+        }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8),
+            surfaceID: "s:1", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"s:1","s":1,"ops":[
+              ["add","main","s:1",null,{"id":"main","k":"col"}],
+              ["add","dock","s:1",null,{"id":"dock","k":"col"}],
+              ["add","layer","s:1",null,{"id":"layer","k":"col"}],
+              ["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"@","cursor":1}}],
+              ["add","complete","layer",null,{"id":"complete","k":"picker","p":{"role":"omp.mention-picker","modal":false,"anchor":{"caret":"ed"},"items":[{"id":"file:cterm/","label":"cterm/"}]}}]
+            ]}
+            """#.utf8),
+            surfaceID: "s:1", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, transient: false
+        ))
+
+        let surface = try XCTUnwrap(session.activeSurface)
+        let layout = TspIosSurfaceView.layoutRegions(in: surface.document)
+        XCTAssertEqual(layout.inlineOverlayIDs, ["complete"], "Nonmodal caret picker must render inline above dock")
+        XCTAssertTrue(layout.overlayIDs.isEmpty, "Nonmodal caret picker must NOT trigger a blocking modal backdrop")
+
+        // Composer remains interactive: editing "@" -> "@~" emits ev:edit to drive producer update.
+        let composer = TspIosComposerCoordinator(surfaceID: "s:1", nodeID: "ed", session: session)
+        composer.applyProgramText("@", cursor: 1)
+        composer.handleLocalChange(newText: "@~", cursor: 2)
+        XCTAssertEqual(emittedEvents.count, 1)
+        XCTAssertTrue(emittedEvents[0].contains(#""ev":"edit""#) && emittedEvents[0].contains(#""text":"~""#))
+    }
+
+    @MainActor
+    func testSupersededPresentationCallbackDoesNotClearNewerSameTargetScroll() throws {
+        let session = TspSession(role: .mirror, writePty: { _ in })
+        var acks: [(UInt64, Bool)] = []
+        session.onRendered = { (_: String, _: UInt64, seq: UInt64, consumed: Bool) in
+            acks.append((seq, consumed))
+        }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"main","mode":"screen","listen":true,"title":"omp"}"#.utf8),
+            surfaceID: "main", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"main","s":1,"ops":[
+              ["add","main","main",null,{"id":"main","k":"col","p":{}}],
+              ["add","m1","main",null,{"id":"m1","k":"text","p":{"text":"Hello"}}],
+              ["scroll","main","top"]
+            ]}
+            """#.utf8),
+            surfaceID: "main", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, transient: false
+        ))
+        // Sequence 3 arrives with a newer scroll("top") BEFORE sequence 2's presentation callback runs.
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"f;{"sf":"main","s":2,"ops":[["scroll","main","top"]]}"#.utf8),
+            surfaceID: "main", incarnation: 1, producerSequence: 2,
+            updateSequence: 3, transient: false
+        ))
+
+        let surface = try XCTUnwrap(session.activeSurface)
+        var scrolled = 0
+        // Stale callback for sequence 2 must be ignored and must NOT clear sequence 3's pendingScroll.
+        let staleConsumed = TspIosSurfaceView.executePresentationAndAck(
+            session: session,
+            surfaceID: "main",
+            incarnation: surface.incarnation,
+            sequence: 2,
+            transientTarget: .top("m1"),
+            pinnedToBottom: false,
+            cols: 80,
+            cellW: 8,
+            cellH: 17,
+            performScroll: { _ in scrolled += 1 }
+        )
+        XCTAssertFalse(staleConsumed)
+        XCTAssertEqual(scrolled, 0)
+        XCTAssertEqual(surface.document.pendingScroll?.amount, "top")
+        XCTAssertTrue(acks.isEmpty)
+    }
+
+    @MainActor
+    func testExitedPaneRejectsTerminalInputAndMarksReadOnly() {
+        let pane = IosPaneModel(id: MuxPaneID(rawValue: UUID()))
+        var sent: [Data] = []
+        pane.onSendInput = { data in
+            sent.append(data)
+            return true
+        }
+        XCTAssertFalse(pane.isExited)
+        XCTAssertTrue(pane.sendTerminalInput(Data("ls\r".utf8)))
+        XCTAssertEqual(sent.count, 1)
+
+        pane.applyExit(status: 0)
+        XCTAssertTrue(pane.isExited)
+        XCTAssertEqual(pane.exitedStatus, 0)
+        XCTAssertFalse(pane.sendTerminalInput(Data("echo hi\r".utf8)))
+        XCTAssertEqual(sent.count, 1, "Exited pane must not forward input")
+    }
+
+    @MainActor
+    func testComposerCoalescesRepeatedSendTapsBeforeEcho() {
+        var emittedPty: [Data] = []
+        let session = TspSession(role: .mirror) { data in
+            emittedPty.append(data)
+        }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"main","mode":"screen","listen":true,"title":"omp"}"#.utf8),
+            surfaceID: "main", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        let composer = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: session)
+        composer.handleLocalChange(newText: "ship it", cursor: 7)
+        // Two Send taps before the producer echoes the draft must emit only ONE CR.
+        composer.submit()
+        composer.submit()
+        XCTAssertTrue(emittedPty.isEmpty)
+
+        composer.applyProgramText("ship it", cursor: 7)
+        XCTAssertEqual(emittedPty.filter { $0 == Data([0x0D]) }.count, 1)
+    }
+
+    @MainActor
+    func testTabsLoadControllerInterruptedInitialLoadDoesNotLookEmptyAndResumes() async {
+        let host = MuxPeerHost(id: "host1", name: "Studio", addrs: [], sshHost: nil)
+        let p1 = MuxPaneID(rawValue: UUID())
+        let tab1 = HostTabSummary(id: MuxTabID(rawValue: UUID()), windowID: MuxWindowID(rawValue: UUID()), title: "Work", paneIDs: [p1], focusedPaneID: p1)
+        var attempts = 0
+        let controller = TabsLoadController(host: host) {
+            let n = await MainActor.run { () -> Int in
+                attempts += 1
+                return attempts
+            }
+            if n == 1 {
+                try? await Task.sleep(for: .milliseconds(80))
+                return []
+            } else {
+                return [tab1]
+            }
+        }
+
+        let initialTask = Task { await controller.load() }
+        try? await Task.sleep(for: .milliseconds(10))
+        controller.cancel()
+        _ = await initialTask.value
+        XCTAssertFalse(controller.hasLoadedOnce, "Cancelled initial load must not be treated as empty loaded state")
+
+        controller.resumeIfNeeded()
+        try? await waitUntil { controller.hasLoadedOnce }
+        XCTAssertEqual(controller.tabs.map { $0.title }, ["Work"])
+    }
+
+    @MainActor
+    func testAppCoordinatorKeepsStartupErrorDistinctFromUnjoinedAndAllowsRetry() async {
+        var shouldFail = true
+        let status = SwarmStatus(stale: false, swarm_id: "s1", epoch: 1, self_id: "ios", servers: [])
+        let coordinator = AppCoordinator {
+            let fail = await MainActor.run { shouldFail }
+            if fail {
+                throw CtermNetError.io("device revoked")
+            }
+            return .joined(status)
+        }
+
+        await coordinator.loadInitialState()
+        XCTAssertNil(coordinator.swarmState, "Startup error must stay nil, not masquerade as .unjoined")
+        XCTAssertEqual(coordinator.errorMessage, "device revoked")
+
+        shouldFail = false
+        await coordinator.loadInitialState()
+        if case .joined(let loaded) = coordinator.swarmState {
+            XCTAssertEqual(loaded.swarm_id, "s1")
+        } else {
+            XCTFail("Expected .joined after retry")
+        }
+    }
 }
 
 // MARK: - Test Helpers
