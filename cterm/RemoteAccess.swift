@@ -18,7 +18,6 @@ final class RemoteAccess {
 
     /// The relay's port, TCP (HTTPS) and UDP (QUIC address discovery) alike.
     static let relayPort = 40000
-    private static let pairedHostsKey = "PairedRemoteHosts"
     private static let relayAdminHostKey = "RemoteRelaySshHost"
     private static let hostingKey = "RemoteHostingEnabled"
     private static let agentPlistName = "com.cmlad.cterm.net.plist"
@@ -295,21 +294,31 @@ final class RemoteAccess {
     // MARK: - Hosts this Mac connects to
 
     var pairedHosts: [MuxPeerHost] {
-        guard let data = UserDefaults.standard.data(forKey: Self.pairedHostsKey) else { return [] }
-        return (try? JSONDecoder().decode([MuxPeerHost].self, from: data)) ?? []
+        (try? MuxHostStore.load(stateDirectory: MuxPeerTransport.stateDirectory).pairedHosts) ?? []
     }
 
     /// The Linux servers this Mac set up, shared with every device it pairs.
     var linuxServers: [MuxPeerHost] { pairedHosts.filter { $0.sshHost != nil } }
 
-    private func savePairedHost(_ host: MuxPeerHost) {
-        let hosts = [host] + pairedHosts.filter { $0.id != host.id }
-        UserDefaults.standard.set(try? JSONEncoder().encode(hosts), forKey: Self.pairedHostsKey)
+    private func savePairedHosts(_ incoming: [MuxPeerHost]) throws {
+        var registry = try MuxHostStore.load(stateDirectory: MuxPeerTransport.stateDirectory)
+        var seen = Set<String>()
+        var merged: [MuxPeerHost] = []
+        for host in incoming + registry.pairedHosts where seen.insert(host.id).inserted {
+            merged.append(host)
+        }
+        registry.pairedHosts = merged
+        try MuxHostStore.save(registry, stateDirectory: MuxPeerTransport.stateDirectory)
     }
 
     func forgetPairedHost(_ id: String) {
-        let hosts = pairedHosts.filter { $0.id != id }
-        UserDefaults.standard.set(try? JSONEncoder().encode(hosts), forKey: Self.pairedHostsKey)
+        do {
+            var registry = try MuxHostStore.load(stateDirectory: MuxPeerTransport.stateDirectory)
+            registry.pairedHosts.removeAll { $0.id == id }
+            try MuxHostStore.save(registry, stateDirectory: MuxPeerTransport.stateDirectory)
+        } catch {
+            NSLog("cterm: could not save hosts.json after forgetting host %@: %@", id, error.localizedDescription)
+        }
     }
 
     /// Pairs this Mac with the host that showed `code` (same network), and remembers the host and
@@ -322,10 +331,8 @@ final class RemoteAccess {
             throw RemoteAccessError("Unexpected reply from cterm-net pair: \(output)")
         }
         let host = MuxPeerHost(id: paired.id, name: paired.name.isEmpty ? "Paired host" : paired.name, addrs: paired.addrs)
-        for server in Self.sharedServers(in: code).reversed() where server.id != host.id {
-            savePairedHost(server)
-        }
-        savePairedHost(host)
+        let shared = Self.sharedServers(in: code).filter { $0.id != host.id }
+        try savePairedHosts([host] + shared)
         return host
     }
 
@@ -345,7 +352,7 @@ final class RemoteAccess {
     /// Installs the relay on `sshHost` (Linux, systemd) and points this Mac at it. Returns a
     /// warning when the relay is up but its port is not reachable from here.
     func setUpRelay(sshHost rawHost: String, ip rawIP: String, onStatus: @escaping (String) -> Void) async throws -> String? {
-        let host = try MuxSshBootstrap.validateHost(rawHost)
+        let host = try MuxHostValidation.validateSshHost(rawHost)
         let typedIP = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
         onStatus("Finding \(host)'s address…")
         let ip = typedIP.isEmpty ? try await Self.resolveIPv4(sshHost: host) : typedIP
@@ -372,7 +379,7 @@ final class RemoteAccess {
     /// and its service there, authorizes this Mac (SSH vouches for it) and adds the host to this
     /// Mac's paired hosts.
     func enableLinuxHost(sshHost rawHost: String, onStatus: @escaping (String) -> Void) async throws -> MuxPeerHost {
-        let host = try MuxSshBootstrap.validateHost(rawHost)
+        let host = try MuxHostValidation.validateSshHost(rawHost)
         guard let relay = relayURL else { throw RemoteAccessError("Set up the relay first.") }
         let caPath = (MuxPeerTransport.stateDirectory as NSString).appendingPathComponent("relay-ca.der")
         guard let caData = FileManager.default.contents(atPath: caPath) else {
@@ -390,7 +397,7 @@ final class RemoteAccess {
         _ = try await Self.ssh(host, "/bin/sh -s", stdin: MuxSshRemoteScripts.linuxUserUnitInstallCommand(name: "cterm-net", unit: unit))
         try await allowOnRelay(id: hostID, label: host)
         let peer = MuxPeerHost(id: hostID, name: host, addrs: [], sshHost: host)
-        savePairedHost(peer)
+        try savePairedHosts([peer])
         return peer
     }
 

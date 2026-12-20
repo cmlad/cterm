@@ -37,6 +37,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
     private var paneInputBackpressureAlert: NSAlert?
 
     private var muxAttachmentID: UUID?
+    private var lastSyncedActiveWindowID: MuxWindowID?
     private var isDetaching = false
     private var isRebuildingWorkspace = false
     private(set) var muxAttachReady = false
@@ -513,27 +514,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         _ paneIDs: Set<MuxPaneID>,
         from manifest: MuxWorkspaceManifest
     ) -> MuxWorkspaceManifest {
-        let windows = manifest.windows.compactMap { window -> MuxWindowManifest? in
-            var next = window
-            next.tabs = window.tabs.compactMap { tab in
-                var root: MuxPaneNode? = tab.root
-                for paneID in paneIDs { root = root?.removing(paneID) }
-                guard let root, let fallback = root.paneIDs.first else { return nil }
-                var nextTab = tab
-                nextTab.root = root
-                if paneIDs.contains(nextTab.focusedPaneID) { nextTab.focusedPaneID = fallback }
-                if let zoomed = nextTab.zoomedPaneID, paneIDs.contains(zoomed) {
-                    nextTab.zoomedPaneID = nil
-                }
-                return nextTab
-            }
-            guard let first = next.tabs.first else { return nil }
-            if !next.tabs.contains(where: { $0.id == next.selectedTabID }) {
-                next.selectedTabID = first.id
-            }
-            return next
-        }
-        return MuxWorkspaceManifest(windows: windows)
+        manifest.removing(paneIDs: paneIDs)
     }
 
     private func scheduleExitedPaneCleanup() {
@@ -552,7 +533,17 @@ final class MuxWorkspaceSession: MuxClientDelegate {
     }
 
     func workspaceManifest() -> MuxWorkspaceManifest {
-        MuxWorkspaceManifest(windows: windowControllers.values.compactMap { $0.manifest() })
+        let controllers = Array(windowControllers.values)
+        let activeID: MuxWindowID? =
+            (NSApp.keyWindow?.windowController as? TerminalWindowController)
+            .flatMap { $0.session === self && !$0.isQuickOmp ? $0.muxWindowID : nil }
+            ?? (NSApp.mainWindow?.windowController as? TerminalWindowController)
+            .flatMap { $0.session === self && !$0.isQuickOmp ? $0.muxWindowID : nil }
+            ?? controllers.first(where: { !$0.isQuickOmp })?.muxWindowID
+        return MuxWorkspaceManifest(
+            windows: controllers.compactMap { $0.manifest() },
+            activeWindowID: activeID
+        )
     }
 
     private func surface(for paneID: MuxPaneID) -> GhosttySurfaceView? {
@@ -571,11 +562,15 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         for extra in manifest.windows.dropFirst() {
             primary.tabs.append(contentsOf: extra.tabs)
         }
-        if !primary.tabs.contains(where: { $0.id == primary.selectedTabID }),
-           let first = primary.tabs.first {
+        if let activeID = manifest.effectiveActiveWindowID,
+           let activeWindow = manifest.windows.first(where: { $0.id == activeID }),
+           primary.tabs.contains(where: { $0.id == activeWindow.selectedTabID }) {
+            primary.selectedTabID = activeWindow.selectedTabID
+        } else if !primary.tabs.contains(where: { $0.id == primary.selectedTabID }),
+                  let first = primary.tabs.first {
             primary.selectedTabID = first.id
         }
-        return MuxWorkspaceManifest(windows: [primary])
+        return MuxWorkspaceManifest(windows: [primary], activeWindowID: primary.id)
     }
 
     private func rebuildWorkspace(_ manifest: MuxWorkspaceManifest) {
@@ -616,9 +611,10 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                     .flatMap(\.tabs).flatMap { $0.root.paneIDs }
             )
         }
+        lastSyncedActiveWindowID = displayManifest.effectiveActiveWindowID
         let canReuseMirrors = !client.replacedServerInstance
             && !local.windows.isEmpty
-            && local == displayManifest
+            && local.windows == displayManifest.windows
         if canReuseMirrors {
             windowControllers.values.forEach { $0.window?.orderOut(nil) }
         } else {
@@ -685,7 +681,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
 
     func muxClient(_ client: MuxClient, received message: MuxMessage) -> Bool {
         switch message {
-        case .structuralResult(let id, let manifest, let error):
+        case .structuralResult(let id, let manifest, let error, _):
             guard let pending = pendingStructuralCommit, pending.id == id else { return true }
             pendingStructuralCommit = nil
             if error == nil {
@@ -697,6 +693,8 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                 latestWorkspaceProjection = nil
             }
             beginTerminationDetachIfPossible()
+        case .workspaceSync(let syncedManifest, _):
+            applyWorkspaceSync(syncedManifest)
         case .paneBootstrapBegin(let paneID, let generation):
             surface(for: paneID)?.beginBootstrap(generation: generation)
         case .paneReset(let paneID, let generation):
@@ -712,11 +710,13 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         case .paneProcessSnapshot(let paneID, let metadata),
              .paneProcessMetadata(let paneID, let metadata):
             surface(for: paneID)?.applyProcessMetadata(metadata)
-        case .paneExit(let paneID, let status):
+        case .paneExit(let paneID, let status, let keepOpen):
             invalidateMuxClipboardRequests(paneID: paneID)
             surface(for: paneID)?.applyExit(status: status)
-            exitedPaneIDs.insert(paneID)
-            scheduleExitedPaneCleanup()
+            if keepOpen != true {
+                exitedPaneIDs.insert(paneID)
+                scheduleExitedPaneCleanup()
+            }
         case .tspApplied(let update):
             let key = "\(update.paneID.rawValue.uuidString):\(update.updateSequence)"
             var payload = tspTransfers[key, default: Data()]
@@ -774,6 +774,60 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             break
         }
         return true
+    }
+
+    private func applyWorkspaceSync(_ syncedManifest: MuxWorkspaceManifest) {
+        latestWorkspaceProjection = nil
+        exitedPaneIDs.formIntersection(Set(syncedManifest.paneIDs))
+        let previousActiveWindowID =
+            (NSApp.keyWindow?.windowController as? TerminalWindowController)
+            .flatMap { $0.session === self && !$0.isQuickOmp ? $0.muxWindowID : nil }
+            ?? lastSyncedActiveWindowID
+
+        isRebuildingWorkspace = true
+        defer { isRebuildingWorkspace = false }
+
+        let displayManifest = normalizedManifestForDisplay(syncedManifest)
+        let targetWindowIDs = Set(displayManifest.windows.map(\.id))
+
+        for (key, controller) in Array(windowControllers) where !targetWindowIDs.contains(controller.muxWindowID) {
+            windowControllers.removeValue(forKey: key)
+            controller.shutdown()
+            controller.close()
+        }
+
+        do {
+            for windowManifest in displayManifest.windows {
+                if let existing = windowControllers.values.first(where: { $0.muxWindowID == windowManifest.id }) {
+                    try existing.applyWorkspaceSync(windowManifest)
+                } else {
+                    let controller = try TerminalWindowController(
+                        runtime: runtime,
+                        session: self,
+                        manifest: windowManifest
+                    )
+                    windowControllers[ObjectIdentifier(controller)] = controller
+                    if muxAttachReady && !controller.isQuickOmp {
+                        presentWindow(controller, makeKey: false)
+                    }
+                }
+            }
+        } catch {
+            muxClient(muxClient, failed: error)
+            return
+        }
+
+        let nextActiveWindowID = displayManifest.effectiveActiveWindowID
+        lastSyncedActiveWindowID = nextActiveWindowID
+        if muxAttachReady,
+           let nextActiveWindowID,
+           nextActiveWindowID != previousActiveWindowID,
+           let controller = windowControllers.values.first(where: {
+               $0.muxWindowID == nextActiveWindowID && !$0.isQuickOmp
+           }) {
+            presentWindow(controller, makeKey: true)
+        }
+        appDelegate.updateDockBadge()
     }
 
     private func finishClipboardRequestIfComplete(_ id: UUID) {

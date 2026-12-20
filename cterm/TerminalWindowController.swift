@@ -1186,6 +1186,128 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         window?.close()
     }
 
+    func applyWorkspaceSync(_ manifest: MuxWindowManifest) throws {
+        var surfacesByID: [MuxPaneID: GhosttySurfaceView] = [:]
+        var existingTabsByID: [MuxTabID: TerminalTab] = [:]
+        for tab in tabs {
+            existingTabsByID[tab.id] = tab
+            for surface in tab.paneTree.leaves {
+                surfacesByID[surface.paneID] = surface
+            }
+        }
+
+        let previousSelectedTab: TerminalTab? = tabs.indices.contains(selectedTabIndex) ? tabs[selectedTabIndex] : nil
+        let previousSelectedRoot = previousSelectedTab?.paneTree.rootViewController
+
+        var newlyCreated: [GhosttySurfaceView] = []
+        do {
+            for tabManifest in manifest.tabs {
+                for paneID in tabManifest.root.paneIDs where surfacesByID[paneID] == nil {
+                    let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_SPLIT, paneID: paneID)
+                    newlyCreated.append(surface)
+                    surfacesByID[paneID] = surface
+                }
+            }
+        } catch {
+            for surface in newlyCreated {
+                surface.owner = nil
+                surface.shutdown()
+            }
+            throw error
+        }
+
+        let neededPaneIDs = Set(manifest.tabs.flatMap { $0.root.paneIDs })
+        for (paneID, surface) in surfacesByID where !neededPaneIDs.contains(paneID) {
+            surface.cancelPendingClipboardRequest()
+            session.withdrawNotification(surfaceID: surface.id)
+            surface.owner = nil
+            surface.shutdown()
+        }
+
+        let manifestTabIDs = Set(manifest.tabs.map(\.id))
+        for oldTab in tabs where !manifestTabIDs.contains(oldTab.id) {
+            unmountPaneRoot(oldTab.paneTree.rootViewController)
+            if lastActiveTab === oldTab { lastActiveTab = nil }
+        }
+
+        var nextTabs: [TerminalTab] = []
+        nextTabs.reserveCapacity(manifest.tabs.count)
+        for tabManifest in manifest.tabs {
+            if let existingTab = existingTabsByID[tabManifest.id],
+               existingTab.paneTree.muxNode(paneID: { $0.paneID }) == tabManifest.root {
+                existingTab.customTitle = tabManifest.customTitle
+                let focused = surfacesByID[tabManifest.focusedPaneID] ?? existingTab.paneTree.leaves.first
+                existingTab.focusedSurface = focused
+                if let focused {
+                    existingTab.autoTitle = focused.displayTitle
+                }
+                let targetZoomed = tabManifest.zoomedPaneID.flatMap { surfacesByID[$0] }
+                if existingTab.paneTree.zoomedLeaf !== targetZoomed {
+                    existingTab.paneTree.setZoomed(targetZoomed)
+                }
+                nextTabs.append(existingTab)
+            } else {
+                if let existingTab = existingTabsByID[tabManifest.id] {
+                    unmountPaneRoot(existingTab.paneTree.rootViewController)
+                    if lastActiveTab === existingTab { lastActiveTab = nil }
+                }
+                for paneID in tabManifest.root.paneIDs {
+                    if let surface = surfacesByID[paneID] {
+                        surface.removeFromSuperview()
+                        surface.tspOverlayView?.removeFromSuperview()
+                    }
+                }
+                let tree = PaneTree<GhosttySurfaceView>(muxNode: tabManifest.root) { surfacesByID[$0]! }
+                let focused = surfacesByID[tabManifest.focusedPaneID] ?? tree.leaves.first
+                let newTab = TerminalTab(
+                    id: tabManifest.id,
+                    paneTree: tree,
+                    focused: focused,
+                    title: tabManifest.customTitle
+                )
+                for surface in newTab.paneTree.leaves {
+                    surface.owner = self
+                    attachTspOverlay(to: surface, in: newTab.paneTree)
+                }
+                newTab.paneTree.onDividerTrackingEnded = { [weak self] in self?.publishLayout() }
+                if let zoomedID = tabManifest.zoomedPaneID, let zoomed = surfacesByID[zoomedID] {
+                    newTab.paneTree.setZoomed(zoomed)
+                }
+                nextTabs.append(newTab)
+            }
+        }
+
+        tabs = nextTabs
+        if tabs.isEmpty {
+            window?.close()
+            return
+        }
+        selectedTabIndex = max(0, tabs.firstIndex { $0.id == manifest.selectedTabID } ?? 0)
+        let nextSelectedTab = tabs[selectedTabIndex]
+        let nextSelectedRoot = nextSelectedTab.paneTree.rootViewController
+
+        if nextSelectedTab !== previousSelectedTab || nextSelectedRoot !== previousSelectedRoot {
+            mountSelectedTab()
+        } else {
+            if let focused = nextSelectedTab.focusedSurface ?? nextSelectedTab.paneTree.leaves.first {
+                nextSelectedTab.focusedSurface = focused
+                nextSelectedTab.paneTree.updateDimming(activeLeaf: focused, enabled: true)
+                if window?.firstResponder !== focused {
+                    if focused.tspOverlayView?.focusNativeEditorIfEligible() == true {
+                        focused.markFocusedForTspEditor()
+                    } else {
+                        window?.makeFirstResponder(focused)
+                    }
+                }
+                synchronizeSurfaceState()
+            }
+            window?.title = session.formattedWindowTitle(nextSelectedTab.title)
+            refreshTabBar()
+            refreshPaneAttentionDots()
+        }
+        session.updateDockBadge()
+    }
+
     private func applyRemoveSurface(_ surface: GhosttySurfaceView) {
         guard let tabIdx = tabIndex(containing: surface) else { return }
         surface.cancelPendingClipboardRequest()
@@ -1682,6 +1804,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         if !tabs.isEmpty, let focused = selectedTab.focusedSurface {
             selectedTab.paneTree.updateDimming(activeLeaf: focused, enabled: true)
             scheduleFocusDwellIfNeeded(for: focused)
+        }
+        if !isQuickOmp {
+            publishLayout()
         }
     }
 

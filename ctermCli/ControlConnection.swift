@@ -1,0 +1,1214 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Musl)
+import CMuxProcess
+import Musl
+#elseif canImport(Glibc)
+import CMuxProcess
+import Glibc
+#endif
+import Foundation
+
+#if canImport(Darwin) || canImport(Musl)
+private let cliStreamSocketType: Int32 = SOCK_STREAM
+#else
+private let cliStreamSocketType: Int32 = Int32(SOCK_STREAM.rawValue)
+#endif
+
+private func cliSocketSend(_ fd: Int32, _ pointer: UnsafeRawPointer?, _ length: Int) -> Int {
+    #if canImport(Darwin)
+    return Darwin.send(fd, pointer, length, 0)
+    #elseif canImport(Musl)
+    return Musl.send(fd, pointer, length, Int32(MSG_NOSIGNAL))
+    #else
+    return Glibc.send(fd, pointer, length, Int32(MSG_NOSIGNAL))
+    #endif
+}
+
+private func cliMonotonicNowNs() -> UInt64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return UInt64(max(0, ts.tv_sec)) &* 1_000_000_000 &+ UInt64(max(0, ts.tv_nsec))
+}
+
+nonisolated(unsafe) private var cliSignalWriteFD: Int32 = -1
+
+private func cliSignalHandler(_ sig: Int32) {
+    let fd = cliSignalWriteFD
+    if fd >= 0 {
+        var byte = UInt8(truncatingIfNeeded: sig)
+        _ = write(fd, &byte, 1)
+    }
+}
+
+private final class SignalPipe {
+    let readFD: Int32
+    let writeFD: Int32
+
+    init?() {
+        var fds: [Int32] = [-1, -1]
+        guard pipe(&fds) == 0 else { return nil }
+        for fd in fds {
+            let fl = fcntl(fd, F_GETFL)
+            if fl >= 0 { _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK) }
+            let fdfl = fcntl(fd, F_GETFD)
+            if fdfl >= 0 { _ = fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC) }
+        }
+        readFD = fds[0]
+        writeFD = fds[1]
+        cliSignalWriteFD = writeFD
+        _ = signal(SIGINT, cliSignalHandler)
+        _ = signal(SIGTERM, cliSignalHandler)
+    }
+
+    func drainSignal() -> Int32? {
+        var byte: UInt8 = 0
+        var last: Int32?
+        while read(readFD, &byte, 1) == 1 {
+            last = Int32(byte)
+        }
+        return last
+    }
+
+    deinit {
+        _ = signal(SIGINT, SIG_DFL)
+        _ = signal(SIGTERM, SIG_DFL)
+        cliSignalWriteFD = -1
+        close(readFD)
+        close(writeFD)
+    }
+}
+
+nonisolated func cliTerminalWindowSize(fd: Int32 = STDIN_FILENO) -> MuxPaneSize {
+    var rows: UInt16 = 0
+    var cols: UInt16 = 0
+    guard cterm_tty_winsize(fd, &rows, &cols) == 0 else { return .initial }
+    return MuxPaneSize(
+        rows: rows,
+        columns: cols,
+        cellWidthPixels: MuxPaneSize.initial.cellWidthPixels,
+        cellHeightPixels: MuxPaneSize.initial.cellHeightPixels,
+        cellWidthPoints: MuxPaneSize.initial.cellWidthPoints,
+        cellHeightPoints: MuxPaneSize.initial.cellHeightPoints
+    )
+}
+
+nonisolated func cliWriteAllFD(_ fd: Int32, _ data: Data) throws {
+    guard !data.isEmpty else { return }
+    try data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var offset = 0
+        while offset < raw.count {
+            let written = write(fd, base.advanced(by: offset), raw.count - offset)
+            if written > 0 {
+                offset += written
+            } else if written < 0, errno == EINTR {
+                continue
+            } else if written < 0, errno == EAGAIN || errno == EWOULDBLOCK {
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                _ = poll(&pfd, 1, 50)
+            } else {
+                throw ControlConnectionError.io(errno)
+            }
+        }
+    }
+}
+
+nonisolated enum ControlConnectionError: LocalizedError {
+    case connectFailed(String)
+    case protocolError(String)
+    case daemonUnsupported(String)
+    case serverError(code: String, message: String)
+    case captureFailed(String)
+    case disconnected(String)
+    case timeout(String)
+    case io(Int32)
+
+    var errorDescription: String? {
+        switch self {
+        case .connectFailed(let msg): msg
+        case .protocolError(let msg): msg
+        case .daemonUnsupported(let msg): msg
+        case .serverError(_, let msg): msg
+        case .captureFailed(let msg): msg
+        case .disconnected(let msg): msg
+        case .timeout(let msg): msg
+        case .io(let code): String(cString: strerror(code))
+        }
+    }
+}
+
+nonisolated enum OneshotOutputMode {
+    case normalized
+    case raw
+    case screen
+}
+
+nonisolated struct OneshotResult {
+    let exitCode: Int32
+    let output: Data
+    let timedOut: Bool
+}
+
+nonisolated enum WaitCondition: Equatable {
+    case exit
+    case prompt
+    case idle(ms: Int)
+}
+
+nonisolated struct WaitOutcome {
+    let exitCode: Int32
+    let reason: String
+    let paneExitStatus: Int32?
+}
+
+nonisolated final class ControlConnection {
+    private let resolvedHost: ResolvedHost
+    private var sockFD: Int32 = -1
+    private var proxyStderrFD: Int32 = -1
+    private var proxyPID: pid_t = -1
+    private var stderrBuffer = Data()
+    private var decoder = MuxFrameDecoder()
+    private var pendingControlMessages: [MuxMessage] = []
+    private var pendingStreamFrames: [MuxFrame] = []
+    private var eofReached = false
+    private let maxStderrBytes = 8192
+
+    private(set) var serverBuild: String?
+
+    init(
+        host: ResolvedHost,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws {
+        self.resolvedHost = host
+        do {
+            try openTransport(environment: environment)
+            try performHandshake()
+        } catch {
+            close()
+            throw error
+        }
+    }
+
+    deinit {
+        close()
+    }
+
+    func close() {
+        if sockFD >= 0 {
+            _ = shutdown(sockFD, Int32(SHUT_RDWR))
+            _ = DarwinOrPosixClose(sockFD)
+            sockFD = -1
+        }
+        if proxyStderrFD >= 0 {
+            _ = DarwinOrPosixClose(proxyStderrFD)
+            proxyStderrFD = -1
+        }
+        if proxyPID > 0 {
+            let pid = proxyPID
+            proxyPID = -1
+            var status: Int32 = 0
+            if waitpid(pid, &status, WNOHANG) == 0 {
+                _ = kill(pid, SIGTERM)
+                var reaped = false
+                for _ in 0..<50 {
+                    if waitpid(pid, &status, WNOHANG) != 0 {
+                        reaped = true
+                        break
+                    }
+                    usleep(10_000)
+                }
+                if !reaped {
+                    _ = kill(pid, SIGKILL)
+                    _ = waitpid(pid, &status, 0)
+                }
+            }
+        }
+    }
+
+    private func DarwinOrPosixClose(_ fd: Int32) -> Int32 {
+        #if canImport(Darwin)
+        return Darwin.close(fd)
+        #elseif canImport(Musl)
+        return Musl.close(fd)
+        #else
+        return Glibc.close(fd)
+        #endif
+    }
+
+    private func openTransport(environment: [String: String]) throws {
+        switch resolvedHost {
+        case .local(let endpoint):
+            if endpoint.isDefault {
+                let muxPath = Self.resolveLocalMuxExecutable(environment: environment)
+                let argv = [muxPath, "proxy"]
+                let cArgs: [UnsafePointer<CChar>?] = argv.map { UnsafePointer(strdup($0)) } + [nil]
+                defer { for arg in cArgs { free(UnsafeMutablePointer(mutating: arg)) } }
+                var sFD: Int32 = -1
+                var eFD: Int32 = -1
+                var pid: pid_t = -1
+                let rc = cterm_spawn_stdio_proxy(cArgs, &sFD, &eFD, &pid)
+                guard rc == 0 else {
+                    throw ControlConnectionError.connectFailed(
+                        "Could not start cterm-mux proxy at '\(muxPath)': \(String(cString: strerror(rc)))"
+                    )
+                }
+                sockFD = sFD
+                proxyStderrFD = eFD
+                proxyPID = pid
+            } else {
+                sockFD = try Self.connectUnixSocketDirect(path: endpoint.path)
+            }
+        case .peer(let peerHost):
+            let conn = try MuxPeerTransport.connect(peerHost, environment: environment)
+            sockFD = conn.socketFD
+            proxyStderrFD = conn.stderrFD
+            proxyPID = conn.pid
+        case .ssh(let sshHost):
+            let remoteCmd = MuxSshRemoteScripts.proxyCommand(remoteOS: "Linux")
+            var sFD: Int32 = -1
+            var eFD: Int32 = -1
+            var pid: pid_t = -1
+            let rc = sshHost.withCString { hostC in
+                remoteCmd.withCString { cmdC in
+                    cterm_spawn_ssh_proxy(hostC, cmdC, &sFD, &eFD, &pid)
+                }
+            }
+            guard rc == 0 else {
+                throw ControlConnectionError.connectFailed(
+                    "Could not start ssh proxy to \(sshHost): \(String(cString: strerror(rc)))"
+                )
+            }
+            sockFD = sFD
+            proxyStderrFD = eFD
+            proxyPID = pid
+        }
+    }
+
+    private static func resolveLocalMuxExecutable(environment: [String: String]) -> String {
+        if let override = environment["CTERM_MUX_PATH"], !override.isEmpty {
+            return override
+        }
+        let selfPath = MuxPeerTransport.resolvedSelfExecutablePath()
+        let selfDir = (selfPath as NSString).deletingLastPathComponent
+        #if canImport(Darwin)
+        // Inside cTerm.app/Contents/Helpers/cterm -> ../MacOS/cterm-mux
+        let bundleMacOS = ((selfDir as NSString).deletingLastPathComponent as NSString)
+            .appendingPathComponent("MacOS/cterm-mux")
+        if FileManager.default.isExecutableFile(atPath: bundleMacOS) {
+            return bundleMacOS
+        }
+        let sameDir = (selfDir as NSString).appendingPathComponent("cterm-mux")
+        if FileManager.default.isExecutableFile(atPath: sameDir) {
+            return sameDir
+        }
+        return bundleMacOS
+        #else
+        let sameDir = (selfDir as NSString).appendingPathComponent("cterm-mux")
+        if FileManager.default.isExecutableFile(atPath: sameDir) {
+            return sameDir
+        }
+        let localBin = (FileManager.default.homeDirectoryForCurrentUser.path as NSString)
+            .appendingPathComponent(".local/bin/cterm-mux")
+        return localBin
+        #endif
+    }
+
+    private static func connectUnixSocketDirect(path: String) throws -> Int32 {
+        let fd = socket(AF_UNIX, cliStreamSocketType, 0)
+        guard fd >= 0 else { throw ControlConnectionError.io(errno) }
+        var closeOnFailure = true
+        defer {
+            if closeOnFailure {
+                #if canImport(Darwin)
+                _ = Darwin.close(fd)
+                #elseif canImport(Musl)
+                _ = Musl.close(fd)
+                #else
+                _ = Glibc.close(fd)
+                #endif
+            }
+        }
+        let fdFlags = fcntl(fd, F_GETFD)
+        if fdFlags >= 0 { _ = fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) }
+        let stFlags = fcntl(fd, F_GETFL)
+        if stFlags >= 0 { _ = fcntl(fd, F_SETFL, stFlags | O_NONBLOCK) }
+        #if canImport(Darwin)
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
+        #endif
+
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8CString)
+        guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
+            throw MuxProtocolError.invalidEndpoint("Unix socket path is too long")
+        }
+        withUnsafeMutablePointer(to: &address.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: bytes.count) { dst in
+                for (i, b) in bytes.enumerated() { dst[i] = b }
+            }
+        }
+        let pathOffset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path) ?? MemoryLayout<sa_family_t>.size
+        let length = socklen_t(pathOffset + bytes.count)
+        let rc = withUnsafePointer(to: address) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, length)
+            }
+        }
+        if rc < 0 {
+            if errno == EINPROGRESS {
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let ready = poll(&pfd, 1, 5_000)
+                if ready <= 0 {
+                    throw ControlConnectionError.connectFailed("Timed out connecting to \(path)")
+                }
+                var soErr: Int32 = 0
+                var len = socklen_t(MemoryLayout<Int32>.size)
+                if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) < 0 || soErr != 0 {
+                    throw ControlConnectionError.connectFailed(
+                        "Could not connect to \(path): \(String(cString: strerror(soErr != 0 ? soErr : errno)))"
+                    )
+                }
+            } else {
+                throw ControlConnectionError.connectFailed(
+                    "Could not connect to \(path): \(String(cString: strerror(errno)))"
+                )
+            }
+        }
+        closeOnFailure = false
+        return fd
+    }
+
+    private func performHandshake() throws {
+        try sendControl(.clientHello(major: MuxProtocolVersion.major))
+        let hello = try nextControlMessage(timeoutMs: 20_000)
+        guard case .serverHello(let major, _, let build, let capabilities) = hello else {
+            if case .attachRejected(let err) = hello {
+                throw ControlConnectionError.protocolError(err.message)
+            }
+            throw ControlConnectionError.protocolError("Unexpected handshake reply from cterm-mux.")
+        }
+        guard major == MuxProtocolVersion.major else {
+            throw ControlConnectionError.daemonUnsupported(
+                "Running cterm-mux speaks protocol \(major); this cterm CLI requires \(MuxProtocolVersion.major)."
+            )
+        }
+        serverBuild = build
+        guard capabilities?.contains(MuxCapability.control) == true else {
+            let versionDesc = build ?? "an older cterm-mux"
+            switch resolvedHost {
+            case .peer(let host):
+                throw ControlConnectionError.daemonUnsupported(
+                    "\(host.name) is running \(versionDesc), which does not support the cterm control plane. Update and restart cterm-mux on \(host.name) itself."
+                )
+            case .ssh(let host):
+                throw ControlConnectionError.daemonUnsupported(
+                    "\(host) is running \(versionDesc), which does not support the cterm control plane. Restart the server on \(host) (File > Restart Server or 'cterm-mux stop')."
+                )
+            case .local:
+                throw ControlConnectionError.daemonUnsupported(
+                    "Local cterm-mux is running \(versionDesc), which does not support the cterm control plane. Restart it via File > Restart Server or 'cterm-mux stop'."
+                )
+            }
+        }
+
+        let reqID = UUID()
+        try sendControl(.controlAttach(requestID: reqID))
+        let reply = try awaitReply(requestID: reqID, timeoutMs: 10_000)
+        guard case .controlOk = reply else {
+            throw ControlConnectionError.protocolError("Unexpected controlAttach response.")
+        }
+    }
+
+    // MARK: - Low-level framing & I/O
+
+    private func writeAll(_ data: Data, timeoutMs: Int = 15_000) throws {
+        guard sockFD >= 0 else { throw ControlConnectionError.disconnected(formattedDisconnectReason()) }
+        let deadlineNs = cliMonotonicNowNs() &+ UInt64(max(1, timeoutMs)) &* 1_000_000
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let n = cliSocketSend(sockFD, base.advanced(by: offset), raw.count - offset)
+                if n > 0 {
+                    offset += n
+                    continue
+                }
+                if n < 0, errno == EINTR { continue }
+                if n < 0, errno == EAGAIN || errno == EWOULDBLOCK {
+                    let now = cliMonotonicNowNs()
+                    if now >= deadlineNs {
+                        throw ControlConnectionError.timeout("Timed out writing to cterm-mux.")
+                    }
+                    let remainingMs = Int32(min(UInt64(Int32.max), (deadlineNs - now) / 1_000_000 + 1))
+                    var fds: [pollfd] = [pollfd(fd: sockFD, events: Int16(POLLOUT), revents: 0)]
+                    if proxyStderrFD >= 0 {
+                        fds.append(pollfd(fd: proxyStderrFD, events: Int16(POLLIN), revents: 0))
+                    }
+                    let ready = fds.withUnsafeMutableBufferPointer { buf in
+                        poll(buf.baseAddress, nfds_t(buf.count), remainingMs)
+                    }
+                    if ready < 0, errno == EINTR { continue }
+                    if fds.count > 1, (fds[1].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                        drainProxyStderr()
+                    }
+                    if (fds[0].revents & Int16(POLLERR | POLLHUP)) != 0 {
+                        drainProxyStderrBriefly()
+                        throw ControlConnectionError.disconnected(formattedDisconnectReason())
+                    }
+                    continue
+                }
+                drainProxyStderrBriefly()
+                throw ControlConnectionError.disconnected(formattedDisconnectReason())
+            }
+        }
+    }
+
+    private func sendControl(_ message: MuxMessage) throws {
+        let frame = try MuxFrameEncoder.control(message)
+        try writeAll(frame)
+    }
+
+    private func sendPaneInput(paneID: MuxPaneID, bytes: Data) throws {
+        let frame = try MuxFrameEncoder.paneBytes(tag: .paneInput, paneID: paneID, bytes: bytes)
+        try writeAll(frame)
+    }
+
+    private func drainProxyStderr() {
+        guard proxyStderrFD >= 0 else { return }
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = read(proxyStderrFD, &buf, buf.count)
+            if n > 0 {
+                let remaining = maxStderrBytes - stderrBuffer.count
+                if remaining > 0 {
+                    stderrBuffer.append(contentsOf: buf.prefix(min(n, remaining)))
+                }
+                continue
+            }
+            if n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                _ = DarwinOrPosixClose(proxyStderrFD)
+                proxyStderrFD = -1
+                return
+            }
+            return
+        }
+    }
+
+    private func drainProxyStderrBriefly() {
+        guard proxyStderrFD >= 0 else { return }
+        let deadline = cliMonotonicNowNs() &+ 50_000_000
+        while proxyStderrFD >= 0 {
+            drainProxyStderr()
+            guard proxyStderrFD >= 0 else { break }
+            let now = cliMonotonicNowNs()
+            if now >= deadline { break }
+            var pfd = pollfd(fd: proxyStderrFD, events: Int16(POLLIN), revents: 0)
+            let waitMs = Int32(max(1, (deadline - now) / 1_000_000))
+            if poll(&pfd, 1, waitMs) <= 0 { break }
+        }
+    }
+
+    private func formattedDisconnectReason() -> String {
+        var detail = String(decoding: stderrBuffer, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch resolvedHost {
+        case .peer(let host):
+            if detail.hasPrefix("cterm-net: ") {
+                detail = String(detail.dropFirst("cterm-net: ".count))
+            }
+            return MuxPeerError.dialFailed(host: host.name, detail: detail).localizedDescription
+        case .ssh(let host):
+            return detail.isEmpty
+                ? "Connection to \(host) closed unexpectedly."
+                : "SSH connection to \(host) failed: \(detail)"
+        case .local(let ep):
+            return detail.isEmpty
+                ? "Connection to local cterm-mux (\(ep.path)) closed unexpectedly."
+                : "cterm-mux failed: \(detail)"
+        }
+    }
+
+    /// Reads available bytes from `sockFD` into `pendingControlMessages` / `pendingStreamFrames`.
+    /// Returns `false` if EOF was reached.
+    private func readSocketNonBlocking() throws -> Bool {
+        guard sockFD >= 0 else {
+            eofReached = true
+            return false
+        }
+        var buf = [UInt8](repeating: 0, count: 65536)
+        while true {
+            let n = recv(sockFD, &buf, buf.count, 0)
+            if n > 0 {
+                let frames = try decoder.append(Data(buf.prefix(n)))
+                for frame in frames {
+                    if frame.tag == MuxFrameTag.control.rawValue {
+                        let msg = try MuxFrameEncoder.decodeControl(frame.payload)
+                        pendingControlMessages.append(msg)
+                    } else {
+                        pendingStreamFrames.append(frame)
+                    }
+                }
+                continue
+            }
+            if n == 0 {
+                eofReached = true
+                drainProxyStderrBriefly()
+                return false
+            }
+            if errno == EAGAIN || errno == EWOULDBLOCK {
+                return true
+            }
+            if errno == EINTR { continue }
+            eofReached = true
+            drainProxyStderrBriefly()
+            return false
+        }
+    }
+
+    private func pollForInput(timeoutMs: Int) throws -> Bool {
+        if eofReached { return false }
+        var fds: [pollfd] = [pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0)]
+        if proxyStderrFD >= 0 {
+            fds.append(pollfd(fd: proxyStderrFD, events: Int16(POLLIN), revents: 0))
+        }
+        let ready = fds.withUnsafeMutableBufferPointer { buf in
+            poll(buf.baseAddress, nfds_t(buf.count), Int32(clamping: timeoutMs))
+        }
+        if ready < 0 {
+            if errno == EINTR { return true }
+            throw ControlConnectionError.io(errno)
+        }
+        if fds.count > 1, (fds[1].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+            drainProxyStderr()
+        }
+        if (fds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+            return try readSocketNonBlocking()
+        }
+        return true
+    }
+
+    private func nextControlMessage(timeoutMs: Int) throws -> MuxMessage {
+        let deadline = cliMonotonicNowNs() &+ UInt64(max(1, timeoutMs)) &* 1_000_000
+        while true {
+            if !pendingControlMessages.isEmpty {
+                return pendingControlMessages.removeFirst()
+            }
+            if eofReached {
+                throw ControlConnectionError.disconnected(formattedDisconnectReason())
+            }
+            let now = cliMonotonicNowNs()
+            if now >= deadline {
+                throw ControlConnectionError.timeout("Timed out waiting for reply from cterm-mux.")
+            }
+            let waitMs = Int(min(UInt64(Int32.max), (deadline - now) / 1_000_000 + 1))
+            _ = try pollForInput(timeoutMs: waitMs)
+        }
+    }
+
+    private func awaitReply(requestID: UUID, timeoutMs: Int = 30_000) throws -> MuxMessage {
+        let deadline = cliMonotonicNowNs() &+ UInt64(max(1, timeoutMs)) &* 1_000_000
+        var deferred: [MuxMessage] = []
+        defer {
+            if !deferred.isEmpty {
+                pendingControlMessages.insert(contentsOf: deferred, at: 0)
+            }
+        }
+        while true {
+            while !pendingControlMessages.isEmpty {
+                let msg = pendingControlMessages.removeFirst()
+                if let msgReqID = Self.replyRequestID(of: msg) {
+                    if msgReqID == requestID {
+                        if case .controlError(_, let err) = msg {
+                            throw ControlConnectionError.serverError(code: err.code, message: err.message)
+                        }
+                        return msg
+                    }
+                    deferred.append(msg)
+                } else {
+                    // Asynchronous stream event (paneExit, controlPromptStart, controlPaneClosed, etc.)
+                    deferred.append(msg)
+                }
+            }
+            if eofReached {
+                throw ControlConnectionError.disconnected(formattedDisconnectReason())
+            }
+            let now = cliMonotonicNowNs()
+            if now >= deadline {
+                throw ControlConnectionError.timeout("Timed out waiting for cterm-mux response.")
+            }
+            let waitMs = Int(min(UInt64(Int32.max), (deadline - now) / 1_000_000 + 1))
+            _ = try pollForInput(timeoutMs: waitMs)
+        }
+    }
+
+    private static func replyRequestID(of message: MuxMessage) -> UUID? {
+        switch message {
+        case .controlListResult(let id, _, _): id
+        case .controlCreateResult(let id, _, _, _, _): id
+        case .controlOk(let id, _): id
+        case .controlReadScreenResult(let id, _, _, _, _, _, _): id
+        case .controlSubscribeResult(let id, _, _, _, _): id
+        case .controlError(let id, _): id
+        default: nil
+        }
+    }
+
+    // MARK: - Typed RPCs
+
+    func list() throws -> (manifest: MuxWorkspaceManifest, panes: [MuxPaneSummary]) {
+        let reqID = UUID()
+        try sendControl(.controlList(requestID: reqID))
+        let reply = try awaitReply(requestID: reqID)
+        guard case .controlListResult(_, let manifest, let panes) = reply else {
+            throw ControlConnectionError.protocolError("Unexpected reply to controlList.")
+        }
+        return (manifest, panes)
+    }
+
+    func createTab(
+        windowID: MuxWindowID?,
+        title: String?,
+        launch: MuxPaneLaunch,
+        focus: Bool,
+        subscribe: Bool,
+        ephemeral: Bool
+    ) throws -> (windowID: MuxWindowID, tabID: MuxTabID, paneID: MuxPaneID, manifest: MuxWorkspaceManifest) {
+        let reqID = UUID()
+        try sendControl(.controlCreateTab(
+            requestID: reqID,
+            windowID: windowID,
+            title: title,
+            launch: launch,
+            focus: focus,
+            subscribe: subscribe,
+            ephemeral: ephemeral
+        ))
+        let reply = try awaitReply(requestID: reqID)
+        guard case .controlCreateResult(_, let winID, let tabID, let paneID, let manifest) = reply else {
+            throw ControlConnectionError.protocolError("Unexpected reply to controlCreateTab.")
+        }
+        return (winID, tabID, paneID, manifest)
+    }
+
+    func splitPane(
+        targetPaneID: MuxPaneID,
+        axis: MuxSplitAxis,
+        ratio: Double?,
+        launch: MuxPaneLaunch,
+        focus: Bool,
+        subscribe: Bool,
+        ephemeral: Bool
+    ) throws -> (windowID: MuxWindowID, tabID: MuxTabID, paneID: MuxPaneID, manifest: MuxWorkspaceManifest) {
+        let reqID = UUID()
+        try sendControl(.controlSplitPane(
+            requestID: reqID,
+            targetPaneID: targetPaneID,
+            axis: axis,
+            ratio: ratio,
+            launch: launch,
+            focus: focus,
+            subscribe: subscribe,
+            ephemeral: ephemeral
+        ))
+        let reply = try awaitReply(requestID: reqID)
+        guard case .controlCreateResult(_, let winID, let tabID, let paneID, let manifest) = reply else {
+            throw ControlConnectionError.protocolError("Unexpected reply to controlSplitPane.")
+        }
+        return (winID, tabID, paneID, manifest)
+    }
+
+    @discardableResult
+    func focus(paneID: MuxPaneID) throws -> MuxWorkspaceManifest {
+        let reqID = UUID()
+        try sendControl(.controlFocus(requestID: reqID, paneID: paneID))
+        let reply = try awaitReply(requestID: reqID)
+        guard case .controlOk(_, let manifest) = reply, let manifest else {
+            throw ControlConnectionError.protocolError("Unexpected reply to controlFocus.")
+        }
+        return manifest
+    }
+
+    @discardableResult
+    func renameTab(tabID: MuxTabID, title: String?) throws -> MuxWorkspaceManifest {
+        let reqID = UUID()
+        try sendControl(.controlRenameTab(requestID: reqID, tabID: tabID, title: title))
+        let reply = try awaitReply(requestID: reqID)
+        guard case .controlOk(_, let manifest) = reply, let manifest else {
+            throw ControlConnectionError.protocolError("Unexpected reply to controlRenameTab.")
+        }
+        return manifest
+    }
+
+    @discardableResult
+    func closePanes(_ paneIDs: [MuxPaneID]) throws -> MuxWorkspaceManifest {
+        let reqID = UUID()
+        try sendControl(.controlClose(requestID: reqID, paneIDs: paneIDs))
+        let reply = try awaitReply(requestID: reqID)
+        guard case .controlOk(_, let manifest) = reply, let manifest else {
+            throw ControlConnectionError.protocolError("Unexpected reply to controlClose.")
+        }
+        return manifest
+    }
+
+    func sendInput(paneID: MuxPaneID, data: Data) throws {
+        let reqID = UUID()
+        try sendControl(.controlSend(requestID: reqID, paneID: paneID, data: data))
+        let reply = try awaitReply(requestID: reqID)
+        guard case .controlOk = reply else {
+            throw ControlConnectionError.protocolError("Unexpected reply to controlSend.")
+        }
+    }
+
+    func readScreen(
+        paneID: MuxPaneID,
+        format: MuxScreenFormat,
+        scrollback: Bool,
+        lines: Int?
+    ) throws -> (data: Data, rows: UInt16, columns: UInt16, scrollbackRows: Int, exitedStatus: Int32?) {
+        let reqID = UUID()
+        try sendControl(.controlReadScreen(
+            requestID: reqID,
+            paneID: paneID,
+            format: format,
+            scrollback: scrollback,
+            lines: lines
+        ))
+        let reply = try awaitReply(requestID: reqID)
+        guard case .controlReadScreenResult(_, _, let data, let rows, let columns, let scrollbackRows, let exited) = reply else {
+            throw ControlConnectionError.protocolError("Unexpected reply to controlReadScreen.")
+        }
+        return (data, rows, columns, scrollbackRows, exited)
+    }
+
+    func subscribe(
+        paneID: MuxPaneID,
+        includeScreen: Bool
+    ) throws -> (exitedStatus: Int32?, atPrompt: Bool, lastOutputAgeMs: Int) {
+        let reqID = UUID()
+        try sendControl(.controlSubscribe(requestID: reqID, paneID: paneID, includeScreen: includeScreen))
+        let reply = try awaitReply(requestID: reqID)
+        guard case .controlSubscribeResult(_, _, let exitedStatus, let atPrompt, let lastOutputAgeMs) = reply else {
+            throw ControlConnectionError.protocolError("Unexpected reply to controlSubscribe.")
+        }
+        return (exitedStatus, atPrompt, lastOutputAgeMs)
+    }
+
+    private func closeEphemeralIgnoringNotFound(_ paneID: MuxPaneID) {
+        do {
+            _ = try closePanes([paneID])
+        } catch ControlConnectionError.serverError(let code, _) where code == "notFound" {
+            // Already closed.
+        } catch {
+            // Best-effort during cleanup; daemon ephemeral retirement also cleans up on disconnect.
+        }
+    }
+
+    // MARK: - Streaming & Client-side Wait
+
+    func runOneshot(
+        paneID: MuxPaneID,
+        mode: OneshotOutputMode,
+        timeoutSeconds: Double?,
+        keepOpen: Bool,
+        streamToStdout: Bool
+    ) throws -> OneshotResult {
+        let sigPipe = SignalPipe()
+        let deadlineNs: UInt64? = timeoutSeconds.map { sec in
+            cliMonotonicNowNs() &+ UInt64(max(0.001, sec) * 1_000_000_000.0)
+        }
+        var captured = Data()
+        var pendingCR = false
+
+        func emitChunk(_ chunk: Data) throws {
+            guard !chunk.isEmpty, mode != .screen else { return }
+            let processed: Data
+            if mode == .raw {
+                processed = chunk
+            } else {
+                var out = Data()
+                out.reserveCapacity(chunk.count + (pendingCR ? 1 : 0))
+                for byte in chunk {
+                    if pendingCR {
+                        if byte == 0x0A {
+                            out.append(0x0A)
+                        } else {
+                            out.append(0x0D)
+                            if byte == 0x0D {
+                                continue
+                            }
+                            out.append(byte)
+                        }
+                        pendingCR = false
+                    } else if byte == 0x0D {
+                        pendingCR = true
+                    } else {
+                        out.append(byte)
+                    }
+                }
+                processed = out
+            }
+            if !processed.isEmpty {
+                if streamToStdout {
+                    try cliWriteAllFD(STDOUT_FILENO, processed)
+                } else {
+                    captured.append(processed)
+                }
+            }
+        }
+
+        func flushPendingCR() throws {
+            if pendingCR {
+                pendingCR = false
+                let cr = Data([0x0D])
+                if streamToStdout {
+                    try cliWriteAllFD(STDOUT_FILENO, cr)
+                } else {
+                    captured.append(cr)
+                }
+            }
+        }
+
+        func drainStreamFrames() throws {
+            var remaining: [MuxFrame] = []
+            for frame in pendingStreamFrames {
+                if frame.tag == MuxFrameTag.paneDisplayLive.rawValue {
+                    let (id, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
+                    if id == paneID {
+                        try emitChunk(bytes)
+                        continue
+                    }
+                }
+                remaining.append(frame)
+            }
+            pendingStreamFrames = remaining
+        }
+
+        while true {
+            try drainStreamFrames()
+            while !pendingControlMessages.isEmpty {
+                let msg = pendingControlMessages.removeFirst()
+                switch msg {
+                case .paneExit(let id, let status, _) where id == paneID:
+                    // Drain any stream frames already received before exit.
+                    try drainStreamFrames()
+                    try flushPendingCR()
+                    if mode == .screen {
+                        let screen = try readScreen(paneID: paneID, format: .plain, scrollback: true, lines: nil)
+                        if streamToStdout {
+                            try cliWriteAllFD(STDOUT_FILENO, screen.data)
+                            if let last = screen.data.last, last != 0x0A {
+                                try cliWriteAllFD(STDOUT_FILENO, Data([0x0A]))
+                            }
+                        } else {
+                            captured = screen.data
+                        }
+                    }
+                    if !keepOpen {
+                        closeEphemeralIgnoringNotFound(paneID)
+                    }
+                    return OneshotResult(exitCode: status, output: captured, timedOut: false)
+                case .controlPaneClosed(let id, _) where id == paneID:
+                    try flushPendingCR()
+                    throw ControlConnectionError.captureFailed("Pane was closed before the command exited.")
+                default:
+                    continue
+                }
+            }
+
+            if eofReached {
+                try flushPendingCR()
+                throw ControlConnectionError.captureFailed(formattedDisconnectReason())
+            }
+
+            var pollTimeoutMs: Int32 = -1
+            if let deadlineNs {
+                let now = cliMonotonicNowNs()
+                if now >= deadlineNs {
+                    try flushPendingCR()
+                    if !keepOpen {
+                        closeEphemeralIgnoringNotFound(paneID)
+                    }
+                    return OneshotResult(exitCode: 124, output: captured, timedOut: true)
+                }
+                pollTimeoutMs = Int32(min(UInt64(Int32.max), (deadlineNs - now) / 1_000_000 + 1))
+            }
+
+            var fds: [pollfd] = [pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0)]
+            let stderrIndex: Int?
+            if proxyStderrFD >= 0 {
+                stderrIndex = fds.count
+                fds.append(pollfd(fd: proxyStderrFD, events: Int16(POLLIN), revents: 0))
+            } else {
+                stderrIndex = nil
+            }
+            let sigIndex: Int?
+            if let sigPipe {
+                sigIndex = fds.count
+                fds.append(pollfd(fd: sigPipe.readFD, events: Int16(POLLIN), revents: 0))
+            } else {
+                sigIndex = nil
+            }
+
+            let ready = fds.withUnsafeMutableBufferPointer { buf in
+                poll(buf.baseAddress, nfds_t(buf.count), pollTimeoutMs)
+            }
+            if ready < 0 {
+                if errno == EINTR { continue }
+                throw ControlConnectionError.io(errno)
+            }
+            if let sigIndex, (fds[sigIndex].revents & Int16(POLLIN)) != 0,
+               let sig = sigPipe?.drainSignal() {
+                try flushPendingCR()
+                if !keepOpen {
+                    closeEphemeralIgnoringNotFound(paneID)
+                }
+                return OneshotResult(exitCode: 128 + sig, output: captured, timedOut: false)
+            }
+            if let stderrIndex, (fds[stderrIndex].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                drainProxyStderr()
+            }
+            if (fds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                _ = try readSocketNonBlocking()
+            }
+        }
+    }
+
+    func runLink(paneID: MuxPaneID, closeOnEOF: Bool) throws -> Int32 {
+        let sigPipe = SignalPipe()
+        let isTTY = isatty(STDIN_FILENO) != 0
+        var savedTermios = termios()
+        var enteredRawMode = false
+        if isTTY, tcgetattr(STDIN_FILENO, &savedTermios) == 0 {
+            var raw = savedTermios
+            cfmakeraw(&raw)
+            if tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0 {
+                enteredRawMode = true
+            }
+        }
+        defer {
+            if enteredRawMode {
+                _ = tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios)
+            }
+        }
+
+        let origStdinFlags = fcntl(STDIN_FILENO, F_GETFL)
+        if origStdinFlags >= 0 {
+            _ = fcntl(STDIN_FILENO, F_SETFL, origStdinFlags | O_NONBLOCK)
+        }
+        defer {
+            if origStdinFlags >= 0 {
+                _ = fcntl(STDIN_FILENO, F_SETFL, origStdinFlags)
+            }
+        }
+
+        var stdinEOF = false
+        var stdinBuf = [UInt8](repeating: 0, count: 16384)
+
+        func drainStreamFrames() throws {
+            var remaining: [MuxFrame] = []
+            for frame in pendingStreamFrames {
+                if frame.tag == MuxFrameTag.paneDisplayLive.rawValue {
+                    let (id, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
+                    if id == paneID {
+                        try cliWriteAllFD(STDOUT_FILENO, bytes)
+                        continue
+                    }
+                }
+                remaining.append(frame)
+            }
+            pendingStreamFrames = remaining
+        }
+
+        while true {
+            try drainStreamFrames()
+            while !pendingControlMessages.isEmpty {
+                let msg = pendingControlMessages.removeFirst()
+                switch msg {
+                case .paneExit(let id, let status, _) where id == paneID:
+                    try drainStreamFrames()
+                    return status
+                case .controlPaneClosed(let id, let status) where id == paneID:
+                    try drainStreamFrames()
+                    return status ?? 0
+                case .error(let err) where err.code == "paneInputBackpressure":
+                    FileHandle.standardError.write(Data("cterm: \(err.message)\n".utf8))
+                    return 1
+                default:
+                    continue
+                }
+            }
+
+            if eofReached {
+                throw ControlConnectionError.disconnected(formattedDisconnectReason())
+            }
+
+            var fds: [pollfd] = [pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0)]
+            let stdinIndex: Int?
+            if !stdinEOF {
+                stdinIndex = fds.count
+                fds.append(pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0))
+            } else {
+                stdinIndex = nil
+            }
+            let stderrIndex: Int?
+            if proxyStderrFD >= 0 {
+                stderrIndex = fds.count
+                fds.append(pollfd(fd: proxyStderrFD, events: Int16(POLLIN), revents: 0))
+            } else {
+                stderrIndex = nil
+            }
+            let sigIndex: Int?
+            if let sigPipe {
+                sigIndex = fds.count
+                fds.append(pollfd(fd: sigPipe.readFD, events: Int16(POLLIN), revents: 0))
+            } else {
+                sigIndex = nil
+            }
+
+            let ready = fds.withUnsafeMutableBufferPointer { buf in
+                poll(buf.baseAddress, nfds_t(buf.count), -1)
+            }
+            if ready < 0 {
+                if errno == EINTR { continue }
+                throw ControlConnectionError.io(errno)
+            }
+            if let sigIndex, (fds[sigIndex].revents & Int16(POLLIN)) != 0,
+               let sig = sigPipe?.drainSignal() {
+                return sig == SIGINT ? 0 : (128 + sig)
+            }
+            if let stderrIndex, (fds[stderrIndex].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                drainProxyStderr()
+            }
+            if (fds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                _ = try readSocketNonBlocking()
+            }
+            if let stdinIndex, (fds[stdinIndex].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                let n = read(STDIN_FILENO, &stdinBuf, stdinBuf.count)
+                if n > 0 {
+                    let chunk = Data(stdinBuf.prefix(n))
+                    if isTTY, let detachIdx = chunk.firstIndex(of: 0x1D) {
+                        let prefix = chunk.prefix(upTo: detachIdx)
+                        if !prefix.isEmpty {
+                            try sendPaneInput(paneID: paneID, bytes: Data(prefix))
+                        }
+                        return 0
+                    }
+                    if !chunk.isEmpty {
+                        try sendPaneInput(paneID: paneID, bytes: chunk)
+                    }
+                } else if n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    stdinEOF = true
+                    if closeOnEOF {
+                        try? sendControl(.controlClose(requestID: UUID(), paneIDs: [paneID]))
+                    }
+                }
+            }
+        }
+    }
+
+    func waitForCondition(
+        paneID: MuxPaneID,
+        condition: WaitCondition,
+        timeoutSeconds: Double?
+    ) throws -> WaitOutcome {
+        let sub = try subscribe(paneID: paneID, includeScreen: false)
+        switch condition {
+        case .exit:
+            if let status = sub.exitedStatus {
+                return WaitOutcome(exitCode: 0, reason: "exit", paneExitStatus: status)
+            }
+        case .prompt:
+            if sub.atPrompt {
+                return WaitOutcome(exitCode: 0, reason: "prompt", paneExitStatus: nil)
+            }
+            if let status = sub.exitedStatus {
+                return WaitOutcome(exitCode: 1, reason: "exited", paneExitStatus: status)
+            }
+        case .idle(let ms):
+            if let status = sub.exitedStatus {
+                return WaitOutcome(exitCode: 0, reason: "exit", paneExitStatus: status)
+            }
+            if sub.lastOutputAgeMs >= ms {
+                return WaitOutcome(exitCode: 0, reason: "idle", paneExitStatus: nil)
+            }
+        }
+
+        let overallDeadlineNs: UInt64? = timeoutSeconds.map { sec in
+            cliMonotonicNowNs() &+ UInt64(max(0.001, sec) * 1_000_000_000.0)
+        }
+        var idleDeadlineNs: UInt64?
+        if case .idle(let ms) = condition {
+            let remainingMs = max(1, ms - sub.lastOutputAgeMs)
+            idleDeadlineNs = cliMonotonicNowNs() &+ UInt64(remainingMs) &* 1_000_000
+        }
+
+        while true {
+            var sawOutput = false
+            var remainingFrames: [MuxFrame] = []
+            for frame in pendingStreamFrames {
+                if frame.tag == MuxFrameTag.paneDisplayLive.rawValue {
+                    let (id, _, _) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
+                    if id == paneID {
+                        sawOutput = true
+                        continue
+                    }
+                }
+                remainingFrames.append(frame)
+            }
+            pendingStreamFrames = remainingFrames
+            if sawOutput, case .idle(let ms) = condition {
+                idleDeadlineNs = cliMonotonicNowNs() &+ UInt64(max(1, ms)) &* 1_000_000
+            }
+
+            while !pendingControlMessages.isEmpty {
+                let msg = pendingControlMessages.removeFirst()
+                switch msg {
+                case .paneExit(let id, let status, _) where id == paneID:
+                    switch condition {
+                    case .exit, .idle:
+                        return WaitOutcome(exitCode: 0, reason: "exit", paneExitStatus: status)
+                    case .prompt:
+                        return WaitOutcome(exitCode: 1, reason: "exited", paneExitStatus: status)
+                    }
+                case .controlPromptStart(let id) where id == paneID:
+                    if case .prompt = condition {
+                        return WaitOutcome(exitCode: 0, reason: "prompt", paneExitStatus: nil)
+                    }
+                case .controlPaneClosed(let id, let status) where id == paneID:
+                    return WaitOutcome(exitCode: 1, reason: "closed", paneExitStatus: status)
+                default:
+                    continue
+                }
+            }
+
+            if eofReached {
+                return WaitOutcome(exitCode: 1, reason: "disconnected", paneExitStatus: nil)
+            }
+
+            let now = cliMonotonicNowNs()
+            if let overallDeadlineNs, now >= overallDeadlineNs {
+                return WaitOutcome(exitCode: 124, reason: "timeout", paneExitStatus: nil)
+            }
+            if let idleDeadlineNs, now >= idleDeadlineNs {
+                return WaitOutcome(exitCode: 0, reason: "idle", paneExitStatus: nil)
+            }
+
+            let nextDeadline: UInt64?
+            switch (overallDeadlineNs, idleDeadlineNs) {
+            case (let a?, let b?): nextDeadline = min(a, b)
+            case (let a?, nil): nextDeadline = a
+            case (nil, let b?): nextDeadline = b
+            case (nil, nil): nextDeadline = nil
+            }
+            let waitMs: Int
+            if let nextDeadline {
+                waitMs = Int(min(UInt64(Int32.max), (nextDeadline > now ? (nextDeadline - now) : 0) / 1_000_000 + 1))
+            } else {
+                waitMs = -1
+            }
+            _ = try pollForInput(timeoutMs: waitMs)
+        }
+    }
+}

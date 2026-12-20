@@ -21,6 +21,13 @@ nonisolated private final class MuxCheckpointSpool: @unchecked Sendable {
     init(fd: Int32) { self.fd = fd }
 }
 
+nonisolated private final class MuxBoundedBuffer: @unchecked Sendable {
+    let limit: Int
+    var data = Data()
+    var overflowed = false
+    init(limit: Int) { self.limit = limit }
+}
+
 nonisolated private func muxCheckpointWrite(
     _ userdata: UnsafeMutableRawPointer?,
     _ bytes: UnsafePointer<UInt8>?,
@@ -35,6 +42,22 @@ nonisolated private func muxCheckpointWrite(
         if written < 0, errno == EINTR { continue }
         return false
     }
+    return true
+}
+
+nonisolated private func muxBoundedBufferWrite(
+    _ userdata: UnsafeMutableRawPointer?,
+    _ bytes: UnsafePointer<UInt8>?,
+    _ count: Int
+) -> Bool {
+    guard let userdata else { return false }
+    guard count > 0, let bytes else { return true }
+    let buffer = Unmanaged<MuxBoundedBuffer>.fromOpaque(userdata).takeUnretainedValue()
+    guard count <= buffer.limit - buffer.data.count else {
+        buffer.overflowed = true
+        return false
+    }
+    buffer.data.append(bytes, count: count)
     return true
 }
 
@@ -179,11 +202,18 @@ nonisolated private func muxPaneSemanticPrompt(
     _ userdata: UnsafeMutableRawPointer?,
     _ event: UnsafePointer<GhosttyTerminalSemanticPrompt>?
 ) {
-    guard let userdata, let event,
-          event.pointee.kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_START,
-          event.pointee.prompt_kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY else { return }
+    guard let userdata, let event else { return }
     let box = Unmanaged<MuxPaneCallbackBox>.fromOpaque(userdata).takeUnretainedValue()
-    box.pane?.handlePromptStart()
+    switch event.pointee.kind {
+    case GHOSTTY_SEMANTIC_PROMPT_PROMPT_START:
+        if event.pointee.prompt_kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY {
+            box.pane?.handlePromptStart()
+        }
+    case GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START, GHOSTTY_SEMANTIC_PROMPT_COMMAND_END:
+        box.pane?.handlePromptEnded()
+    default:
+        break
+    }
 }
 
 nonisolated private func copiedString(_ value: GhosttyString) -> String {
@@ -230,24 +260,30 @@ nonisolated final class MuxPane: @unchecked Sendable {
         case terminal(GhosttyResult)
         case exec(stage: Int32, error: Int32)
         case checkpoint(GhosttyResult)
+        case screenTooLarge
 
         var errorDescription: String? {
             switch self {
-            case .spawn(let error): "could not start login shell: \(String(cString: strerror(error)))"
+            case .spawn(let error): "could not start process: \(String(cString: strerror(error)))"
             case .terminal(let result): "could not create terminal state (\(String(describing: result)))"
-            case .exec(let stage, let error): "login shell setup failed at stage \(stage): \(String(cString: strerror(error)))"
-            case .checkpoint(let result): "could not capture terminal checkpoint (\(String(describing: result)))"
+            case .exec(let stage, let error): "process setup failed at stage \(stage): \(String(cString: strerror(error)))"
+            case .checkpoint(let result): "could not capture terminal state (\(String(describing: result)))"
+            case .screenTooLarge: "screen output exceeds \(MuxLimits.screenReadBytes) byte limit"
             }
         }
     }
 
     let id: MuxPaneID
+    let keepOpen: Bool
     private(set) var size: MuxPaneSize
     private(set) var childPID: pid_t
     private(set) var exitedStatus: Int32?
     private(set) var metadata: MuxProcessMetadata
     private(set) var retainedTitle = ""
     private(set) var retainedPWD = ""
+    private(set) var atPrompt = false
+    private(set) var lastOutputUptimeNs: UInt64
+    private(set) var prePublishOverflowed = false
     private var retainedProgress = ""
     private var retainedProgramStatuses: [String: String] = [:]
     /// Latest OSC 1337 SetUserVar per key (e.g. omp's `omp_session_file`), replayed into
@@ -260,6 +296,8 @@ nonisolated final class MuxPane: @unchecked Sendable {
     private let masterFD: Int32
     private let statusFD: Int32
     private let callbackBox: MuxPaneCallbackBox
+    private let capturePrePublish: Bool
+    private var prePublishBuffer = Data()
     private var readSource: DispatchSourceRead?
     private var writeSource: DispatchSourceWrite?
     private var statusSource: DispatchSourceRead?
@@ -281,6 +319,8 @@ nonisolated final class MuxPane: @unchecked Sendable {
     private var tspSession: TspSession!
 
     var onDisplay: (@Sendable (MuxPaneID, Data) -> Void)?
+    var onPtyOutput: (@Sendable (MuxPaneID, Data) -> Void)?
+    var onPromptStart: (@Sendable (MuxPaneID) -> Void)?
     var onTspApplied: (@Sendable (MuxTspApplied) -> Void)?
     var onClipboardRequest: (@Sendable (MuxClipboardRequest, [Data]) -> Void)?
     var onExit: (@Sendable (MuxPaneID, Int32) -> Void)?
@@ -288,10 +328,18 @@ nonisolated final class MuxPane: @unchecked Sendable {
     var onRetainedCapacityRequest: ((Int, TspReclaimProtection) -> Bool)?
     var onNeedsResync: (@Sendable (MuxPaneID) -> Void)?
 
+    var lastOutputAgeMs: Int {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let elapsedNs = now >= lastOutputUptimeNs ? (now - lastOutputUptimeNs) : 0
+        return Int(min(UInt64(Int.max), elapsedNs / 1_000_000))
+    }
+
     static func stage(
         launch: MuxPaneLaunch,
         inheritedWorkingDirectory: String?,
         programVersion: String,
+        muxSocketPath: String? = nil,
+        capturePrePublish: Bool = false,
         queue: DispatchQueue,
         completion: @escaping @Sendable (Result<MuxPane, Error>) -> Void
     ) {
@@ -300,6 +348,8 @@ nonisolated final class MuxPane: @unchecked Sendable {
                 launch: launch,
                 inheritedWorkingDirectory: inheritedWorkingDirectory,
                 programVersion: programVersion,
+                muxSocketPath: muxSocketPath,
+                capturePrePublish: capturePrePublish,
                 queue: queue
             )
             pane.awaitExec { result in
@@ -320,19 +370,26 @@ nonisolated final class MuxPane: @unchecked Sendable {
         case backpressured
         case closed
     }
+
     private init(
         launch: MuxPaneLaunch,
         inheritedWorkingDirectory: String?,
         programVersion: String,
+        muxSocketPath: String?,
+        capturePrePublish: Bool,
         queue: DispatchQueue
     ) throws {
         id = launch.paneID
+        keepOpen = launch.keepOpen == true
         size = launch.initialSize
+        self.capturePrePublish = capturePrePublish
         self.queue = queue
+        self.lastOutputUptimeNs = DispatchTime.now().uptimeNanoseconds
+        let effectiveWorkingDirectory = launch.workingDirectory ?? inheritedWorkingDirectory
         metadata = MuxProcessMetadata(
             foregroundPID: nil,
             executableBasename: nil,
-            workingDirectory: inheritedWorkingDirectory,
+            workingDirectory: effectiveWorkingDirectory,
             echoEnabled: true
         )
 
@@ -341,29 +398,62 @@ nonisolated final class MuxPane: @unchecked Sendable {
         var status: Int32 = -1
         let pixelWidth = UInt16(clamping: Int(launch.initialSize.columns) * Int(launch.initialSize.cellWidthPixels))
         let pixelHeight = UInt16(clamping: Int(launch.initialSize.rows) * Int(launch.initialSize.cellHeightPixels))
-        func spawn(
-            cwd: UnsafePointer<CChar>?,
-            version: UnsafePointer<CChar>,
-            forkSocket: UnsafePointer<CChar>?
-        ) -> Int32 {
-            cterm_pty_spawn(
-                launch.initialSize.rows, launch.initialSize.columns,
-                pixelWidth, pixelHeight, cwd, version, forkSocket,
-                UInt32(clamping: launch.paneID.ompPaneNumber),
-                &master, &pid, &status
-            )
+
+        let cwdC = effectiveWorkingDirectory.flatMap { strdup($0) }
+        let versionC = strdup(programVersion)
+        let forkSocketC = launch.forkSocketPath.flatMap { strdup($0) }
+        let paneIDC = strdup(launch.paneID.rawValue.uuidString)
+        let muxSocketC = muxSocketPath.flatMap { strdup($0) }
+        let shellCmdC = launch.shellCommand.flatMap { strdup($0) }
+        var argvOwned: [UnsafeMutablePointer<CChar>?] = []
+        if let command = launch.command {
+            argvOwned = command.map { strdup($0) }
+            argvOwned.append(nil)
         }
-        let spawnResult = programVersion.withCString { version in
-            func withForkSocket(_ cwd: UnsafePointer<CChar>?) -> Int32 {
-                if let path = launch.forkSocketPath {
-                    return path.withCString { spawn(cwd: cwd, version: version, forkSocket: $0) }
-                }
-                return spawn(cwd: cwd, version: version, forkSocket: nil)
+        var envOwned: [UnsafeMutablePointer<CChar>?] = []
+        if let env = launch.environment, !env.isEmpty {
+            for key in env.keys.sorted() {
+                envOwned.append(strdup("\(key)=\(env[key]!)"))
             }
-            if let inheritedWorkingDirectory {
-                return inheritedWorkingDirectory.withCString { withForkSocket($0) }
+            envOwned.append(nil)
+        }
+        defer {
+            free(cwdC)
+            free(versionC)
+            free(forkSocketC)
+            free(paneIDC)
+            free(muxSocketC)
+            free(shellCmdC)
+            for p in argvOwned { free(p) }
+            for p in envOwned { free(p) }
+        }
+
+        let spawnResult: Int32 = argvOwned.withUnsafeBufferPointer { argvBuf in
+            envOwned.withUnsafeBufferPointer { envBuf in
+                let argvPtr: UnsafePointer<UnsafePointer<CChar>?>? = launch.command == nil
+                    ? nil
+                    : argvBuf.baseAddress.map { UnsafeRawPointer($0).assumingMemoryBound(to: UnsafePointer<CChar>?.self) }
+                let envPtr: UnsafePointer<UnsafePointer<CChar>?>? = envOwned.isEmpty
+                    ? nil
+                    : envBuf.baseAddress.map { UnsafeRawPointer($0).assumingMemoryBound(to: UnsafePointer<CChar>?.self) }
+                var opts = cterm_pty_spawn_options(
+                    rows: launch.initialSize.rows,
+                    columns: launch.initialSize.columns,
+                    pixel_width: pixelWidth,
+                    pixel_height: pixelHeight,
+                    working_directory: cwdC,
+                    strict_working_directory: launch.workingDirectory != nil,
+                    program_version: versionC,
+                    fork_socket_path: forkSocketC,
+                    pane_number: UInt32(clamping: launch.paneID.ompPaneNumber),
+                    pane_id: paneIDC,
+                    mux_socket_path: muxSocketC,
+                    command_argv: argvPtr,
+                    shell_command: shellCmdC,
+                    extra_env: envPtr
+                )
+                return cterm_pty_spawn(&opts, &master, &pid, &status)
             }
-            return withForkSocket(nil)
         }
         guard spawnResult == 0 else { throw PaneError.spawn(spawnResult) }
         masterFD = master
@@ -515,8 +605,16 @@ nonisolated final class MuxPane: @unchecked Sendable {
         source.resume()
     }
 
-    func publish() {
+    func publish(replayPrePublishTo: ((Data) -> Void)? = nil) {
         published = true
+        if !prePublishBuffer.isEmpty {
+            let buffered = prePublishBuffer
+            prePublishBuffer.removeAll(keepingCapacity: false)
+            replayPrePublishTo?(buffered)
+        }
+        if let status = exitedStatus, reportExitWhenReaped {
+            onExit?(id, status)
+        }
         refreshProcessMetadata()
     }
 
@@ -537,6 +635,17 @@ nonisolated final class MuxPane: @unchecked Sendable {
             let count = read(masterFD, &buffer, buffer.count)
             if count > 0 {
                 let data = Data(buffer.prefix(count))
+                lastOutputUptimeNs = DispatchTime.now().uptimeNanoseconds
+                if published {
+                    onPtyOutput?(id, data)
+                } else if capturePrePublish, !prePublishOverflowed {
+                    if data.count <= MuxLimits.serverQueueBytes - prePublishBuffer.count {
+                        prePublishBuffer.append(data)
+                    } else {
+                        prePublishOverflowed = true
+                        prePublishBuffer.removeAll(keepingCapacity: false)
+                    }
+                }
                 if awaitingContinuationResync {
                     var stop = GhosttyTerminalWriteStop()
                     stop.size = MemoryLayout<GhosttyTerminalWriteStop>.size
@@ -630,13 +739,141 @@ nonisolated final class MuxPane: @unchecked Sendable {
         guard !closed else { return .closed }
         // User input is never worth terminating the shell. Report bounded
         // backpressure to the client instead of silently truncating a paste.
-        return enqueuePtyWrite(
+        let accepted = enqueuePtyWrite(
             data,
             source: .input,
             terminateOnOverflow: false
         )
-            ? .accepted
-            : .backpressured
+        if accepted { atPrompt = false }
+        return accepted ? .accepted : .backpressured
+    }
+
+    func readScreen(
+        format: MuxScreenFormat,
+        scrollback: Bool,
+        lines: Int?
+    ) throws -> (data: Data, rows: UInt16, columns: UInt16, scrollbackRows: Int) {
+        var rawScrollbackRows: UInt = 0
+        _ = ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, &rawScrollbackRows)
+        let scrollbackRows = Int(clamping: rawScrollbackRows)
+
+        let rows = Int(size.rows)
+        let cols = Int(size.columns)
+        guard rows > 0, cols > 0 else {
+            return (Data(), size.rows, size.columns, scrollbackRows)
+        }
+        if let lines, lines <= 0 {
+            return (Data(), size.rows, size.columns, scrollbackRows)
+        }
+
+        var options = GhosttyFormatterTerminalOptions()
+        options.size = MemoryLayout<GhosttyFormatterTerminalOptions>.size
+        options.emit = format == .vt ? GHOSTTY_FORMATTER_FORMAT_VT : GHOSTTY_FORMATTER_FORMAT_PLAIN
+        options.unwrap = false
+        options.trim = format == .plain
+        options.extra.size = MemoryLayout<GhosttyFormatterTerminalExtra>.size
+        options.extra.screen.size = MemoryLayout<GhosttyFormatterScreenExtra>.size
+        if format == .vt {
+            options.extra.screen.cursor = true
+            options.extra.screen.style = true
+        }
+
+        func makePoint(tag: GhosttyPointTag, x: UInt16, y: UInt32) -> GhosttyPoint {
+            var point = GhosttyPoint()
+            point.tag = tag
+            point.value.coordinate = GhosttyPointCoordinate(x: x, y: y)
+            return point
+        }
+
+        func formatWithOptions(_ opts: GhosttyFormatterTerminalOptions) throws -> Data {
+            var formatter: GhosttyFormatter?
+            let createResult = ghostty_formatter_terminal_new(nil, &formatter, terminal, opts)
+            guard createResult == GHOSTTY_SUCCESS, let formatter else {
+                throw PaneError.checkpoint(createResult)
+            }
+            defer { ghostty_formatter_free(formatter) }
+            let buffer = MuxBoundedBuffer(limit: MuxLimits.screenReadBytes)
+            let writer = GhosttyWriter(
+                write: muxBoundedBufferWrite,
+                userdata: Unmanaged.passUnretained(buffer).toOpaque()
+            )
+            let formatResult = ghostty_formatter_format(formatter, writer)
+            if buffer.overflowed {
+                throw PaneError.screenTooLarge
+            }
+            guard formatResult == GHOSTTY_SUCCESS else {
+                throw PaneError.checkpoint(formatResult)
+            }
+            return buffer.data
+        }
+
+        let formatted: Data
+        if scrollback && lines == nil {
+            options.selection = nil
+            formatted = try formatWithOptions(options)
+        } else {
+            let startPoint: GhosttyPoint
+            let endPoint: GhosttyPoint
+            if scrollback, let n = lines {
+                let totalRows = scrollbackRows + rows
+                let startY = max(0, totalRows - n)
+                startPoint = makePoint(tag: GHOSTTY_POINT_TAG_SCREEN, x: 0, y: UInt32(clamping: startY))
+                endPoint = makePoint(tag: GHOSTTY_POINT_TAG_SCREEN, x: UInt16(cols - 1), y: UInt32(clamping: totalRows - 1))
+            } else if let n = lines {
+                let startY = max(0, rows - n)
+                startPoint = makePoint(tag: GHOSTTY_POINT_TAG_ACTIVE, x: 0, y: UInt32(clamping: startY))
+                endPoint = makePoint(tag: GHOSTTY_POINT_TAG_ACTIVE, x: UInt16(cols - 1), y: UInt32(clamping: rows - 1))
+            } else {
+                startPoint = makePoint(tag: GHOSTTY_POINT_TAG_ACTIVE, x: 0, y: 0)
+                endPoint = makePoint(tag: GHOSTTY_POINT_TAG_ACTIVE, x: UInt16(cols - 1), y: UInt32(clamping: rows - 1))
+            }
+
+            var startRef = GhosttyGridRef()
+            startRef.size = MemoryLayout<GhosttyGridRef>.size
+            var endRef = GhosttyGridRef()
+            endRef.size = MemoryLayout<GhosttyGridRef>.size
+            let startOk = ghostty_terminal_grid_ref(terminal, startPoint, &startRef) == GHOSTTY_SUCCESS
+            let endOk = ghostty_terminal_grid_ref(terminal, endPoint, &endRef) == GHOSTTY_SUCCESS
+            if startOk && endOk {
+                var selection = GhosttySelection()
+                selection.size = MemoryLayout<GhosttySelection>.size
+                selection.start = startRef
+                selection.end = endRef
+                selection.rectangle = false
+                formatted = try withUnsafePointer(to: selection) { selPtr in
+                    var opts = options
+                    opts.selection = selPtr
+                    return try formatWithOptions(opts)
+                }
+            } else {
+                options.selection = nil
+                formatted = try formatWithOptions(options)
+            }
+        }
+
+        let sliced = lines.map { Self.tailLines(formatted, count: $0) } ?? formatted
+        return (sliced, size.rows, size.columns, scrollbackRows)
+    }
+
+    private static func tailLines(_ data: Data, count limit: Int) -> Data {
+        guard limit > 0, !data.isEmpty else { return Data() }
+        let newline: UInt8 = 0x0A
+        var endIndex = data.endIndex
+        if data[data.index(before: endIndex)] == newline {
+            endIndex = data.index(before: endIndex)
+        }
+        var newlinesFound = 0
+        var idx = endIndex
+        while idx > data.startIndex {
+            idx = data.index(before: idx)
+            if data[idx] == newline {
+                newlinesFound += 1
+                if newlinesFound == limit {
+                    return Data(data[data.index(after: idx)..<data.endIndex])
+                }
+            }
+        }
+        return data
     }
 
     func resize(_ newSize: MuxPaneSize) {
@@ -1021,6 +1258,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
     }
 
     func handleTerminalReset() {
+        atPrompt = false
         retainedTitle = ""
         retainedPWD = ""
         retainedUserVars.removeAll()
@@ -1028,9 +1266,15 @@ nonisolated final class MuxPane: @unchecked Sendable {
     }
 
     func handlePromptStart() {
+        atPrompt = true
         // Mirrors clear omp's session file on prompt start; keep the replay consistent.
         retainedUserVars.removeAll()
         tspSession.handlePromptStart()
+        if published { onPromptStart?(id) }
+    }
+
+    func handlePromptEnded() {
+        atPrompt = false
     }
 
     func refreshProcessMetadata() {

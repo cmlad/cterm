@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        try? MuxHostStore.migrateFromUserDefaultsIfNeeded(stateDirectory: MuxPeerTransport.stateDirectory)
         if !noActivate {
             configureNotifications()
         }
@@ -481,17 +482,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         @objc private func press() { onPress?(host) }
     }
 
-    private static let recentRemoteHostsKey = "RecentRemoteHosts"
-
     /// Hosts that reached a ready multiplexer, most recent first.
     private var recentRemoteHosts: [String] {
-        UserDefaults.standard.stringArray(forKey: Self.recentRemoteHostsKey) ?? []
+        (try? MuxHostStore.load(stateDirectory: MuxPeerTransport.stateDirectory).recentSshHosts) ?? []
     }
 
     private func rememberRemoteHost(_ host: String) {
-        var hosts = recentRemoteHosts.filter { $0 != host }
-        hosts.insert(host, at: 0)
-        UserDefaults.standard.set(Array(hosts.prefix(10)), forKey: Self.recentRemoteHostsKey)
+        do {
+            var registry = try MuxHostStore.load(stateDirectory: MuxPeerTransport.stateDirectory)
+            var hosts = registry.recentSshHosts.filter { $0 != host }
+            hosts.insert(host, at: 0)
+            registry.recentSshHosts = Array(hosts.prefix(10))
+            try MuxHostStore.save(registry, stateDirectory: MuxPeerTransport.stateDirectory)
+        } catch {
+            NSLog("cterm: could not persist recent host %@: %@", host, error.localizedDescription)
+        }
     }
 
     @IBAction func disconnectFromServer(_ sender: Any?) {
@@ -560,7 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func connectToRemoteServer(host rawHost: String) {
         let host: String
         do {
-            host = try MuxSshBootstrap.validateHost(rawHost)
+            host = try MuxHostValidation.validateSshHost(rawHost)
         } catch {
             if noActivate {
                 NSLog("cterm(no-activate): invalid hostname '%@': %@", rawHost, error.localizedDescription)

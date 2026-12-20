@@ -85,8 +85,16 @@ nonisolated final class MuxServer: @unchecked Sendable {
         case tsp(MuxTspApplied)
     }
 
+    private enum ClientRole {
+        case handshake
+        case gui
+        case control
+    }
+
     private final class Client: @unchecked Sendable {
         var fd: Int32
+        var role: ClientRole = .handshake
+        var supportsWorkspaceSync = false
         var decoder = MuxFrameDecoder()
         var readSource: DispatchSourceRead?
         var writeSource: DispatchSourceWrite?
@@ -113,6 +121,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
         var liveBudget = MuxLiveTransferBudget()
         var bootstrapQueue: [MuxPaneID] = []
         var activeSpool: CheckpointSpool?
+        var subscribedPanes = Set<MuxPaneID>()
+        var ephemeralPanes = Set<MuxPaneID>()
 
         func discardQueuedState() {
             outbound.removeAll(keepingCapacity: true)
@@ -149,11 +159,16 @@ nonisolated final class MuxServer: @unchecked Sendable {
     private var client: Client?
     private var activeToken: UUID?
     private var manifest = MuxWorkspaceManifest.empty
+    private var manifestRevision: UInt64 = 0
     private var panes: [MuxPaneID: MuxPane] = [:]
     private var generations: [MuxPaneID: UInt64] = [:]
     private var hasAttached = false
     private var startupTimer: DispatchSourceTimer?
     private var handshakingClients: [Int32: Client] = [:]
+    private var controlClients: [ObjectIdentifier: Client] = [:]
+    private var paneSubscribers: [MuxPaneID: Set<ObjectIdentifier>] = [:]
+    private var pendingControlMutations: [(owner: ObjectIdentifier, work: () -> Void)] = []
+    private var pendingEphemeralRetirements = Set<MuxPaneID>()
     private var inFlightTransaction: MuxWorkspaceTransaction?
     private var retentionTimer: DispatchSourceTimer?
     private var closingClients: [ObjectIdentifier: Client] = [:]
@@ -163,6 +178,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
     /// Geometry a mirror requested before its pane exists; mirrors lay out before the commit lands.
     private var requestedPaneSizes: [MuxPaneID: MuxPaneSize] = [:]
     private let stopped = DispatchSemaphore(value: 0)
+    private static let maxPendingControlMutations = 64
 
     init(endpoint: MuxEndpoint, autoStarted: Bool, programVersion: String) {
         self.endpoint = endpoint
@@ -180,6 +196,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
         queue.async { [self] in
             if terminatePanes { panes.values.forEach { $0.terminate() } }
             closeClient(client)
+            for candidate in Array(controlClients.values) { closeClient(candidate) }
             for candidate in Array(handshakingClients.values) { closeClient(candidate) }
             acceptSource?.cancel(); acceptSource = nil
             if listenerFD >= 0 { close(listenerFD); listenerFD = -1 }
@@ -343,7 +360,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
 
     private func handle(_ frame: MuxFrame, from candidate: Client) throws {
         if frame.tag == MuxFrameTag.paneInput.rawValue {
-            guard candidate.attached, client === candidate else { return }
+            guard candidate.attached,
+                  client === candidate || candidate.role == .control else { return }
             let (paneID, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
             switch panes[paneID]?.input(bytes) ?? .closed {
             case .accepted, .closed:
@@ -359,7 +377,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
         guard frame.tag == MuxFrameTag.control.rawValue else { return }
         let message = try MuxFrameEncoder.decodeControl(frame.payload)
         if !candidate.greeted {
-            guard case .clientHello(let major) = message else {
+            guard case .clientHello(let major, let capabilities) = message else {
                 throw ServerError.protocolFailure("client hello required")
             }
             guard major == MuxProtocolVersion.major else {
@@ -373,8 +391,14 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 return
             }
             candidate.greeted = true
+            candidate.supportsWorkspaceSync = capabilities?.contains(MuxCapability.workspaceSync) == true
             send(
-                .serverHello(major: MuxProtocolVersion.major, instance: instance, build: MuxProtocolVersion.daemonBuildTag),
+                .serverHello(
+                    major: MuxProtocolVersion.major,
+                    instance: instance,
+                    build: MuxProtocolVersion.daemonBuildTag,
+                    capabilities: [MuxCapability.control, MuxCapability.workspaceSync]
+                ),
                 to: candidate
             )
             return
@@ -383,13 +407,23 @@ nonisolated final class MuxServer: @unchecked Sendable {
             authorize(candidate, kind: kind, token: token)
             return
         }
+        if case .controlAttach(let requestID) = message {
+            authorizeControl(candidate, requestID: requestID)
+            return
+        }
+        if candidate.attached, candidate.role == .control {
+            handleControlMessage(message, from: candidate)
+            return
+        }
         guard candidate.attached, client === candidate else { return }
         switch message {
-        case .detach(let finalManifest):
-            if validLayout(finalManifest) { manifest = finalManifest }
+        case .detach(let finalManifest, let baseRevision):
+            if (baseRevision == nil || baseRevision == manifestRevision), validLayout(finalManifest) {
+                manifest = finalManifest
+            }
             closeClient(candidate)
-        case .layoutUpdate(let next):
-            guard validLayout(next) else { return }
+        case .layoutUpdate(let next, let baseRevision):
+            guard baseRevision == nil || baseRevision == manifestRevision, validLayout(next) else { return }
             manifest = next
         case .structuralCommit(let commit):
             applyStructuralCommit(commit, client: candidate)
@@ -461,13 +495,40 @@ nonisolated final class MuxServer: @unchecked Sendable {
         idleTimer?.cancel()
         idleTimer = nil
         client = candidate
+        candidate.role = .gui
         candidate.token = token
         candidate.attached = true
         hasAttached = true
         startupTimer?.cancel(); startupTimer = nil
         candidate.attachReadySent = false
-        send(.attachManifest(manifest), to: candidate)
+        send(.attachManifest(manifest, revision: manifestRevision), to: candidate)
         bootstrapAll(to: candidate)
+    }
+
+    private func authorizeControl(_ candidate: Client, requestID: UUID) {
+        if candidate.role == .control, candidate.attached {
+            send(.controlOk(requestID: requestID, manifest: nil), to: candidate)
+            return
+        }
+        guard candidate.role == .handshake else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "protocol", message: "client is already attached as a viewer")
+            ), to: candidate)
+            return
+        }
+        handshakingClients.removeValue(forKey: candidate.fd)
+        candidate.handshakeTimer?.cancel()
+        candidate.handshakeTimer = nil
+        idleTimer?.cancel()
+        idleTimer = nil
+        startupTimer?.cancel()
+        startupTimer = nil
+        candidate.role = .control
+        candidate.attached = true
+        hasAttached = true
+        controlClients[ObjectIdentifier(candidate)] = candidate
+        send(.controlOk(requestID: requestID, manifest: nil), to: candidate)
     }
 
     private func bootstrapAll(to candidate: Client) {
@@ -550,7 +611,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
         }
         spool.trailerSent = true
         send(.paneProcessSnapshot(paneID: pane.id, metadata: spool.metadata), to: candidate)
-        if let status = spool.exitStatus { send(.paneExit(paneID: pane.id, status: status), to: candidate) }
+        if let status = spool.exitStatus {
+            send(.paneExit(paneID: pane.id, status: status, keepOpen: pane.keepOpen ? true : nil), to: candidate)
+        }
         send(.paneBootstrapEnd(paneID: pane.id, generation: spool.generation), to: candidate)
     }
 
@@ -570,42 +633,43 @@ nonisolated final class MuxServer: @unchecked Sendable {
         startNextBootstrap(for: client)
     }
 
-    private func applyStructuralCommit(_ commit: MuxStructuralCommit, client candidate: Client) {
-        guard inFlightTransaction == nil else {
-            send(.structuralResult(
-                id: commit.id,
-                manifest: manifest,
-                error: MuxErrorPayload(code: "commitBusy", message: "another structural commit is in progress")
-            ), to: candidate)
-            return
-        }
+    private func runWorkspaceTransaction(
+        commit: MuxStructuralCommit,
+        capturePrePublish: Bool = false,
+        completion: @escaping @Sendable (Result<[MuxPane], Error>) -> Void
+    ) {
+        let muxSocketPath = endpoint.isDefault ? nil : endpoint.path
         let transaction = MuxWorkspaceTransaction(
             queue: queue,
             oldManifest: manifest,
             existingPaneIDs: Set(panes.keys),
             commit: commit,
-            launch: { [weak self] launch, completion in
+            launch: { [weak self] launch, launchCompletion in
                 guard let self else { return }
                 var launch = launch
                 if let size = self.requestedPaneSizes.removeValue(forKey: launch.paneID) {
                     launch.initialSize = size
                 }
-                let inherited = launch.inheritWorkingDirectoryFrom.flatMap { self.panes[$0]?.metadata.workingDirectory }
+                let inherited = launch.workingDirectory == nil
+                    ? launch.inheritWorkingDirectoryFrom.flatMap { self.panes[$0]?.metadata.workingDirectory }
+                    : nil
                 MuxPane.stage(
                     launch: launch,
                     inheritedWorkingDirectory: inherited,
                     programVersion: self.programVersion,
+                    muxSocketPath: muxSocketPath,
+                    capturePrePublish: capturePrePublish,
                     queue: self.queue
                 ) { result in
                     switch result {
                     case .success(let pane):
-                        completion(.success(MuxStagedPane(id: pane.id, value: pane) { pane.terminate() }))
+                        launchCompletion(.success(MuxStagedPane(id: pane.id, value: pane) { pane.terminate() }))
                     case .failure(let error):
-                        completion(.failure(error))
+                        launchCompletion(.failure(error))
                     }
                 }
             },
-            completion: { [weak self, candidate] result in
+            completion: { [weak self] result in
                 guard let self else { return }
                 self.inFlightTransaction = nil
                 switch result {
@@ -613,46 +677,71 @@ nonisolated final class MuxServer: @unchecked Sendable {
                     for launch in commit.launches {
                         self.requestedPaneSizes.removeValue(forKey: launch.paneID)
                     }
-                    if !candidate.closed {
-                        self.send(.structuralResult(
-                            id: commit.id,
-                            manifest: self.manifest,
-                            error: MuxErrorPayload(code: "commit", message: error.localizedDescription)
-                        ), to: candidate)
-                    }
+                    completion(.failure(error))
                 case .success(let staged):
-                    for stagedPane in staged {
-                        guard let pane = stagedPane.value as? MuxPane else { continue }
-                        self.install(pane)
-                    }
-                    self.manifest = commit.manifest
-                    var retiredActiveBootstrap = false
-                    for id in commit.destroy {
-                        retiredActiveBootstrap =
-                            self.retireBootstrap(for: id, from: candidate)
-                            || retiredActiveBootstrap
-                        self.panes.removeValue(forKey: id)?.terminate()
-                        self.generations.removeValue(forKey: id)
-                    }
-                    if self.client === candidate, !candidate.closed {
-                        self.send(.structuralResult(id: commit.id, manifest: self.manifest, error: nil), to: candidate)
-                        let created = staged.compactMap { ($0.value as? MuxPane)?.id }
-                        candidate.pendingPanes.formUnion(created)
-                        candidate.bootstrapQueue.append(contentsOf: created)
-                        self.startNextBootstrap(for: candidate)
-                        if retiredActiveBootstrap {
-                            self.finishAttachIfReady(candidate)
-                        }
-                    } else if let active = self.client {
-                        // Reconnect a replacement client so it receives the commit atomically.
-                        self.closeClient(active)
-                    }
-                    self.scheduleIdleExitIfNeeded()
+                    let stagedPanes = staged.compactMap { $0.value as? MuxPane }
+                    completion(.success(stagedPanes))
                 }
+                self.drainPendingControlWork()
             }
         )
         inFlightTransaction = transaction
         transaction.start()
+    }
+
+    private func applyStructuralCommit(_ commit: MuxStructuralCommit, client candidate: Client) {
+        guard inFlightTransaction == nil else {
+            send(.structuralResult(
+                id: commit.id,
+                manifest: manifest,
+                error: MuxErrorPayload(code: "commitBusy", message: "another structural commit is in progress"),
+                revision: manifestRevision
+            ), to: candidate)
+            return
+        }
+        runWorkspaceTransaction(commit: commit, capturePrePublish: false) { [weak self, candidate] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                if !candidate.closed {
+                    self.send(.structuralResult(
+                        id: commit.id,
+                        manifest: self.manifest,
+                        error: MuxErrorPayload(code: "commit", message: error.localizedDescription),
+                        revision: self.manifestRevision
+                    ), to: candidate)
+                }
+            case .success(let stagedPanes):
+                for pane in stagedPanes {
+                    self.installCallbacks(for: pane)
+                }
+                self.manifest = commit.manifest
+                self.manifestRevision &+= 1
+                let retiredActiveBootstrap = self.retirePanes(Set(commit.destroy), deferBootstrapAdvance: true)
+                if self.client === candidate, !candidate.closed {
+                    self.send(.structuralResult(
+                        id: commit.id,
+                        manifest: self.manifest,
+                        error: nil,
+                        revision: self.manifestRevision
+                    ), to: candidate)
+                    let created = stagedPanes.map(\.id)
+                    candidate.pendingPanes.formUnion(created)
+                    candidate.bootstrapQueue.append(contentsOf: created)
+                    self.startNextBootstrap(for: candidate)
+                    if retiredActiveBootstrap {
+                        self.finishAttachIfReady(candidate)
+                    }
+                } else if let active = self.client {
+                    // Reconnect a replacement client so it receives the commit atomically.
+                    self.closeClient(active)
+                }
+                for pane in stagedPanes {
+                    pane.publish()
+                }
+                self.scheduleIdleExitIfNeeded()
+            }
+        }
     }
 
     @discardableResult
@@ -670,7 +759,37 @@ nonisolated final class MuxServer: @unchecked Sendable {
         return wasActive
     }
 
-    private func install(_ pane: MuxPane) {
+    @discardableResult
+    private func retirePanes(_ ids: Set<MuxPaneID>, deferBootstrapAdvance: Bool = false) -> Bool {
+        guard !ids.isEmpty else { return false }
+        var retiredActiveBootstrap = false
+        for id in ids {
+            if let gui = client {
+                retiredActiveBootstrap = retireBootstrap(for: id, from: gui) || retiredActiveBootstrap
+            }
+            let exitStatus = panes[id]?.exitedStatus
+            if let subscribers = paneSubscribers.removeValue(forKey: id) {
+                for subKey in subscribers {
+                    guard let sub = controlClients[subKey] else { continue }
+                    sub.subscribedPanes.remove(id)
+                    sub.ephemeralPanes.remove(id)
+                    if !sub.closed {
+                        send(.controlPaneClosed(paneID: id, status: exitStatus), to: sub)
+                    }
+                }
+            }
+            pendingEphemeralRetirements.remove(id)
+            panes.removeValue(forKey: id)?.terminate()
+            generations.removeValue(forKey: id)
+        }
+        if !deferBootstrapAdvance, retiredActiveBootstrap, let gui = client, !gui.closed {
+            startNextBootstrap(for: gui)
+            finishAttachIfReady(gui)
+        }
+        return retiredActiveBootstrap
+    }
+
+    private func installCallbacks(for pane: MuxPane) {
         panes[pane.id] = pane
         if let size = requestedPaneSizes.removeValue(forKey: pane.id) {
             pane.resize(size)
@@ -678,6 +797,21 @@ nonisolated final class MuxServer: @unchecked Sendable {
         pane.onDisplay = { [weak self] id, bytes in
             guard let self, let client = self.client, client.attached else { return }
             self.sendPaneDisplay(bytes, paneID: id, to: client)
+        }
+        pane.onPtyOutput = { [weak self] id, bytes in
+            guard let self, !bytes.isEmpty, let subscribers = self.paneSubscribers[id] else { return }
+            for subKey in subscribers {
+                guard let sub = self.controlClients[subKey], !sub.closed else { continue }
+                self.queueLiveEvent(.display(id, bytes), to: sub)
+            }
+        }
+        pane.onPromptStart = { [weak self] id in
+            guard let self, let subscribers = self.paneSubscribers[id] else { return }
+            guard let frame = try? MuxFrameEncoder.control(.controlPromptStart(paneID: id)) else { return }
+            for subKey in subscribers {
+                guard let sub = self.controlClients[subKey], !sub.closed else { continue }
+                self.queueLiveEvent(.control(frame), to: sub)
+            }
         }
         pane.onTspApplied = { [weak self] update in
             guard let self, let client = self.client, client.attached else { return }
@@ -721,11 +855,790 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 paneID: paneID, title: title, body: body
             ), to: client)
         }
-        pane.onExit = { [weak self] id, status in
-            guard let self, let client = self.client, client.attached else { return }
-            self.sendPaneMessage(.paneExit(paneID: id, status: status), paneID: id, to: client)
+        pane.onExit = { [weak self, weak pane] id, status in
+            guard let self else { return }
+            let keepOpenFlag: Bool? = pane?.keepOpen == true ? true : nil
+            let exitMessage = MuxMessage.paneExit(paneID: id, status: status, keepOpen: keepOpenFlag)
+            if let client = self.client, client.attached {
+                self.sendPaneMessage(exitMessage, paneID: id, to: client)
+            }
+            if let subscribers = self.paneSubscribers[id],
+               let frame = try? MuxFrameEncoder.control(exitMessage) {
+                for subKey in subscribers {
+                    guard let sub = self.controlClients[subKey], !sub.closed else { continue }
+                    self.queueLiveEvent(.control(frame), to: sub)
+                }
+            }
         }
-        pane.publish()
+    }
+
+    // MARK: - Control Plane
+
+    private func handleControlMessage(_ message: MuxMessage, from candidate: Client) {
+        switch message {
+        case .controlList(let requestID):
+            handleControlList(requestID: requestID, from: candidate)
+        case .controlCreateTab(let requestID, let windowID, let title, let launch, let focus, let subscribe, let ephemeral):
+            enqueueControlMutation(requestID: requestID, owner: candidate) { [weak self, weak candidate] in
+                guard let self, let candidate, !candidate.closed else { return }
+                self.executeControlCreateTab(
+                    requestID: requestID,
+                    windowID: windowID,
+                    title: title,
+                    launch: launch,
+                    focus: focus,
+                    subscribe: subscribe,
+                    ephemeral: ephemeral,
+                    from: candidate
+                )
+            }
+        case .controlSplitPane(let requestID, let targetPaneID, let axis, let ratio, let launch, let focus, let subscribe, let ephemeral):
+            enqueueControlMutation(requestID: requestID, owner: candidate) { [weak self, weak candidate] in
+                guard let self, let candidate, !candidate.closed else { return }
+                self.executeControlSplitPane(
+                    requestID: requestID,
+                    targetPaneID: targetPaneID,
+                    axis: axis,
+                    ratio: ratio,
+                    launch: launch,
+                    focus: focus,
+                    subscribe: subscribe,
+                    ephemeral: ephemeral,
+                    from: candidate
+                )
+            }
+        case .controlFocus(let requestID, let paneID):
+            enqueueControlMutation(requestID: requestID, owner: candidate) { [weak self, weak candidate] in
+                guard let self, let candidate, !candidate.closed else { return }
+                self.executeControlFocus(requestID: requestID, paneID: paneID, from: candidate)
+            }
+        case .controlRenameTab(let requestID, let tabID, let title):
+            enqueueControlMutation(requestID: requestID, owner: candidate) { [weak self, weak candidate] in
+                guard let self, let candidate, !candidate.closed else { return }
+                self.executeControlRenameTab(requestID: requestID, tabID: tabID, title: title, from: candidate)
+            }
+        case .controlClose(let requestID, let paneIDs):
+            enqueueControlMutation(requestID: requestID, owner: candidate) { [weak self, weak candidate] in
+                guard let self, let candidate, !candidate.closed else { return }
+                self.executeControlClose(requestID: requestID, paneIDs: paneIDs, from: candidate)
+            }
+        case .controlSend(let requestID, let paneID, let data):
+            handleControlSend(requestID: requestID, paneID: paneID, data: data, from: candidate)
+        case .controlReadScreen(let requestID, let paneID, let format, let scrollback, let lines):
+            handleControlReadScreen(
+                requestID: requestID,
+                paneID: paneID,
+                format: format,
+                scrollback: scrollback,
+                lines: lines,
+                from: candidate
+            )
+        case .controlSubscribe(let requestID, let paneID, let includeScreen):
+            handleControlSubscribe(requestID: requestID, paneID: paneID, includeScreen: includeScreen, from: candidate)
+        default:
+            break
+        }
+    }
+
+    private func enqueueControlMutation(
+        requestID: UUID,
+        owner: Client,
+        work: @escaping () -> Void
+    ) {
+        if inFlightTransaction == nil && pendingEphemeralRetirements.isEmpty && pendingControlMutations.isEmpty {
+            work()
+            return
+        }
+        guard pendingControlMutations.count < Self.maxPendingControlMutations else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "busy", message: "too many queued control requests")
+            ), to: owner)
+            return
+        }
+        pendingControlMutations.append((owner: ObjectIdentifier(owner), work: work))
+        if inFlightTransaction == nil {
+            drainPendingControlWork()
+        }
+    }
+
+    private func drainPendingControlWork() {
+        guard inFlightTransaction == nil else { return }
+        if !pendingEphemeralRetirements.isEmpty {
+            let toRetire = pendingEphemeralRetirements.intersection(Set(panes.keys))
+            pendingEphemeralRetirements.removeAll()
+            if !toRetire.isEmpty {
+                manifest = manifest.removing(paneIDs: toRetire)
+                manifestRevision &+= 1
+                _ = retirePanes(toRetire)
+                if let gui = client, gui.attached, gui.supportsWorkspaceSync {
+                    send(.workspaceSync(manifest: manifest, revision: manifestRevision), to: gui)
+                }
+                scheduleIdleExitIfNeeded()
+            }
+        }
+        while inFlightTransaction == nil, !pendingControlMutations.isEmpty {
+            let next = pendingControlMutations.removeFirst()
+            guard let owner = controlClients[next.owner], !owner.closed else { continue }
+            next.work()
+        }
+    }
+
+    private func viewerSupportsWorkspaceSync() -> Bool {
+        guard let gui = client else { return true }
+        return gui.supportsWorkspaceSync
+    }
+
+    private func handleControlList(requestID: UUID, from candidate: Client) {
+        for pane in panes.values {
+            pane.refreshProcessMetadata()
+        }
+        let summaries: [MuxPaneSummary] = manifest.paneIDs.compactMap { paneID in
+            guard let pane = panes[paneID] else { return nil }
+            return MuxPaneSummary(
+                paneID: pane.id,
+                title: pane.retainedTitle,
+                workingDirectory: pane.metadata.workingDirectory,
+                executableBasename: pane.metadata.executableBasename,
+                foregroundPID: pane.metadata.foregroundPID,
+                size: pane.size,
+                exitedStatus: pane.exitedStatus,
+                keepOpen: pane.keepOpen,
+                atPrompt: pane.atPrompt,
+                lastOutputAgeMs: pane.lastOutputAgeMs
+            )
+        }
+        send(.controlListResult(requestID: requestID, manifest: manifest, panes: summaries), to: candidate)
+    }
+
+    private func executeControlCreateTab(
+        requestID: UUID,
+        windowID: MuxWindowID?,
+        title: String?,
+        launch rawLaunch: MuxPaneLaunch,
+        focus: Bool,
+        subscribe: Bool,
+        ephemeral: Bool,
+        from candidate: Client
+    ) {
+        guard viewerSupportsWorkspaceSync() else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "viewerUnsupported", message: "attached GUI does not support live workspace sync")
+            ), to: candidate)
+            return
+        }
+        guard panes[rawLaunch.paneID] == nil else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "commit", message: "pane ID already exists")
+            ), to: candidate)
+            return
+        }
+        if rawLaunch.command != nil && rawLaunch.shellCommand != nil {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "commit", message: "command and shellCommand are mutually exclusive")
+            ), to: candidate)
+            return
+        }
+        if let cmd = rawLaunch.command, cmd.isEmpty {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "commit", message: "command cannot be empty")
+            ), to: candidate)
+            return
+        }
+        if let requestedWindowID = windowID {
+            guard let targetWindow = manifest.windows.first(where: { $0.id == requestedWindowID }) else {
+                send(.controlError(
+                    requestID: requestID,
+                    error: MuxErrorPayload(code: "notFound", message: "target window not found")
+                ), to: candidate)
+                return
+            }
+            if targetWindow.isQuickOmp == true {
+                send(.controlError(
+                    requestID: requestID,
+                    error: MuxErrorPayload(code: "unsupported", message: "cannot create tabs in quick omp window")
+                ), to: candidate)
+                return
+            }
+        }
+
+        var launch = rawLaunch
+        if ephemeral {
+            launch.keepOpen = true
+        }
+        let newPaneID = launch.paneID
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let customTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
+        let tabID = MuxTabID()
+        let fallbackWindowID = MuxWindowID()
+
+        let applyDelta: @Sendable (MuxWorkspaceManifest) -> (manifest: MuxWorkspaceManifest, windowID: MuxWindowID)? = { base in
+            var next = base
+            let newTab = MuxTabManifest(
+                id: tabID,
+                customTitle: customTitle,
+                root: .pane(newPaneID),
+                focusedPaneID: newPaneID,
+                zoomedPaneID: nil
+            )
+            let resolvedWindowID: MuxWindowID?
+            if let windowID {
+                guard let idx = next.windows.firstIndex(where: { $0.id == windowID }),
+                      next.windows[idx].isQuickOmp != true else { return nil }
+                resolvedWindowID = windowID
+            } else if let active = next.effectiveActiveWindowID,
+                      let idx = next.windows.firstIndex(where: { $0.id == active }),
+                      next.windows[idx].isQuickOmp != true {
+                resolvedWindowID = active
+            } else {
+                resolvedWindowID = next.windows.first(where: { $0.isQuickOmp != true })?.id
+            }
+
+            if let targetID = resolvedWindowID,
+               let idx = next.windows.firstIndex(where: { $0.id == targetID }) {
+                next.windows[idx].tabs.append(newTab)
+                if focus {
+                    next.windows[idx].selectedTabID = tabID
+                    next.activeWindowID = targetID
+                }
+                return (next, targetID)
+            } else {
+                let newWindow = MuxWindowManifest(
+                    id: fallbackWindowID,
+                    frame: MuxRect(x: 100, y: 100, width: 920, height: 620),
+                    tabs: [newTab],
+                    selectedTabID: tabID,
+                    isQuickOmp: nil
+                )
+                next.windows.append(newWindow)
+                next.activeWindowID = fallbackWindowID
+                return (next, fallbackWindowID)
+            }
+        }
+
+        guard let initial = applyDelta(manifest) else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "commit", message: "could not apply tab creation to workspace")
+            ), to: candidate)
+            return
+        }
+        let commit = MuxStructuralCommit(
+            id: UUID(),
+            manifest: initial.manifest,
+            launches: [launch],
+            destroy: []
+        )
+        runWorkspaceTransaction(commit: commit, capturePrePublish: subscribe) { [weak self, weak candidate] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                if let candidate, !candidate.closed {
+                    self.send(.controlError(
+                        requestID: requestID,
+                        error: MuxErrorPayload(code: "commit", message: error.localizedDescription)
+                    ), to: candidate)
+                }
+            case .success(let stagedPanes):
+                guard let pane = stagedPanes.first else { return }
+                guard let candidate, !candidate.closed else {
+                    pane.terminate()
+                    return
+                }
+                if pane.prePublishOverflowed {
+                    pane.terminate()
+                    self.send(.controlError(
+                        requestID: requestID,
+                        error: MuxErrorPayload(code: "captureOverflow", message: "initial pane output exceeded capture buffer")
+                    ), to: candidate)
+                    return
+                }
+                guard self.viewerSupportsWorkspaceSync() else {
+                    pane.terminate()
+                    self.send(.controlError(
+                        requestID: requestID,
+                        error: MuxErrorPayload(code: "viewerUnsupported", message: "attached GUI does not support live workspace sync")
+                    ), to: candidate)
+                    return
+                }
+                guard let committed = applyDelta(self.manifest),
+                      let validatedPanes = try? MuxManifestValidator.validate(committed.manifest),
+                      validatedPanes == Set(self.panes.keys).union([pane.id]) else {
+                    pane.terminate()
+                    self.send(.controlError(
+                        requestID: requestID,
+                        error: MuxErrorPayload(code: "commit", message: "workspace changed incompatibly while staging tab")
+                    ), to: candidate)
+                    return
+                }
+                self.installCallbacks(for: pane)
+                self.manifest = committed.manifest
+                self.manifestRevision &+= 1
+                if subscribe {
+                    self.paneSubscribers[pane.id, default: []].insert(ObjectIdentifier(candidate))
+                    candidate.subscribedPanes.insert(pane.id)
+                }
+                if ephemeral {
+                    candidate.ephemeralPanes.insert(pane.id)
+                }
+                self.send(.controlCreateResult(
+                    requestID: requestID,
+                    windowID: committed.windowID,
+                    tabID: tabID,
+                    paneID: pane.id,
+                    manifest: self.manifest
+                ), to: candidate)
+                if let gui = self.client, gui.attached {
+                    self.send(.workspaceSync(manifest: self.manifest, revision: self.manifestRevision), to: gui)
+                    gui.pendingPanes.insert(pane.id)
+                    gui.bootstrapQueue.append(pane.id)
+                    self.startNextBootstrap(for: gui)
+                }
+                pane.publish { [weak self, weak candidate] buffered in
+                    guard let self, let candidate, !candidate.closed, subscribe else { return }
+                    self.queueLiveEvent(.display(pane.id, buffered), to: candidate)
+                }
+            }
+        }
+    }
+
+    private func executeControlSplitPane(
+        requestID: UUID,
+        targetPaneID: MuxPaneID,
+        axis: MuxSplitAxis,
+        ratio: Double?,
+        launch rawLaunch: MuxPaneLaunch,
+        focus: Bool,
+        subscribe: Bool,
+        ephemeral: Bool,
+        from candidate: Client
+    ) {
+        guard viewerSupportsWorkspaceSync() else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "viewerUnsupported", message: "attached GUI does not support live workspace sync")
+            ), to: candidate)
+            return
+        }
+        guard panes[rawLaunch.paneID] == nil else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "commit", message: "pane ID already exists")
+            ), to: candidate)
+            return
+        }
+        let resolvedRatio = ratio ?? 0.5
+        guard resolvedRatio.isFinite, resolvedRatio > 0, resolvedRatio < 1 else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "commit", message: "split ratio must be between 0 and 1")
+            ), to: candidate)
+            return
+        }
+        if rawLaunch.command != nil && rawLaunch.shellCommand != nil {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "commit", message: "command and shellCommand are mutually exclusive")
+            ), to: candidate)
+            return
+        }
+        if let cmd = rawLaunch.command, cmd.isEmpty {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "commit", message: "command cannot be empty")
+            ), to: candidate)
+            return
+        }
+        var foundTarget = false
+        for window in manifest.windows {
+            if window.tabs.contains(where: { $0.root.paneIDs.contains(targetPaneID) }) {
+                if window.isQuickOmp == true {
+                    send(.controlError(
+                        requestID: requestID,
+                        error: MuxErrorPayload(code: "unsupported", message: "cannot split panes in quick omp window")
+                    ), to: candidate)
+                    return
+                }
+                foundTarget = true
+                break
+            }
+        }
+        guard foundTarget, panes[targetPaneID] != nil else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "notFound", message: "target pane not found")
+            ), to: candidate)
+            return
+        }
+
+        var launch = rawLaunch
+        if launch.workingDirectory == nil {
+            launch.inheritWorkingDirectoryFrom = targetPaneID
+        }
+        if ephemeral {
+            launch.keepOpen = true
+        }
+        let newPaneID = launch.paneID
+
+        let applyDelta: @Sendable (MuxWorkspaceManifest) -> (manifest: MuxWorkspaceManifest, windowID: MuxWindowID, tabID: MuxTabID)? = { base in
+            var next = base
+            for wIdx in next.windows.indices {
+                guard next.windows[wIdx].isQuickOmp != true else { continue }
+                for tIdx in next.windows[wIdx].tabs.indices {
+                    guard next.windows[wIdx].tabs[tIdx].root.paneIDs.contains(targetPaneID) else { continue }
+                    let replacement = MuxPaneNode.split(
+                        axis: axis,
+                        firstFraction: resolvedRatio,
+                        first: .pane(targetPaneID),
+                        second: .pane(newPaneID)
+                    )
+                    next.windows[wIdx].tabs[tIdx].root =
+                        next.windows[wIdx].tabs[tIdx].root.replacing(targetPaneID, with: replacement)
+                    if focus {
+                        next.windows[wIdx].tabs[tIdx].focusedPaneID = newPaneID
+                        next.windows[wIdx].tabs[tIdx].zoomedPaneID = nil
+                        next.windows[wIdx].selectedTabID = next.windows[wIdx].tabs[tIdx].id
+                        next.activeWindowID = next.windows[wIdx].id
+                    }
+                    return (next, next.windows[wIdx].id, next.windows[wIdx].tabs[tIdx].id)
+                }
+            }
+            return nil
+        }
+
+        guard let initial = applyDelta(manifest) else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "notFound", message: "target pane not found")
+            ), to: candidate)
+            return
+        }
+        let commit = MuxStructuralCommit(
+            id: UUID(),
+            manifest: initial.manifest,
+            launches: [launch],
+            destroy: []
+        )
+        runWorkspaceTransaction(commit: commit, capturePrePublish: subscribe) { [weak self, weak candidate] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                if let candidate, !candidate.closed {
+                    self.send(.controlError(
+                        requestID: requestID,
+                        error: MuxErrorPayload(code: "commit", message: error.localizedDescription)
+                    ), to: candidate)
+                }
+            case .success(let stagedPanes):
+                guard let pane = stagedPanes.first else { return }
+                guard let candidate, !candidate.closed else {
+                    pane.terminate()
+                    return
+                }
+                if pane.prePublishOverflowed {
+                    pane.terminate()
+                    self.send(.controlError(
+                        requestID: requestID,
+                        error: MuxErrorPayload(code: "captureOverflow", message: "initial pane output exceeded capture buffer")
+                    ), to: candidate)
+                    return
+                }
+                guard self.viewerSupportsWorkspaceSync() else {
+                    pane.terminate()
+                    self.send(.controlError(
+                        requestID: requestID,
+                        error: MuxErrorPayload(code: "viewerUnsupported", message: "attached GUI does not support live workspace sync")
+                    ), to: candidate)
+                    return
+                }
+                guard let committed = applyDelta(self.manifest),
+                      let validatedPanes = try? MuxManifestValidator.validate(committed.manifest),
+                      validatedPanes == Set(self.panes.keys).union([pane.id]) else {
+                    pane.terminate()
+                    self.send(.controlError(
+                        requestID: requestID,
+                        error: MuxErrorPayload(code: "commit", message: "workspace changed incompatibly while staging split")
+                    ), to: candidate)
+                    return
+                }
+                self.installCallbacks(for: pane)
+                self.manifest = committed.manifest
+                self.manifestRevision &+= 1
+                if subscribe {
+                    self.paneSubscribers[pane.id, default: []].insert(ObjectIdentifier(candidate))
+                    candidate.subscribedPanes.insert(pane.id)
+                }
+                if ephemeral {
+                    candidate.ephemeralPanes.insert(pane.id)
+                }
+                self.send(.controlCreateResult(
+                    requestID: requestID,
+                    windowID: committed.windowID,
+                    tabID: committed.tabID,
+                    paneID: pane.id,
+                    manifest: self.manifest
+                ), to: candidate)
+                if let gui = self.client, gui.attached {
+                    self.send(.workspaceSync(manifest: self.manifest, revision: self.manifestRevision), to: gui)
+                    gui.pendingPanes.insert(pane.id)
+                    gui.bootstrapQueue.append(pane.id)
+                    self.startNextBootstrap(for: gui)
+                }
+                pane.publish { [weak self, weak candidate] buffered in
+                    guard let self, let candidate, !candidate.closed, subscribe else { return }
+                    self.queueLiveEvent(.display(pane.id, buffered), to: candidate)
+                }
+            }
+        }
+    }
+
+    private func executeControlFocus(requestID: UUID, paneID: MuxPaneID, from candidate: Client) {
+        guard viewerSupportsWorkspaceSync() else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "viewerUnsupported", message: "attached GUI does not support live workspace sync")
+            ), to: candidate)
+            return
+        }
+        var next = manifest
+        var found = false
+        for wIdx in next.windows.indices {
+            for tIdx in next.windows[wIdx].tabs.indices {
+                guard next.windows[wIdx].tabs[tIdx].root.paneIDs.contains(paneID) else { continue }
+                if next.windows[wIdx].isQuickOmp == true {
+                    send(.controlError(
+                        requestID: requestID,
+                        error: MuxErrorPayload(code: "unsupported", message: "cannot focus quick omp pane")
+                    ), to: candidate)
+                    return
+                }
+                next.windows[wIdx].tabs[tIdx].focusedPaneID = paneID
+                if let zoomed = next.windows[wIdx].tabs[tIdx].zoomedPaneID, zoomed != paneID {
+                    next.windows[wIdx].tabs[tIdx].zoomedPaneID = nil
+                }
+                next.windows[wIdx].selectedTabID = next.windows[wIdx].tabs[tIdx].id
+                next.activeWindowID = next.windows[wIdx].id
+                found = true
+                break
+            }
+            if found { break }
+        }
+        guard found, validLayout(next) else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "notFound", message: "pane not found")
+            ), to: candidate)
+            return
+        }
+        manifest = next
+        manifestRevision &+= 1
+        send(.controlOk(requestID: requestID, manifest: manifest), to: candidate)
+        if let gui = client, gui.attached {
+            send(.workspaceSync(manifest: manifest, revision: manifestRevision), to: gui)
+        }
+    }
+
+    private func executeControlRenameTab(
+        requestID: UUID,
+        tabID: MuxTabID,
+        title: String?,
+        from candidate: Client
+    ) {
+        guard viewerSupportsWorkspaceSync() else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "viewerUnsupported", message: "attached GUI does not support live workspace sync")
+            ), to: candidate)
+            return
+        }
+        var next = manifest
+        var found = false
+        for wIdx in next.windows.indices {
+            for tIdx in next.windows[wIdx].tabs.indices {
+                guard next.windows[wIdx].tabs[tIdx].id == tabID else { continue }
+                if next.windows[wIdx].isQuickOmp == true {
+                    send(.controlError(
+                        requestID: requestID,
+                        error: MuxErrorPayload(code: "unsupported", message: "cannot rename quick omp tab")
+                    ), to: candidate)
+                    return
+                }
+                let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                next.windows[wIdx].tabs[tIdx].customTitle = (trimmed?.isEmpty == false) ? trimmed : nil
+                found = true
+                break
+            }
+            if found { break }
+        }
+        guard found, validLayout(next) else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "notFound", message: "tab not found")
+            ), to: candidate)
+            return
+        }
+        manifest = next
+        manifestRevision &+= 1
+        send(.controlOk(requestID: requestID, manifest: manifest), to: candidate)
+        if let gui = client, gui.attached {
+            send(.workspaceSync(manifest: manifest, revision: manifestRevision), to: gui)
+        }
+    }
+
+    private func executeControlClose(
+        requestID: UUID,
+        paneIDs: [MuxPaneID],
+        from candidate: Client
+    ) {
+        guard viewerSupportsWorkspaceSync() else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "viewerUnsupported", message: "attached GUI does not support live workspace sync")
+            ), to: candidate)
+            return
+        }
+        let requestedSet = Set(paneIDs)
+        let targetSet = requestedSet.intersection(Set(panes.keys))
+        guard !targetSet.isEmpty else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "notFound", message: "pane not found")
+            ), to: candidate)
+            return
+        }
+        let next = manifest.removing(paneIDs: targetSet)
+        guard let validated = try? MuxManifestValidator.validate(next),
+              validated == Set(panes.keys).subtracting(targetSet) else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "commit", message: "could not close requested panes")
+            ), to: candidate)
+            return
+        }
+        manifest = next
+        manifestRevision &+= 1
+        _ = retirePanes(targetSet)
+        send(.controlOk(requestID: requestID, manifest: manifest), to: candidate)
+        if let gui = client, gui.attached {
+            send(.workspaceSync(manifest: manifest, revision: manifestRevision), to: gui)
+        }
+        scheduleIdleExitIfNeeded()
+    }
+
+    private func handleControlSend(
+        requestID: UUID,
+        paneID: MuxPaneID,
+        data: Data,
+        from candidate: Client
+    ) {
+        guard let pane = panes[paneID] else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "notFound", message: "pane not found")
+            ), to: candidate)
+            return
+        }
+        if pane.exitedStatus != nil {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "paneExited", message: "pane process has exited")
+            ), to: candidate)
+            return
+        }
+        if data.isEmpty {
+            send(.controlOk(requestID: requestID, manifest: nil), to: candidate)
+            return
+        }
+        switch pane.input(data) {
+        case .accepted:
+            send(.controlOk(requestID: requestID, manifest: nil), to: candidate)
+        case .backpressured:
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "paneInputBackpressure", message: "pane input queue is full; input was rejected")
+            ), to: candidate)
+        case .closed:
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "paneExited", message: "pane process has exited")
+            ), to: candidate)
+        }
+    }
+
+    private func handleControlReadScreen(
+        requestID: UUID,
+        paneID: MuxPaneID,
+        format: MuxScreenFormat,
+        scrollback: Bool,
+        lines: Int?,
+        from candidate: Client
+    ) {
+        guard let pane = panes[paneID] else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "notFound", message: "pane not found")
+            ), to: candidate)
+            return
+        }
+        do {
+            let screen = try pane.readScreen(format: format, scrollback: scrollback, lines: lines)
+            let frame = try MuxFrameEncoder.control(.controlReadScreenResult(
+                requestID: requestID,
+                paneID: paneID,
+                data: screen.data,
+                rows: screen.rows,
+                columns: screen.columns,
+                scrollbackRows: screen.scrollbackRows,
+                exitedStatus: pane.exitedStatus
+            ))
+            queueLiveEvent(.control(frame), to: candidate)
+        } catch MuxPane.PaneError.screenTooLarge, MuxProtocolError.oversizedFrame {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "screenTooLarge", message: "screen output exceeds protocol frame limit")
+            ), to: candidate)
+        } catch {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "readScreen", message: error.localizedDescription)
+            ), to: candidate)
+        }
+    }
+
+    private func handleControlSubscribe(
+        requestID: UUID,
+        paneID: MuxPaneID,
+        includeScreen: Bool,
+        from candidate: Client
+    ) {
+        guard let pane = panes[paneID] else {
+            send(.controlError(
+                requestID: requestID,
+                error: MuxErrorPayload(code: "notFound", message: "pane not found")
+            ), to: candidate)
+            return
+        }
+        paneSubscribers[paneID, default: []].insert(ObjectIdentifier(candidate))
+        candidate.subscribedPanes.insert(paneID)
+        send(.controlSubscribeResult(
+            requestID: requestID,
+            paneID: paneID,
+            exitedStatus: pane.exitedStatus,
+            atPrompt: pane.atPrompt,
+            lastOutputAgeMs: pane.lastOutputAgeMs
+        ), to: candidate)
+        if includeScreen,
+           let screen = try? pane.readScreen(format: .vt, scrollback: false, lines: nil),
+           !screen.data.isEmpty {
+            queueLiveEvent(.display(paneID, screen.data), to: candidate)
+        }
+        if let status = pane.exitedStatus {
+            send(.paneExit(paneID: paneID, status: status, keepOpen: pane.keepOpen ? true : nil), to: candidate)
+        }
     }
 
     private func bufferPaneEvent(
@@ -1091,16 +2004,33 @@ nonisolated final class MuxServer: @unchecked Sendable {
             requestedPaneSizes.removeAll(keepingCapacity: false)
             client = nil
             scheduleIdleExitIfNeeded()
+        } else if candidate.role == .control {
+            let key = ObjectIdentifier(candidate)
+            controlClients.removeValue(forKey: key)
+            for paneID in candidate.subscribedPanes {
+                paneSubscribers[paneID]?.remove(key)
+                if paneSubscribers[paneID]?.isEmpty == true {
+                    paneSubscribers.removeValue(forKey: paneID)
+                }
+            }
+            candidate.subscribedPanes.removeAll()
+            pendingControlMutations.removeAll { $0.owner == key }
+            if !candidate.ephemeralPanes.isEmpty {
+                pendingEphemeralRetirements.formUnion(candidate.ephemeralPanes)
+                candidate.ephemeralPanes.removeAll()
+            }
+            drainPendingControlWork()
+            scheduleIdleExitIfNeeded()
         }
     }
 
     private func scheduleIdleExitIfNeeded() {
         idleTimer?.cancel(); idleTimer = nil
-        guard hasAttached, client == nil, panes.isEmpty else { return }
+        guard hasAttached, client == nil, controlClients.isEmpty, panes.isEmpty else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 5)
         timer.setEventHandler { [weak self] in
-            guard let self, self.client == nil, self.panes.isEmpty else { return }
+            guard let self, self.client == nil, self.controlClients.isEmpty, self.panes.isEmpty else { return }
             self.stop()
         }
         timer.resume(); idleTimer = timer

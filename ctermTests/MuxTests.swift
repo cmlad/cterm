@@ -69,7 +69,7 @@ final class MuxTests: XCTestCase {
             frames.append(contentsOf: try decoder.append(Data([byte])))
         }
         XCTAssertEqual(frames.count, 1)
-        guard case .serverHello(let major, _, let build) = try MuxFrameEncoder.decodeControl(frames[0].payload) else {
+        guard case .serverHello(let major, _, let build, _) = try MuxFrameEncoder.decodeControl(frames[0].payload) else {
             return XCTFail("wrong decoded message")
         }
         XCTAssertEqual(major, 1)
@@ -79,13 +79,14 @@ final class MuxTests: XCTestCase {
     func testServerHelloFromDaemonWithoutBuildDecodes() throws {
         let instance = UUID()
         let json = #"{"serverHello":{"major":1,"instance":"\#(instance.uuidString)"}}"#
-        guard case .serverHello(let major, let decodedInstance, let build) =
+        guard case .serverHello(let major, let decodedInstance, let build, let capabilities) =
                 try MuxFrameEncoder.decodeControl(Data(json.utf8)) else {
             return XCTFail("wrong decoded message")
         }
         XCTAssertEqual(major, 1)
         XCTAssertEqual(decodedInstance, instance)
         XCTAssertNil(build)
+        XCTAssertNil(capabilities)
     }
 
     func testOversizedFrameRejectedBeforePayload() throws {
@@ -411,7 +412,7 @@ final class MuxTests: XCTestCase {
             return false
         }
         XCTAssertTrue(helloMessages.contains {
-            if case .serverHello(let major, _, _) = $0 { return major == MuxProtocolVersion.major }
+            if case .serverHello(let major, _, _, _) = $0 { return major == MuxProtocolVersion.major }
             return false
         })
 
@@ -422,7 +423,7 @@ final class MuxTests: XCTestCase {
             return false
         }
         XCTAssertTrue(initial.contains {
-            if case .attachManifest(let manifest) = $0 { return manifest == .empty }
+            if case .attachManifest(let manifest, _) = $0 { return manifest == .empty }
             return false
         })
         XCTAssertFalse(initial.contains { if case .attachReady = $0 { return true }; return false })
@@ -544,7 +545,7 @@ final class MuxTests: XCTestCase {
             if case .error(let error) = message, error.code == "paneInputBackpressure" {
                 sawBackpressure = true
             }
-            if case .paneExit(let paneID, _) = message, paneID == firstPane {
+            if case .paneExit(let paneID, _, _) = message, paneID == firstPane {
                 sawExit = true
             }
             if case .paneResizeApplied(let paneID, let size) = message,
@@ -569,11 +570,11 @@ final class MuxTests: XCTestCase {
             destroy: [firstPane]
         ))), fd: fd)
         let destroyResult = try receiveMessages(fd: fd, decoder: &decoder) {
-            if case .structuralResult(let id, _, _) = $0 { return id == destroyCommit }
+            if case .structuralResult(let id, _, _, _) = $0 { return id == destroyCommit }
             return false
         }
         XCTAssertTrue(destroyResult.contains {
-            if case .structuralResult(let id, _, let error) = $0 {
+            if case .structuralResult(let id, _, let error, _) = $0 {
                 return id == destroyCommit && error == nil
             }
             return false
@@ -581,7 +582,7 @@ final class MuxTests: XCTestCase {
 
         let expectedReplacementManifest = try XCTUnwrap(destroyResult.compactMap {
             message -> MuxWorkspaceManifest? in
-            if case .structuralResult(let id, let manifest, _) = message,
+            if case .structuralResult(let id, let manifest, _, _) = message,
                id == destroyCommit {
                 return manifest
             }
@@ -612,7 +613,7 @@ final class MuxTests: XCTestCase {
             return false
         }
         XCTAssertTrue(replacementBootstrap.contains {
-            if case .attachManifest(let manifest) = $0 {
+            if case .attachManifest(let manifest, _) = $0 {
                 return manifest == expectedReplacementManifest
             }
             return false
@@ -673,7 +674,7 @@ final class MuxTests: XCTestCase {
             return false
         }
         XCTAssertTrue(resumedBootstrap.contains {
-            if case .attachManifest(let manifest) = $0 {
+            if case .attachManifest(let manifest, _) = $0 {
                 return manifest == expectedReplacementManifest
             }
             return false
@@ -883,5 +884,112 @@ final class MuxTests: XCTestCase {
 
         let macProxy = MuxSshRemoteScripts.proxyCommand(remoteOS: "Darwin")
         XCTAssertEqual(macProxy, #"/bin/sh -c 'exec "$HOME/.local/bin/cterm-mux" proxy'"#)
+    }
+
+    func testManifestRemovingPanesFallbacks() {
+        let p1 = MuxPaneID()
+        let p2 = MuxPaneID()
+        let p3 = MuxPaneID()
+        let p4 = MuxPaneID()
+
+        let tab1 = MuxTabManifest(
+            id: MuxTabID(),
+            customTitle: "First",
+            root: .split(axis: .sideBySide, firstFraction: 0.5, first: .pane(p1), second: .pane(p2)),
+            focusedPaneID: p1,
+            zoomedPaneID: p1
+        )
+        let tab2 = MuxTabManifest(
+            id: MuxTabID(),
+            customTitle: "Second",
+            root: .pane(p3),
+            focusedPaneID: p3,
+            zoomedPaneID: nil
+        )
+        let tab3 = MuxTabManifest(
+            id: MuxTabID(),
+            customTitle: "OtherWindow",
+            root: .pane(p4),
+            focusedPaneID: p4,
+            zoomedPaneID: nil
+        )
+        let win1 = MuxWindowManifest(
+            id: MuxWindowID(),
+            frame: MuxRect(x: 0, y: 0, width: 800, height: 600),
+            tabs: [tab1, tab2],
+            selectedTabID: tab2.id
+        )
+        let win2 = MuxWindowManifest(
+            id: MuxWindowID(),
+            frame: MuxRect(x: 100, y: 100, width: 800, height: 600),
+            tabs: [tab3],
+            selectedTabID: tab3.id
+        )
+        let original = MuxWorkspaceManifest(windows: [win1, win2], activeWindowID: win2.id)
+
+        // Removing p1 and p3: tab1 survives with p2 (focused falls back, zoom cleared),
+        // tab2 is pruned (selectedTabID falls back to tab1), win2 still active.
+        let afterPartial = original.removing(paneIDs: [p1, p3])
+        XCTAssertEqual(afterPartial.windows.count, 2)
+        XCTAssertEqual(afterPartial.windows[0].tabs.count, 1)
+        XCTAssertEqual(afterPartial.windows[0].selectedTabID, tab1.id)
+        XCTAssertEqual(afterPartial.windows[0].tabs[0].root, .pane(p2))
+        XCTAssertEqual(afterPartial.windows[0].tabs[0].focusedPaneID, p2)
+        XCTAssertNil(afterPartial.windows[0].tabs[0].zoomedPaneID)
+        XCTAssertEqual(afterPartial.activeWindowID, win2.id)
+
+        // Removing p4 empties win2; activeWindowID falls back to win1.
+        let afterWin2Removed = afterPartial.removing(paneIDs: [p4])
+        XCTAssertEqual(afterWin2Removed.windows.count, 1)
+        XCTAssertEqual(afterWin2Removed.windows[0].id, win1.id)
+        XCTAssertEqual(afterWin2Removed.activeWindowID, win1.id)
+
+        // Removing final pane leaves empty workspace and nil activeWindowID.
+        let afterAll = afterWin2Removed.removing(paneIDs: [p2])
+        XCTAssertTrue(afterAll.windows.isEmpty)
+        XCTAssertNil(afterAll.activeWindowID)
+    }
+
+    func testMuxHostStoreMigrationPermissionsAndCorruptProtection() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cterm-host-store-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "com.cmlad.cterm.hoststore.test.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let peer = MuxPeerHost(
+            id: String(repeating: "ab", count: 32),
+            name: "gpu-peer",
+            addrs: ["192.0.2.10:4242"],
+            sshHost: "gpu-ssh"
+        )
+        defaults.set(try JSONEncoder().encode([peer]), forKey: "PairedRemoteHosts")
+        defaults.set(["dev-box", "build-host"], forKey: "RecentRemoteHosts")
+
+        // Missing file loads empty registry.
+        XCTAssertEqual(try MuxHostStore.load(stateDirectory: dir.path), MuxHostRegistry())
+
+        // One-time migration copies both lists and writes 0600 permissions.
+        try MuxHostStore.migrateFromUserDefaultsIfNeeded(defaults: defaults, stateDirectory: dir.path)
+        let loaded = try MuxHostStore.load(stateDirectory: dir.path)
+        XCTAssertEqual(loaded.pairedHosts, [peer])
+        XCTAssertEqual(loaded.recentSshHosts, ["dev-box", "build-host"])
+
+        let hostsURL = MuxHostStore.fileURL(stateDirectory: dir.path)
+        var st = stat()
+        XCTAssertEqual(stat(hostsURL.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+
+        // Subsequent migration call is a no-op when hosts.json already exists.
+        defaults.set(["overwritten-should-not-apply"], forKey: "RecentRemoteHosts")
+        try MuxHostStore.migrateFromUserDefaultsIfNeeded(defaults: defaults, stateDirectory: dir.path)
+        let loadedAgain = try MuxHostStore.load(stateDirectory: dir.path)
+        XCTAssertEqual(loadedAgain.recentSshHosts, ["dev-box", "build-host"])
+
+        // Corrupt hosts.json throws instead of silently returning empty.
+        try Data("{corrupt json".utf8).write(to: hostsURL, options: .atomic)
+        XCTAssertThrowsError(try MuxHostStore.load(stateDirectory: dir.path))
     }
 }

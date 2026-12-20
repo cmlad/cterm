@@ -57,60 +57,248 @@ static char *env_pair(const char *key, const char *value) {
     return result;
 }
 
-static bool env_key_equals(const char *entry, const char *key) {
-    size_t n = strlen(key);
-    return strncmp(entry, key, n) == 0 && entry[n] == '=';
+static bool env_key_equals_n(const char *entry, const char *key, size_t key_len) {
+    return strncmp(entry, key, key_len) == 0 && entry[key_len] == '=';
 }
 
-static void free_environment(char **environment) {
-    if (!environment) return;
-    for (char **p = environment; *p; ++p) free(*p);
-    free(environment);
+static void free_string_array(char **array) {
+    if (!array) return;
+    for (char **p = array; *p; ++p) free(*p);
+    free(array);
+}
+
+static bool env_list_set_entry(char ***list, size_t *len, size_t *cap, const char *entry) {
+    const char *eq = strchr(entry, '=');
+    if (!eq || eq == entry) return false;
+    size_t key_len = (size_t)(eq - entry);
+    char *copy = strdup(entry);
+    if (!copy) return false;
+    for (size_t i = 0; i < *len; ++i) {
+        if (env_key_equals_n((*list)[i], entry, key_len)) {
+            free((*list)[i]);
+            (*list)[i] = copy;
+            return true;
+        }
+    }
+    if (*len + 2 > *cap) {
+        size_t next_cap = *cap ? (*cap * 2) : 32;
+        char **grown = realloc(*list, next_cap * sizeof(char *));
+        if (!grown) { free(copy); return false; }
+        *list = grown;
+        *cap = next_cap;
+    }
+    (*list)[(*len)++] = copy;
+    (*list)[*len] = NULL;
+    return true;
+}
+
+static bool env_list_set_kv(char ***list, size_t *len, size_t *cap, const char *key, const char *value) {
+    char *entry = env_pair(key, value);
+    if (!entry) return false;
+    bool ok = env_list_set_entry(list, len, cap, entry);
+    free(entry);
+    return ok;
+}
+
+static void env_list_unset(char **list, size_t *len, const char *key) {
+    if (!list) return;
+    size_t key_len = strlen(key);
+    for (size_t i = 0; i < *len; ) {
+        if (env_key_equals_n(list[i], key, key_len)) {
+            free(list[i]);
+            memmove(&list[i], &list[i + 1], (*len - i) * sizeof(char *));
+            (*len)--;
+        } else {
+            ++i;
+        }
+    }
+}
+
+static const char *env_list_get(char *const *list, const char *key) {
+    if (!list) return NULL;
+    size_t key_len = strlen(key);
+    for (char *const *p = list; *p; ++p) {
+        if (env_key_equals_n(*p, key, key_len)) {
+            return (*p) + key_len + 1;
+        }
+    }
+    return NULL;
 }
 
 static char **make_environment(
-    const char *version,
-    const char *fork_socket_path,
-    uint32_t pane_number
+    const cterm_pty_spawn_options *options,
+    bool *out_extra_env_set_path
 ) {
-    static const char *override_keys[] = {
-        "TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION",
-        "TERN_PANE_SOCKET", "TERN_PANE", "PI_BROWSER_TERN"
-    };
-    size_t count = 0;
-    for (char **p = environ; *p; ++p) ++count;
-    char **result = calloc(count + 8, sizeof(char *));
+    if (out_extra_env_set_path) *out_extra_env_set_path = false;
+    size_t len = 0, cap = 64;
+    char **result = calloc(cap, sizeof(char *));
     if (!result) return NULL;
-    size_t output = 0;
+
+    // Tier 1: base environ (lowest precedence).
     for (char **p = environ; *p; ++p) {
-        bool overridden = false;
-        for (size_t i = 0; i < sizeof(override_keys) / sizeof(override_keys[0]); ++i) {
-            if (env_key_equals(*p, override_keys[i])) { overridden = true; break; }
+        if (!strchr(*p, '=')) continue;
+        if (!env_list_set_entry(&result, &len, &cap, *p)) {
+            free_string_array(result);
+            return NULL;
         }
-        if (overridden) continue;
-        result[output] = strdup(*p);
-        if (!result[output++]) { free_environment(result); return NULL; }
     }
-    size_t additions_start = output;
-    result[output++] = env_pair("TERM", "xterm-256color");
-    result[output++] = env_pair("COLORTERM", "truecolor");
-    result[output++] = env_pair(
-        "TERM_PROGRAM",
-        fork_socket_path && *fork_socket_path ? "tern" : "cterm"
-    );
-    result[output++] = env_pair("TERM_PROGRAM_VERSION", version && *version ? version : "0.1.0");
+
+    // Tier 2: defaults, overridden by extra_env.
+    if (!env_list_set_kv(&result, &len, &cap, "TERM", "xterm-256color") ||
+        !env_list_set_kv(&result, &len, &cap, "COLORTERM", "truecolor")) {
+        free_string_array(result);
+        return NULL;
+    }
+    if (options->extra_env) {
+        for (const char *const *p = options->extra_env; *p; ++p) {
+            if (out_extra_env_set_path && env_key_equals_n(*p, "PATH", 4)) {
+                *out_extra_env_set_path = true;
+            }
+            if (!env_list_set_entry(&result, &len, &cap, *p)) {
+                free_string_array(result);
+                return NULL;
+            }
+        }
+    }
+
+    // Tier 3: reserved daemon-owned exports (highest precedence).
+    const char *fork_socket_path = options->fork_socket_path;
+    const char *version = options->program_version;
+    if (!env_list_set_kv(
+            &result, &len, &cap, "TERM_PROGRAM",
+            fork_socket_path && *fork_socket_path ? "tern" : "cterm") ||
+        !env_list_set_kv(
+            &result, &len, &cap, "TERM_PROGRAM_VERSION",
+            version && *version ? version : "0.1.0")) {
+        free_string_array(result);
+        return NULL;
+    }
+
+    if (options->pane_id && *options->pane_id) {
+        if (!env_list_set_kv(&result, &len, &cap, "CTERM_PANE_ID", options->pane_id) ||
+            !env_list_set_kv(&result, &len, &cap, "CTERM_PANE", options->pane_id)) {
+            free_string_array(result);
+            return NULL;
+        }
+    } else {
+        env_list_unset(result, &len, "CTERM_PANE_ID");
+        env_list_unset(result, &len, "CTERM_PANE");
+    }
+
+    if (options->mux_socket_path && *options->mux_socket_path) {
+        if (!env_list_set_kv(&result, &len, &cap, "CTERM_MUX_SOCKET", options->mux_socket_path)) {
+            free_string_array(result);
+            return NULL;
+        }
+    } else {
+        env_list_unset(result, &len, "CTERM_MUX_SOCKET");
+    }
+
     if (fork_socket_path && *fork_socket_path) {
         char pane[16];
-        snprintf(pane, sizeof(pane), "%u", pane_number);
-        result[output++] = env_pair("TERN_PANE_SOCKET", fork_socket_path);
-        result[output++] = env_pair("TERN_PANE", pane);
-        result[output++] = env_pair("PI_BROWSER_TERN", "0");
+        snprintf(pane, sizeof(pane), "%u", options->pane_number);
+        if (!env_list_set_kv(&result, &len, &cap, "TERN_PANE_SOCKET", fork_socket_path) ||
+            !env_list_set_kv(&result, &len, &cap, "TERN_PANE", pane) ||
+            !env_list_set_kv(&result, &len, &cap, "PI_BROWSER_TERN", "0")) {
+            free_string_array(result);
+            return NULL;
+        }
+    } else {
+        env_list_unset(result, &len, "TERN_PANE_SOCKET");
+        env_list_unset(result, &len, "TERN_PANE");
+        env_list_unset(result, &len, "PI_BROWSER_TERN");
     }
-    for (size_t i = additions_start; i < output; ++i) {
-        if (!result[i]) { free_environment(result); return NULL; }
-    }
-    result[output] = NULL;
+
+    result[len] = NULL;
     return result;
+}
+
+static char **copy_argv(const char *const *src) {
+    size_t count = 0;
+    while (src[count]) ++count;
+    char **dst = calloc(count + 1, sizeof(char *));
+    if (!dst) return NULL;
+    for (size_t i = 0; i < count; ++i) {
+        dst[i] = strdup(src[i]);
+        if (!dst[i]) { free_string_array(dst); return NULL; }
+    }
+    dst[count] = NULL;
+    return dst;
+}
+
+static char **build_exec_candidates(
+    const char *cmd,
+    char *const *environment,
+    bool extra_env_set_path
+) {
+    if (strchr(cmd, '/') != NULL) {
+        char **list = calloc(2, sizeof(char *));
+        if (!list) return NULL;
+        list[0] = strdup(cmd);
+        if (!list[0]) { free(list); return NULL; }
+        list[1] = NULL;
+        return list;
+    }
+
+    const char *env_path = env_list_get(environment, "PATH");
+    char *owned_search_path = NULL;
+    const char *search_path = env_path;
+#ifdef __APPLE__
+    if (!extra_env_set_path &&
+        (!env_path || !*env_path || strcmp(env_path, "/usr/bin:/bin:/usr/sbin:/sbin") == 0)) {
+        const char *tail = (env_path && *env_path) ? env_path : "/usr/bin:/bin:/usr/sbin:/sbin";
+        const char *prefix = "/opt/homebrew/bin:/usr/local/bin:";
+        owned_search_path = malloc(strlen(prefix) + strlen(tail) + 1);
+        if (!owned_search_path) return NULL;
+        strcpy(owned_search_path, prefix);
+        strcat(owned_search_path, tail);
+        search_path = owned_search_path;
+    }
+#else
+    (void)extra_env_set_path;
+#endif
+    if (!search_path || !*search_path) {
+        search_path = _PATH_DEFPATH;
+    }
+
+    size_t cmd_len = strlen(cmd);
+    size_t len = 0, cap = 16;
+    char **candidates = calloc(cap, sizeof(char *));
+    if (!candidates) { free(owned_search_path); return NULL; }
+
+    const char *cursor = search_path;
+    while (true) {
+        const char *colon = strchr(cursor, ':');
+        size_t seg_len = colon ? (size_t)(colon - cursor) : strlen(cursor);
+        char *candidate = NULL;
+        if (seg_len == 0) {
+            candidate = malloc(2 + cmd_len + 1);
+            if (!candidate) { free_string_array(candidates); free(owned_search_path); return NULL; }
+            memcpy(candidate, "./", 2);
+            memcpy(candidate + 2, cmd, cmd_len + 1);
+        } else {
+            bool needs_slash = cursor[seg_len - 1] != '/';
+            candidate = malloc(seg_len + (needs_slash ? 1 : 0) + cmd_len + 1);
+            if (!candidate) { free_string_array(candidates); free(owned_search_path); return NULL; }
+            memcpy(candidate, cursor, seg_len);
+            size_t pos = seg_len;
+            if (needs_slash) candidate[pos++] = '/';
+            memcpy(candidate + pos, cmd, cmd_len + 1);
+        }
+        if (len + 2 > cap) {
+            cap *= 2;
+            char **grown = realloc(candidates, cap * sizeof(char *));
+            if (!grown) { free(candidate); free_string_array(candidates); free(owned_search_path); return NULL; }
+            candidates = grown;
+        }
+        candidates[len++] = candidate;
+        candidates[len] = NULL;
+        if (!colon) break;
+        cursor = colon + 1;
+    }
+
+    free(owned_search_path);
+    return candidates;
 }
 
 static void child_failure(int fd, int32_t stage, int error) {
@@ -127,76 +315,123 @@ static void child_failure(int fd, int32_t stage, int error) {
 }
 
 int cterm_pty_spawn(
-    uint16_t rows,
-    uint16_t columns,
-    uint16_t pixel_width,
-    uint16_t pixel_height,
-    const char *inherited_working_directory,
-    const char *program_version,
-    const char *fork_socket_path,
-    uint32_t pane_number,
+    const cterm_pty_spawn_options *options,
     int *out_master_fd,
     pid_t *out_pid,
     int *out_status_fd) {
-    if (!out_master_fd || !out_pid || !out_status_fd) return EINVAL;
+    if (!options || !out_master_fd || !out_pid || !out_status_fd) return EINVAL;
     *out_master_fd = -1; *out_pid = -1; *out_status_fd = -1;
+
+    bool has_argv = options->command_argv != NULL;
+    bool has_shell_command = options->shell_command != NULL && *options->shell_command != '\0';
+    if (has_argv && has_shell_command) return EINVAL;
+    if (has_argv && (!options->command_argv[0] || !*options->command_argv[0])) return EINVAL;
+    if (options->strict_working_directory &&
+        (!options->working_directory || !*options->working_directory)) {
+        return EINVAL;
+    }
+    if (options->extra_env) {
+        for (const char *const *p = options->extra_env; *p; ++p) {
+            const char *eq = strchr(*p, '=');
+            if (!eq || eq == *p) return EINVAL;
+        }
+    }
 
     struct passwd *pw = getpwuid(getuid());
     if (!pw || !pw->pw_name || !pw->pw_dir || !pw->pw_shell) return errno ?: ENOENT;
     char *username = strdup(pw->pw_name);
     char *home = strdup(pw->pw_dir);
     char *shell = strdup(*pw->pw_shell ? pw->pw_shell : _PATH_BSHELL);
-    char *cwd = inherited_working_directory && *inherited_working_directory
-        ? strdup(inherited_working_directory) : NULL;
-    char **environment = make_environment(program_version, fork_socket_path, pane_number);
-    if (!username || !home || !shell || (inherited_working_directory && *inherited_working_directory && !cwd) || !environment) {
-        int error = ENOMEM;
-        free(username); free(home); free(shell); free(cwd); free_environment(environment);
-        return error;
+    char *cwd = options->working_directory && *options->working_directory
+        ? strdup(options->working_directory) : NULL;
+    bool extra_env_set_path = false;
+    char **environment = make_environment(options, &extra_env_set_path);
+    char **prepared_argv = NULL;
+    char **exec_candidates = NULL;
+    char *shell_cmd_copy = NULL;
+
+    if (!username || !home || !shell ||
+        (options->working_directory && *options->working_directory && !cwd) ||
+        !environment) {
+        free(username); free(home); free(shell); free(cwd);
+        free_string_array(environment);
+        return ENOMEM;
     }
 
-#ifdef __APPLE__
-    char command[PATH_MAX * 2];
-    if (snprintf(command, sizeof(command), "exec -l '%s'", shell) >= (int)sizeof(command)) {
-        free(username); free(home); free(shell); free(cwd); free_environment(environment);
-        return ENAMETOOLONG;
-    }
-    bool hush = false;
-    char hush_path[PATH_MAX];
-    if (snprintf(hush_path, sizeof(hush_path), "%s/.hushlogin", home) < (int)sizeof(hush_path)) {
-        hush = access(hush_path, F_OK) == 0;
-    }
-#else
     const char *shell_slash = strrchr(shell, '/');
     const char *shell_base = shell_slash ? shell_slash + 1 : shell;
     char login_argv0[PATH_MAX];
     if (snprintf(login_argv0, sizeof(login_argv0), "-%s", shell_base) >= (int)sizeof(login_argv0)) {
-        free(username); free(home); free(shell); free(cwd); free_environment(environment);
+        free(username); free(home); free(shell); free(cwd);
+        free_string_array(environment);
         return ENAMETOOLONG;
+    }
+
+    if (has_argv) {
+        prepared_argv = copy_argv(options->command_argv);
+        exec_candidates = build_exec_candidates(options->command_argv[0], environment, extra_env_set_path);
+        if (!prepared_argv || !exec_candidates) {
+            free(username); free(home); free(shell); free(cwd);
+            free_string_array(environment);
+            free_string_array(prepared_argv);
+            free_string_array(exec_candidates);
+            return ENOMEM;
+        }
+    } else if (has_shell_command) {
+        shell_cmd_copy = strdup(options->shell_command);
+        if (!shell_cmd_copy) {
+            free(username); free(home); free(shell); free(cwd);
+            free_string_array(environment);
+            return ENOMEM;
+        }
+    }
+
+#ifdef __APPLE__
+    char command[PATH_MAX * 2];
+    bool hush = false;
+    if (!has_argv && !has_shell_command) {
+        if (snprintf(command, sizeof(command), "exec -l '%s'", shell) >= (int)sizeof(command)) {
+            free(username); free(home); free(shell); free(cwd);
+            free_string_array(environment);
+            return ENAMETOOLONG;
+        }
+        char hush_path[PATH_MAX];
+        if (snprintf(hush_path, sizeof(hush_path), "%s/.hushlogin", home) < (int)sizeof(hush_path)) {
+            hush = access(hush_path, F_OK) == 0;
+        }
     }
 #endif
 
     int status_pipe[2];
     if (pipe(status_pipe) < 0) {
         int error = errno;
-        free(username); free(home); free(shell); free(cwd); free_environment(environment);
+        free(username); free(home); free(shell); free(cwd);
+        free_string_array(environment);
+        free_string_array(prepared_argv);
+        free_string_array(exec_candidates);
+        free(shell_cmd_copy);
         return error;
     }
     fcntl(status_pipe[0], F_SETFD, FD_CLOEXEC);
     fcntl(status_pipe[1], F_SETFD, FD_CLOEXEC);
 
     struct winsize size = {
-        .ws_row = rows ?: 24,
-        .ws_col = columns ?: 80,
-        .ws_xpixel = pixel_width,
-        .ws_ypixel = pixel_height,
+        .ws_row = options->rows ?: 24,
+        .ws_col = options->columns ?: 80,
+        .ws_xpixel = options->pixel_width,
+        .ws_ypixel = options->pixel_height,
     };
+    bool strict_cwd = options->strict_working_directory;
     int master = -1;
     pid_t pid = forkpty(&master, NULL, NULL, &size);
     if (pid < 0) {
         int error = errno;
         close(status_pipe[0]); close(status_pipe[1]);
-        free(username); free(home); free(shell); free(cwd); free_environment(environment);
+        free(username); free(home); free(shell); free(cwd);
+        free_string_array(environment);
+        free_string_array(prepared_argv);
+        free_string_array(exec_candidates);
+        free(shell_cmd_copy);
         return error;
     }
     if (pid == 0) {
@@ -213,36 +448,65 @@ int cterm_pty_spawn(
                 sigaction(signal_number, &action, NULL);
             }
         }
-        if ((!cwd || chdir(cwd) < 0) && chdir(home) < 0 && chdir("/") < 0) {
+        if (strict_cwd) {
+            if (!cwd || chdir(cwd) < 0) {
+                child_failure(status_pipe[1], 1, cwd ? errno : EINVAL);
+            }
+        } else if ((!cwd || chdir(cwd) < 0) && chdir(home) < 0 && chdir("/") < 0) {
             child_failure(status_pipe[1], 1, errno);
         }
+
+        if (has_argv) {
+            int saved_errno = 0;
+            for (size_t i = 0; exec_candidates[i]; ++i) {
+                execve(exec_candidates[i], prepared_argv, environment);
+                int err = errno;
+                if (err != ENOENT && saved_errno == 0) {
+                    saved_errno = err;
+                }
+            }
+            child_failure(status_pipe[1], 2, saved_errno ? saved_errno : ENOENT);
+        } else if (has_shell_command) {
+            char *argv[4];
+            argv[0] = login_argv0;
+            argv[1] = "-c";
+            argv[2] = shell_cmd_copy;
+            argv[3] = NULL;
+            execve(shell, argv, environment);
+            child_failure(status_pipe[1], 2, errno);
+        } else {
 #ifdef __APPLE__
-        char *argv[10];
-        size_t a = 0;
-        argv[a++] = "/usr/bin/login";
-        if (hush) argv[a++] = "-q";
-        argv[a++] = "-flp";
-        argv[a++] = username;
-        argv[a++] = "/bin/bash";
-        argv[a++] = "--noprofile";
-        argv[a++] = "--norc";
-        argv[a++] = "-c";
-        argv[a++] = command;
-        argv[a] = NULL;
-        execve(argv[0], argv, environment);
+            char *argv[10];
+            size_t a = 0;
+            argv[a++] = "/usr/bin/login";
+            if (hush) argv[a++] = "-q";
+            argv[a++] = "-flp";
+            argv[a++] = username;
+            argv[a++] = "/bin/bash";
+            argv[a++] = "--noprofile";
+            argv[a++] = "--norc";
+            argv[a++] = "-c";
+            argv[a++] = command;
+            argv[a] = NULL;
+            execve(argv[0], argv, environment);
 #else
-        char *argv[2];
-        argv[0] = login_argv0;
-        argv[1] = NULL;
-        execve(shell, argv, environment);
+            char *argv[2];
+            argv[0] = login_argv0;
+            argv[1] = NULL;
+            execve(shell, argv, environment);
 #endif
-        child_failure(status_pipe[1], 2, errno);
+            child_failure(status_pipe[1], 2, errno);
+        }
     }
 
     close(status_pipe[1]);
     int error = set_nonblocking_cloexec(master);
     if (!error) error = set_nonblocking_cloexec(status_pipe[0]);
-    free(username); free(home); free(shell); free(cwd); free_environment(environment);
+    free(username); free(home); free(shell); free(cwd);
+    free_string_array(environment);
+    free_string_array(prepared_argv);
+    free_string_array(exec_candidates);
+    free(shell_cmd_copy);
     if (error) {
         close(master); close(status_pipe[0]); kill(-pid, SIGKILL); kill(pid, SIGKILL);
         return error;

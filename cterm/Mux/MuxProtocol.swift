@@ -12,13 +12,19 @@ nonisolated enum MuxProtocolVersion {
     /// `cterm-mux <major>.<build>`. `Scripts/ship.sh` bumps the build whenever cterm-mux sources
     /// change: connecting installs the new binary on remote hosts, and a remote server still running
     /// an older build shows `*`.
-    static let daemonBuildTag = "cterm-mux 1.2"
+    static let daemonBuildTag = "cterm-mux 1.3"
+}
+
+nonisolated enum MuxCapability {
+    static let control = "control"
+    static let workspaceSync = "workspaceSync"
 }
 
 nonisolated enum MuxLimits {
     static let retainedBytes = 256 * 1024 * 1024
     static let frameBytes = 4 * 1024 * 1024
     static let dataChunkBytes = 1024 * 1024
+    static let screenReadBytes = 1024 * 1024
     static let tspMessageBytes = 24 * 1024 * 1024
     static let serverQueueBytes = 8 * 1024 * 1024
     static let clientQueueBytes = 16 * 1024 * 1024
@@ -450,10 +456,54 @@ nonisolated struct MuxWindowManifest: Codable, Equatable, Sendable {
 
 nonisolated struct MuxWorkspaceManifest: Codable, Equatable, Sendable {
     var windows: [MuxWindowManifest]
+    var activeWindowID: MuxWindowID? = nil
     static let empty = MuxWorkspaceManifest(windows: [])
 
     var paneIDs: [MuxPaneID] {
         windows.flatMap(\.tabs).flatMap { $0.root.paneIDs }
+    }
+
+    var effectiveActiveWindowID: MuxWindowID? {
+        if let activeWindowID, windows.contains(where: { $0.id == activeWindowID }) {
+            return activeWindowID
+        }
+        return windows.first(where: { $0.isQuickOmp != true })?.id ?? windows.first?.id
+    }
+
+    func removing(paneIDs: Set<MuxPaneID>) -> MuxWorkspaceManifest {
+        guard !paneIDs.isEmpty else { return self }
+        let remainingWindows = windows.compactMap { window -> MuxWindowManifest? in
+            var next = window
+            next.tabs = window.tabs.compactMap { tab in
+                var root: MuxPaneNode? = tab.root
+                for paneID in paneIDs { root = root?.removing(paneID) }
+                guard let root, let fallback = root.paneIDs.first else { return nil }
+                var nextTab = tab
+                nextTab.root = root
+                if paneIDs.contains(nextTab.focusedPaneID) { nextTab.focusedPaneID = fallback }
+                if let zoomed = nextTab.zoomedPaneID, paneIDs.contains(zoomed) {
+                    nextTab.zoomedPaneID = nil
+                }
+                return nextTab
+            }
+            guard let first = next.tabs.first else { return nil }
+            if !next.tabs.contains(where: { $0.id == next.selectedTabID }) {
+                next.selectedTabID = first.id
+            }
+            return next
+        }
+        let nextActiveWindowID: MuxWindowID?
+        if let currentActive = activeWindowID {
+            if remainingWindows.contains(where: { $0.id == currentActive }) {
+                nextActiveWindowID = currentActive
+            } else {
+                nextActiveWindowID = remainingWindows.first(where: { $0.isQuickOmp != true })?.id
+                    ?? remainingWindows.first?.id
+            }
+        } else {
+            nextActiveWindowID = nil
+        }
+        return MuxWorkspaceManifest(windows: remainingWindows, activeWindowID: nextActiveWindowID)
     }
 }
 
@@ -462,6 +512,29 @@ nonisolated struct MuxPaneLaunch: Codable, Equatable, Sendable {
     var inheritWorkingDirectoryFrom: MuxPaneID?
     var initialSize: MuxPaneSize
     var forkSocketPath: String? = nil
+    var workingDirectory: String? = nil
+    var command: [String]? = nil
+    var shellCommand: String? = nil
+    var environment: [String: String]? = nil
+    var keepOpen: Bool? = nil
+}
+
+nonisolated enum MuxScreenFormat: String, Codable, Sendable {
+    case plain
+    case vt
+}
+
+nonisolated struct MuxPaneSummary: Codable, Equatable, Sendable {
+    var paneID: MuxPaneID
+    var title: String
+    var workingDirectory: String?
+    var executableBasename: String?
+    var foregroundPID: Int32?
+    var size: MuxPaneSize
+    var exitedStatus: Int32?
+    var keepOpen: Bool
+    var atPrompt: Bool
+    var lastOutputAgeMs: Int
 }
 
 nonisolated struct MuxStructuralCommit: Codable, Equatable, Sendable {
@@ -487,18 +560,19 @@ nonisolated struct MuxErrorPayload: Codable, Equatable, Sendable {
 }
 
 nonisolated enum MuxMessage: Codable, Sendable {
-    case clientHello(major: Int)
+    case clientHello(major: Int, capabilities: [String]? = nil)
     /// `build` is the running daemon's `daemonBuildTag`; daemons older than this field send none.
-    case serverHello(major: Int, instance: UUID, build: String?)
+    case serverHello(major: Int, instance: UUID, build: String?, capabilities: [String]? = nil)
     case attach(kind: MuxAttachKind, token: UUID)
-    case attachManifest(MuxWorkspaceManifest)
+    case attachManifest(MuxWorkspaceManifest, revision: UInt64? = nil)
     case attachReady
     case attachRejected(MuxErrorPayload)
     case displaced
-    case detach(MuxWorkspaceManifest)
-    case layoutUpdate(MuxWorkspaceManifest)
+    case detach(MuxWorkspaceManifest, baseRevision: UInt64? = nil)
+    case layoutUpdate(MuxWorkspaceManifest, baseRevision: UInt64? = nil)
+    case workspaceSync(manifest: MuxWorkspaceManifest, revision: UInt64)
     case structuralCommit(MuxStructuralCommit)
-    case structuralResult(id: UUID, manifest: MuxWorkspaceManifest, error: MuxErrorPayload?)
+    case structuralResult(id: UUID, manifest: MuxWorkspaceManifest, error: MuxErrorPayload?, revision: UInt64? = nil)
     case paneBootstrapBegin(paneID: MuxPaneID, generation: UInt64)
     case paneReset(paneID: MuxPaneID, generation: UInt64)
     case paneBootstrapGrid(paneID: MuxPaneID, generation: UInt64, size: MuxPaneSize)
@@ -512,7 +586,7 @@ nonisolated enum MuxMessage: Codable, Sendable {
     case paneClearApplied(paneID: MuxPaneID, kind: MuxClearKind)
     case paneProcessSnapshot(paneID: MuxPaneID, metadata: MuxProcessMetadata)
     case paneProcessMetadata(paneID: MuxPaneID, metadata: MuxProcessMetadata)
-    case paneExit(paneID: MuxPaneID, status: Int32)
+    case paneExit(paneID: MuxPaneID, status: Int32, keepOpen: Bool? = nil)
     case tspApplied(MuxTspApplied)
     case tspInteraction(MuxTspInteraction)
     case tspRendered(MuxTspRendered)
@@ -520,6 +594,67 @@ nonisolated enum MuxMessage: Codable, Sendable {
     case clipboardChunk(MuxClipboardChunk)
     case clipboardResponse(MuxClipboardResponse)
     case desktopNotification(paneID: MuxPaneID, title: String, body: String)
+    case controlAttach(requestID: UUID)
+    case controlList(requestID: UUID)
+    case controlCreateTab(
+        requestID: UUID,
+        windowID: MuxWindowID?,
+        title: String?,
+        launch: MuxPaneLaunch,
+        focus: Bool,
+        subscribe: Bool,
+        ephemeral: Bool
+    )
+    case controlSplitPane(
+        requestID: UUID,
+        targetPaneID: MuxPaneID,
+        axis: MuxSplitAxis,
+        ratio: Double?,
+        launch: MuxPaneLaunch,
+        focus: Bool,
+        subscribe: Bool,
+        ephemeral: Bool
+    )
+    case controlFocus(requestID: UUID, paneID: MuxPaneID)
+    case controlRenameTab(requestID: UUID, tabID: MuxTabID, title: String?)
+    case controlClose(requestID: UUID, paneIDs: [MuxPaneID])
+    case controlSend(requestID: UUID, paneID: MuxPaneID, data: Data)
+    case controlReadScreen(
+        requestID: UUID,
+        paneID: MuxPaneID,
+        format: MuxScreenFormat,
+        scrollback: Bool,
+        lines: Int?
+    )
+    case controlSubscribe(requestID: UUID, paneID: MuxPaneID, includeScreen: Bool)
+    case controlListResult(requestID: UUID, manifest: MuxWorkspaceManifest, panes: [MuxPaneSummary])
+    case controlCreateResult(
+        requestID: UUID,
+        windowID: MuxWindowID,
+        tabID: MuxTabID,
+        paneID: MuxPaneID,
+        manifest: MuxWorkspaceManifest
+    )
+    case controlOk(requestID: UUID, manifest: MuxWorkspaceManifest?)
+    case controlReadScreenResult(
+        requestID: UUID,
+        paneID: MuxPaneID,
+        data: Data,
+        rows: UInt16,
+        columns: UInt16,
+        scrollbackRows: Int,
+        exitedStatus: Int32?
+    )
+    case controlSubscribeResult(
+        requestID: UUID,
+        paneID: MuxPaneID,
+        exitedStatus: Int32?,
+        atPrompt: Bool,
+        lastOutputAgeMs: Int
+    )
+    case controlPromptStart(paneID: MuxPaneID)
+    case controlPaneClosed(paneID: MuxPaneID, status: Int32?)
+    case controlError(requestID: UUID, error: MuxErrorPayload)
     case error(MuxErrorPayload)
 }
 

@@ -205,11 +205,13 @@ final class ControlServerTests: XCTestCase {
         muxProc.standardError = muxErr
         try muxProc.run()
 
+        let netStateDir = "/tmp/cterm-e2e-net-\(runID)"
         var cleanEnv = ProcessInfo.processInfo.environment
         cleanEnv.removeValue(forKey: "CTERM_MUX_SOCKET")
         cleanEnv.removeValue(forKey: "CTERM_CONTROL_SOCKET")
         cleanEnv.removeValue(forKey: "TERN_PANE_SOCKET")
         cleanEnv.removeValue(forKey: "TERN_BLOCK_ID")
+        cleanEnv["CTERM_NET_STATE_DIR"] = netStateDir
 
         let appProc = Process()
         appProc.executableURL = appBin
@@ -230,6 +232,7 @@ final class ControlServerTests: XCTestCase {
             unlink(markerPath)
             unlink(keyReadyPath)
             unlink(keyLogPath)
+            try? FileManager.default.removeItem(atPath: netStateDir)
         }
 
         guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
@@ -442,6 +445,9 @@ final class ControlServerTests: XCTestCase {
         for key in ["CTERM_MUX_SOCKET", "CTERM_CONTROL_SOCKET", "TERN_PANE_SOCKET", "TERN_BLOCK_ID"] {
             cleanEnv.removeValue(forKey: key)
         }
+        let netStateDir = "/tmp/cterm-e2e-relaunch-net-\(runID)"
+        var isolatedEnv = cleanEnv
+        isolatedEnv["CTERM_NET_STATE_DIR"] = netStateDir
         var apps: [(Process, String)] = []
         defer {
             for (app, ctrl) in apps {
@@ -450,12 +456,13 @@ final class ControlServerTests: XCTestCase {
             }
             if muxProc.isRunning { muxProc.terminate() }
             unlink(muxSock)
+            try? FileManager.default.removeItem(atPath: netStateDir)
         }
         func launchApp(_ generation: Int) throws -> String {
             let ctrlSock = "/tmp/cterm-e2e-relaunch-ctrl-\(runID)-\(generation).sock"
             let app = Process()
             app.executableURL = appBin
-            app.environment = cleanEnv
+            app.environment = isolatedEnv
             app.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
             app.standardOutput = FileHandle.nullDevice
             app.standardError = FileHandle.nullDevice
@@ -543,6 +550,9 @@ final class ControlServerTests: XCTestCase {
         for key in ["CTERM_MUX_SOCKET", "CTERM_CONTROL_SOCKET", "TERN_PANE_SOCKET", "TERN_BLOCK_ID"] {
             cleanEnv.removeValue(forKey: key)
         }
+        let netStateDir = "/tmp/cterm-e2e-quick-net-\(runID)"
+        var isolatedEnv = cleanEnv
+        isolatedEnv["CTERM_NET_STATE_DIR"] = netStateDir
         var apps: [(Process, String)] = []
         defer {
             for (app, ctrl) in apps {
@@ -551,12 +561,13 @@ final class ControlServerTests: XCTestCase {
             }
             if muxProc.isRunning { muxProc.terminate() }
             unlink(muxSock)
+            try? FileManager.default.removeItem(atPath: netStateDir)
         }
         func launchApp(_ generation: Int) throws -> String {
             let ctrlSock = "/tmp/cterm-e2e-quick-ctrl-\(runID)-\(generation).sock"
             let app = Process()
             app.executableURL = appBin
-            app.environment = cleanEnv
+            app.environment = isolatedEnv
             app.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
             app.standardOutput = FileHandle.nullDevice
             app.standardError = FileHandle.nullDevice
@@ -666,11 +677,13 @@ final class ControlServerTests: XCTestCase {
             try mux.run()
             muxes.append(mux)
         }
+        let netStateDir = "/tmp/cterm-e2e-peer-state-\(runID)"
         var env = ProcessInfo.processInfo.environment
         for key in ["CTERM_MUX_SOCKET", "CTERM_CONTROL_SOCKET", "TERN_PANE_SOCKET", "TERN_BLOCK_ID"] {
             env.removeValue(forKey: key)
         }
         env["CTERM_NET_PATH"] = fakeNet
+        env["CTERM_NET_STATE_DIR"] = netStateDir
         let app = Process()
         app.executableURL = appBin
         app.environment = env
@@ -681,6 +694,7 @@ final class ControlServerTests: XCTestCase {
             if app.isRunning { app.terminate() }
             for mux in muxes where mux.isRunning { mux.terminate() }
             for path in [muxSock, peerSock, ctrlSock, argsPath, markerPath, fakeNet] { unlink(path) }
+            try? FileManager.default.removeItem(atPath: netStateDir)
         }
         guard Self.waitForFile(muxSock, timeoutSeconds: 5.0), Self.waitForFile(peerSock, timeoutSeconds: 5.0) else {
             return XCTFail("cterm-mux failed to bind its sockets")
@@ -718,6 +732,615 @@ final class ControlServerTests: XCTestCase {
         XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
             (try? String(contentsOfFile: markerPath, encoding: .utf8))?.contains("CTERM_PEER_OK") == true
         }, "the peer window's shell did not run the command")
+    }
+
+    // MARK: - Agentic cterm CLI & Live GUI Sync E2E Tests
+
+    private final class LockedBox<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: T
+        init(_ initial: T) { self.storage = initial }
+        func set(_ value: T) { lock.lock(); storage = value; lock.unlock() }
+        func get() -> T { lock.lock(); defer { lock.unlock() }; return storage }
+    }
+
+    private nonisolated static func cliBaseEnvironment(
+        netStateDir: String? = nil,
+        netPath: String? = nil
+    ) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        for key in [
+            "CTERM_MUX_SOCKET",
+            "CTERM_CONTROL_SOCKET",
+            "CTERM_PANE_ID",
+            "CTERM_PANE",
+            "TERN_PANE_SOCKET",
+            "TERN_PANE",
+            "TERN_BLOCK_ID",
+            "CTERM_NET_STATE_DIR",
+            "CTERM_NET_PATH",
+        ] {
+            env.removeValue(forKey: key)
+        }
+        if let netStateDir { env["CTERM_NET_STATE_DIR"] = netStateDir }
+        if let netPath { env["CTERM_NET_PATH"] = netPath }
+        return env
+    }
+
+    private nonisolated static func runCLI(
+        cliBin: URL,
+        arguments: [String],
+        environment: [String: String],
+        stdinData: Data? = nil
+    ) throws -> (status: Int32, stdout: String, stderr: String) {
+        let proc = Process()
+        proc.executableURL = cliBin
+        proc.arguments = arguments
+        proc.environment = environment
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        let inPipe: Pipe?
+        if stdinData != nil {
+            let p = Pipe()
+            proc.standardInput = p
+            inPipe = p
+        } else {
+            proc.standardInput = FileHandle.nullDevice
+            inPipe = nil
+        }
+
+        try proc.run()
+        if let stdinData, let inPipe {
+            inPipe.fileHandleForWriting.write(stdinData)
+            try inPipe.fileHandleForWriting.close()
+        }
+
+        // Drain stdout and stderr concurrently to avoid pipe deadlocks on >64 KiB outputs.
+        let outBox = LockedBox(Data())
+        let errBox = LockedBox(Data())
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            outBox.set(outPipe.fileHandleForReading.readDataToEndOfFile())
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global().async {
+            errBox.set(errPipe.fileHandleForReading.readDataToEndOfFile())
+            group.leave()
+        }
+        proc.waitUntilExit()
+        group.wait()
+        return (
+            proc.terminationStatus,
+            String(decoding: outBox.get(), as: UTF8.self),
+            String(decoding: errBox.get(), as: UTF8.self)
+        )
+    }
+
+    func testCliOneshotOrderedOutputStrictCwdAndAbandonedLeaseHeadless() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        let cliBin = productsDir.appendingPathComponent("cTerm.app/Contents/Helpers/cterm")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
+        )
+        XCTAssertTrue(
+            FileManager.default.isExecutableFile(atPath: cliBin.path),
+            "cTerm.app/Contents/Helpers/cterm must exist and be executable"
+        )
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-cli-oneshot-\(runID).sock"
+        let muxProc = Process()
+        muxProc.executableURL = muxBin
+        muxProc.arguments = ["serve", "--socket", muxSock]
+        muxProc.standardOutput = FileHandle.nullDevice
+        muxProc.standardError = FileHandle.nullDevice
+        try muxProc.run()
+        defer {
+            if muxProc.isRunning { muxProc.terminate() }
+            unlink(muxSock)
+        }
+        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
+            return XCTFail("cterm-mux failed to bind \(muxSock)")
+        }
+
+        let env = Self.cliBaseEnvironment()
+
+        // 1. Multi-frame (>80 KiB) ordered output + CTERM_PANE_ID export + exit code 7 + zero leaked panes.
+        let script = #"i=0; while [ $i -lt 2000 ]; do printf "chunk-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxx\n" "$i"; i=$((i+1)); done; printf "END:%s\n" "$CTERM_PANE_ID"; exit 7"#
+        let bigRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "run", "--", "/bin/sh", "-c", script],
+            environment: env
+        )
+        XCTAssertEqual(bigRes.status, 7, "stderr: \(bigRes.stderr)")
+        XCTAssertGreaterThan(bigRes.stdout.utf8.count, 80_000)
+        XCTAssertTrue(bigRes.stdout.contains("chunk-0000-xxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"))
+        XCTAssertTrue(bigRes.stdout.contains("chunk-1999-xxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"))
+        let endRange = try XCTUnwrap(bigRes.stdout.range(of: "END:"))
+        let endLine = bigRes.stdout[endRange.upperBound...].prefix(while: { $0 != "\n" && $0 != "\r" })
+        XCTAssertNotNil(UUID(uuidString: String(endLine)), "CTERM_PANE_ID must be a UUID, got: \(endLine)")
+
+        let lsAfterBig = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "ls", "--json"],
+            environment: env
+        )
+        XCTAssertEqual(lsAfterBig.status, 0, lsAfterBig.stderr)
+        let panesAfterBig = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(lsAfterBig.stdout.utf8)) as? [[String: Any]]
+        )
+        XCTAssertEqual(panesAfterBig.count, 0, "Ephemeral one-shot pane must be cleaned up")
+
+        // 2. Strict --cwd with login-shell -c (no macOS 'Last login:' banner) + bad --cwd error.
+        let cwdRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "run", "--cwd", "/tmp", "-c", "pwd"],
+            environment: env
+        )
+        XCTAssertEqual(cwdRes.status, 0, cwdRes.stderr)
+        XCTAssertFalse(cwdRes.stdout.contains("Last login:"), "Login-shell -c must not emit /usr/bin/login banner")
+        let trimmedPwd = cwdRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertTrue(trimmedPwd.hasSuffix("/tmp"), "Expected /tmp or /private/tmp, got: \(trimmedPwd)")
+
+        let badCwdRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "run", "--cwd", "/nonexistent-cterm-dir-\(runID)", "--", "/bin/echo", "nope"],
+            environment: env
+        )
+        XCTAssertNotEqual(badCwdRes.status, 0, "Nonexistent --cwd must fail non-zero")
+
+        // 3. Killing an in-flight ephemeral `cterm run` reclaims the abandoned pane headless.
+        let sleeper = Process()
+        sleeper.executableURL = cliBin
+        sleeper.arguments = ["--socket", muxSock, "run", "--", "/bin/sleep", "30"]
+        sleeper.environment = env
+        sleeper.standardInput = FileHandle.nullDevice
+        sleeper.standardOutput = FileHandle.nullDevice
+        sleeper.standardError = FileHandle.nullDevice
+        try sleeper.run()
+        defer { if sleeper.isRunning { kill(sleeper.processIdentifier, SIGKILL) } }
+
+        let appeared = Self.waitForCondition(timeoutSeconds: 5.0) {
+            guard let res = try? Self.runCLI(cliBin: cliBin, arguments: ["--socket", muxSock, "ls", "--json"], environment: env),
+                  res.status == 0,
+                  let arr = try? JSONSerialization.jsonObject(with: Data(res.stdout.utf8)) as? [[String: Any]] else {
+                return false
+            }
+            return arr.count == 1
+        }
+        XCTAssertTrue(appeared, "In-flight ephemeral pane should appear in ls")
+
+        kill(sleeper.processIdentifier, SIGKILL)
+        sleeper.waitUntilExit()
+
+        let reclaimed = Self.waitForCondition(timeoutSeconds: 5.0) {
+            guard let res = try? Self.runCLI(cliBin: cliBin, arguments: ["--socket", muxSock, "ls", "--json"], environment: env),
+                  res.status == 0,
+                  let arr = try? JSONSerialization.jsonObject(with: Data(res.stdout.utf8)) as? [[String: Any]] else {
+                return false
+            }
+            return arr.isEmpty
+        }
+        XCTAssertTrue(reclaimed, "Abandoned ephemeral pane must be retired headless on CLI disconnect")
+    }
+
+    func testCliTurnBasedAndLinkedIOWithEchoDisabled() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        let cliBin = productsDir.appendingPathComponent("cTerm.app/Contents/Helpers/cterm")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
+        )
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: cliBin.path))
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-cli-io-\(runID).sock"
+        let muxProc = Process()
+        muxProc.executableURL = muxBin
+        muxProc.arguments = ["serve", "--socket", muxSock]
+        muxProc.standardOutput = FileHandle.nullDevice
+        muxProc.standardError = FileHandle.nullDevice
+        try muxProc.run()
+        defer {
+            if muxProc.isRunning { muxProc.terminate() }
+            unlink(muxSock)
+        }
+        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
+            return XCTFail("cterm-mux failed to bind \(muxSock)")
+        }
+
+        let env = Self.cliBaseEnvironment()
+        let loopScript = #"stty -echo; printf "READY\n"; while IFS= read -r l; do printf "OUT:%s\n" "$l"; [ "$l" = quit ] && break; done"#
+
+        // Turn-based: new -> split -> wait ready -> send -> wait idle -> read -> exit -> send fails -> close.
+        let newRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "new", "--json", "--", "/bin/sh", "-c", loopScript],
+            environment: env
+        )
+        XCTAssertEqual(newRes.status, 0, newRes.stderr)
+        let newObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(newRes.stdout.utf8)) as? [String: Any])
+        let pane1 = try XCTUnwrap(newObj["paneID"] as? String)
+
+        let splitRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "split", pane1, "right", "--json", "--", "/bin/sh", "-c", loopScript],
+            environment: env
+        )
+        XCTAssertEqual(splitRes.status, 0, splitRes.stderr)
+        let splitObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(splitRes.stdout.utf8)) as? [String: Any])
+        let pane2 = try XCTUnwrap(splitObj["paneID"] as? String)
+
+        // Wait until child has disabled echo and printed READY.
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            guard let r = try? Self.runCLI(cliBin: cliBin, arguments: ["--socket", muxSock, "read", pane2], environment: env),
+                  r.status == 0 else { return false }
+            return r.stdout.contains("READY")
+        })
+
+        let sendRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "send", pane2, "--enter", "alpha"],
+            environment: env
+        )
+        XCTAssertEqual(sendRes.status, 0, sendRes.stderr)
+
+        let waitIdleRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "wait", pane2, "--until", "idle=200", "--timeout", "5"],
+            environment: env
+        )
+        XCTAssertEqual(waitIdleRes.status, 0, waitIdleRes.stderr)
+
+        let readRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "read", pane2],
+            environment: env
+        )
+        XCTAssertEqual(readRes.status, 0, readRes.stderr)
+        XCTAssertTrue(readRes.stdout.contains("OUT:alpha"), "Expected OUT:alpha in screen: \(readRes.stdout)")
+        let nonOutAlpha = readRes.stdout
+            .components(separatedBy: .newlines)
+            .contains { $0.trimmingCharacters(in: .whitespaces) == "alpha" }
+        XCTAssertFalse(nonOutAlpha, "Echo was disabled; screen must not contain bare echoed 'alpha'")
+
+        let quitRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "send", pane2, "--enter", "quit"],
+            environment: env
+        )
+        XCTAssertEqual(quitRes.status, 0, quitRes.stderr)
+        let waitExitRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "wait", pane2, "--until", "exit", "--timeout", "5"],
+            environment: env
+        )
+        XCTAssertEqual(waitExitRes.status, 0, waitExitRes.stderr)
+
+        // Sending to exited pane and missing pane must fail non-zero.
+        let sendExited = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "send", pane2, "--enter", "too_late"],
+            environment: env
+        )
+        XCTAssertNotEqual(sendExited.status, 0, "send to exited pane must fail")
+
+        let sendMissing = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "send", UUID().uuidString, "--enter", "missing"],
+            environment: env
+        )
+        XCTAssertNotEqual(sendMissing.status, 0, "send to missing pane must fail")
+
+        let closeRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "close", pane1, pane2],
+            environment: env
+        )
+        XCTAssertEqual(closeRes.status, 0, closeRes.stderr)
+
+        // Linked stdio (`new --link`): write beta\nquit\n, close stdin, verify OUT:beta and exit 0.
+        let linkRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "new", "--link", "--", "/bin/sh", "-c", loopScript],
+            environment: env,
+            stdinData: Data("beta\nquit\n".utf8)
+        )
+        XCTAssertEqual(linkRes.status, 0, "stderr: \(linkRes.stderr)")
+        XCTAssertTrue(linkRes.stdout.contains("OUT:beta"), "Expected OUT:beta in linked stdout: \(linkRes.stdout)")
+    }
+
+    func testCliLiveGuiSyncConcurrentViewerRenameAndUnifiedRetirement() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        let cliBin = productsDir.appendingPathComponent("cTerm.app/Contents/Helpers/cterm")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
+        )
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: cliBin.path))
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-cli-gui-mux-\(runID).sock"
+        let ctrlSock = "/tmp/cterm-cli-gui-ctrl-\(runID).sock"
+        let netStateDir = "/tmp/cterm-cli-gui-net-\(runID)"
+        try FileManager.default.createDirectory(atPath: netStateDir, withIntermediateDirectories: true)
+
+        let muxProc = Process()
+        muxProc.executableURL = muxBin
+        muxProc.arguments = ["serve", "--socket", muxSock]
+        muxProc.standardOutput = FileHandle.nullDevice
+        muxProc.standardError = FileHandle.nullDevice
+        try muxProc.run()
+
+        let env = Self.cliBaseEnvironment(netStateDir: netStateDir)
+        let appProc = Process()
+        appProc.executableURL = appBin
+        appProc.environment = env
+        appProc.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
+        appProc.standardOutput = FileHandle.nullDevice
+        appProc.standardError = FileHandle.nullDevice
+
+        defer {
+            if FileManager.default.fileExists(atPath: ctrlSock) {
+                _ = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "quit"])
+                usleep(250_000)
+            }
+            if appProc.isRunning { appProc.terminate() }
+            if muxProc.isRunning { muxProc.terminate() }
+            unlink(muxSock)
+            unlink(ctrlSock)
+            try? FileManager.default.removeItem(atPath: netStateDir)
+        }
+
+        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
+            return XCTFail("cterm-mux failed to bind \(muxSock)")
+        }
+        try appProc.run()
+        guard Self.waitForFile(ctrlSock, timeoutSeconds: 8.0) else {
+            return XCTFail("cterm.app failed to bind \(ctrlSock)")
+        }
+        let idle = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 6000])
+        XCTAssertEqual(idle["mux_ready"] as? Bool, true)
+
+        func guiTabs() -> [[String: Any]] {
+            guard let state = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"]),
+                  let windows = state["windows"] as? [[String: Any]],
+                  let first = windows.first,
+                  let tabs = first["tabs"] as? [[String: Any]] else { return [] }
+            return tabs
+        }
+        func selectedTabIndex() -> Int? {
+            guard let state = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"]),
+                  let windows = state["windows"] as? [[String: Any]],
+                  let first = windows.first else { return nil }
+            return first["selected_tab_index"] as? Int
+        }
+
+        XCTAssertEqual(guiTabs().count, 1)
+        XCTAssertEqual(selectedTabIndex(), 0)
+
+        // 1. CLI `new` (without --focus) adds tab live without stealing GUI focus or displacing viewer.
+        let createdTab = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "new", "--title", "AgentTab", "--json"],
+            environment: env
+        )
+        XCTAssertEqual(createdTab.status, 0, createdTab.stderr)
+        let createdObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(createdTab.stdout.utf8)) as? [String: Any])
+        let agentPaneID = try XCTUnwrap(createdObj["paneID"] as? String)
+        let agentTabID = try XCTUnwrap(createdObj["tabID"] as? String)
+
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) { guiTabs().count == 2 })
+        XCTAssertEqual(selectedTabIndex(), 0, "Non---focus CLI tab creation must not steal focus")
+
+        // 2. CLI `split` adds split leaf live in AgentTab.
+        let splitRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "split", agentPaneID, "right", "--json"],
+            environment: env
+        )
+        XCTAssertEqual(splitRes.status, 0, splitRes.stderr)
+        let splitObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(splitRes.stdout.utf8)) as? [String: Any])
+        let splitPaneID = try XCTUnwrap(splitObj["paneID"] as? String)
+
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            let tabs = guiTabs()
+            guard tabs.count == 2, let panes = tabs[1]["panes"] as? [[String: Any]] else { return false }
+            return panes.count == 2
+        })
+        XCTAssertEqual(selectedTabIndex(), 0, "Non---focus CLI split must not steal focus")
+
+        // 3. CLI `tab rename` & `focus` sync live to GUI.
+        let renameRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "tab", "rename", agentTabID, "RenamedTab"],
+            environment: env
+        )
+        XCTAssertEqual(renameRes.status, 0, renameRes.stderr)
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            let tabs = guiTabs()
+            return tabs.count == 2 && (tabs[1]["title"] as? String) == "RenamedTab"
+        })
+
+        let focusRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "focus", splitPaneID],
+            environment: env
+        )
+        XCTAssertEqual(focusRes.status, 0, focusRes.stderr)
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            selectedTabIndex() == 1
+        })
+
+        // 4. `cterm run --keep-open` stays visible in GUI after process exits.
+        let keepRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "run", "--keep-open", "--title", "KeepTab", "--", "/bin/echo", "KEEP_ME"],
+            environment: env
+        )
+        XCTAssertEqual(keepRes.status, 0, keepRes.stderr)
+        XCTAssertTrue(keepRes.stdout.contains("KEEP_ME"))
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            guiTabs().contains { ($0["title"] as? String) == "KeepTab" }
+        })
+        usleep(300_000)
+        XCTAssertTrue(
+            guiTabs().contains { ($0["title"] as? String) == "KeepTab" },
+            "--keep-open pane must remain open after exit instead of being auto-cleaned by GUI"
+        )
+
+        // 5. Concurrent same-viewer rename via GUI control socket during a CLI create is preserved.
+        let concurrentCreate = DispatchGroup()
+        concurrentCreate.enter()
+        let createStatus = LockedBox<Int32>(-1)
+        DispatchQueue.global().async {
+            if let r = try? Self.runCLI(
+                cliBin: cliBin,
+                arguments: ["--socket", muxSock, "new", "--title", "ConcurrentTab", "--json"],
+                environment: env
+            ) {
+                createStatus.set(r.status)
+            }
+            concurrentCreate.leave()
+        }
+        let guiRename = try Self.sendControl(
+            socketPath: ctrlSock,
+            command: ["cmd": "action", "name": "rename_tab", "title": "GuiPreservedTitle"]
+        )
+        XCTAssertEqual(guiRename["ok"] as? Bool, true)
+        concurrentCreate.wait()
+        XCTAssertEqual(createStatus.get(), 0)
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            let titles = guiTabs().compactMap { $0["title"] as? String }
+            return titles.contains("GuiPreservedTitle") && titles.contains("ConcurrentTab")
+        }, "Concurrent GUI rename and CLI tab creation must both survive")
+
+        // 6. Unified retirement: GUI closing a pane wakes `cterm wait --until exit` promptly.
+        let sleepCreate = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--socket", muxSock, "new", "--focus", "--json", "--", "/bin/sleep", "30"],
+            environment: env
+        )
+        XCTAssertEqual(sleepCreate.status, 0, sleepCreate.stderr)
+        let sleepObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(sleepCreate.stdout.utf8)) as? [String: Any])
+        let sleepPaneID = try XCTUnwrap(sleepObj["paneID"] as? String)
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 5.0) {
+            guiTabs().count == 5 && selectedTabIndex() == 4
+        })
+
+        let waitProc = Process()
+        waitProc.executableURL = cliBin
+        waitProc.arguments = ["--socket", muxSock, "wait", sleepPaneID, "--until", "exit", "--timeout", "10", "--json"]
+        waitProc.environment = env
+        let waitOutPipe = Pipe()
+        waitProc.standardOutput = waitOutPipe
+        waitProc.standardError = FileHandle.nullDevice
+        let waitStart = Date()
+        try waitProc.run()
+        usleep(250_000)
+
+        let closeFromGui = try Self.sendControl(
+            socketPath: ctrlSock,
+            command: ["cmd": "action", "name": "close_pane"]
+        )
+        XCTAssertEqual(closeFromGui["ok"] as? Bool, true)
+
+        waitProc.waitUntilExit()
+        let elapsed = Date().timeIntervalSince(waitStart)
+        XCTAssertLessThan(elapsed, 5.0, "cterm wait must wake promptly on GUI pane close rather than timing out")
+        XCTAssertEqual(waitProc.terminationStatus, 1)
+        let waitJSON = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: waitOutPipe.fileHandleForReading.readDataToEndOfFile()) as? [String: Any]
+        )
+        XCTAssertEqual(waitJSON["reason"] as? String, "closed")
+    }
+
+    func testCliNoSshPairedPeerHost() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        let cliBin = productsDir.appendingPathComponent("cTerm.app/Contents/Helpers/cterm")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
+        )
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: cliBin.path))
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let remoteSock = "/tmp/cterm-cli-peer-mux-\(runID).sock"
+        let netStateDir = "/tmp/cterm-cli-peer-state-\(runID)"
+        let fakeNet = "/tmp/cterm-cli-peer-net-\(runID).sh"
+        try FileManager.default.createDirectory(atPath: netStateDir, withIntermediateDirectories: true)
+
+        let peerID = String(repeating: "cd", count: 32)
+        try MuxHostStore.save(
+            MuxHostRegistry(
+                pairedHosts: [MuxPeerHost(id: peerID, name: "peerbox", addrs: ["192.0.2.9:4242"], sshHost: nil)],
+                recentSshHosts: []
+            ),
+            stateDirectory: netStateDir
+        )
+        try """
+        #!/bin/sh
+        exec '\(muxBin.path)' proxy --socket '\(remoteSock)'
+        """.write(toFile: fakeNet, atomically: true, encoding: .utf8)
+        chmod(fakeNet, 0o700)
+
+        let remoteMux = Process()
+        remoteMux.executableURL = muxBin
+        remoteMux.arguments = ["serve", "--socket", remoteSock]
+        remoteMux.standardOutput = FileHandle.nullDevice
+        remoteMux.standardError = FileHandle.nullDevice
+        try remoteMux.run()
+        defer {
+            if remoteMux.isRunning { remoteMux.terminate() }
+            unlink(remoteSock)
+            unlink(fakeNet)
+            try? FileManager.default.removeItem(atPath: netStateDir)
+        }
+        guard Self.waitForFile(remoteSock, timeoutSeconds: 5.0) else {
+            return XCTFail("remote cterm-mux failed to bind \(remoteSock)")
+        }
+
+        let env = Self.cliBaseEnvironment(netStateDir: netStateDir, netPath: fakeNet)
+
+        let hostsRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["hosts", "--json"],
+            environment: env
+        )
+        XCTAssertEqual(hostsRes.status, 0, hostsRes.stderr)
+        let hosts = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(hostsRes.stdout.utf8)) as? [[String: Any]]
+        )
+        XCTAssertTrue(hosts.contains {
+            ($0["name"] as? String) == "peerbox"
+                && ($0["transport"] as? String) == "peer"
+                && ($0["nodeID"] as? String) == peerID
+        }, "Expected peerbox peer host in hosts output: \(hostsRes.stdout)")
+
+        let runRes = try Self.runCLI(
+            cliBin: cliBin,
+            arguments: ["--host", "peerbox", "run", "--", "/bin/echo", "VIA_CTERM_NET"],
+            environment: env
+        )
+        XCTAssertEqual(runRes.status, 0, "stderr: \(runRes.stderr)")
+        XCTAssertEqual(runRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "VIA_CTERM_NET")
     }
 
     private nonisolated static func waitForFile(_ path: String, timeoutSeconds: TimeInterval) -> Bool {

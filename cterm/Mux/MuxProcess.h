@@ -14,15 +14,25 @@ typedef struct {
     int32_t error;
 } cterm_spawn_error;
 
+typedef struct {
+    uint16_t rows;
+    uint16_t columns;
+    uint16_t pixel_width;
+    uint16_t pixel_height;
+    const char *working_directory;
+    bool strict_working_directory;
+    const char *program_version;
+    const char *fork_socket_path;
+    uint32_t pane_number;
+    const char *pane_id;
+    const char *mux_socket_path;
+    const char *const *command_argv;
+    const char *shell_command;
+    const char *const *extra_env;
+} cterm_pty_spawn_options;
+
 int cterm_pty_spawn(
-    uint16_t rows,
-    uint16_t columns,
-    uint16_t pixel_width,
-    uint16_t pixel_height,
-    const char *inherited_working_directory,
-    const char *program_version,
-    const char *fork_socket_path,
-    uint32_t pane_number,
+    const cterm_pty_spawn_options *options,
     int *out_master_fd,
     pid_t *out_pid,
     int *out_status_fd);

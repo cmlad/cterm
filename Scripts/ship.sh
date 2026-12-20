@@ -92,6 +92,21 @@ elif [ "$mux_stale" = 1 ]; then
   }
 fi
 
+cli_hash="$(Scripts/build-linux-mux.sh --cli-source-hash)"
+cli_stale=0
+for arch in x86_64 arm64; do
+  [ -f "$mux_out/cterm-linux-$arch" ] || cli_stale=1
+  [ "$(cat "$mux_out/cterm-linux-$arch.source" 2>/dev/null)" = "$cli_hash" ] || cli_stale=1
+done
+if [ "$cli_stale" = 1 ] && [ "$mux_stale" = 0 ]; then
+  echo "==> Building Linux cterm CLI"
+  Scripts/build-linux-mux.sh --cli-only >"$ROOT/.build/ship-linux-cli.log" 2>&1 || {
+    tail -20 "$ROOT/.build/ship-linux-cli.log" >&2
+    echo "Linux cterm CLI build failed; full log: $ROOT/.build/ship-linux-cli.log" >&2
+    exit 1
+  }
+fi
+
 net_hash="$(Scripts/build-net.sh --source-hash)"
 for name in macos linux-x86_64 linux-arm64; do
   if [ "$(cat "$ROOT/.build/net/cterm-net-$name.source" 2>/dev/null)" != "$net_hash" ]; then
@@ -124,6 +139,10 @@ xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Release \
 echo "==> Installing to $INSTALL"
 rsync -a --delete "$APP/" "$INSTALL/"
 codesign --verify --deep "$INSTALL"
+mkdir -p "$HOME/.local/bin"
+if [ ! -e "$HOME/.local/bin/cterm" ] || [ -L "$HOME/.local/bin/cterm" ]; then
+  ln -sf "$INSTALL/Contents/Helpers/cterm" "$HOME/.local/bin/cterm"
+fi
 echo "==> Installed $(git rev-parse --short HEAD) ($branch); relaunch cTerm to use it"
 if [ "$mux_skipped" = 1 ]; then
   echo "==> No Linux cterm-mux bundled; Linux hosts need a compatible cterm-mux already installed"

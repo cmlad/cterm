@@ -1,6 +1,7 @@
 #ifndef CTERM_MUX_STDIO_PROXY_H
 #define CTERM_MUX_STDIO_PROXY_H
 
+#include <stdint.h>
 #include <sys/types.h>
 
 #ifdef __cplusplus
@@ -17,6 +18,10 @@ int cterm_spawn_stdio_proxy(
     int *out_stderr_fd,
     pid_t *out_pid
 );
+
+/// Reads the TTY window dimensions (rows, columns) for `fd` via `TIOCGWINSZ`.
+/// Returns 0 on success, or an errno if `fd` is not a TTY or `ioctl` fails.
+int cterm_tty_winsize(int fd, uint16_t *out_rows, uint16_t *out_columns);
 
 #ifdef __cplusplus
 }

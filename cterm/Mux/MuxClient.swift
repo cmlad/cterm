@@ -42,6 +42,7 @@ final class MuxClient {
     }
     private(set) var state: State = .disconnected
     private(set) var manifest = MuxWorkspaceManifest.empty
+    private(set) var manifestRevision: UInt64 = 0
     private(set) var transport: Transport
     var endpoint: MuxEndpoint {
         switch transport {
@@ -322,7 +323,7 @@ final class MuxClient {
         readSource = read
         read.setEventHandler { [weak self] in self?.readReady(generation: generation) }
         read.resume()
-        send(.clientHello(major: MuxProtocolVersion.major))
+        send(.clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync]))
     }
 
     private func readSshStderr() {
@@ -478,7 +479,7 @@ final class MuxClient {
 
     private func handle(_ message: MuxMessage) -> Bool {
         switch message {
-        case .serverHello(let major, let serverInstance, let build):
+        case .serverHello(let major, let serverInstance, let build, _):
             guard major == MuxProtocolVersion.major else {
                 fail(MuxProtocolError.malformedMessage(
                     "The running cterm-mux speaks protocol \(major); this cTerm needs \(MuxProtocolVersion.major). Its sessions keep running; restart that server yourself once they are done."
@@ -492,8 +493,9 @@ final class MuxClient {
             if !sameInstance { token = UUID() }
             send(.attach(kind: sameInstance ? .resume : .newOrReplace, token: token))
             return true
-        case .attachManifest(let attached):
+        case .attachManifest(let attached, let revision):
             manifest = attached
+            manifestRevision = revision ?? 0
             state = .bootstrapping
             delegate?.muxClient(self, attached: attached)
             return true
@@ -504,8 +506,13 @@ final class MuxClient {
             reconnectDelayMilliseconds = 100
             delegate?.muxClientReady(self)
             return true
-        case .structuralResult(_, let authoritative, _):
+        case .structuralResult(_, let authoritative, _, let revision):
             manifest = authoritative
+            if let revision { manifestRevision = revision }
+            return delegate?.muxClient(self, received: message) ?? true
+        case .workspaceSync(let synced, let revision):
+            manifest = synced
+            manifestRevision = revision
             return delegate?.muxClient(self, received: message) ?? true
         case .displaced:
             state = .displaced
@@ -555,7 +562,7 @@ final class MuxClient {
     }
     func updateLayout(_ manifest: MuxWorkspaceManifest) {
         guard canSendOperations else { return }
-        send(.layoutUpdate(manifest))
+        send(.layoutUpdate(manifest, baseRevision: manifestRevision))
     }
     func resize(_ paneID: MuxPaneID, size: MuxPaneSize) {
         guard canSendOperations else { return }
@@ -584,7 +591,7 @@ final class MuxClient {
             return
         }
         flushCompletion = completion
-        send(.detach(finalManifest))
+        send(.detach(finalManifest, baseRevision: manifestRevision))
         writeReady()
         finishFlushIfNeeded()
     }

@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -96,5 +97,15 @@ int cterm_spawn_stdio_proxy(
     *out_socket_fd = pair[0];
     *out_stderr_fd = err_pipe[0];
     *out_pid = child;
+    return 0;
+}
+
+int cterm_tty_winsize(int fd, uint16_t *out_rows, uint16_t *out_columns) {
+    if (!out_rows || !out_columns) return EINVAL;
+    struct winsize ws;
+    if (ioctl(fd, TIOCGWINSZ, &ws) != 0) return errno;
+    if (ws.ws_row == 0 || ws.ws_col == 0) return EINVAL;
+    *out_rows = ws.ws_row;
+    *out_columns = ws.ws_col;
     return 0;
 }
