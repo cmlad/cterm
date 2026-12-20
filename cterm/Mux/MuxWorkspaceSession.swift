@@ -84,6 +84,9 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         muxClient.onConnectionStatus = { [weak self] status in
             self?.onConnectionStatus?(status)
         }
+        muxClient.onRouteChange = { [weak self] in
+            self?.windowControllers.values.forEach { $0.refreshServerLabel() }
+        }
     }
 
     func connect() {

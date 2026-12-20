@@ -34,6 +34,12 @@ final class MuxClient {
 
     weak var delegate: MuxClientDelegate?
     var onConnectionStatus: ((String) -> Void)?
+    var onRouteChange: (() -> Void)?
+    /// `nil` while disconnected, for local sockets, and for a peer connection before `cterm-net`
+    /// reports its path.
+    private(set) var route: ServerRoute? {
+        didSet { if route != oldValue { onRouteChange?() } }
+    }
     private(set) var state: State = .disconnected
     private(set) var manifest = MuxWorkspaceManifest.empty
     private(set) var transport: Transport
@@ -78,6 +84,9 @@ final class MuxClient {
     private var sshStderrFD: Int32 = -1
     private var sshStderrSource: DispatchSourceRead?
     private var sshStderrBuffer = Data()
+    /// Stderr bytes after the last newline, held until their line is complete.
+    private var sshStderrPartialLine = Data()
+    private static let pathReportPrefix = Data("cterm-net: path ".utf8)
     private var intentionallyDisconnected = false
 
     var canSendOperations: Bool {
@@ -299,6 +308,8 @@ final class MuxClient {
         sshProxyPID = sshPID
         self.sshStderrFD = sshStderrFD
         sshStderrBuffer.removeAll(keepingCapacity: false)
+        sshStderrPartialLine.removeAll(keepingCapacity: false)
+        if case .ssh = transport { route = .ssh }
         if sshStderrFD >= 0 {
             let errSource = DispatchSource.makeReadSource(fileDescriptor: sshStderrFD, queue: ioQueue)
             sshStderrSource = errSource
@@ -320,12 +331,11 @@ final class MuxClient {
         while true {
             let n = read(sshStderrFD, &buf, buf.count)
             if n > 0 {
-                if sshStderrBuffer.count < 8192 {
-                    sshStderrBuffer.append(contentsOf: buf.prefix(n))
-                }
+                consumeSshStderr(buf.prefix(n))
                 continue
             }
             if n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                flushSshStderrPartialLine()
                 sshStderrSource?.cancel(); sshStderrSource = nil
                 close(sshStderrFD); sshStderrFD = -1
                 return
@@ -334,6 +344,30 @@ final class MuxClient {
         }
     }
 
+    /// Splits stderr into lines: `cterm-net` path reports update `route`; everything else is kept
+    /// for the error shown if the connection fails.
+    private func consumeSshStderr(_ bytes: ArraySlice<UInt8>) {
+        sshStderrPartialLine.append(contentsOf: bytes)
+        while let newline = sshStderrPartialLine.firstIndex(of: UInt8(ascii: "\n")) {
+            let line = sshStderrPartialLine[sshStderrPartialLine.startIndex..<newline]
+            if line.starts(with: Self.pathReportPrefix) {
+                switch String(decoding: line.dropFirst(Self.pathReportPrefix.count), as: UTF8.self) {
+                case "direct": route = .direct
+                case "relay": route = .relay
+                default: break
+                }
+            } else if sshStderrBuffer.count < 8192 {
+                sshStderrBuffer.append(sshStderrPartialLine[sshStderrPartialLine.startIndex...newline])
+            }
+            sshStderrPartialLine.removeSubrange(sshStderrPartialLine.startIndex...newline)
+        }
+        if sshStderrPartialLine.count > 8192 { flushSshStderrPartialLine() }
+    }
+
+    private func flushSshStderrPartialLine() {
+        if sshStderrBuffer.count < 8192 { sshStderrBuffer.append(sshStderrPartialLine) }
+        sshStderrPartialLine.removeAll(keepingCapacity: false)
+    }
 
     private func readReady(generation: UInt64) {
         guard generation == transportGeneration,
@@ -594,6 +628,7 @@ final class MuxClient {
 
     private func transportClosed() {
         let hadAttachedInstance = instance != nil
+        flushSshStderrPartialLine()
         let stderrText = String(decoding: sshStderrBuffer, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         disconnectTransport()
@@ -636,6 +671,7 @@ final class MuxClient {
         if fd >= 0 { close(fd); fd = -1 }
         sshStderrSource?.cancel(); sshStderrSource = nil
         if sshStderrFD >= 0 { close(sshStderrFD); sshStderrFD = -1 }
+        route = nil
         if sshProxyPID > 0 {
             let pid = sshProxyPID
             sshProxyPID = -1

@@ -20,6 +20,14 @@ final class TabBarAccessoryViewController: NSTitlebarAccessoryViewController {
     }
 }
 
+/// How a remote server is reached: over SSH, or through `cterm-net` via the relay or directly (a
+/// peer connection usually starts on the relay and moves to a direct path).
+enum ServerRoute: Equatable {
+    case ssh
+    case relay
+    case direct
+}
+
 @MainActor
 final class TabBarView: NSView {
     static let maxTabWidth: CGFloat = 200
@@ -54,6 +62,8 @@ final class TabBarView: NSView {
     private let dropIndicator: NSView
     private var dropIndicatorIndex: Int?
     private let serverLabel: NSTextField
+    private let serverRouteIcon: NSImageView
+    private static let serverRouteIconSize: CGFloat = 13
     /// Shows each tab's cmd+option+number shortcut next to its close button.
     var showsShortcutHints = false {
         didSet {
@@ -79,11 +89,39 @@ final class TabBarView: NSView {
             guard serverName != oldValue else { return }
             serverLabel.stringValue = serverName ?? ""
             serverLabel.isHidden = serverName == nil
-            tabsOriginX = serverName == nil
-                ? Self.leadingPadding
-                : Self.leadingPadding + ceil(serverLabel.fittingSize.width) + 8
-            needsLayout = true
+            updateTabsOrigin()
         }
+    }
+
+    /// How the remote server is reached, shown as an icon after its name; `nil` hides the icon.
+    var serverRoute: ServerRoute? {
+        didSet {
+            guard serverRoute != oldValue else { return }
+            let symbol: (name: String, toolTip: String)? = switch serverRoute {
+            case .ssh: ("terminal", "Connected over SSH")
+            case .relay: ("point.3.filled.connected.trianglepath.dotted", "Connected through the relay")
+            case .direct: ("bolt.horizontal.fill", "Connected directly")
+            case nil: nil
+            }
+            serverRouteIcon.image = symbol.flatMap {
+                NSImage(systemSymbolName: $0.name, accessibilityDescription: $0.toolTip)
+            }
+            serverRouteIcon.toolTip = symbol?.toolTip
+            updateTabsOrigin()
+        }
+    }
+
+    private func updateTabsOrigin() {
+        serverRouteIcon.isHidden = serverName == nil || serverRouteIcon.image == nil
+        guard serverName != nil else {
+            tabsOriginX = Self.leadingPadding
+            needsLayout = true
+            return
+        }
+        var width = ceil(serverLabel.fittingSize.width)
+        if !serverRouteIcon.isHidden { width += 4 + Self.serverRouteIconSize }
+        tabsOriginX = Self.leadingPadding + width + 8
+        needsLayout = true
     }
 
     var serverToolTip: String? {
@@ -97,6 +135,11 @@ final class TabBarView: NSView {
         serverLabel.textColor = .white
         serverLabel.lineBreakMode = .byClipping
         serverLabel.isHidden = true
+        serverRouteIcon = NonInteractiveImageView()
+        serverRouteIcon.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
+        serverRouteIcon.contentTintColor = .white
+        serverRouteIcon.imageScaling = .scaleProportionallyDown
+        serverRouteIcon.isHidden = true
         dropIndicator = NSView()
         dropIndicator.wantsLayer = true
         dropIndicator.layer?.backgroundColor = NSColor(
@@ -109,6 +152,7 @@ final class TabBarView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         addSubview(serverLabel)
+        addSubview(serverRouteIcon)
         addSubview(dropIndicator)
     }
     @available(*, unavailable)
@@ -217,6 +261,13 @@ final class TabBarView: NSView {
                 y: floor((bounds.height - size.height) / 2),
                 width: ceil(size.width),
                 height: ceil(size.height)
+            )
+            let iconSize = Self.serverRouteIconSize
+            serverRouteIcon.frame = NSRect(
+                x: serverLabel.frame.maxX + 4,
+                y: floor((bounds.height - iconSize) / 2),
+                width: iconSize,
+                height: iconSize
             )
         }
         guard !itemViews.isEmpty else { return }

@@ -75,7 +75,7 @@ pub async fn connect(
         }
     };
     let (send, recv) = conn.open_bi().await.map_err(|err| closed_error(&conn).unwrap_or(DialError::Unreachable(err.to_string())))?;
-    remember_direct_path(state, conn.clone());
+    watch_path(state, conn.clone());
     Ok(MuxStream { endpoint, conn, send, recv })
 }
 
@@ -106,17 +106,29 @@ fn relay_denial(endpoint: &Endpoint) -> Option<DialError> {
     })
 }
 
-/// Records the direct address the connection settles on, so the next dial tries it first.
-fn remember_direct_path(state: Arc<StateDir>, conn: Connection) {
+/// Prefix of the stderr line reporting the path the connection uses: `direct` or `relay`. The app
+/// reads it to show how a window is connected; it is not an error message.
+pub const PATH_REPORT_PREFIX: &str = "cterm-net: path ";
+
+/// Reports each change of the selected path on stderr, and records the direct address the
+/// connection settles on, so the next dial tries it first.
+fn watch_path(state: Arc<StateDir>, conn: Connection) {
     tokio::spawn(async move {
         let host = conn.remote_id();
         let mut last = None;
+        let mut last_kind = None;
         let mut paths = conn.paths_stream();
         while let Some(list) = paths.next().await {
-            let selected = list.iter().find(|p| p.is_selected() && p.is_ip()).and_then(|p| match p.remote_addr() {
+            let Some(path) = list.iter().find(|p| p.is_selected()) else { continue };
+            let kind = if path.is_ip() { "direct" } else { "relay" };
+            if last_kind != Some(kind) {
+                last_kind = Some(kind);
+                eprintln!("{PATH_REPORT_PREFIX}{kind}");
+            }
+            let selected = match path.remote_addr() {
                 iroh::TransportAddr::Ip(addr) => Some(*addr),
                 _ => None,
-            });
+            };
             if let Some(addr) = selected
                 && last != Some(addr)
             {

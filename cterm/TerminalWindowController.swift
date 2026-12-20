@@ -114,7 +114,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let serverLabel = session.serverLabel
         tabBarView.serverName = serverLabel?.text
         tabBarView.serverToolTip = serverLabel?.toolTip
+        tabBarView.serverRoute = session.muxClient.route
         applyServerTint()
+        refreshTabBar()
     }
 
     /// Tints the tab bar and title strip (behind and between tabs) with the remote host's color.
@@ -220,6 +222,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let serverLabel = session.serverLabel
         tabBarView.serverName = serverLabel?.text
         tabBarView.serverToolTip = serverLabel?.toolTip
+        tabBarView.serverRoute = session.muxClient.route
         tabBarView.serverTint = session.remoteHost.map(TabBarPalette.tint(forHost:))
         self.tabBarView = tabBarView
         self.tabBarAccessory = TabBarAccessoryViewController(tabBarView: tabBarView)
