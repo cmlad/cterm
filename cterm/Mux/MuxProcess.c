@@ -125,11 +125,7 @@ static const char *env_list_get(char *const *list, const char *key) {
     return NULL;
 }
 
-static char **make_environment(
-    const cterm_pty_spawn_options *options,
-    bool *out_extra_env_set_path
-) {
-    if (out_extra_env_set_path) *out_extra_env_set_path = false;
+static char **make_environment(const cterm_pty_spawn_options *options) {
     size_t len = 0, cap = 64;
     char **result = calloc(cap, sizeof(char *));
     if (!result) return NULL;
@@ -143,6 +139,21 @@ static char **make_environment(
         }
     }
 
+#ifdef __APPLE__
+    // LaunchServices/launchd starts GUI apps with a bare system PATH; include standard
+    // Homebrew prefixes before extra_env so both direct argv lookup and child subprocesses
+    // find installed tools while explicit --env PATH overrides still win.
+    const char *inherited_path = env_list_get(result, "PATH");
+    if (inherited_path == NULL || strcmp(inherited_path, "/usr/bin:/bin:/usr/sbin:/sbin") == 0) {
+        if (!env_list_set_kv(
+                &result, &len, &cap, "PATH",
+                "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")) {
+            free_string_array(result);
+            return NULL;
+        }
+    }
+#endif
+
     // Tier 2: defaults, overridden by extra_env.
     if (!env_list_set_kv(&result, &len, &cap, "TERM", "xterm-256color") ||
         !env_list_set_kv(&result, &len, &cap, "COLORTERM", "truecolor")) {
@@ -151,9 +162,6 @@ static char **make_environment(
     }
     if (options->extra_env) {
         for (const char *const *p = options->extra_env; *p; ++p) {
-            if (out_extra_env_set_path && env_key_equals_n(*p, "PATH", 4)) {
-                *out_extra_env_set_path = true;
-            }
             if (!env_list_set_entry(&result, &len, &cap, *p)) {
                 free_string_array(result);
                 return NULL;
@@ -228,36 +236,12 @@ enum { CTERM_MAX_PATH_COMPONENTS = 1024 };
 
 static void child_failure(int fd, int32_t stage, int error);
 
-static char *prepare_exec_search_path(
-    char *const *environment,
-    bool extra_env_set_path
-) {
+static char *prepare_exec_search_path(char *const *environment) {
     const char *env_path = env_list_get(environment, "PATH");
     if (env_path == NULL) {
-        // PATH is unset: fall back to standard search path.
-#ifdef __APPLE__
-        if (!extra_env_set_path) {
-            return strdup("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-        }
-#endif
         return strdup(_PATH_DEFPATH);
     }
-    // Explicitly empty PATH="" means search only the child's current directory ("./<cmd>").
-    if (env_path[0] == '\0') {
-        return strdup("");
-    }
-#ifdef __APPLE__
-    if (!extra_env_set_path && strcmp(env_path, "/usr/bin:/bin:/usr/sbin:/sbin") == 0) {
-        const char *prefix = "/opt/homebrew/bin:/usr/local/bin:";
-        char *combined = malloc(strlen(prefix) + strlen(env_path) + 1);
-        if (!combined) return NULL;
-        strcpy(combined, prefix);
-        strcat(combined, env_path);
-        return combined;
-    }
-#else
-    (void)extra_env_set_path;
-#endif
+    // Explicitly empty PATH="" searches only the child's current directory ("./<cmd>").
     return strdup(env_path);
 }
 
@@ -384,8 +368,7 @@ int cterm_pty_spawn(
         free(username); free(home); free(shell); free(cwd);
         return ENAMETOOLONG;
     }
-    bool extra_env_set_path = false;
-    char **environment = make_environment(options, &extra_env_set_path);
+    char **environment = make_environment(options);
     char **prepared_argv = NULL;
     char *exec_search_path = NULL;
     char *exec_candidate_buf = NULL;
@@ -410,7 +393,7 @@ int cterm_pty_spawn(
 
     if (has_argv) {
         prepared_argv = copy_argv(options->command_argv);
-        exec_search_path = prepare_exec_search_path(environment, extra_env_set_path);
+        exec_search_path = prepare_exec_search_path(environment);
         exec_candidate_buf = malloc(PATH_MAX);
         if (!prepared_argv || !exec_search_path || !exec_candidate_buf) {
             free(username); free(home); free(shell); free(cwd);

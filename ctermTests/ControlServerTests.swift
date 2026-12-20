@@ -820,7 +820,21 @@ final class ControlServerTests: XCTestCase {
         )
     }
 
-    func testCliOneshotOrderedOutputStrictCwdAndAbandonedLeaseHeadless() throws {
+    private struct IsolatedCliDaemon {
+        let appBin: URL
+        let muxBin: URL
+        let cliBin: URL
+        let muxSock: String
+        let muxProc: Process
+        let runID: String
+
+        func stop() {
+            if muxProc.isRunning { muxProc.terminate() }
+            unlink(muxSock)
+        }
+    }
+
+    private func launchIsolatedCliDaemon(tag: String) throws -> IsolatedCliDaemon {
         let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
         let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
         let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
@@ -834,22 +848,35 @@ final class ControlServerTests: XCTestCase {
             FileManager.default.isExecutableFile(atPath: cliBin.path),
             "cTerm.app/Contents/Helpers/cterm must exist and be executable"
         )
-
         let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
-        let muxSock = "/tmp/cterm-cli-oneshot-\(runID).sock"
+        let muxSock = "/tmp/cterm-cli-\(tag)-\(runID).sock"
         let muxProc = Process()
         muxProc.executableURL = muxBin
         muxProc.arguments = ["serve", "--socket", muxSock]
         muxProc.standardOutput = FileHandle.nullDevice
         muxProc.standardError = FileHandle.nullDevice
         try muxProc.run()
-        defer {
+        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
             if muxProc.isRunning { muxProc.terminate() }
             unlink(muxSock)
+            XCTFail("cterm-mux failed to bind \(muxSock)")
+            throw NSError(domain: "ControlServerTests", code: 1)
         }
-        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
-            return XCTFail("cterm-mux failed to bind \(muxSock)")
-        }
+        return IsolatedCliDaemon(
+            appBin: appBin,
+            muxBin: muxBin,
+            cliBin: cliBin,
+            muxSock: muxSock,
+            muxProc: muxProc,
+            runID: runID
+        )
+    }
+
+    func testCliOneshotOrderedOutputStrictCwdAndAbandonedLeaseHeadless() throws {
+        let d = try launchIsolatedCliDaemon(tag: "oneshot")
+        defer { d.stop() }
+        let cliBin = d.cliBin
+        let muxSock = d.muxSock
 
         let env = Self.cliBaseEnvironment()
 
@@ -911,7 +938,7 @@ final class ControlServerTests: XCTestCase {
 
         let badCwdRes = try Self.runCLI(
             cliBin: cliBin,
-            arguments: ["--socket", muxSock, "run", "--cwd", "/nonexistent-cterm-dir-\(runID)", "--", "/bin/echo", "nope"],
+            arguments: ["--socket", muxSock, "run", "--cwd", "/nonexistent-cterm-dir-\(d.runID)", "--", "/bin/echo", "nope"],
             environment: env
         )
         XCTAssertNotEqual(badCwdRes.status, 0, "Nonexistent --cwd must fail non-zero")
@@ -952,32 +979,10 @@ final class ControlServerTests: XCTestCase {
     }
 
     func testCliTurnBasedAndLinkedIOWithEchoDisabled() throws {
-        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
-        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
-        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
-        let cliBin = productsDir.appendingPathComponent("cTerm.app/Contents/Helpers/cterm")
-        try XCTSkipUnless(
-            FileManager.default.isExecutableFile(atPath: appBin.path)
-                && FileManager.default.isExecutableFile(atPath: muxBin.path),
-            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
-        )
-        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: cliBin.path))
-
-        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
-        let muxSock = "/tmp/cterm-cli-io-\(runID).sock"
-        let muxProc = Process()
-        muxProc.executableURL = muxBin
-        muxProc.arguments = ["serve", "--socket", muxSock]
-        muxProc.standardOutput = FileHandle.nullDevice
-        muxProc.standardError = FileHandle.nullDevice
-        try muxProc.run()
-        defer {
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
-        }
-        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
-            return XCTFail("cterm-mux failed to bind \(muxSock)")
-        }
+        let d = try launchIsolatedCliDaemon(tag: "io")
+        defer { d.stop() }
+        let cliBin = d.cliBin
+        let muxSock = d.muxSock
 
         let env = Self.cliBaseEnvironment()
         let loopScript = #"stty -echo; printf "READY\n"; while IFS= read -r l; do printf "OUT:%s\n" "$l"; [ "$l" = quit ] && break; done"#
@@ -1034,7 +1039,7 @@ final class ControlServerTests: XCTestCase {
             .contains { $0.trimmingCharacters(in: .whitespaces) == "alpha" }
         XCTAssertFalse(nonOutAlpha, "Echo was disabled; screen must not contain bare echoed 'alpha'")
 
-        // Finding 2: delayed response after pre-send silence must not trigger early idle.
+        // Delayed response after pre-send silence (echo disabled) must not trigger early idle.
         let delayedScript = #"stty -echo; printf "READY\n"; while IFS= read -r l; do sleep 0.45; printf "DELAYED:%s\n" "$l"; [ "$l" = quit ] && break; done"#
         let delayedNew = try Self.runCLI(
             cliBin: cliBin,
@@ -1072,8 +1077,8 @@ final class ControlServerTests: XCTestCase {
         XCTAssertTrue(readDelayed.stdout.contains("DELAYED:gamma"), "wait --until idle must wait for post-send response; screen was: \(readDelayed.stdout)")
         _ = try Self.runCLI(cliBin: cliBin, arguments: ["--socket", muxSock, "close", delayedPane], environment: env)
 
-        // Cycle 2 Finding 3a: Echo-enabled delayed child (normal kernel ECHO ON, 450ms delay)
-        // must NOT trigger early idle=150 on kernel echo.
+        // Echo-enabled delayed child (normal kernel ECHO ON, 450ms delay) must not trigger
+        // early idle=150 on kernel echo alone.
         let echoDelayedScript = #"IFS= read -r line; sleep 0.45; printf "ECHO_DELAYED:%s\n" "$line"; sleep 10"#
         let echoDelayedNew = try Self.runCLI(
             cliBin: cliBin,
@@ -1106,7 +1111,7 @@ final class ControlServerTests: XCTestCase {
         )
         _ = try Self.runCLI(cliBin: cliBin, arguments: ["--socket", muxSock, "close", echoDelayedPane], environment: env)
 
-        // Cycle 2 Finding 3b: Fast output arriving BEFORE `wait` subscribes must be caught via `send --json` outputSeq + `--since`.
+        // Fast output arriving before `wait` subscribes must be caught via `send --json` outputSeq + `--since`.
         let fastScript = #"IFS= read -r line; printf "FAST_REPLY:%s\n" "$line"; sleep 10"#
         let fastNew = try Self.runCLI(
             cliBin: cliBin,
@@ -1252,7 +1257,7 @@ final class ControlServerTests: XCTestCase {
         XCTAssertEqual(guiTabs().count, 1)
         XCTAssertEqual(selectedTabIndex(), 0)
 
-        // Finding 6: Open GUI search field so NSTextView is first_responder; background CLI create/rename must NOT steal it.
+        // Open GUI search field so NSTextView is first_responder; background CLI create/rename must not steal it.
         func firstResponderName() -> String? {
             guard let state = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"]),
                   let windows = state["windows"] as? [[String: Any]],
@@ -1327,8 +1332,8 @@ final class ControlServerTests: XCTestCase {
             selectedTabIndex() == 1
         })
 
-        // Cycle 2 Finding 6: Renaming the *selected* split tab whose measured AppKit ratio differs
-        // slightly from daemon's requested ratio (0.37) must NOT remount the tab or steal search firstResponder.
+        // Renaming the selected split tab whose measured AppKit ratio differs slightly from the
+        // daemon's requested ratio (0.37) must not remount the tab or steal search firstResponder.
         _ = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "open_search"])
         XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 3.0) {
             firstResponderName() == "NSTextView"
@@ -1507,35 +1512,13 @@ final class ControlServerTests: XCTestCase {
         XCTAssertEqual(runRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "VIA_CTERM_NET")
     }
 
-    /// Finding 3: Stalled downstream stdout pipe must not block `run --timeout` or `link` SIGTERM,
+    /// Stalled downstream stdout pipe must not block `run --timeout` or `link` SIGTERM,
     /// and ephemeral panes must still be cleaned up.
     func testCliStalledStdoutPipeHonorsTimeoutCleanupAndSignal() throws {
-        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
-        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
-        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
-        let cliBin = productsDir.appendingPathComponent("cTerm.app/Contents/Helpers/cterm")
-        try XCTSkipUnless(
-            FileManager.default.isExecutableFile(atPath: appBin.path)
-                && FileManager.default.isExecutableFile(atPath: muxBin.path),
-            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
-        )
-        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: cliBin.path))
-
-        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
-        let muxSock = "/tmp/cterm-cli-stall-\(runID).sock"
-        let muxProc = Process()
-        muxProc.executableURL = muxBin
-        muxProc.arguments = ["serve", "--socket", muxSock]
-        muxProc.standardOutput = FileHandle.nullDevice
-        muxProc.standardError = FileHandle.nullDevice
-        try muxProc.run()
-        defer {
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
-        }
-        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
-            return XCTFail("cterm-mux failed to bind \(muxSock)")
-        }
+        let d = try launchIsolatedCliDaemon(tag: "stall")
+        defer { d.stop() }
+        let cliBin = d.cliBin
+        let muxSock = d.muxSock
 
         let env = Self.cliBaseEnvironment()
 
@@ -1585,7 +1568,7 @@ final class ControlServerTests: XCTestCase {
         XCTAssertLessThan(termElapsed, 3.0, "Linked stream with stalled stdout must exit promptly on SIGTERM")
     }
 
-    /// Finding 4: empty PATH="" searches child cwd only (no system fallback), relative PATH resolves after chdir,
+    /// Empty PATH="" searches child cwd only (no system fallback), relative PATH resolves after chdir,
     /// and a large PATH + long command stays bounded without crashing the daemon.
     func testCliPathResolutionEmptyRelativeAndBoundedLargeLaunch() throws {
         let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
@@ -1655,7 +1638,7 @@ final class ControlServerTests: XCTestCase {
         XCTAssertEqual(relFound.status, 0, relFound.stderr)
         XCTAssertEqual(relFound.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "FROM_SUB_PATH")
 
-        // Cycle 2 Finding 8a: Hard execve failure (ENOEXEC) earlier in PATH must fail immediately
+        // Hard execve failure (ENOEXEC) earlier in PATH must fail immediately
         // instead of silently executing a different binary later in PATH.
         let badDir = (workDir as NSString).appendingPathComponent("bad")
         let goodDir = (workDir as NSString).appendingPathComponent("good")
@@ -1680,7 +1663,7 @@ final class ControlServerTests: XCTestCase {
             "Expected Exec format error, got: \(hardErrRes.stderr)"
         )
 
-        // Cycle 2 Finding 8b: Exceeding CTERM_MAX_PATH_COMPONENTS (1024) reports explicit error instead of ENOENT.
+        // Exceeding CTERM_MAX_PATH_COMPONENTS (1024) reports an explicit error instead of ENOENT.
         let limitPath = ((0..<1026).map { "/tmp/nonexistent-dir-\($0)" } + [goodDir]).joined(separator: ":")
         let limitRes = try Self.runCLI(
             cliBin: cliBin,
@@ -1706,7 +1689,7 @@ final class ControlServerTests: XCTestCase {
         XCTAssertEqual(lsStillWorks.status, 0, lsStillWorks.stderr)
     }
 
-    /// Cycle 2 Findings 4 & 5: Numeric duration bounds reject overflow/non-finite inputs before spawning,
+    /// Numeric duration bounds reject overflow/non-finite inputs before spawning,
     /// and a stalled transport proxy honors --timeout and SIGTERM promptly without hanging on close/write RPCs.
     func testCliStalledTransportCancellationAndNumericDurationBounds() throws {
         let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
@@ -1859,35 +1842,13 @@ final class ControlServerTests: XCTestCase {
         XCTAssertLessThan(termElapsed, 2.5, "Stalled socket write in attach must not block SIGTERM handling")
     }
 
-    /// Finding 7: `attach --close-on-eof` must handle both acknowledged close and daemon-rejected close
+    /// `attach --close-on-eof` must handle both acknowledged close and daemon-rejected close
     /// (e.g., legacy GUI viewer lacking workspaceSync) without hanging.
     func testCliAttachCloseOnEofAcknowledgedAndRejected() throws {
-        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
-        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
-        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
-        let cliBin = productsDir.appendingPathComponent("cTerm.app/Contents/Helpers/cterm")
-        try XCTSkipUnless(
-            FileManager.default.isExecutableFile(atPath: appBin.path)
-                && FileManager.default.isExecutableFile(atPath: muxBin.path),
-            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
-        )
-        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: cliBin.path))
-
-        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
-        let muxSock = "/tmp/cterm-cli-eof-\(runID).sock"
-        let muxProc = Process()
-        muxProc.executableURL = muxBin
-        muxProc.arguments = ["serve", "--socket", muxSock]
-        muxProc.standardOutput = FileHandle.nullDevice
-        muxProc.standardError = FileHandle.nullDevice
-        try muxProc.run()
-        defer {
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
-        }
-        guard Self.waitForFile(muxSock, timeoutSeconds: 5.0) else {
-            return XCTFail("cterm-mux failed to bind \(muxSock)")
-        }
+        let d = try launchIsolatedCliDaemon(tag: "eof")
+        defer { d.stop() }
+        let cliBin = d.cliBin
+        let muxSock = d.muxSock
 
         let env = Self.cliBaseEnvironment()
 
@@ -1973,7 +1934,7 @@ final class ControlServerTests: XCTestCase {
         defer { close(legacyFD) }
         func sendRaw(_ msg: MuxMessage) throws {
             let data = try MuxFrameEncoder.control(msg)
-            try data.withUnsafeBytes { raw in
+            data.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 var offset = 0
                 while offset < raw.count {

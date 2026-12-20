@@ -598,6 +598,8 @@ nonisolated enum MuxMessage: Codable, Sendable {
     case paneClearApplied(paneID: MuxPaneID, kind: MuxClearKind)
     case paneProcessSnapshot(paneID: MuxPaneID, metadata: MuxProcessMetadata)
     case paneProcessMetadata(paneID: MuxPaneID, metadata: MuxProcessMetadata)
+    /// `keepOpen == true` instructs the viewer to retain the exited pane (either user `--keep-open`
+    /// or an ephemeral control pane retained briefly by the daemon until retirement).
     case paneExit(paneID: MuxPaneID, status: Int32, keepOpen: Bool? = nil)
     case tspApplied(MuxTspApplied)
     case tspInteraction(MuxTspInteraction)
@@ -644,10 +646,9 @@ nonisolated enum MuxMessage: Codable, Sendable {
         requestID: UUID,
         windowID: MuxWindowID,
         tabID: MuxTabID,
-        paneID: MuxPaneID,
-        manifest: MuxWorkspaceManifest
+        paneID: MuxPaneID
     )
-    case controlOk(requestID: UUID, manifest: MuxWorkspaceManifest?, outputSeq: UInt64? = nil)
+    case controlOk(requestID: UUID, outputSeq: UInt64? = nil)
     case controlReadScreenResult(
         requestID: UUID,
         paneID: MuxPaneID,
@@ -663,8 +664,8 @@ nonisolated enum MuxMessage: Codable, Sendable {
         exitedStatus: Int32?,
         atPrompt: Bool,
         lastOutputAgeMs: Int,
-        awaitingOutputAfterInput: Bool? = nil,
-        outputSeq: UInt64? = nil
+        awaitingOutputAfterInput: Bool,
+        outputSeq: UInt64
     )
     case controlOutputAfterInput(paneID: MuxPaneID, outputSeq: UInt64)
     case controlPromptStart(paneID: MuxPaneID)

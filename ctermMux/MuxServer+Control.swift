@@ -72,7 +72,7 @@ extension MuxServer {
         if !retiring.isEmpty {
             _ = retirePanes(retiring)
         }
-        send(.controlOk(requestID: requestID, manifest: manifest), to: candidate)
+        send(.controlOk(requestID: requestID), to: candidate)
         if let gui = client, gui.attached {
             send(
                 .workspaceSync(
@@ -404,8 +404,7 @@ extension MuxServer {
             requestID: requestID,
             windowID: windowID,
             tabID: tabID,
-            paneID: pane.id,
-            manifest: manifest
+            paneID: pane.id
         ), to: candidate)
         if let gui = client, gui.attached {
             send(
@@ -695,12 +694,12 @@ extension MuxServer {
         }
         let seqBeforeSend = pane.outputSequence
         if data.isEmpty {
-            send(.controlOk(requestID: requestID, manifest: nil, outputSeq: seqBeforeSend), to: candidate)
+            send(.controlOk(requestID: requestID, outputSeq: seqBeforeSend), to: candidate)
             return
         }
         switch pane.input(data) {
         case .accepted:
-            send(.controlOk(requestID: requestID, manifest: nil, outputSeq: seqBeforeSend), to: candidate)
+            send(.controlOk(requestID: requestID, outputSeq: seqBeforeSend), to: candidate)
         case .backpressured:
             sendControlError(
                 requestID: requestID,

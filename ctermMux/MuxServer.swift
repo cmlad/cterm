@@ -532,7 +532,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
 
     private func authorizeControl(_ candidate: Client, requestID: UUID) {
         if candidate.role == .control, candidate.attached {
-            send(.controlOk(requestID: requestID, manifest: nil), to: candidate)
+            send(.controlOk(requestID: requestID), to: candidate)
             return
         }
         guard candidate.role == .handshake else {
@@ -553,7 +553,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
         candidate.attached = true
         hasAttached = true
         controlClients[ObjectIdentifier(candidate)] = candidate
-        send(.controlOk(requestID: requestID, manifest: nil), to: candidate)
+        send(.controlOk(requestID: requestID), to: candidate)
     }
 
     private func bootstrapAll(to candidate: Client) {
@@ -1026,7 +1026,6 @@ nonisolated final class MuxServer: @unchecked Sendable {
 
     func validLayout(_ next: MuxWorkspaceManifest) -> Bool {
         (try? MuxManifestValidator.validate(next)) == Set(panes.keys)
-            && manifestFitsProtocolFrame(next)
     }
 
     @discardableResult

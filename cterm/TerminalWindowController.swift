@@ -475,21 +475,24 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     func replaceQuickOmpSession(resume: Bool) {
         guard isQuickOmp, session.structuralMutationEnabled,
               let oldTabID = tabs.first?.id,
-              var (workspace, windowIndex) = structuralProposal() else { return }
+              structuralProposal() != nil else { return }
         let paneID = MuxPaneID()
         let tabID = MuxTabID()
         do {
             let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_WINDOW, paneID: paneID)
             surface.queueInitialInput(QuickOmp.launchCommand(resume: resume))
-            workspace.windows[windowIndex].tabs = [MuxTabManifest(
-                id: tabID,
-                customTitle: nil,
-                root: .pane(paneID),
-                focusedPaneID: paneID,
-                zoomedPaneID: nil
-            )]
-            workspace.windows[windowIndex].selectedTabID = tabID
-            session.proposeStructuralChange(workspace) { [weak self, surface] _ in
+            session.proposeStructuralChange(proposal: { [weak self] in
+                guard var (workspace, windowIndex) = self?.structuralProposal() else { return nil }
+                workspace.windows[windowIndex].tabs = [MuxTabManifest(
+                    id: tabID,
+                    customTitle: nil,
+                    root: .pane(paneID),
+                    focusedPaneID: paneID,
+                    zoomedPaneID: nil
+                )]
+                workspace.windows[windowIndex].selectedTabID = tabID
+                return workspace
+            }) { [weak self, surface] _ in
                 guard let self else {
                     surface.shutdown()
                     return
@@ -919,17 +922,22 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             if openInNewTab {
                 let tabID = MuxTabID()
                 let insertAt = tabIndex + 1
-                workspace.windows[windowIndex].tabs.insert(MuxTabManifest(
-                    id: tabID,
-                    customTitle: nil,
-                    root: .pane(paneID),
-                    focusedPaneID: paneID,
-                    zoomedPaneID: nil
-                ), at: insertAt)
-                workspace.windows[windowIndex].selectedTabID = tabID
+                let sourcePaneID = source.paneID
                 session.proposeStructuralChange(
-                    workspace,
-                    launchSources: [paneID: source.paneID]
+                    launchSources: [paneID: sourcePaneID],
+                    proposal: { [weak self] in
+                        guard var (workspace, windowIndex) = self?.structuralProposal() else { return nil }
+                        let clampedIndex = min(insertAt, workspace.windows[windowIndex].tabs.count)
+                        workspace.windows[windowIndex].tabs.insert(MuxTabManifest(
+                            id: tabID,
+                            customTitle: nil,
+                            root: .pane(paneID),
+                            focusedPaneID: paneID,
+                            zoomedPaneID: nil
+                        ), at: clampedIndex)
+                        workspace.windows[windowIndex].selectedTabID = tabID
+                        return workspace
+                    }
                 ) { [weak self, newSurface] _ in
                     guard let self else {
                         newSurface.shutdown()
@@ -948,29 +956,37 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             }
 
             let targetTab = tabs[tabIndex]
+            let targetTabID = targetTab.id
+            let sourcePaneID = source.paneID
             let axis: PaneTree<GhosttySurfaceView>.Axis =
                 direction == "down" ? .stacked : .sideBySide
             let muxAxis: MuxSplitAxis = axis == .sideBySide ? .sideBySide : .stacked
-            guard let manifestTabIndex = workspace.windows[windowIndex].tabs.firstIndex(
-                where: { $0.id == targetTab.id }
-            ) else {
+            guard workspace.windows[windowIndex].tabs.contains(where: { $0.id == targetTabID }) else {
                 newSurface.shutdown()
                 return .error(kind: "not_found", message: "Source tab disappeared before split")
             }
             let replacement = MuxPaneNode.split(
                 axis: muxAxis,
                 firstFraction: 0.5,
-                first: .pane(source.paneID),
+                first: .pane(sourcePaneID),
                 second: .pane(paneID)
             )
-            workspace.windows[windowIndex].tabs[manifestTabIndex].root =
-                workspace.windows[windowIndex].tabs[manifestTabIndex].root.replacing(
-                    source.paneID,
-                    with: replacement
-                )
-            workspace.windows[windowIndex].tabs[manifestTabIndex].focusedPaneID = paneID
-            workspace.windows[windowIndex].tabs[manifestTabIndex].zoomedPaneID = nil
-            session.proposeStructuralChange(workspace) { [weak self, weak source, newSurface] _ in
+            session.proposeStructuralChange(proposal: { [weak self] in
+                guard var (workspace, windowIndex) = self?.structuralProposal(),
+                      let manifestTabIndex = workspace.windows[windowIndex].tabs.firstIndex(
+                        where: { $0.id == targetTabID }
+                      ),
+                      workspace.windows[windowIndex].tabs[manifestTabIndex].root.paneIDs.contains(sourcePaneID)
+                else { return nil }
+                workspace.windows[windowIndex].tabs[manifestTabIndex].root =
+                    workspace.windows[windowIndex].tabs[manifestTabIndex].root.replacing(
+                        sourcePaneID,
+                        with: replacement
+                    )
+                workspace.windows[windowIndex].tabs[manifestTabIndex].focusedPaneID = paneID
+                workspace.windows[windowIndex].tabs[manifestTabIndex].zoomedPaneID = nil
+                return workspace
+            }) { [weak self, weak source, newSurface] _ in
                 guard let self, let source,
                       let tab = self.tabs.first(where: { $0.id == targetTab.id }) else {
                     newSurface.shutdown()

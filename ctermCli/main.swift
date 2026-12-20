@@ -374,7 +374,7 @@ private func runOneshotCommand(conn: ControlConnection, args: [String]) throws -
     try common.validateCommand(required: true)
     let launch = common.makePaneLaunch()
 
-    let created: (windowID: MuxWindowID, tabID: MuxTabID, paneID: MuxPaneID, manifest: MuxWorkspaceManifest)
+    let created: (windowID: MuxWindowID, tabID: MuxTabID, paneID: MuxPaneID)
     if useSplit {
         let (manifest, panes) = try conn.list()
         let selector = splitTarget ?? "@self"
@@ -430,7 +430,7 @@ private struct CreatedPaneJSON: Encodable {
 
 private func finishCreatedPane(
     conn: ControlConnection,
-    created: (windowID: MuxWindowID, tabID: MuxTabID, paneID: MuxPaneID, manifest: MuxWorkspaceManifest),
+    created: (windowID: MuxWindowID, tabID: MuxTabID, paneID: MuxPaneID),
     link: Bool,
     closeOnEOF: Bool,
     json: Bool
@@ -881,7 +881,7 @@ private func runFocus(conn: ControlConnection, args: [String]) throws -> Int32 {
     }
     let (manifest, panes) = try conn.list()
     let paneID = try PaneAddressResolver.resolvePane(selector, manifest: manifest, panes: panes)
-    _ = try conn.focus(paneID: paneID)
+    try conn.focus(paneID: paneID)
     if json {
         try printJSON(OkResultJSON(ok: true, target: paneID.rawValue.uuidString))
     }
@@ -933,7 +933,7 @@ private func runTab(conn: ControlConnection, args: [String]) throws -> Int32 {
 
     let (manifest, panes) = try conn.list()
     let resolved = try PaneAddressResolver.resolveTab(tabSelector, manifest: manifest, panes: panes)
-    _ = try conn.renameTab(tabID: resolved.tab.id, title: newTitle)
+    try conn.renameTab(tabID: resolved.tab.id, title: newTitle)
     if json {
         try printJSON(OkResultJSON(ok: true, target: resolved.tab.id.rawValue.uuidString))
     }
@@ -994,7 +994,7 @@ private func runClose(conn: ControlConnection, args: [String]) throws -> Int32 {
         }
     }
 
-    _ = try conn.closePanes(targetIDs)
+    try conn.closePanes(targetIDs)
     if json {
         try printJSON(CloseResultJSON(ok: true, closedPaneIDs: targetIDs.map(\.rawValue.uuidString)))
     }

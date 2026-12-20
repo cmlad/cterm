@@ -1029,14 +1029,43 @@ final class MuxTests: XCTestCase {
         let reqID = UUID()
         try sendAll(try MuxFrameEncoder.control(.controlAttach(requestID: reqID)), fd: fd)
         let ok = try receiveMessages(fd: fd, decoder: &decoder) {
-            if case .controlOk(let id, _, _) = $0 { return id == reqID }
+            if case .controlOk(let id, _) = $0 { return id == reqID }
             return false
         }
-        XCTAssertTrue(ok.contains { if case .controlOk(let id, _, _) = $0 { return id == reqID }; return false })
+        XCTAssertTrue(ok.contains { if case .controlOk(let id, _) = $0 { return id == reqID }; return false })
         return (fd, decoder)
     }
 
-    /// Finding 1: barrier-driven ordering test ensuring a stale GUI structuralCommit
+    private func openGuiConnection(
+        socketPath: String,
+        capabilities: [String]? = [MuxCapability.workspaceSync],
+        awaitAttachReady: Bool = false
+    ) throws -> (fd: Int32, decoder: MuxFrameDecoder, manifest: MuxWorkspaceManifest, revision: UInt64?) {
+        let fd = try connectUnixSocket(path: socketPath, timeout: 5.0)
+        var decoder = MuxFrameDecoder()
+        try sendAll(try MuxFrameEncoder.control(
+            .clientHello(major: MuxProtocolVersion.major, capabilities: capabilities)
+        ), fd: fd)
+        _ = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: fd)
+        var attachedManifest: MuxWorkspaceManifest?
+        var attachedRevision: UInt64?
+        _ = try receiveMessages(fd: fd, decoder: &decoder) { msg in
+            if case .attachManifest(let m, let rev) = msg {
+                attachedManifest = m
+                attachedRevision = rev
+                return !awaitAttachReady
+            }
+            if awaitAttachReady, case .attachReady = msg { return true }
+            return false
+        }
+        return (fd, decoder, try XCTUnwrap(attachedManifest), attachedRevision)
+    }
+
+    /// Barrier-driven ordering test ensuring a stale GUI structuralCommit
     /// cannot clobber an acknowledged CLI tab rename, and succeeds cleanly once recomputed.
     func testStaleGuiStructuralCommitRejectedAndRecomputedPreservesCliRename() throws {
         let daemon = try launchIsolatedDaemon()
@@ -1045,25 +1074,8 @@ final class MuxTests: XCTestCase {
             try? FileManager.default.removeItem(at: daemon.directory)
         }
 
-        let guiFD = try connectUnixSocket(path: daemon.socketPath, timeout: 2)
+        var (guiFD, guiDecoder, _, rev0) = try openGuiConnection(socketPath: daemon.socketPath)
         defer { close(guiFD) }
-        var guiDecoder = MuxFrameDecoder()
-        try sendAll(try MuxFrameEncoder.control(
-            .clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync])
-        ), fd: guiFD)
-        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
-            if case .serverHello = $0 { return true }
-            return false
-        }
-        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: guiFD)
-        let attachMsgs = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
-            if case .attachManifest = $0 { return true }
-            return false
-        }
-        let rev0 = try XCTUnwrap(attachMsgs.compactMap { msg -> UInt64? in
-            if case .attachManifest(_, let rev) = msg { return rev }
-            return nil
-        }.last)
 
         let pane1 = MuxPaneID()
         let baseManifest = manifest(panes: [pane1])
@@ -1100,10 +1112,10 @@ final class MuxTests: XCTestCase {
         let renameReq = UUID()
         try sendAll(try MuxFrameEncoder.control(.controlRenameTab(requestID: renameReq, tabID: tab1ID, title: "CliRenamed")), fd: ctrlFD)
         let renameReply = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
-            if case .controlOk(let id, _, _) = $0 { return id == renameReq }
+            if case .controlOk(let id, _) = $0 { return id == renameReq }
             return false
         }
-        XCTAssertTrue(renameReply.contains { if case .controlOk(let id, _, _) = $0 { return id == renameReq }; return false })
+        XCTAssertTrue(renameReply.contains { if case .controlOk(let id, _) = $0 { return id == renameReq }; return false })
 
         // Barrier step 2: BEFORE reading workspaceSync on guiFD, GUI submits Cmd-T stamped with stale rev1
         // and the old untitled tab1 snapshot.
@@ -1160,7 +1172,7 @@ final class MuxTests: XCTestCase {
         })
     }
 
-    /// Finding 5: oversized workspace mutations must be rejected before committing so the
+    /// Oversized workspace mutations must be rejected before committing so the
     /// workspace remains listable and attachable.
     func testOversizedManifestMutationRejectedWithoutCorruptingWorkspace() throws {
         let daemon = try launchIsolatedDaemon()
@@ -1179,11 +1191,11 @@ final class MuxTests: XCTestCase {
                 requestID: req, windowID: nil, title: title, launch: launch, focus: false, subscribe: false, ephemeral: false
             )), fd: ctrlFD)
             let msgs = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
-                if case .controlCreateResult(let id, _, _, _, _) = $0 { return id == req }
+                if case .controlCreateResult(let id, _, _, _) = $0 { return id == req }
                 return false
             }
             return try XCTUnwrap(msgs.compactMap {
-                if case .controlCreateResult(let id, _, let tabID, _, _) = $0, id == req { return tabID }
+                if case .controlCreateResult(let id, _, let tabID, _) = $0, id == req { return tabID }
                 return nil
             }.last)
         }
@@ -1196,18 +1208,18 @@ final class MuxTests: XCTestCase {
         let r1 = UUID()
         try sendAll(try MuxFrameEncoder.control(.controlRenameTab(requestID: r1, tabID: tab1, title: bigTitle1)), fd: ctrlFD)
         let r1Msgs = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
-            if case .controlOk(let id, _, _) = $0 { return id == r1 }
+            if case .controlOk(let id, _) = $0 { return id == r1 }
             if case .controlError(let id, _) = $0 { return id == r1 }
             return false
         }
-        XCTAssertTrue(r1Msgs.contains { if case .controlOk(let id, _, _) = $0 { return id == r1 }; return false })
+        XCTAssertTrue(r1Msgs.contains { if case .controlOk(let id, _) = $0 { return id == r1 }; return false })
 
         // Rename tab2 to another ~2 MiB -> aggregate manifest exceeds frame cap and MUST fail pre-commit.
         let bigTitle2 = String(repeating: "B", count: 2 * 1024 * 1024)
         let r2 = UUID()
         try sendAll(try MuxFrameEncoder.control(.controlRenameTab(requestID: r2, tabID: tab2, title: bigTitle2)), fd: ctrlFD)
         let r2Msgs = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
-            if case .controlOk(let id, _, _) = $0 { return id == r2 }
+            if case .controlOk(let id, _) = $0 { return id == r2 }
             if case .controlError(let id, _) = $0 { return id == r2 }
             return false
         }
@@ -1230,25 +1242,12 @@ final class MuxTests: XCTestCase {
         XCTAssertEqual(listedManifest.windows[0].tabs[0].customTitle?.count, bigTitle1.count)
         XCTAssertEqual(listedManifest.windows[0].tabs[1].customTitle, "small-2")
 
-        let guiFD = try connectUnixSocket(path: daemon.socketPath, timeout: 2)
+        let (guiFD, _, attachedM, _) = try openGuiConnection(socketPath: daemon.socketPath)
         defer { close(guiFD) }
-        var guiDecoder = MuxFrameDecoder()
-        try sendAll(try MuxFrameEncoder.control(
-            .clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync])
-        ), fd: guiFD)
-        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
-            if case .serverHello = $0 { return true }
-            return false
-        }
-        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: guiFD)
-        let attachMsgs = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
-            if case .attachManifest = $0 { return true }
-            return false
-        }
-        XCTAssertTrue(attachMsgs.contains { if case .attachManifest = $0 { return true }; return false })
+        XCTAssertEqual(attachedM.paneIDs.count, 2)
     }
 
-    /// Finding 8: a control connection sending `.attach` must be rejected without displacing
+    /// A control connection sending `.attach` must be rejected without displacing
     /// the GUI viewer or leaking ephemeral pane leases on disconnect.
     func testControlConnectionCannotSwitchToGuiRoleOrLeakEphemeralLease() throws {
         let daemon = try launchIsolatedDaemon()
@@ -1258,21 +1257,8 @@ final class MuxTests: XCTestCase {
         }
 
         // Attach GUI viewer with 1 pane.
-        let guiFD = try connectUnixSocket(path: daemon.socketPath, timeout: 2)
+        var (guiFD, guiDecoder, _, _) = try openGuiConnection(socketPath: daemon.socketPath)
         defer { close(guiFD) }
-        var guiDecoder = MuxFrameDecoder()
-        try sendAll(try MuxFrameEncoder.control(
-            .clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync])
-        ), fd: guiFD)
-        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
-            if case .serverHello = $0 { return true }
-            return false
-        }
-        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: guiFD)
-        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
-            if case .attachManifest = $0 { return true }
-            return false
-        }
         let basePane = MuxPaneID()
         try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
             id: UUID(),
@@ -1308,7 +1294,7 @@ final class MuxTests: XCTestCase {
             ephemeral: true
         )), fd: ctrlFD)
         _ = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
-            if case .controlCreateResult(let id, _, _, _, _) = $0 { return id == createReq }
+            if case .controlCreateResult(let id, _, _, _) = $0 { return id == createReq }
             return false
         }
 
@@ -1337,8 +1323,8 @@ final class MuxTests: XCTestCase {
         })
     }
 
-    /// Cycle 2 Finding 7: A legacy GUI without workspaceSync must be rejected when attaching during
-    /// an active ephemeral lease, whereas a modern workspaceSync GUI attaches and receives sync on release.
+    /// A legacy GUI without workspaceSync must be rejected when attaching during an active ephemeral
+    /// lease, whereas a modern workspaceSync GUI attaches and receives sync when the lease ends.
     func testLegacyGuiAttachRejectedDuringActiveEphemeralLeaseAndModernGuiSyncsOnDisconnect() throws {
         let daemon = try launchIsolatedDaemon()
         defer {
@@ -1365,7 +1351,7 @@ final class MuxTests: XCTestCase {
             ephemeral: true
         )), fd: ctrlFD)
         _ = try receiveMessages(fd: ctrlFD, decoder: &ctrlDecoder) {
-            if case .controlCreateResult(let id, _, _, _, _) = $0 { return id == createReq }
+            if case .controlCreateResult(let id, _, _, _) = $0 { return id == createReq }
             return false
         }
 
@@ -1387,23 +1373,9 @@ final class MuxTests: XCTestCase {
         }, "Legacy GUI must be rejected during an active ephemeral lease")
 
         // 3. Modern GUI (with workspaceSync) attaches during the lease and receives sync when lease ends.
-        let guiFD = try connectUnixSocket(path: daemon.socketPath, timeout: 5.0)
+        var (guiFD, guiDecoder, attachedM, _) = try openGuiConnection(socketPath: daemon.socketPath)
         defer { close(guiFD) }
-        var guiDecoder = MuxFrameDecoder()
-        try sendAll(try MuxFrameEncoder.control(
-            .clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync])
-        ), fd: guiFD)
-        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
-            if case .serverHello = $0 { return true }; return false
-        }
-        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: guiFD)
-        let attachMsgs = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
-            if case .attachManifest = $0 { return true }; return false
-        }
-        XCTAssertTrue(attachMsgs.contains {
-            if case .attachManifest(let m, _) = $0 { return m.paneIDs == [ephPane] }
-            return false
-        })
+        XCTAssertEqual(attachedM.paneIDs, [ephPane])
 
         // Disconnect lease owner; modern GUI receives workspaceSync removing ephPane with requestFocus == nil.
         close(ctrlFD)
@@ -1419,9 +1391,9 @@ final class MuxTests: XCTestCase {
         })
     }
 
-    /// Cycle 2 Finding 1 & Finding 2: A backpressured subscriber closed during retirePanes must not
-    /// reenter a half-applied structuralCommit or publish workspaceSync before structuralResult,
-    /// and non-focusing vs focusing control mutations set workspaceSync.requestFocus accurately.
+    /// A backpressured subscriber closed during retirePanes must not reenter a half-applied
+    /// structuralCommit or publish workspaceSync before structuralResult, and non-focusing vs
+    /// focusing control mutations must set workspaceSync.requestFocus accurately.
     func testBackpressuredSubscriberDuringRetirementDoesNotReenterHalfAppliedCommit() throws {
         let daemon = try launchIsolatedDaemon()
         defer {
@@ -1430,19 +1402,11 @@ final class MuxTests: XCTestCase {
         }
 
         // 1. Attach modern GUI with 4 sleeping panes (3 to retire together, 1 anchor).
-        let guiFD = try connectUnixSocket(path: daemon.socketPath, timeout: 5.0)
+        var (guiFD, guiDecoder, _, _) = try openGuiConnection(
+            socketPath: daemon.socketPath,
+            awaitAttachReady: true
+        )
         defer { close(guiFD) }
-        var guiDecoder = MuxFrameDecoder()
-        try sendAll(try MuxFrameEncoder.control(
-            .clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync])
-        ), fd: guiFD)
-        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
-            if case .serverHello = $0 { return true }; return false
-        }
-        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: guiFD)
-        _ = try receiveMessages(fd: guiFD, decoder: &guiDecoder) {
-            if case .attachReady = $0 { return true }; return false
-        }
 
         let anchorPane = MuxPaneID()
         let retirePanesList = [MuxPaneID(), MuxPaneID(), MuxPaneID()]
@@ -1500,7 +1464,7 @@ final class MuxTests: XCTestCase {
             ephemeral: true
         )), fd: ctrlAFD)
         _ = try receiveMessages(fd: ctrlAFD, decoder: &ctrlADecoder) {
-            if case .controlCreateResult(let id, _, _, _, _) = $0 { return id == reqEph }
+            if case .controlCreateResult(let id, _, _, _) = $0 { return id == reqEph }
             return false
         }
         var syncedManifest: MuxWorkspaceManifest?
@@ -1548,7 +1512,7 @@ final class MuxTests: XCTestCase {
             return false
         })
         let listFrameSize = try MuxFrameEncoder.control(probeMsg).count
-        let okFrameSize = try MuxFrameEncoder.control(.controlOk(requestID: UUID(), manifest: nil, outputSeq: 0)).count
+        let okFrameSize = try MuxFrameEncoder.control(.controlOk(requestID: UUID(), outputSeq: 0)).count
 
         // Stop reading ctrlAFD and saturate its server outbound queue right up to the edge
         // (kernel AF_UNIX SO_SNDBUF absorbs 8192 bytes before EAGAIN).
@@ -1650,18 +1614,30 @@ final class MuxTests: XCTestCase {
         XCTAssertTrue(seenEphRetiredSync, "Backpressured ctrlA must have been closed by retirePanes and ephA retired")
         XCTAssertFalse(workspaceSyncBeforeResult, "workspaceSync must never precede structuralResult during commit retirement")
 
-        // Verify control client B's queued create succeeded cleanly against a consistent post-retirement manifest.
+        // Verify control client B's queued create succeeded cleanly and list reflects the consistent post-retirement manifest.
         let bReply = try receiveMessages(fd: ctrlBFD, decoder: &ctrlBDecoder) {
-            if case .controlCreateResult(let id, _, _, _, _) = $0 { return id == queuedReq }
+            if case .controlCreateResult(let id, _, _, _) = $0 { return id == queuedReq }
             if case .controlError(let id, _) = $0 { return id == queuedReq }
             return false
         }
         XCTAssertTrue(bReply.contains {
-            if case .controlCreateResult(let id, _, _, let p, let m) = $0 {
-                return id == queuedReq && p == queuedPane && !m.paneIDs.contains(ephA)
-                    && Set(retirePanesList).isDisjoint(with: Set(m.paneIDs))
+            if case .controlCreateResult(let id, _, _, let p) = $0 {
+                return id == queuedReq && p == queuedPane
             }
             return false
         }, "Queued mutation B must succeed against a consistent post-retirement manifest")
+        let finalListReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlList(requestID: finalListReq)), fd: ctrlBFD)
+        let finalList = try receiveMessages(fd: ctrlBFD, decoder: &ctrlBDecoder) {
+            if case .controlListResult(let id, _, _) = $0 { return id == finalListReq }
+            return false
+        }
+        XCTAssertTrue(finalList.contains {
+            if case .controlListResult(let id, let m, _) = $0 {
+                return id == finalListReq && m.paneIDs.contains(queuedPane) && !m.paneIDs.contains(ephA)
+                    && Set(retirePanesList).isDisjoint(with: Set(m.paneIDs))
+            }
+            return false
+        }, "Final workspace manifest must include queuedB and exclude retired panes and ephA")
     }
 }

@@ -341,31 +341,44 @@ final class MuxWorkspaceSession: MuxClientDelegate {
               sourceWindow.tabs.indices.contains(tabIndex) else { return }
         let movedManifest = sourceWindow.tabs[tabIndex]
 
-        if let hit = tabDropTarget(at: screenPoint, excluding: source),
-           let destinationWindow = hit.controller.manifest() {
-            var proposed = authoritativeWorkspaceManifest
-            guard let sourceIndex = proposed.windows.firstIndex(where: { $0.id == sourceWindow.id }),
-                  let destinationIndex = proposed.windows.firstIndex(where: { $0.id == destinationWindow.id })
-            else { return }
-            proposed.windows[sourceIndex] = sourceWindow
-            proposed.windows[destinationIndex] = destinationWindow
-            proposed.windows[sourceIndex].tabs.remove(at: tabIndex)
-            if proposed.windows[sourceIndex].tabs.isEmpty {
-                proposed.windows.remove(at: sourceIndex)
-            } else if proposed.windows[sourceIndex].selectedTabID == movedManifest.id {
-                proposed.windows[sourceIndex].selectedTabID =
-                    proposed.windows[sourceIndex].tabs[min(tabIndex, proposed.windows[sourceIndex].tabs.count - 1)].id
-            }
-            guard let adjustedDestinationIndex = proposed.windows.firstIndex(
-                where: { $0.id == destinationWindow.id }
-            ) else { return }
-            let insertion = min(hit.index, proposed.windows[adjustedDestinationIndex].tabs.count)
-            proposed.windows[adjustedDestinationIndex].tabs.insert(movedManifest, at: insertion)
-            proposed.windows[adjustedDestinationIndex].selectedTabID = movedManifest.id
-            proposeStructuralChange(proposed) { [weak self, weak source, weak destination = hit.controller] _ in
+        if let hit = tabDropTarget(at: screenPoint, excluding: source) {
+            let sourceWindowID = sourceWindow.id
+            let destinationWindowID = hit.controller.muxWindowID
+            let movedTabID = movedManifest.id
+            let requestedIndex = hit.index
+            proposeStructuralChange(proposal: { [weak self, weak source, weak destination = hit.controller] in
                 guard let self, let source, let destination,
-                      let tab = source.detachTab(id: movedManifest.id) else { return }
-                destination.insertExistingTab(tab, at: insertion)
+                      let currentSource = source.manifest(),
+                      let currentDestination = destination.manifest() else { return nil }
+                var proposed = self.authoritativeWorkspaceManifest
+                guard let sourceIndex = proposed.windows.firstIndex(where: { $0.id == sourceWindowID }),
+                      let destinationIndex = proposed.windows.firstIndex(where: { $0.id == destinationWindowID })
+                else { return nil }
+                proposed.windows[sourceIndex] = currentSource
+                proposed.windows[destinationIndex] = currentDestination
+                guard let currentTabIndex = proposed.windows[sourceIndex].tabs.firstIndex(where: { $0.id == movedTabID }) else {
+                    return nil
+                }
+                let moving = proposed.windows[sourceIndex].tabs.remove(at: currentTabIndex)
+                if proposed.windows[sourceIndex].tabs.isEmpty {
+                    proposed.windows.remove(at: sourceIndex)
+                } else if proposed.windows[sourceIndex].selectedTabID == movedTabID {
+                    proposed.windows[sourceIndex].selectedTabID =
+                        proposed.windows[sourceIndex].tabs[
+                            min(currentTabIndex, proposed.windows[sourceIndex].tabs.count - 1)
+                        ].id
+                }
+                guard let adjustedDestinationIndex = proposed.windows.firstIndex(
+                    where: { $0.id == destinationWindowID }
+                ) else { return nil }
+                let insertion = min(requestedIndex, proposed.windows[adjustedDestinationIndex].tabs.count)
+                proposed.windows[adjustedDestinationIndex].tabs.insert(moving, at: insertion)
+                proposed.windows[adjustedDestinationIndex].selectedTabID = movedTabID
+                return proposed
+            }) { [weak self, weak source, weak destination = hit.controller] _ in
+                guard let self, let source, let destination,
+                      let tab = source.detachTab(id: movedTabID) else { return }
+                destination.insertExistingTab(tab, at: min(requestedIndex, destination.tabs.count))
                 if source.tabs.isEmpty { source.window?.close() }
                 self.workspaceDidChange()
             }
@@ -385,30 +398,40 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             origin.y = max(screenFrame.minY, min(screenFrame.maxY - windowSize.height, origin.y))
         }
         let newWindowID = MuxWindowID()
-        var proposed = authoritativeWorkspaceManifest
-        guard let sourceIndex = proposed.windows.firstIndex(where: { $0.id == sourceWindow.id }) else { return }
-        proposed.windows[sourceIndex] = sourceWindow
-        proposed.windows[sourceIndex].tabs.remove(at: tabIndex)
-        if proposed.windows[sourceIndex].selectedTabID == movedManifest.id {
-            proposed.windows[sourceIndex].selectedTabID =
-                proposed.windows[sourceIndex].tabs[min(tabIndex, proposed.windows[sourceIndex].tabs.count - 1)].id
-        }
-        proposed.windows.append(MuxWindowManifest(
-            id: newWindowID,
-            frame: MuxRect(x: origin.x, y: origin.y, width: windowSize.width, height: windowSize.height),
-            tabs: [movedManifest],
-            selectedTabID: movedManifest.id
-        ))
-        proposeStructuralChange(proposed) { [weak self, weak source] _ in
-            guard let self, let source, let tab = source.detachTab(id: movedManifest.id) else { return }
+        let sourceWindowID = sourceWindow.id
+        let movedTabID = movedManifest.id
+        let finalOrigin = origin
+        proposeStructuralChange(proposal: { [weak self, weak source] in
+            guard let self, let source, let currentSource = source.manifest() else { return nil }
+            var proposed = self.authoritativeWorkspaceManifest
+            guard let sourceIndex = proposed.windows.firstIndex(where: { $0.id == sourceWindowID }) else { return nil }
+            proposed.windows[sourceIndex] = currentSource
+            guard let currentTabIndex = proposed.windows[sourceIndex].tabs.firstIndex(where: { $0.id == movedTabID }),
+                  proposed.windows[sourceIndex].tabs.count > 1 else { return nil }
+            let moving = proposed.windows[sourceIndex].tabs.remove(at: currentTabIndex)
+            if proposed.windows[sourceIndex].selectedTabID == movedTabID {
+                proposed.windows[sourceIndex].selectedTabID =
+                    proposed.windows[sourceIndex].tabs[
+                        min(currentTabIndex, proposed.windows[sourceIndex].tabs.count - 1)
+                    ].id
+            }
+            proposed.windows.append(MuxWindowManifest(
+                id: newWindowID,
+                frame: MuxRect(x: finalOrigin.x, y: finalOrigin.y, width: windowSize.width, height: windowSize.height),
+                tabs: [moving],
+                selectedTabID: movedTabID
+            ))
+            return proposed
+        }) { [weak self, weak source] _ in
+            guard let self, let source, let tab = source.detachTab(id: movedTabID) else { return }
             let controller = TerminalWindowController(
                 runtime: self.runtime,
                 session: self,
                 existingTab: tab,
-                windowOrigin: origin,
+                windowOrigin: finalOrigin,
                 muxWindowID: newWindowID
             )
-            guard let window = controller.window else { return }
+            guard controller.window != nil else { return }
             self.windowControllers[ObjectIdentifier(controller)] = controller
             self.presentWindow(controller, makeKey: true)
             controller.selectTab(at: 0)
@@ -456,22 +479,6 @@ final class MuxWorkspaceSession: MuxClientDelegate {
     }
 
     func proposeStructuralChange(
-        _ proposed: MuxWorkspaceManifest,
-        launchSources: [MuxPaneID: MuxPaneID] = [:],
-        apply: @escaping (MuxWorkspaceManifest) -> Void,
-        reject: @escaping () -> Void = {}
-    ) {
-        submitStructuralChange(
-            proposed: proposed,
-            launchSources: launchSources,
-            recompute: nil,
-            retriesRemaining: 0,
-            apply: apply,
-            reject: reject
-        )
-    }
-
-    func proposeStructuralChange(
         launchSources: [MuxPaneID: MuxPaneID] = [:],
         proposal: @escaping () -> MuxWorkspaceManifest?,
         apply: @escaping (MuxWorkspaceManifest) -> Void,
@@ -499,10 +506,6 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         apply: @escaping (MuxWorkspaceManifest) -> Void,
         reject: @escaping () -> Void
     ) {
-        guard !isDetaching, pendingStructuralCommit == nil else {
-            reject()
-            return
-        }
         latestWorkspaceProjection = nil
         let authoritative = muxClient.manifest
         let oldPanes = Set(authoritative.paneIDs)
@@ -568,13 +571,6 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         appDelegate.updateDockBadge()
     }
 
-    private func manifestRemovingPanes(
-        _ paneIDs: Set<MuxPaneID>,
-        from manifest: MuxWorkspaceManifest
-    ) -> MuxWorkspaceManifest {
-        manifest.removing(paneIDs: paneIDs)
-    }
-
     private func scheduleExitedPaneCleanup() {
         guard muxAttachReady, !isDetaching, pendingStructuralCommit == nil else { return }
         exitedPaneIDs.formIntersection(Set(muxClient.manifest.paneIDs))
@@ -584,8 +580,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         }
         let removing = exitedPaneIDs
         proposeStructuralChange(proposal: { [weak self] in
-            guard let self else { return nil }
-            return self.manifestRemovingPanes(removing, from: self.muxClient.manifest)
+            self?.muxClient.manifest.removing(paneIDs: removing)
         }) { [weak self] _ in
             self?.applyAcceptedPaneRemoval(removing)
         }

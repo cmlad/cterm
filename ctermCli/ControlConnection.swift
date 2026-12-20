@@ -338,7 +338,7 @@ nonisolated final class ControlConnection {
         switch resolvedHost {
         case .local(let endpoint):
             if endpoint.isDefault {
-                let muxPath = Self.resolveLocalMuxExecutable(environment: environment)
+                let muxPath = Self.resolveLocalMuxExecutable()
                 let argv = [muxPath, "proxy"]
                 let cArgs: [UnsafePointer<CChar>?] = argv.map { UnsafePointer(strdup($0)) } + [nil]
                 defer { for arg in cArgs { free(UnsafeMutablePointer(mutating: arg)) } }
@@ -383,23 +383,12 @@ nonisolated final class ControlConnection {
         }
     }
 
-    private static func resolveLocalMuxExecutable(environment: [String: String]) -> String {
-        if let override = environment["CTERM_MUX_PATH"], !override.isEmpty {
-            return override
-        }
+    private static func resolveLocalMuxExecutable() -> String {
         let selfPath = MuxPeerTransport.resolvedSelfExecutablePath()
         let selfDir = (selfPath as NSString).deletingLastPathComponent
         // Inside cTerm.app/Contents/Helpers/cterm -> ../MacOS/cterm-mux
-        let bundleMacOS = ((selfDir as NSString).deletingLastPathComponent as NSString)
+        return ((selfDir as NSString).deletingLastPathComponent as NSString)
             .appendingPathComponent("MacOS/cterm-mux")
-        if FileManager.default.isExecutableFile(atPath: bundleMacOS) {
-            return bundleMacOS
-        }
-        let sameDir = (selfDir as NSString).appendingPathComponent("cterm-mux")
-        if FileManager.default.isExecutableFile(atPath: sameDir) {
-            return sameDir
-        }
-        return bundleMacOS
     }
 
     private static func connectUnixSocketDirect(path: String) throws -> Int32 {
@@ -818,8 +807,8 @@ nonisolated final class ControlConnection {
     private static func replyRequestID(of message: MuxMessage) -> UUID? {
         switch message {
         case .controlListResult(let id, _, _): id
-        case .controlCreateResult(let id, _, _, _, _): id
-        case .controlOk(let id, _, _): id
+        case .controlCreateResult(let id, _, _, _): id
+        case .controlOk(let id, _): id
         case .controlReadScreenResult(let id, _, _, _, _, _, _): id
         case .controlSubscribeResult(let id, _, _, _, _, _, _): id
         case .controlError(let id, _): id
@@ -846,7 +835,7 @@ nonisolated final class ControlConnection {
         focus: Bool,
         subscribe: Bool,
         ephemeral: Bool
-    ) throws -> (windowID: MuxWindowID, tabID: MuxTabID, paneID: MuxPaneID, manifest: MuxWorkspaceManifest) {
+    ) throws -> (windowID: MuxWindowID, tabID: MuxTabID, paneID: MuxPaneID) {
         let reqID = UUID()
         try sendControl(.controlCreateTab(
             requestID: reqID,
@@ -858,10 +847,10 @@ nonisolated final class ControlConnection {
             ephemeral: ephemeral
         ))
         let reply = try awaitReply(requestID: reqID)
-        guard case .controlCreateResult(_, let winID, let tabID, let paneID, let manifest) = reply else {
+        guard case .controlCreateResult(_, let winID, let tabID, let paneID) = reply else {
             throw ControlConnectionError.protocolError("Unexpected reply to controlCreateTab.")
         }
-        return (winID, tabID, paneID, manifest)
+        return (winID, tabID, paneID)
     }
 
     func splitPane(
@@ -872,7 +861,7 @@ nonisolated final class ControlConnection {
         focus: Bool,
         subscribe: Bool,
         ephemeral: Bool
-    ) throws -> (windowID: MuxWindowID, tabID: MuxTabID, paneID: MuxPaneID, manifest: MuxWorkspaceManifest) {
+    ) throws -> (windowID: MuxWindowID, tabID: MuxTabID, paneID: MuxPaneID) {
         let reqID = UUID()
         try sendControl(.controlSplitPane(
             requestID: reqID,
@@ -885,44 +874,38 @@ nonisolated final class ControlConnection {
             ephemeral: ephemeral
         ))
         let reply = try awaitReply(requestID: reqID)
-        guard case .controlCreateResult(_, let winID, let tabID, let paneID, let manifest) = reply else {
+        guard case .controlCreateResult(_, let winID, let tabID, let paneID) = reply else {
             throw ControlConnectionError.protocolError("Unexpected reply to controlSplitPane.")
         }
-        return (winID, tabID, paneID, manifest)
+        return (winID, tabID, paneID)
     }
 
-    @discardableResult
-    func focus(paneID: MuxPaneID) throws -> MuxWorkspaceManifest {
+    func focus(paneID: MuxPaneID) throws {
         let reqID = UUID()
         try sendControl(.controlFocus(requestID: reqID, paneID: paneID))
         let reply = try awaitReply(requestID: reqID)
-        guard case .controlOk(_, let manifest, _) = reply, let manifest else {
+        guard case .controlOk = reply else {
             throw ControlConnectionError.protocolError("Unexpected reply to controlFocus.")
         }
-        return manifest
     }
 
-    @discardableResult
-    func renameTab(tabID: MuxTabID, title: String?) throws -> MuxWorkspaceManifest {
+    func renameTab(tabID: MuxTabID, title: String?) throws {
         let reqID = UUID()
         try sendControl(.controlRenameTab(requestID: reqID, tabID: tabID, title: title))
         let reply = try awaitReply(requestID: reqID)
-        guard case .controlOk(_, let manifest, _) = reply, let manifest else {
+        guard case .controlOk = reply else {
             throw ControlConnectionError.protocolError("Unexpected reply to controlRenameTab.")
         }
-        return manifest
     }
 
-    @discardableResult
-    func closePanes(_ paneIDs: [MuxPaneID], timeoutMs: Int = 30_000) throws -> MuxWorkspaceManifest {
+    func closePanes(_ paneIDs: [MuxPaneID], timeoutMs: Int = 30_000) throws {
         let reqID = UUID()
         let frame = try MuxFrameEncoder.control(.controlClose(requestID: reqID, paneIDs: paneIDs))
         try writeAll(frame, timeoutMs: min(timeoutMs, 15_000))
         let reply = try awaitReply(requestID: reqID, timeoutMs: timeoutMs)
-        guard case .controlOk(_, let manifest, _) = reply, let manifest else {
+        guard case .controlOk = reply else {
             throw ControlConnectionError.protocolError("Unexpected reply to controlClose.")
         }
-        return manifest
     }
 
     @discardableResult
@@ -930,7 +913,7 @@ nonisolated final class ControlConnection {
         let reqID = UUID()
         try sendControl(.controlSend(requestID: reqID, paneID: paneID, data: data))
         let reply = try awaitReply(requestID: reqID)
-        guard case .controlOk(_, _, let outputSeq) = reply else {
+        guard case .controlOk(_, let outputSeq) = reply else {
             throw ControlConnectionError.protocolError("Unexpected reply to controlSend.")
         }
         return outputSeq
@@ -962,7 +945,7 @@ nonisolated final class ControlConnection {
     func subscribe(
         paneID: MuxPaneID,
         includeScreen: Bool
-    ) throws -> (exitedStatus: Int32?, atPrompt: Bool, lastOutputAgeMs: Int, awaitingOutputAfterInput: Bool, outputSeq: UInt64?) {
+    ) throws -> (exitedStatus: Int32?, atPrompt: Bool, lastOutputAgeMs: Int, awaitingOutputAfterInput: Bool, outputSeq: UInt64) {
         let reqID = UUID()
         try sendControl(.controlSubscribe(requestID: reqID, paneID: paneID, includeScreen: includeScreen))
         let reply = try awaitReply(requestID: reqID)
@@ -971,12 +954,12 @@ nonisolated final class ControlConnection {
         ) = reply else {
             throw ControlConnectionError.protocolError("Unexpected reply to controlSubscribe.")
         }
-        return (exitedStatus, atPrompt, lastOutputAgeMs, awaitingOutput ?? false, outputSeq)
+        return (exitedStatus, atPrompt, lastOutputAgeMs, awaitingOutput, outputSeq)
     }
 
     private func closeEphemeralIgnoringNotFound(_ paneID: MuxPaneID, timeoutMs: Int = 2_000) {
         do {
-            _ = try closePanes([paneID], timeoutMs: max(100, timeoutMs))
+            try closePanes([paneID], timeoutMs: max(100, timeoutMs))
         } catch ControlConnectionError.serverError(let code, _) where code == "notFound" {
             // Already closed.
         } catch {
@@ -1213,7 +1196,7 @@ nonisolated final class ControlConnection {
                         try drainPaneDisplayFrames(for: paneID) { stdoutQueue.append($0) }
                         finalExitStatus = status ?? 0
                         break
-                    case .controlOk(let reqID, _, _) where reqID == pendingCloseRequestID:
+                    case .controlOk(let reqID, _) where reqID == pendingCloseRequestID:
                         pendingCloseRequestID = nil
                         try drainPaneDisplayFrames(for: paneID) { stdoutQueue.append($0) }
                         finalExitStatus = 0
@@ -1326,7 +1309,7 @@ nonisolated final class ControlConnection {
                 return WaitOutcome(exitCode: 1, reason: "exited", paneExitStatus: status)
             }
         case .output:
-            if let sinceSeq, let currentSeq = sub.outputSeq, currentSeq > sinceSeq {
+            if let sinceSeq, sub.outputSeq > sinceSeq {
                 return WaitOutcome(exitCode: 0, reason: "output", paneExitStatus: nil)
             }
             if let status = sub.exitedStatus {
