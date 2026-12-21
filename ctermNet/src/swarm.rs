@@ -567,9 +567,11 @@ fn forget_local_state(state: &StateDir, check: impl FnOnce() -> Result<()>) -> R
         check()?;
         state.remove_files(LEGACY_STATE.iter().copied().chain([
             "pairing.json",
+            "pairing-seq",
             "pairing-outcome.json",
             "addresses",
             "serve-addrs",
+            "serve-ready",
             "relay",
             "relay-ca.der",
             "swarm.log",
@@ -585,7 +587,7 @@ pub async fn leave(state: &StateDir, forget_only: bool) -> Result<()> {
         return forget_local_state(state, || Ok(()));
     }
 
-    pair::cancel_offer(state)?;
+    pair::cancel_offer(state).await?;
     let (key, local) = state.with_lock("swarm.lock", || {
         Ok((state.existing_node_key()?, load_state_swarm(state)?))
     })?;

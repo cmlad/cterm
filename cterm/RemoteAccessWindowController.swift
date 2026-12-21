@@ -485,7 +485,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                     onCode: { [weak self] code in
                         guard let self else { return }
                         guard self.isWindowOpen else {
-                            try? self.access.cancelPairing()
+                            let secret = Self.parseSecret(code)
+                            Task { @MainActor in try? await self.access.cancelPairing(secret: secret) }
                             return
                         }
                         guard self.offerGeneration == gen else { return }
@@ -628,9 +629,6 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                     self.setStatus(self.joinStatus, warning)
                 }
             }
-            if access.hostingEnabled {
-                return await Task.detached { RemoteAccess.firewallWarning() }.value ?? ""
-            }
             return ""
         }
     }
@@ -656,9 +654,24 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         setStatus(hostingStatus, enabled ? "Starting remote access…" : "Stopping remote access…")
         run(hostingCheckbox, status: hostingStatus) { [access] _ in
             try await access.setHostingEnabled(enabled)
-            guard enabled else { return "" }
-            return await Task.detached { RemoteAccess.firewallWarning() }.value ?? ""
+            return ""
         }
+    }
+
+    private static func parseSecret(_ code: String) -> String? {
+        guard let comps = URLComponents(string: code),
+              comps.scheme == "cterm",
+              comps.host == "pair",
+              let items = comps.queryItems else {
+            return nil
+        }
+        var secret: String?
+        for item in items where item.name == "s" {
+            if secret != nil { return nil }
+            secret = item.value
+        }
+        guard let sec = secret, !sec.isEmpty else { return nil }
+        return sec
     }
 
     private static func parseJoinPreview(_ code: String) -> (inviterID: String, inviterName: String)? {
@@ -671,7 +684,6 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         var version: String?
         var inviterID: String?
         var inviterName: String?
-        var secret: String?
         for item in items {
             switch item.name {
             case "v":
@@ -683,16 +695,13 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             case "name":
                 if inviterName != nil { return nil }
                 inviterName = item.value
-            case "s":
-                if secret != nil { return nil }
-                secret = item.value
             default:
                 break
             }
         }
         guard version == "2",
               let id = inviterID, id.count == 64, id.allSatisfy(\.isHexDigit),
-              let sec = secret, !sec.isEmpty else {
+              parseSecret(code) != nil else {
             return nil
         }
         return (id, (inviterName?.isEmpty == false ? inviterName! : "Hosting Mac"))
@@ -790,12 +799,15 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         offerGeneration &+= 1
         pairingTask?.cancel()
         pairingTask = nil
+        let closingSecret = pairingCode.flatMap(Self.parseSecret)
         pairingCode = nil
         // Keep the durable outcome for the next visible refresh, not a hidden task.
-        do {
-            try access.cancelPairing()
-        } catch {
-            setStatus(joinStatus, error.localizedDescription)
+        Task { @MainActor in
+            do {
+                try await access.cancelPairing(secret: closingSecret)
+            } catch {
+                setStatus(joinStatus, error.localizedDescription)
+            }
         }
     }
 }

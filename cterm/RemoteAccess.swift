@@ -326,7 +326,7 @@ final class RemoteAccess {
             }
         } else {
             // An unconfirmed admission must not prevent disabling hosting.
-            try? cancelPairing()
+            try? await cancelPairing()
             do {
                 try await stopServe()
             } catch {
@@ -345,9 +345,9 @@ final class RemoteAccess {
 
     func removeRelayAndLeaveMesh(forgetOnly: Bool) async throws {
         if forgetOnly {
-            try? cancelPairing()
+            try? await cancelPairing()
         } else {
-            try cancelPairing()
+            try await cancelPairing()
         }
         try await stopServe()
         UserDefaults.standard.set(false, forKey: Self.hostingKey)
@@ -373,27 +373,31 @@ final class RemoteAccess {
 
     func shutdown() {
         stopSwarmWatcher()
-        try? cancelPairing()
+        offerProcess?.terminate()
+        offerProcess = nil
+        if FileManager.default.fileExists(atPath: statePath("pairing.json")) {
+            _ = try? Self.runNet(["offer-cancel"])
+        }
         devServe?.terminate()
         devServe = nil
     }
 
     func restartServe() async throws {
-        let addrsPath = statePath("serve-addrs")
+        let readyPath = statePath("serve-ready")
         #if CTERM_DEV
         if let running = devServe, running.isRunning {
             running.terminate()
             await Task.detached { running.waitUntilExit() }.value
         }
         devServe = nil
-        try? FileManager.default.removeItem(atPath: addrsPath)
+        try? FileManager.default.removeItem(atPath: readyPath)
         try startServe()
         #else
         let service = SMAppService.agent(plistName: Self.agentPlistName)
         if service.status == .enabled {
             try await service.unregister()
         }
-        try? FileManager.default.removeItem(atPath: addrsPath)
+        try? FileManager.default.removeItem(atPath: readyPath)
         try service.register()
         guard service.status == .enabled else {
             if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
@@ -403,13 +407,12 @@ final class RemoteAccess {
 
         let deadline = Date().addingTimeInterval(10.0)
         while Date() < deadline {
-            if let data = FileManager.default.contents(atPath: addrsPath),
-               !String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if FileManager.default.fileExists(atPath: readyPath) {
                 return
             }
             try? await Task.sleep(for: .milliseconds(50))
         }
-        throw RemoteAccessError("cterm-net serve did not publish listen addresses within 10 seconds.")
+        throw RemoteAccessError("cterm-net serve did not become ready within 10 seconds.")
     }
 
     private func startServe() throws {
@@ -449,44 +452,16 @@ final class RemoteAccess {
         #endif
     }
 
-    nonisolated static func firewallWarning() -> String? {
-        let tool = "/usr/libexec/ApplicationFirewall/socketfilterfw"
-        func run(_ args: [String]) -> String {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: tool)
-            process.arguments = args
-            let out = Pipe()
-            process.standardOutput = out
-            process.standardError = FileHandle.nullDevice
-            guard (try? process.run()) != nil else { return "" }
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return String(decoding: data, as: UTF8.self)
-        }
-        guard run(["--getglobalstate"]).contains("enabled") else { return nil }
-        let path = MuxPeerTransport.executablePath()
-        let lines = run(["--listapps"]).components(separatedBy: "\n")
-        if let index = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).hasSuffix(" : \(path)") }),
-           index + 1 < lines.count, lines[index + 1].contains("Allow") {
-            return nil
-        }
-        return "The macOS firewall has not allowed cterm-net to accept connections: choose Allow when macOS asks, or add \(path) under System Settings › Network › Firewall › Options. Until then devices reach this Mac only through the relay, and joining fails."
-    }
-
     // MARK: - Swarm Join Offers (v=2)
 
     func startJoinOffer(
         onCode: @escaping @MainActor (String) -> Void,
         onPending: @escaping @MainActor (PendingJoin) -> Void
     ) async throws -> (id: String, label: String)? {
-        try cancelPairing()
+        try await cancelPairing()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: MuxPeerTransport.executablePath())
-        var args = ["--state-dir", MuxPeerTransport.stateDirectory, "offer", "--wait", "--label", localName]
-        if !hostingEnabled {
-            args.append("--standalone")
-        }
-        process.arguments = args
+        process.arguments = ["--state-dir", MuxPeerTransport.stateDirectory, "offer", "--label", localName]
         let out = Pipe()
         let err = Pipe()
         process.standardOutput = out
@@ -556,10 +531,16 @@ final class RemoteAccess {
         _ = try await net(["offer-decide", "--secret", secret, "--id", id, flag])
     }
 
-    func cancelPairing() throws {
-        offerProcess?.terminate()
-        offerProcess = nil
-        _ = try Self.runNet(["offer-cancel"])
+    func cancelPairing(secret: String? = nil) async throws {
+        if secret == nil {
+            offerProcess?.terminate()
+            offerProcess = nil
+        }
+        var args = ["offer-cancel"]
+        if let secret {
+            args.append(contentsOf: ["--secret", secret])
+        }
+        _ = try await net(args)
     }
 
     func joinSwarm(code rawCode: String, expectedInviterID: String? = nil, serves: Bool) async throws -> SwarmStatus {

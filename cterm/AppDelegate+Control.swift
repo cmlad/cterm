@@ -129,7 +129,7 @@ extension AppDelegate {
                 for await first in code.stream {
                     return ["ok": true, "code": first]
                 }
-                return ["ok": false, "error": "cterm-net offer printed no code (is hosting on?)"]
+                return ["ok": false, "error": "cterm-net offer printed no code"]
             case "offer_decide":
                 let secret = command["secret"] as? String ?? ""
                 let id = command["id"] as? String ?? ""
@@ -137,7 +137,7 @@ extension AppDelegate {
                 try await access.decideJoinOffer(secret: secret, id: id, approve: approve)
                 return ["ok": true]
             case "offer_cancel":
-                try access.cancelPairing()
+                try await access.cancelPairing()
                 return ["ok": true]
             case "pair_with":
                 let status = try await access.joinSwarm(

@@ -36,7 +36,7 @@ pub use crate::control::CONTROL_PORT_OFFSET;
 
 /// Running relay server + pinned HTTPS control listener (`relay_port + 1`).
 pub struct RelayHandle {
-    server: Server,
+    server: Option<Server>,
     control_addr: SocketAddr,
     control_shutdown: tokio::sync::watch::Sender<bool>,
     control_task: JoinHandle<()>,
@@ -46,11 +46,11 @@ pub struct RelayHandle {
 
 impl RelayHandle {
     pub fn https_addr(&self) -> Option<SocketAddr> {
-        self.server.https_addr()
+        self.server.as_ref().and_then(Server::https_addr)
     }
 
     pub fn quic_addr(&self) -> Option<SocketAddr> {
-        self.server.quic_addr()
+        self.server.as_ref().and_then(Server::quic_addr)
     }
 
     pub fn control_addr(&self) -> SocketAddr {
@@ -58,7 +58,9 @@ impl RelayHandle {
     }
 
     pub async fn join(&mut self) -> Result<()> {
-        self.server.join().await??;
+        if let Some(server) = self.server.as_mut() {
+            server.join().await??;
+        }
         Ok(())
     }
 }
@@ -68,6 +70,13 @@ impl Drop for RelayHandle {
         let _ = self.control_shutdown.send(true);
         self.control_task.abort();
         self.eviction_task.abort();
+        if let Some(server) = self.server.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move {
+                let _ = server.shutdown().await;
+            });
+        }
     }
 }
 
@@ -115,7 +124,7 @@ pub async fn spawn(ip: IpAddr, dir: &Path, listen: SocketAddr) -> Result<RelayHa
     let clients = server.relay_service().expect("relay configured").clients().clone();
     let eviction_task = tokio::spawn(async move { store.relay_admissions.evict(&clients).await });
     Ok(RelayHandle {
-        server,
+        server: Some(server),
         control_addr,
         control_shutdown,
         control_task,

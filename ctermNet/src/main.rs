@@ -10,7 +10,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use iroh::Watcher;
 use cterm_net::{
     control::{ControlClient, ControlError, LeaseConfig, LeaseEvent, RevokeReason, spawn_lease_watcher},
     dial::{self, DialError},
@@ -26,8 +25,8 @@ const USAGE: &str = "usage: cterm-net [--state-dir DIR] <command>
   id                               print this machine's node id
   serve [--mux PATH]               accept swarm members (runs `cterm-mux proxy` per connection)
   dial [--addr IP:PORT]... <id>    connect stdin/stdout to a swarm host's mux
-  offer [--label L] [--wait]       print a v=2 join code; --wait prints pending/paired events
-  offer-cancel                     invalidate an offer; reports admissions already submitted
+  offer [--label L]                print a v=2 join code and wait, printing pending/paired events
+  offer-cancel [--secret S]        invalidate an offer; reports admissions already submitted
   offer-reconcile                  settle an interrupted approval and print its outcome
   offer-decide --secret S --id ID (--approve | --reject)
                                    approve or reject a pending join request
@@ -62,8 +61,8 @@ impl Args {
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--wait" | "--standalone" | "--serves" | "--refresh" | "--strict" | "--approve"
-                | "--reject" | "--forget-only" => {
+                "--serves" | "--refresh" | "--strict" | "--approve" | "--reject"
+                | "--forget-only" => {
                     switches.push(arg)
                 }
                 "-h" | "--help" => bail!("{USAGE}"),
@@ -153,93 +152,42 @@ async fn run() -> Result<ExitCode> {
             });
         }
         "offer" => {
-            let state = Arc::new(args.state()?);
+            let state = args.state()?;
             let label = match args.get("label") {
                 Some(label) => label.to_string(),
                 None => hostname(),
             };
-            let wait = args.has("--wait");
-            let standalone = args.has("--standalone");
-            let mut ephemeral: Option<(iroh::Endpoint, tokio::task::JoinHandle<()>)> = None;
-            let code = if wait && (standalone || !state.path("serve-addrs").exists()) {
-                let endpoint = cterm_net::endpoint::bind(
-                    &state,
-                    &[cterm_net::endpoint::PAIR_ALPN],
-                    cterm_net::endpoint::Relay::Configured,
-                )
-                .await?;
-                let mut watcher = endpoint.watch_addr();
-                let addrs: Vec<SocketAddr> = tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        let current: Vec<SocketAddr> = watcher.get().ip_addrs().copied().take(8).collect();
-                        if !current.is_empty() {
-                            return current;
-                        }
-                        if watcher.updated().await.is_err() {
-                            return Vec::new();
-                        }
-                    }
-                })
-                .await
-                .unwrap_or_default();
-                let code = pair::offer_with_addrs(&state, &label, OFFER_TTL, addrs)?;
-                let accept_endpoint = endpoint.clone();
-                let accept_state = state.clone();
-                let accept_task = tokio::spawn(async move {
-                    while let Some(incoming) = accept_endpoint.accept().await {
-                        let st = accept_state.clone();
-                        tokio::spawn(async move {
-                            let Ok(accepting) = incoming.accept() else { return };
-                            let Ok(conn) = accepting.await else { return };
-                            if conn.alpn() == cterm_net::endpoint::PAIR_ALPN {
-                                if let Err(err) = pair::accept(&st, conn).await {
-                                    eprintln!("cterm-net: pair accept: {err:#}");
-                                }
-                            }
-                        });
-                    }
-                });
-                ephemeral = Some((endpoint, accept_task));
-                code
-            } else {
-                pair::offer(&state, &label, OFFER_TTL)?
-            };
+            let code = pair::offer(&state, &label, OFFER_TTL).await?;
             println!("{}", code.encode());
             let _ = std::io::stdout().flush();
-            if wait {
-                let wait_secret = code.secret.clone();
-                let outcome = pair::wait_offer(&state, &wait_secret, |id, label, serves| {
-                    let ev = serde_json::json!({
-                        "event": "pending",
-                        "secret": wait_secret,
-                        "id": id.to_string(),
-                        "label": label,
-                        "serves": serves,
-                    });
-                    println!("{ev}");
+            let wait_secret = code.secret.clone();
+            match pair::wait_offer(&state, &wait_secret, |id, label, serves| {
+                let ev = serde_json::json!({
+                    "event": "pending",
+                    "secret": wait_secret,
+                    "id": id.to_string(),
+                    "label": label,
+                    "serves": serves,
+                });
+                println!("{ev}");
+                let _ = std::io::stdout().flush();
+            })
+            .await?
+            {
+                Some((id, label)) => {
+                    println!("paired {id} {label}");
                     let _ = std::io::stdout().flush();
-                })
-                .await;
-                if let Some((endpoint, accept_task)) = ephemeral {
-                    accept_task.abort();
-                    endpoint.close().await;
                 }
-                match outcome? {
-                    Some((id, label)) => {
-                        println!("paired {id} {label}");
-                        let _ = std::io::stdout().flush();
-                    }
-                    None => {
-                        println!("expired");
-                        let _ = std::io::stdout().flush();
-                        return Ok(ExitCode::from(2));
-                    }
+                None => {
+                    println!("expired");
+                    let _ = std::io::stdout().flush();
+                    return Ok(ExitCode::from(2));
                 }
             }
         }
         "offer-cancel" => {
             let state = args.state()?;
-            pair::cancel_offer(&state)?;
+            pair::cancel_offer_matching(&state, args.get("secret")).await?;
         }
         "offer-reconcile" => {
             let state = args.state()?;

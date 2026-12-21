@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use iroh::{Endpoint, EndpointId, Watcher, endpoint::Connection};
+use iroh::{Endpoint, EndpointId, endpoint::Connection};
 use tokio::{net::UnixListener, process::Command};
 
 use crate::{
@@ -21,8 +21,7 @@ use crate::{
         spawn_lease_watcher,
     },
     dial,
-    endpoint::{self, MUX_ALPN, PAIR_ALPN, Relay},
-    pair,
+    endpoint::{self, MUX_ALPN, Relay},
     sleep::{DEFAULT_KEEP_AWAKE, SleepInhibitor},
     state::{StateDir, write_private},
     swarm::{VerifiedSwarm, load_state_swarm},
@@ -95,8 +94,9 @@ impl SessionGate {
             && sent_at + ttl > Instant::now()
     }
 
-    fn on_watcher_event(&self, event: LeaseEvent) {
-        let to_close: Vec<(Connection, &'static [u8])> = {
+    /// Returns `true` when the lease transitioned from invalid back to valid.
+    fn on_watcher_event(&self, event: LeaseEvent) -> bool {
+        let (to_close, recovered): (Vec<(Connection, &'static [u8])>, bool) = {
             let mut g = self.inner.lock().expect("session gate lock");
             match event {
                 LeaseEvent::Updated(swarm) => {
@@ -104,10 +104,11 @@ impl SessionGate {
                         g.latest = Some(swarm);
                     }
                     let Some(latest) = g.latest.as_ref() else {
-                        return;
+                        return false;
                     };
                     let self_serves = latest.members.get(&self.self_id).is_some_and(|m| m.serves);
-                    g.active
+                    let list = g
+                        .active
                         .values()
                         .filter(|(peer, _)| !self_serves || !latest.is_member(peer))
                         .map(|(_, conn)| {
@@ -118,7 +119,8 @@ impl SessionGate {
                             };
                             (conn.clone(), reason)
                         })
-                        .collect()
+                        .collect();
+                    (list, false)
                 }
                 LeaseEvent::Revoked(reason) => {
                     g.lease_valid = false;
@@ -127,17 +129,19 @@ impl SessionGate {
                         RevokeReason::PeerRevoked(_) => b"peer revoked from swarm",
                         RevokeReason::LeaseExpired(_) => b"relay freshness lease expired",
                     };
-                    g.active.values().map(|(_, conn)| (conn.clone(), msg)).collect()
+                    (g.active.values().map(|(_, conn)| (conn.clone(), msg)).collect(), false)
                 }
                 LeaseEvent::LeaseValid => {
+                    let was_invalid = !g.lease_valid;
                     g.lease_valid = true;
-                    Vec::new()
+                    (Vec::new(), was_invalid)
                 }
             }
         };
         for (conn, reason) in to_close {
             conn.close(CLOSE_NOT_AUTHORIZED.into(), reason);
         }
+        recovered
     }
 }
 
@@ -156,6 +160,7 @@ impl Drop for ConnGuard {
 
 struct DialProxySocketCleanup {
     path: PathBuf,
+    ready_path: PathBuf,
     ino: u64,
 }
 
@@ -165,6 +170,7 @@ impl Drop for DialProxySocketCleanup {
             && meta.ino() == self.ino
         {
             let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(&self.ready_path);
         }
     }
 }
@@ -181,41 +187,40 @@ pub struct Host {
 }
 
 impl Host {
-    /// Binds this machine's endpoint for serving and keeps `serve-addrs` (the direct addresses
-    /// pairing codes advertise) current.
+    /// Binds this machine's relay-only endpoint for serving and creates the `serve-ready` marker
+    /// once the local dial-proxy Unix socket is listening.
     pub async fn bind(state: Arc<StateDir>) -> Result<Self> {
         Self::bind_with_lease_config(state, LeaseConfig::default()).await
     }
 
     pub async fn bind_with_lease_config(state: Arc<StateDir>, lease: LeaseConfig) -> Result<Self> {
-        let endpoint = endpoint::bind(&state, &[MUX_ALPN, PAIR_ALPN], Relay::Configured).await?;
+        Self::bind_with_relay_and_lease(state, Relay::Configured, lease).await
+    }
+
+    pub async fn bind_with_relay_and_lease(
+        state: Arc<StateDir>,
+        relay: Relay,
+        lease: LeaseConfig,
+    ) -> Result<Self> {
+        let endpoint = endpoint::bind(&state, &[MUX_ALPN], relay).await?;
         let self_id = endpoint.id();
-        let watcher_state = state.clone();
-        let mut addrs = endpoint.watch_addr();
-        tokio::spawn(async move {
-            loop {
-                let text: String = addrs
-                    .get()
-                    .ip_addrs()
-                    .map(|addr| format!("{addr}\n"))
-                    .collect();
-                if let Err(err) = write_private(&watcher_state.path("serve-addrs"), text.as_bytes()) {
-                    eprintln!("cterm-net: writing serve-addrs: {err:#}");
-                }
-                if addrs.updated().await.is_err() {
-                    return;
-                }
-            }
-        });
+
+        let (dial_proxy_listener, dial_proxy_cleanup) = bind_dial_proxy_socket(&state)?;
+        write_private(&state.path("serve-ready"), b"ready\n")
+            .context("writing serve-ready marker")?;
 
         let initial = load_state_swarm(&state).ok().flatten();
         let gate = SessionGate::new(self_id, initial);
         let gate_cb = gate.clone();
+        let ep_cb = endpoint.clone();
         let watcher = spawn_lease_watcher(state.clone(), lease, None, None, move |ev| {
-            gate_cb.on_watcher_event(ev);
+            if gate_cb.on_watcher_event(ev) {
+                let ep = ep_cb.clone();
+                tokio::spawn(async move {
+                    ep.network_change().await;
+                });
+            }
         });
-
-        let (dial_proxy_listener, _dial_proxy_cleanup) = bind_dial_proxy_socket(&state);
 
         Ok(Self {
             endpoint,
@@ -224,8 +229,8 @@ impl Host {
             lease,
             sleep: SleepInhibitor::new(DEFAULT_KEEP_AWAKE),
             _watcher: Some(watcher),
-            dial_proxy_listener,
-            _dial_proxy_cleanup,
+            dial_proxy_listener: Some(dial_proxy_listener),
+            _dial_proxy_cleanup: Some(dial_proxy_cleanup),
         })
     }
 
@@ -276,7 +281,6 @@ impl Host {
                 let remote = conn.remote_id();
                 let result = match conn.alpn() {
                     MUX_ALPN => serve_mux(&state, &gate, &sleep, lease, conn, &mux_exe).await,
-                    PAIR_ALPN => pair::accept(&state, conn).await,
                     _ => Ok(()),
                 };
                 if let Err(err) = result {
@@ -291,24 +295,21 @@ impl Host {
     }
 }
 
-fn bind_dial_proxy_socket(state: &StateDir) -> (Option<UnixListener>, Option<DialProxySocketCleanup>) {
+fn bind_dial_proxy_socket(state: &StateDir) -> Result<(UnixListener, DialProxySocketCleanup)> {
     let sock_path = state.dial_proxy_socket_path();
     let _ = std::fs::remove_file(&sock_path);
-    match UnixListener::bind(&sock_path) {
-        Ok(listener) => {
-            if let Err(err) = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)) {
-                eprintln!("cterm-net: chmod {}: {err}", sock_path.display());
-            }
-            let cleanup = std::fs::symlink_metadata(&sock_path)
-                .ok()
-                .map(|m| DialProxySocketCleanup { path: sock_path, ino: m.ino() });
-            (Some(listener), cleanup)
-        }
-        Err(err) => {
-            eprintln!("cterm-net: binding dial proxy {}: {err}", sock_path.display());
-            (None, None)
-        }
-    }
+    let listener = UnixListener::bind(&sock_path)
+        .with_context(|| format!("binding dial proxy {}", sock_path.display()))?;
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod {}", sock_path.display()))?;
+    let meta = std::fs::symlink_metadata(&sock_path)
+        .with_context(|| format!("stat {}", sock_path.display()))?;
+    let cleanup = DialProxySocketCleanup {
+        path: sock_path,
+        ready_path: state.path("serve-ready"),
+        ino: meta.ino(),
+    };
+    Ok((listener, cleanup))
 }
 
 async fn serve_mux(

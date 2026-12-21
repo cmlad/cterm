@@ -99,9 +99,37 @@ impl World {
             .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let host = Host::bind_with_lease_config(state.clone(), lease).await.unwrap();
+        assert!(
+            host.endpoint().bound_sockets().is_empty(),
+            "production relay-only Host must have zero bound IP sockets"
+        );
         tokio::spawn(host.run(script));
-        wait_for(&state.path("serve-addrs")).await;
+        wait_for(&state.path("serve-ready")).await;
         marker
+    }
+
+    async fn host_with_direct_and_lease(
+        &self,
+        state: Arc<StateDir>,
+        lease: LeaseConfig,
+    ) -> (PathBuf, std::net::SocketAddr) {
+        let marker = self.dir.path().join(format!("mux-started-{}", id(&state)));
+        let script = self.dir.path().join(format!("fake-mux-{}", id(&state)));
+        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\nexec cat\n", marker.display()))
+            .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let host = Host::bind_with_relay_and_lease(state.clone(), Relay::ConfiguredWithDirect, lease)
+            .await
+            .unwrap();
+        let port = host
+            .endpoint()
+            .bound_sockets()
+            .first()
+            .expect("ConfiguredWithDirect must bind an IP socket")
+            .port();
+        tokio::spawn(host.run(script));
+        wait_for(&state.path("serve-ready")).await;
+        (marker, ([127, 0, 0, 1], port).into())
     }
 }
 
@@ -124,11 +152,6 @@ fn free_port_pair() -> std::net::SocketAddr {
 
 fn id(state: &StateDir) -> EndpointId {
     state.node_key().unwrap().public()
-}
-
-fn loopback_code(mut code: PairingCode) -> PairingCode {
-    code.addrs = vec![([127, 0, 0, 1], code.addrs[0].port()).into()];
-    code
 }
 
 async fn wait_for(path: &Path) {
@@ -257,18 +280,32 @@ async fn swarm_join_v2_and_mutual_mesh() {
     let world = World::new().await;
     let mac1 = world.machine("mac1", false);
     world.init_swarm(&mac1, "mac1", vec![]);
-    world.host(mac1.clone()).await;
 
+    // Join mac2 BEFORE mac1 starts serving: relay-only join requires no serve process or inbound port.
     let mac2 = Arc::new(StateDir::open(world.dir.path().join("mac2")).unwrap()); // no relay yet
-    let code = loopback_code(
-        PairingCode::decode(&pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap().encode()).unwrap(),
-    );
+    let code = PairingCode::decode(
+        &pair::offer(&mac1, "mac1", pair::OFFER_TTL).await.unwrap().encode(),
+    )
+    .unwrap();
     approve_join(mac1.clone(), &code, mac2.clone(), "mac2", true).await;
     assert_eq!(mac2.relay().unwrap(), Some(world.relay_url.clone()));
     assert!(swarm::load_state_swarm(&mac2).unwrap().is_some());
 
-    // mac2 also starts serving; verify mutual mesh (mac2 -> mac1 AND mac1 -> mac2).
-    world.host(mac2.clone()).await;
+    // Standalone relay-only endpoint binds zero IP sockets.
+    let standalone_ep = endpoint::bind(&mac2, &[], Relay::Configured).await.unwrap();
+    assert!(standalone_ep.bound_sockets().is_empty());
+    standalone_ep.close().await;
+
+    // Bind mac1's production relay-only Host; dial mac2 -> mac1 with standalone dial::connect.
+    let marker1 = world.dir.path().join(format!("mux-started-{}", id(&mac1)));
+    let script1 = world.dir.path().join(format!("fake-mux-{}", id(&mac1)));
+    std::fs::write(&script1, format!("#!/bin/sh\ntouch '{}'\nexec cat\n", marker1.display())).unwrap();
+    std::fs::set_permissions(&script1, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let host1 = Host::bind(mac1.clone()).await.unwrap();
+    assert!(host1.endpoint().bound_sockets().is_empty());
+    let ep1 = host1.endpoint().clone();
+    tokio::spawn(host1.run(script1));
+    wait_for(&mac1.path("serve-ready")).await;
 
     let mut s1 = dial::connect(mac2.clone(), id(&mac1), &[], Duration::from_secs(20)).await.unwrap();
     s1.send.write_all(b"ping1").await.unwrap();
@@ -278,8 +315,22 @@ async fn swarm_join_v2_and_mutual_mesh() {
         .unwrap()
         .unwrap();
     assert_eq!(&buf, b"ping1");
+    drop(s1);
 
-    let mut s2 = dial::connect(mac1.clone(), id(&mac2), &[], Duration::from_secs(20)).await.unwrap();
+    // mac2 also starts serving; verify mutual mesh (mac1 -> mac2 sharing host1's relay endpoint).
+    world.host(mac2.clone()).await;
+
+    let mut s2 = dial::connect_on_endpoint(
+        ep1,
+        mac1.clone(),
+        id(&mac2),
+        &[],
+        Duration::from_secs(20),
+        LeaseConfig::default(),
+        None,
+    )
+    .await
+    .unwrap();
     s2.send.write_all(b"ping2").await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), s2.recv.read_exact(&mut buf))
         .await
@@ -296,7 +347,7 @@ async fn swarm_join_v2_and_mutual_mesh() {
     assert!(pair::join(other.clone(), &code, "other", false, Some(wrong_expected)).await.is_err());
 
     // Expired offer fails.
-    let expired = loopback_code(pair::offer(&mac1, "mac1", Duration::ZERO).unwrap());
+    let expired = pair::offer(&mac1, "mac1", Duration::ZERO).await.unwrap();
     assert!(pair::join(other, &expired, "other", false, None).await.unwrap().is_none());
 }
 
@@ -335,13 +386,8 @@ async fn swarm_inflight_kick_and_independent_lease_teardown() {
     // 1. Delayed bi-stream open after QUIC handshake while mac2 is kicked on the relay:
     //    `serve_mux` runs its relay-ordered admission point after `accept_bi()` and must deny
     //    before spawning `cterm-mux`.
-    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(mac1.path("serve-addrs"))
-        .unwrap()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    let ep2 = endpoint::bind(&mac2, &[], Relay::Off).await.unwrap();
-    let addr1 = EndpointAddr::new(id(&mac1)).with_ip_addr(([127, 0, 0, 1], serve_addrs[0].port()).into());
+    let ep2 = endpoint::bind(&mac2, &[], Relay::Configured).await.unwrap();
+    let addr1 = EndpointAddr::new(id(&mac1)).with_relay_url(world.relay_url.clone());
     let conn2 = ep2.connect(addr1, MUX_ALPN).await.unwrap();
 
     // Commit kick of mac2 on the relay BEFORE mac2 opens the bi-stream.
@@ -367,7 +413,7 @@ async fn swarm_inflight_kick_and_independent_lease_teardown() {
     let mut active = dial::connect_with_lease_config(
         mac3.clone(),
         id(&mac1),
-        &[([127, 0, 0, 1], serve_addrs[0].port()).into()],
+        &[],
         Duration::from_secs(10),
         short_lease,
     )
@@ -394,7 +440,7 @@ async fn swarm_inflight_kick_and_independent_lease_teardown() {
         if let Ok(mut stream) = dial::connect_with_lease_config(
             mac3.clone(),
             id(&mac1),
-            &[([127, 0, 0, 1], serve_addrs[0].port()).into()],
+            &[],
             Duration::from_secs(5),
             short_lease,
         )
@@ -500,14 +546,13 @@ async fn swarm_concurrent_commit_409_rebase_and_kick_abort() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn swarm_offer_burn_cancel_recovery_and_already_enabled_reject() {
-    let world = World::new().await;
+    let mut world = World::new().await;
     let mac1 = world.machine("mac1", false);
     world.init_swarm(&mac1, "mac1", vec![]);
-    world.host(mac1.clone()).await;
 
-    // 1. Rejecting a pending joiner immediately burns pairing.json.
+    // 1. Rejecting a pending joiner immediately burns pairing.json and cancels on relay.
     let rejectee = Arc::new(StateDir::open(world.dir.path().join("rejectee")).unwrap());
-    let code1 = loopback_code(pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap());
+    let code1 = pair::offer(&mac1, "mac1", pair::OFFER_TTL).await.unwrap();
     let secret1 = code1.secret.clone();
     let h1 = mac1.clone();
     let w1 = tokio::spawn(async move {
@@ -524,43 +569,34 @@ async fn swarm_offer_burn_cancel_recovery_and_already_enabled_reject() {
     assert!(!mac1.path("pairing.json").exists(), "rejected offer must burn pairing.json");
 
     // 2. offer-cancel invalidates server-side offer immediately.
-    let code2 = loopback_code(pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap());
-    pair::cancel_offer(&mac1).unwrap();
+    let code2 = pair::offer(&mac1, "mac1", pair::OFFER_TTL).await.unwrap();
+    pair::cancel_offer(&mac1).await.unwrap();
     assert!(pair::join(rejectee.clone(), &code2, "rejectee", false, None).await.unwrap().is_none());
 
-    // 3. Ambiguous relay commit error path: stop relay right when joiner is approved so the real
-    //    `commit_and_mark` path hits a transport error. Verify `pairing.json` is preserved in
-    //    `committing` state (NOT deleted), then restart relay and commit joiner (simulating
-    //    response-lost-after-write), and verify joiner's retry recovers idempotently without
-    //    re-prompting or minting a duplicate epoch.
-    let mut world = world;
+    // 3a. Outage recovery: response loss after durable commit.
+    //     Commit lands on relay, then relay restarts (clearing in-memory OfferTable).
+    //     Pending pair::join recovers via fetch_full_log without a second admission or duplicate epoch.
     let joiner = Arc::new(StateDir::open(world.dir.path().join("joiner")).unwrap());
-    let code3 = loopback_code(pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap());
-    let secret3 = code3.secret.clone();
-    world.stop_relay();
+    let code3 = pair::offer(&mac1, "mac1", pair::OFFER_TTL).await.unwrap();
+    let pending_a = Arc::new(tokio::sync::Notify::new());
+    let pending_a_cb = pending_a.clone();
     let h3 = mac1.clone();
-    let s3 = secret3.clone();
-    let approve_task = tokio::spawn(async move {
-        let h_dec = h3.clone();
-        let s_dec = s3.clone();
-        pair::wait_offer(&h3, &s3, move |remote, _, _| {
-            pair::decide_offer(&h_dec, &s_dec, remote, true).unwrap();
+    let s3 = code3.secret.clone();
+    let wait_a = tokio::spawn(async move {
+        pair::wait_offer(&h3, &s3, move |_, _, _| {
+            pending_a_cb.notify_one();
         })
         .await
         .unwrap()
     });
-    // First attempt gets denied because relay transport failed during commit.
-    assert!(pair::join(joiner.clone(), &code3, "joiner", false, None).await.unwrap().is_none());
-    assert!(
-        mac1.path("pairing.json").exists(),
-        "ambiguous commit transport error must preserve pairing.json in committing state"
-    );
-    let saved_state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(mac1.path("pairing.json")).unwrap()).unwrap();
-    assert_eq!(saved_state["state"]["kind"], "committing");
+    let joiner_a = joiner.clone();
+    let code3_a = code3.clone();
+    let join_a = tokio::spawn(async move {
+        pair::join(joiner_a, &code3_a, "joiner", false, Some(code3_a.id)).await
+    });
+    pending_a.notified().await;
 
-    // Bring relay back and simulate that the earlier commit had durably landed on the relay.
-    world.restart_relay().await;
+    // Commit joiner on relay, then immediately restart relay so OfferTable is wiped.
     let key1 = mac1.node_key().unwrap();
     let client1 = ControlClient::from_state(&mac1).unwrap();
     let committed = client1
@@ -574,14 +610,52 @@ async fn swarm_offer_burn_cancel_recovery_and_already_enabled_reject() {
         .await
         .unwrap();
     assert_eq!(committed.epoch, 2);
+    world.restart_relay().await;
 
-    // Joiner retries with same EndpointId -> recovers without prompt or duplicate epoch!
-    let recovered = pair::join(joiner.clone(), &code3, "joiner", false, Some(code3.id)).await.unwrap().unwrap();
+    let recovered = join_a.await.unwrap().unwrap().expect("joiner must recover durable admission after relay restart");
     assert_eq!(recovered.epoch, 2, "must not mint a duplicate epoch on recovery");
-    assert_eq!(approve_task.await.unwrap(), Some((id(&joiner), "joiner".to_string())));
+    // Clean up local pending offer on mac1 (inviter never received commit reply in this simulation).
+    pair::cancel_offer(&mac1).await.unwrap();
+    assert!(wait_a.await.unwrap().is_none());
+    let latest = client1.pull(&mac1, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(latest.epoch, 2);
+
+    // 3b. Outage recovery: relay restarts BEFORE commit lands.
+    //     Inviter's fenced commit receives 410 Gone, joiner returns Ok(None), and joiner is not admitted.
+    let joiner_b = Arc::new(StateDir::open(world.dir.path().join("joiner-b")).unwrap());
+    let code3b = pair::offer(&mac1, "mac1", pair::OFFER_TTL).await.unwrap();
+    let pending_b = Arc::new(tokio::sync::Notify::new());
+    let pending_b_cb = pending_b.clone();
+    let h3b = mac1.clone();
+    let s3b = code3b.secret.clone();
+    let wait_b = tokio::spawn(async move {
+        pair::wait_offer(&h3b, &s3b, move |_, _, _| {
+            pending_b_cb.notify_one();
+        })
+        .await
+        .unwrap()
+    });
+    let joiner_b_task = joiner_b.clone();
+    let code3b_task = code3b.clone();
+    let join_b = tokio::spawn(async move {
+        pair::join(joiner_b_task, &code3b_task, "joiner-b", false, Some(code3b_task.id)).await
+    });
+    pending_b.notified().await;
+
+    // Restart relay while Pending (before inviter approves/commits).
+    world.restart_relay().await;
+    // Now inviter approves: wait_offer sends fenced commit, gets 410 Gone, clears local state.
+    pair::decide_offer(&mac1, &code3b.secret, id(&joiner_b), true).unwrap();
+
+    assert!(wait_b.await.unwrap().is_none(), "fenced commit after relay restart must return None (410 Gone)");
+    assert!(join_b.await.unwrap().unwrap().is_none(), "joiner must not be admitted when relay restarted before commit");
+    assert!(!mac1.path("pairing-outcome.json").exists(), "410 Gone must clear fresh pairing-outcome.json");
+    let after_b = client1.pull(&mac1, Duration::from_secs(5)).await.unwrap();
+    assert!(!after_b.is_member(&id(&joiner_b)));
+    assert_eq!(after_b.epoch, 2);
 
     // 4. Joining onto an already-swarm-enabled node is rejected immediately.
-    let code4 = loopback_code(pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap());
+    let code4 = pair::offer(&mac1, "mac1", pair::OFFER_TTL).await.unwrap();
     assert!(pair::join(joiner.clone(), &code4, "joiner", false, None).await.is_err());
 }
 
@@ -660,18 +734,7 @@ async fn swarm_relay_init_cleans_legacy_and_enforces_locks_and_fail_closed() {
     std::fs::write(mac1.path("swarm.log"), b"corrupt!\n").unwrap();
     std::fs::set_permissions(mac1.path("swarm.log"), std::fs::Permissions::from_mode(0o600)).unwrap();
 
-    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(mac1.path("serve-addrs"))
-        .unwrap()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    let res = dial::connect(
-        peer,
-        id(&mac1),
-        &[([127, 0, 0, 1], serve_addrs[0].port()).into()],
-        Duration::from_secs(10),
-    )
-    .await;
+    let res = dial::connect(peer, id(&mac1), &[], Duration::from_secs(10)).await;
     // Enrolled peer passes its own dial-side checks and connects to mac1; write to trigger
     // QUIC stream delivery so mac1's serve_mux executes load_state_swarm and rejects it.
     let mut stream = res.expect("enrolled peer should pass local dial checks and reach mac1");
@@ -943,17 +1006,11 @@ async fn swarm_serve_closes_raw_peer_when_disk_kick_persisted_during_reconnect()
         ttl: Duration::from_secs(30),
         heartbeat: Duration::from_millis(300),
     };
-    world.host_with_lease(host.clone(), long_lease).await;
+    let (_marker, direct) = world.host_with_direct_and_lease(host.clone(), long_lease).await;
 
-    // Connect a RAW peer directly (no dial-side watcher!).
-    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(host.path("serve-addrs"))
-        .unwrap()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
+    // Connect a RAW peer directly (no dial-side watcher!) so it stays open across restart_relay.
     let ep_peer = endpoint::bind(&peer, &[], Relay::Off).await.unwrap();
-    let addr_host =
-        EndpointAddr::new(id(&host)).with_ip_addr(([127, 0, 0, 1], serve_addrs[0].port()).into());
+    let addr_host = EndpointAddr::new(id(&host)).with_ip_addr(direct);
     let conn = ep_peer.connect(addr_host, MUX_ALPN).await.unwrap();
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     send.write_all(b"hi").await.unwrap();
@@ -1013,16 +1070,10 @@ async fn swarm_serve_fails_closed_when_local_key_unreadable_on_reconnect() {
         ttl: Duration::from_secs(30),
         heartbeat: Duration::from_millis(300),
     };
-    world.host_with_lease(host.clone(), long_lease).await;
+    let (_marker, direct) = world.host_with_direct_and_lease(host.clone(), long_lease).await;
 
-    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(host.path("serve-addrs"))
-        .unwrap()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
     let ep_peer = endpoint::bind(&peer, &[], Relay::Off).await.unwrap();
-    let addr_host =
-        EndpointAddr::new(id(&host)).with_ip_addr(([127, 0, 0, 1], serve_addrs[0].port()).into());
+    let addr_host = EndpointAddr::new(id(&host)).with_ip_addr(direct);
     let conn = ep_peer.connect(addr_host, MUX_ALPN).await.unwrap();
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     send.write_all(b"hi").await.unwrap();
@@ -1050,41 +1101,39 @@ async fn swarm_offer_race_two_identities_second_cannot_inherit_approval() {
     let world = World::new().await;
     let host = world.machine("host", false);
     world.init_swarm(&host, "host", vec![]);
-    world.host(host.clone()).await;
 
     let first = Arc::new(StateDir::open(world.dir.path().join("first")).unwrap());
     let second = Arc::new(StateDir::open(world.dir.path().join("second")).unwrap());
-    let code = loopback_code(pair::offer(&host, "host", pair::OFFER_TTL).unwrap());
+    let code = pair::offer(&host, "host", pair::OFFER_TTL).await.unwrap();
     let secret = code.secret.clone();
 
-    // Waiter approves ONLY `first` once pending arrives, giving `second` a window to race.
+    let pending_notify = Arc::new(tokio::sync::Notify::new());
+    let pending_cb = pending_notify.clone();
     let host_wait = host.clone();
     let first_id = id(&first);
+    let wait_secret = secret.clone();
     let wait_task = tokio::spawn(async move {
-        let h2 = host_wait.clone();
-        let s2 = secret.clone();
-        pair::wait_offer(&host_wait, &secret, move |remote, _, _| {
-            if remote == first_id {
-                std::thread::sleep(Duration::from_millis(150));
-                pair::decide_offer(&h2, &s2, remote, true).unwrap();
-            }
+        pair::wait_offer(&host_wait, &wait_secret, move |remote, _, _| {
+            assert_eq!(remote, first_id);
+            pending_cb.notify_one();
         })
         .await
         .unwrap()
     });
 
     let code_a = code.clone();
-    let code_b = code.clone();
     let j1 = tokio::spawn(async move { pair::join(first.clone(), &code_a, "first", false, None).await });
-    // Slight delay so `first` claims Pending, then `second` races with the exact same secret.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let j2 = tokio::spawn(async move { pair::join(second.clone(), &code_b, "second", false, None).await });
 
+    // Wait deterministically until `first` has claimed Pending, then race `second` with the same secret.
+    pending_notify.notified().await;
+    let r2 = pair::join(second.clone(), &code, "second", false, None).await.unwrap();
+    assert!(r2.is_none(), "racing second identity must be rejected (busy) and never inherit approval");
+
+    // Now approve `first` and verify only `first` is admitted.
+    pair::decide_offer(&host, &secret, first_id, true).unwrap();
     let r1 = j1.await.unwrap().unwrap();
-    let r2 = j2.await.unwrap().unwrap();
     assert!(r1.is_some(), "approved first identity must join");
-    assert!(r2.is_none(), "racing second identity must be rejected and never inherit approval");
-    let _ = wait_task.await.unwrap();
+    assert_eq!(wait_task.await.unwrap(), Some((first_id, "first".to_string())));
 
     let committed = swarm::load_state_swarm(&host).unwrap().unwrap();
     assert!(committed.is_member(&first_id));
@@ -1118,16 +1167,11 @@ async fn swarm_serve_enforces_self_serves_false_closes_active_and_refuses_new() 
     relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
 
     world.host(host.clone()).await;
-    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(host.path("serve-addrs"))
-        .unwrap()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    let direct = ([127, 0, 0, 1], serve_addrs[0].port()).into();
+    let host_addr = EndpointAddr::new(id(&host)).with_relay_url(world.relay_url.clone());
 
-    // Establish active raw peer connection while host.serves == true.
-    let ep_peer = endpoint::bind(&peer, &[], Relay::Off).await.unwrap();
-    let conn = ep_peer.connect(EndpointAddr::new(id(&host)).with_ip_addr(direct), MUX_ALPN).await.unwrap();
+    // Establish active raw peer connection over relay while host.serves == true.
+    let ep_peer = endpoint::bind(&peer, &[], Relay::Configured).await.unwrap();
+    let conn = ep_peer.connect(host_addr.clone(), MUX_ALPN).await.unwrap();
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     send.write_all(b"ok").await.unwrap();
     let mut b = [0u8; 2];
@@ -1152,8 +1196,8 @@ async fn swarm_serve_enforces_self_serves_false_closes_active_and_refuses_new() 
         "serve must close active connections when self.serves becomes false"
     );
 
-    // New direct connection to the still-running serve must be refused.
-    let conn2 = ep_peer.connect(EndpointAddr::new(id(&host)).with_ip_addr(direct), MUX_ALPN).await.unwrap();
+    // New connection to the still-running serve must be refused.
+    let conn2 = ep_peer.connect(host_addr, MUX_ALPN).await.unwrap();
     if let Ok((mut s2, mut r2)) = conn2.open_bi().await {
         let _ = s2.write_all(b"no").await;
         let mut buf = [0u8; 2];
@@ -1197,15 +1241,10 @@ async fn swarm_continuous_watch_enforces_local_disk_kick_on_heartbeat() {
     };
     world.host_with_lease(host.clone(), lease).await;
 
-    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(host.path("serve-addrs"))
-        .unwrap()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    let ep_peer = endpoint::bind(&peer, &[], Relay::Off).await.unwrap();
+    let ep_peer = endpoint::bind(&peer, &[], Relay::Configured).await.unwrap();
     let conn = ep_peer
         .connect(
-            EndpointAddr::new(id(&host)).with_ip_addr(([127, 0, 0, 1], serve_addrs[0].port()).into()),
+            EndpointAddr::new(id(&host)).with_relay_url(world.relay_url.clone()),
             MUX_ALPN,
         )
         .await
@@ -1233,54 +1272,58 @@ async fn swarm_continuous_watch_enforces_local_disk_kick_on_heartbeat() {
     ep_peer.close().await;
 }
 
-/// Read the actual wire reply without the stock joiner's checks or final ACK.
-async fn unacked_join(joiner: &StateDir, code: &PairingCode) -> serde_json::Value {
-    use tokio::io::AsyncBufReadExt;
-
-    let endpoint = endpoint::bind(joiner, &[], Relay::Off).await.unwrap();
-    let addr = EndpointAddr::new(code.id).with_ip_addr(code.addrs[0]);
-    let conn = endpoint.connect(addr, endpoint::PAIR_ALPN).await.unwrap();
-    let (mut send, recv) = conn.open_bi().await.unwrap();
-    let request = serde_json::json!({"secret": code.secret, "label": "guest", "serves": false});
-    send.write_all(format!("{request}\n").as_bytes()).await.unwrap();
-    let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(5), tokio::io::BufReader::new(recv).read_line(&mut line))
-        .await.unwrap().unwrap();
-    conn.close(0u32.into(), b"lost ack");
-    endpoint.close().await;
-    serde_json::from_str(&line).unwrap()
-}
-
-async fn approve_without_ack(host: Arc<StateDir>, joiner: &StateDir) -> PairingCode {
-    let code = loopback_code(pair::offer(&host, "host", pair::OFFER_TTL).unwrap());
-    let secret = code.secret.clone();
-    let waiter = tokio::spawn(async move {
-        pair::wait_offer(&host, &secret, |remote, _, _| {
-            pair::decide_offer(&host, &secret, remote, true).unwrap();
-        }).await.unwrap()
-    });
-    assert_eq!(unacked_join(joiner, &code).await["status"], "ok");
-    waiter.abort();
-    code
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn swarm_kicked_joiner_cannot_replay_unacked_offer_for_roster() {
+    use cterm_net::control::{ControlError, JoinSubmitStatus, JoinWaitStatus};
+
     let world = World::new().await;
     let host = world.machine("host", false);
     world.init_swarm(&host, "host", vec![]);
-    world.host(host.clone()).await;
     let guest = world.machine("guest", false);
-    let code = approve_without_ack(host.clone(), &guest).await;
+
+    let code = pair::offer(&host, "host", pair::OFFER_TTL).await.unwrap();
+    let secret = code.secret.clone();
+    let h_wait = host.clone();
+    let waiter = tokio::spawn(async move {
+        pair::wait_offer(&h_wait, &secret, |remote, _, _| {
+            pair::decide_offer(&h_wait, &secret, remote, true).unwrap();
+        })
+        .await
+        .unwrap()
+    });
+
+    // Guest submits join request, host admits it, then host kicks guest BEFORE guest fetches log.
+    let guest_client =
+        ControlClient::new(&world.relay_url, &world.relay_ca, guest.node_key().unwrap()).unwrap();
+    assert_eq!(
+        guest_client
+            .submit_join_request(code.id, &code.secret, "guest", false, Duration::from_secs(5))
+            .await
+            .unwrap(),
+        JoinSubmitStatus::Pending
+    );
+    assert_eq!(waiter.await.unwrap(), Some((id(&guest), "guest".to_string())));
+
     let key = host.node_key().unwrap();
-    ControlClient::from_state(&host).unwrap()
+    ControlClient::from_state(&host)
+        .unwrap()
         .commit_with_rebase(&host, Duration::from_secs(5), |cur| {
             swarm::propose_kick(cur, &key, id(&guest))
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
 
-    let reply = unacked_join(&guest, &code).await;
-    assert_eq!(reply["status"], "denied");
-    assert!(reply.get("total_entries").is_none());
+    assert_eq!(
+        guest_client
+            .wait_join_request(code.id, &code.secret, Duration::from_secs(5))
+            .await
+            .unwrap(),
+        JoinWaitStatus::Denied
+    );
+    assert!(matches!(
+        guest_client.fetch_full_log(Duration::from_secs(5)).await,
+        Err(ControlError::Revoked(_))
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1288,16 +1331,46 @@ async fn swarm_cancel_after_submit_preserves_admission_through_relay_outage() {
     let mut world = World::new().await;
     let host = world.machine("host", false);
     world.init_swarm(&host, "host", vec![]);
-    world.host(host.clone()).await;
     let guest = world.machine("guest", false);
-    approve_without_ack(host.clone(), &guest).await;
-    assert!(pair::cancel_offer(&host).is_err(), "cannot claim the submission was cancelled");
+    let key = host.node_key().unwrap();
+    let original = swarm::load_state_swarm(&host).unwrap().unwrap();
+
+    // Arrange interrupted post-commit submission explicitly: commit on relay + pairing-outcome.json.
+    let committed = ControlClient::from_state(&host)
+        .unwrap()
+        .commit_with_rebase(&host, Duration::from_secs(5), |cur| {
+            swarm::propose_add_member(
+                cur,
+                &key,
+                MemberRecord {
+                    id: id(&guest),
+                    label: "guest".into(),
+                    role: Role::Admin,
+                    serves: false,
+                },
+            )
+        })
+        .await
+        .unwrap();
+    let receipt = serde_json::json!({
+        "swarm_id": original.swarm_id,
+        "remote": id(&guest),
+        "label": "guest",
+        "epoch": committed.epoch,
+    });
+    cterm_net::state::write_private(
+        &host.path("pairing-outcome.json"),
+        receipt.to_string().as_bytes(),
+    )
+    .unwrap();
+
+    assert!(pair::cancel_offer(&host).await.is_err(), "cannot claim the submission was cancelled");
     world.stop_relay();
     assert!(pair::reconcile_offer(&host).await.is_err());
-    assert!(pair::offer(&host, "new", pair::OFFER_TTL).is_err());
+    assert!(pair::offer(&host, "new", pair::OFFER_TTL).await.is_err());
     world.restart_relay().await;
     assert_eq!(pair::reconcile_offer(&host).await.unwrap(), Some((id(&guest), "guest".into(), true)));
-    pair::offer(&host, "new", pair::OFFER_TTL).unwrap();
+    pair::offer(&host, "new", pair::OFFER_TTL).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1328,21 +1401,20 @@ async fn swarm_cancel_during_committing_prevents_recovery_admission() {
     let world = World::new().await;
     let host = world.machine("host", false);
     world.init_swarm(&host, "host", vec![]);
-    world.host(host.clone()).await;
 
     let joiner = Arc::new(StateDir::open(world.dir.path().join("joiner")).unwrap());
-    let code = loopback_code(pair::offer(&host, "host", pair::OFFER_TTL).unwrap());
+    let code = pair::offer(&host, "host", pair::OFFER_TTL).await.unwrap();
     // Put offer in `committing` without committing on relay, then cancel it.
     let committing_json = serde_json::json!({
         "secret": code.secret,
+        "seq": 1,
         "expires": u64::MAX / 2,
         "label": "host",
-        "failures": 0,
         "state": { "kind": "committing", "remote": id(&joiner).to_string(), "label": "joiner", "serves": false }
     });
     std::fs::write(host.path("pairing.json"), serde_json::to_vec(&committing_json).unwrap()).unwrap();
     std::fs::set_permissions(host.path("pairing.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
-    pair::cancel_offer(&host).unwrap();
+    pair::cancel_offer(&host).await.unwrap();
 
     assert!(pair::join(joiner.clone(), &code, "joiner", false, Some(code.id)).await.unwrap().is_none());
     let committed = swarm::load_state_swarm(&host).unwrap().unwrap();

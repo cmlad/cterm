@@ -106,7 +106,7 @@ async fn connect_with_endpoint(
     shared_endpoint: Option<Endpoint>,
     state: Arc<StateDir>,
     host: EndpointId,
-    extra: &[SocketAddr],
+    _extra: &[SocketAddr],
     timeout: Duration,
     lease: LeaseConfig,
     path_tx: Option<mpsc::UnboundedSender<&'static str>>,
@@ -143,34 +143,21 @@ async fn connect_with_endpoint(
             ControlError::PeerRevoked(id) => {
                 DialError::Denied(format!("host {id} is not an active swarm member"))
             }
-            ControlError::Conflict { .. } | ControlError::Transport(_) => {
+            ControlError::Conflict { .. }
+            | ControlError::OfferGone
+            | ControlError::Transport(_) => {
                 DialError::Unreachable(format!("relay freshness check failed: {err}"))
             }
         })?;
 
+    let relay = state
+        .relay()?
+        .ok_or_else(|| DialError::Unreachable("no relay configured".into()))?;
     let endpoint = match shared_endpoint {
         Some(ep) => ep,
         None => endpoint::bind(&state, &[], Relay::Configured).await?,
     };
-    let mut addr = EndpointAddr::new(host);
-    if let Some(relay) = state.relay()? {
-        addr = addr.with_relay_url(relay);
-    }
-    let mut seen_addrs = Vec::new();
-    if let Some(remembered) = state.addresses()?.get(&host) {
-        for &a in remembered {
-            if !seen_addrs.contains(&a) {
-                seen_addrs.push(a);
-                addr = addr.with_ip_addr(a);
-            }
-        }
-    }
-    for &extra in extra {
-        if !seen_addrs.contains(&extra) {
-            seen_addrs.push(extra);
-            addr = addr.with_ip_addr(extra);
-        }
-    }
+    let addr = EndpointAddr::new(host).with_relay_url(relay);
     let connect_budget = deadline.saturating_duration_since(Instant::now());
     if connect_budget.is_zero() {
         return Err(DialError::Unreachable(format!("{host}: no answer within {timeout:?}")));
@@ -202,7 +189,9 @@ async fn connect_with_endpoint(
                 ControlError::PeerRevoked(id) => {
                     DialError::Denied(format!("host {id} is not an active swarm member"))
                 }
-                ControlError::Conflict { .. } | ControlError::Transport(_) => {
+                ControlError::Conflict { .. }
+                | ControlError::OfferGone
+                | ControlError::Transport(_) => {
                     DialError::Unreachable(format!("relay freshness check failed: {err}"))
                 }
             });
