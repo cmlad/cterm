@@ -35,7 +35,16 @@ const MAX_WATCH_LINE_BYTES: usize = 512 * 1024;
 #[cfg(feature = "relay")]
 const DEFAULT_BATCH_BYTE_BUDGET: usize = 2 * 1024 * 1024;
 const AUTH_SIGN_DOMAIN: &[u8] = b"cterm-relay-auth-v1\0";
+const JOIN_CHALLENGE_PROOF_DOMAIN: &[u8] = b"cterm-join-challenge-v1\0";
 const WATCH_UPGRADE_PROTO: &str = "cterm-watch-v1";
+
+fn join_challenge_proof(secret_hash: &blake3::Hash, joiner: &EndpointId) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(JOIN_CHALLENGE_PROOF_DOMAIN);
+    hasher.update(secret_hash.as_bytes());
+    hasher.update(joiner.as_bytes());
+    hasher.finalize()
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct LeaseConfig {
@@ -158,6 +167,7 @@ pub struct OfferWaitResp {
 struct JoinChallengeReq {
     id: String,
     inviter: String,
+    proof: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -546,12 +556,16 @@ impl ControlClient {
     async fn fetch_join_challenge_by(
         &self,
         inviter: EndpointId,
+        secret: &str,
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>, ControlError> {
         let mut tls = self.connect_tls_by(deadline).await?;
+        let secret_hash = blake3::hash(secret.as_bytes());
+        let proof = join_challenge_proof(&secret_hash, &self.key.public()).to_hex().to_string();
         let req_body = serde_json::to_vec(&JoinChallengeReq {
             id: self.key.public().to_string(),
             inviter: inviter.to_string(),
+            proof,
         })
         .context("serializing join challenge request")?;
         let req = format!(
@@ -590,12 +604,13 @@ impl ControlClient {
     async fn join_authed_request_by(
         &self,
         inviter: EndpointId,
+        secret: &str,
         method: &str,
         path_and_query: &str,
         body: &[u8],
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>, ControlError> {
-        let Some(challenge) = self.fetch_join_challenge_by(inviter, deadline).await? else {
+        let Some(challenge) = self.fetch_join_challenge_by(inviter, secret, deadline).await? else {
             return Ok(None);
         };
         let (status, resp_body) = self
@@ -1019,7 +1034,7 @@ impl ControlClient {
         })
         .context("serializing join submit request")?;
         let Some(resp_body) = self
-            .join_authed_request_by(inviter, "POST", "/v1/join/request", &body, deadline)
+            .join_authed_request_by(inviter, secret, "POST", "/v1/join/request", &body, deadline)
             .await?
         else {
             return Ok(JoinSubmitStatus::Denied);
@@ -1050,7 +1065,7 @@ impl ControlClient {
         })
         .context("serializing join wait request")?;
         let Some(resp_body) = self
-            .join_authed_request_by(inviter, "POST", "/v1/join/wait", &body, deadline)
+            .join_authed_request_by(inviter, secret, "POST", "/v1/join/wait", &body, deadline)
             .await?
         else {
             return Ok(JoinWaitStatus::Denied);
@@ -1452,6 +1467,7 @@ pub mod server {
     pub(super) const MAX_PENDING_JOIN_CHALLENGES: usize = 256;
     const MAX_JOIN_CHALLENGES_PER_ID: usize = 8;
     const MAX_OFFER_TTL: Duration = Duration::from_secs(600);
+    const PENDING_APPROVAL_TTL: Duration = Duration::from_secs(60);
     const JOIN_WAIT_POLL_TIMEOUT: Duration = Duration::from_secs(20);
     const JOIN_MAX_FAILURES: u32 = 5;
     const JOIN_FAILURE_BACKOFF: Duration = Duration::from_millis(500);
@@ -1467,6 +1483,7 @@ pub mod server {
         id: EndpointId,
         label: String,
         serves: bool,
+        deadline: Instant,
     }
 
     #[derive(Debug, Clone)]
@@ -1493,7 +1510,10 @@ pub mod server {
 
     impl OfferTable {
         fn prune(&mut self, now: Instant) {
-            self.offers.retain(|_, o| o.expires > now);
+            self.offers.retain(|_, o| {
+                o.expires > now
+                    && !matches!(&o.state, RelayOfferState::Pending(p) if now >= p.deadline)
+            });
         }
     }
 
@@ -1509,6 +1529,7 @@ pub mod server {
         join_challenges: Mutex<HashMap<String, (EndpointId, Instant)>>,
         offers: Mutex<OfferTable>,
         join_notify: Notify,
+        pending_approval_ttl: Duration,
         batch_byte_budget: usize,
         pub(crate) relay_admissions: RelayAdmissions,
         watch_revocations: Notify,
@@ -1553,10 +1574,16 @@ pub mod server {
                 join_challenges: Mutex::new(HashMap::new()),
                 offers: Mutex::new(OfferTable::default()),
                 join_notify: Notify::new(),
+                pending_approval_ttl: PENDING_APPROVAL_TTL,
                 batch_byte_budget,
                 relay_admissions: RelayAdmissions::default(),
                 watch_revocations: Notify::new(),
             })
+        }
+
+        pub fn with_pending_approval_ttl(mut self, ttl: Duration) -> Self {
+            self.pending_approval_ttl = ttl;
+            self
         }
 
         /// Reloads `swarm.log` from disk if it appeared after startup (e.g., `init_swarm`).
@@ -1596,6 +1623,20 @@ pub mod server {
             let mut table = self.offers.lock().expect("offers lock");
             table.prune(Instant::now());
             table.offers.contains_key(inviter)
+        }
+
+        pub fn has_active_offer_matching(
+            &self,
+            inviter: &EndpointId,
+            joiner: &EndpointId,
+            proof: &blake3::Hash,
+        ) -> bool {
+            let mut table = self.offers.lock().expect("offers lock");
+            table.prune(Instant::now());
+            table
+                .offers
+                .get(inviter)
+                .is_some_and(|o| join_challenge_proof(&o.secret_hash, joiner) == *proof)
         }
 
         // Record relay admissions under the same lock that orders membership commits.
@@ -1933,10 +1974,13 @@ pub mod server {
                         } else {
                             match &offer.state {
                                 RelayOfferState::Open => {
+                                    let pending_deadline =
+                                        (now + self.pending_approval_ttl).min(offer.expires);
                                     offer.state = RelayOfferState::Pending(PendingJoiner {
                                         id: joiner,
                                         label: crate::state::sanitize_label(label),
                                         serves,
+                                        deadline: pending_deadline,
                                     });
                                     self.join_notify.notify_waiters();
                                     Action::Reply("pending")
@@ -2005,10 +2049,9 @@ pub mod server {
                                     if offer.secret_hash != candidate_hash {
                                         Step::Denied
                                     } else {
+                                        let cutoff = p.deadline.min(offer.expires);
                                         Step::Wait(
-                                            deadline.min(tokio::time::Instant::from_std(
-                                                offer.expires,
-                                            )),
+                                            deadline.min(tokio::time::Instant::from_std(cutoff)),
                                         )
                                     }
                                 }
@@ -2070,7 +2113,7 @@ pub mod server {
                 let valid = table.offers.get(&caller).is_some_and(|o| {
                     o.expires > now
                         && o.secret_hash == expected_hash
-                        && matches!(&o.state, RelayOfferState::Pending(p) if p.id == expected_joiner)
+                        && matches!(&o.state, RelayOfferState::Pending(p) if p.id == expected_joiner && p.deadline > now)
                 });
                 if !valid {
                     return Ok(CommitOutcome::OfferGone);
@@ -2349,6 +2392,9 @@ pub mod server {
             let Ok(inviter) = req_obj.inviter.parse::<EndpointId>() else {
                 return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad inviter\"}").await;
             };
+            let Some(proof) = parse_hash_hex(&req_obj.proof) else {
+                return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad proof\"}").await;
+            };
             if !store.is_initialized().await.unwrap_or(false) {
                 return write_json_response(
                     &mut tls,
@@ -2358,7 +2404,7 @@ pub mod server {
                 )
                 .await;
             }
-            if !store.has_active_offer_for(&inviter) {
+            if !store.has_active_offer_matching(&inviter, &id, &proof) {
                 return write_json_response(&mut tls, 404, "Not Found", b"{\"error\":\"no active join offer\"}").await;
             }
             let challenge = match store.issue_join_challenge(id) {
@@ -3421,5 +3467,144 @@ mod tests {
         assert_eq!(fetched.epoch, 4);
         assert_eq!(fetched.tip_hash, tip.tip_hash);
         assert!(fetched.is_member(&joiner_key.public()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_approval_cutoff_fences_late_commit_and_requires_challenge_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay_dir = dir.path().join("relay");
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let ca = relay::root(&relay_dir, ip).unwrap();
+
+        let founder = SecretKey::generate();
+        let joiner_before = SecretKey::generate();
+        let joiner_after = SecretKey::generate();
+        let outsider = SecretKey::generate();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let relay_url: RelayUrl = format!("https://127.0.0.1:{}", control_port - 1).parse().unwrap();
+
+        let genesis = swarm::create_genesis(
+            &founder,
+            "founder",
+            true,
+            swarm::RelayInfo::from_der(relay_url.clone(), &ca),
+            vec![],
+        )
+        .unwrap();
+        relay::init_swarm(&relay_dir, &swarm::serialize_log(&genesis.entries).unwrap()).unwrap();
+
+        // Short pending approval cutoff (250ms) so we can test both before and after deterministically.
+        let store = Arc::new(
+            server::RelaySwarmStore::open(&relay_dir)
+                .unwrap()
+                .with_pending_approval_ttl(Duration::from_millis(250)),
+        );
+        let tls = relay::server_tls_config(&relay_dir, ip).unwrap();
+        let (_addr, _shutdown, _task) = server::spawn_control_server(
+            std::net::SocketAddr::from(([127, 0, 0, 1], control_port)),
+            tls,
+            store.clone(),
+        )
+        .await
+        .unwrap();
+
+        // 1. Outsider who only knows founder's public ID cannot obtain a join challenge or burn the offer.
+        let secret1 = "secret-before-cutoff";
+        let hash1 = blake3::hash(secret1.as_bytes());
+        store
+            .register_offer(founder.public(), hash1, Duration::from_secs(60), 1)
+            .await
+            .unwrap();
+        let outsider_client = ControlClient::new(&relay_url, &ca, outsider.clone()).unwrap();
+        for i in 0..6 {
+            assert_eq!(
+                outsider_client
+                    .submit_join_request(
+                        founder.public(),
+                        &format!("guess-{i}"),
+                        "outsider",
+                        false,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap(),
+                JoinSubmitStatus::Denied
+            );
+        }
+        assert!(
+            store.has_active_offer_for(&founder.public()),
+            "wrong-proof outsider attempts must not burn the open offer"
+        );
+
+        // 2. Approval immediately BEFORE the pending cutoff succeeds.
+        let client_before = ControlClient::new(&relay_url, &ca, joiner_before.clone()).unwrap();
+        assert_eq!(
+            client_before
+                .submit_join_request(founder.public(), secret1, "before", false, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            JoinSubmitStatus::Pending
+        );
+        let entry_before = swarm::propose_add_member(
+            &genesis,
+            &founder,
+            swarm::MemberRecord {
+                id: joiner_before.public(),
+                label: "before".into(),
+                role: swarm::Role::Admin,
+                serves: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            store
+                .commit_entry(founder.public(), entry_before.clone(), Some((hash1, joiner_before.public())))
+                .await
+                .unwrap(),
+            server::CommitOutcome::Committed { epoch: 2, .. }
+        ));
+        let tip2 = verify_next_entry(&genesis, &entry_before).unwrap();
+
+        // 3. Approval immediately AFTER the pending cutoff is rejected with OfferGone (410).
+        let secret2 = "secret-after-cutoff";
+        let hash2 = blake3::hash(secret2.as_bytes());
+        store
+            .register_offer(founder.public(), hash2, Duration::from_secs(60), 2)
+            .await
+            .unwrap();
+        let client_after = ControlClient::new(&relay_url, &ca, joiner_after.clone()).unwrap();
+        assert_eq!(
+            client_after
+                .submit_join_request(founder.public(), secret2, "after", false, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            JoinSubmitStatus::Pending
+        );
+        // Wait past the 250ms pending approval cutoff while offer.expires (60s) is still far away.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let entry_after = swarm::propose_add_member(
+            &tip2,
+            &founder,
+            swarm::MemberRecord {
+                id: joiner_after.public(),
+                label: "after".into(),
+                role: swarm::Role::Admin,
+                serves: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            store
+                .commit_entry(founder.public(), entry_after, Some((hash2, joiner_after.public())))
+                .await
+                .unwrap(),
+            server::CommitOutcome::OfferGone
+        ));
+        assert!(!store.is_active_member(&joiner_after.public()).await.unwrap());
     }
 }

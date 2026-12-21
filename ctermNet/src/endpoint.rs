@@ -36,7 +36,8 @@ pub async fn bind(state: &StateDir, alpns: &[&[u8]], relay: Relay) -> Result<End
             let ca = state
                 .relay_ca()?
                 .ok_or_else(|| anyhow::anyhow!("relay is set but relay-ca.der is missing"))?;
-            let config = RelayConfig::from(url);
+            let mut config = RelayConfig::from(url);
+            config.quic = None;
             builder = builder
                 .clear_ip_transports()
                 .relay_mode(RelayMode::Custom(RelayMap::from_iter([config])))

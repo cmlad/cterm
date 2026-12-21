@@ -485,8 +485,9 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                     onCode: { [weak self] code in
                         guard let self else { return }
                         guard self.isWindowOpen else {
-                            let secret = Self.parseSecret(code)
-                            Task { @MainActor in try? await self.access.cancelPairing(secret: secret) }
+                            if let secret = Self.parseSecret(code) {
+                                Task { @MainActor in try? await self.access.cancelPairing(secret: secret) }
+                            }
                             return
                         }
                         guard self.offerGeneration == gen else { return }
@@ -801,12 +802,17 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         pairingTask = nil
         let closingSecret = pairingCode.flatMap(Self.parseSecret)
         pairingCode = nil
-        // Keep the durable outcome for the next visible refresh, not a hidden task.
-        Task { @MainActor in
-            do {
-                try await access.cancelPairing(secret: closingSecret)
-            } catch {
-                setStatus(joinStatus, error.localizedDescription)
+        access.terminatePendingOfferProcess()
+        // Only run deferred relay/disk cancel when bound to the closed window's secret so a
+        // delayed close before onCode cannot cancel a replacement offer from a reopened window.
+        if let closingSecret {
+            // Keep the durable outcome for the next visible refresh, not a hidden task.
+            Task { @MainActor in
+                do {
+                    try await access.cancelPairing(secret: closingSecret)
+                } catch {
+                    setStatus(joinStatus, error.localizedDescription)
+                }
             }
         }
     }

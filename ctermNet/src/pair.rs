@@ -30,6 +30,7 @@ use crate::{
 pub const OFFER_TTL: Duration = Duration::from_secs(10 * 60);
 const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const SUBMIT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 
 const PAIRING_FILE: &str = "pairing.json";
 const PAIRING_LOCK: &str = "pairing.lock";
@@ -864,15 +865,19 @@ pub async fn join(
     let client = ControlClient::new(&relay_url, &code.relay_ca, self_key)?;
     let clean_label = sanitize_label(label);
 
-    let deadline = tokio::time::Instant::now() + APPROVAL_WAIT_TIMEOUT + IO_TIMEOUT;
+    // Reserve full IO_TIMEOUT after APPROVAL_WAIT_TIMEOUT for the final recovery/fetch phase.
+    let wait_deadline = tokio::time::Instant::now() + APPROVAL_WAIT_TIMEOUT;
+    let fetch_deadline = wait_deadline + IO_TIMEOUT;
     let mut recovered: Option<VerifiedSwarm> = None;
     let mut need_wait = false;
 
-    // 1. Submit phase (idempotent for the same joiner EndpointId).
-    let submit_deadline = deadline.min(tokio::time::Instant::now() + IO_TIMEOUT);
+    // 1. Submit phase (idempotent for the same joiner EndpointId; shorter per-attempt timeout so
+    //    a silent response drop retries within IO_TIMEOUT).
+    let submit_deadline = wait_deadline.min(tokio::time::Instant::now() + IO_TIMEOUT);
     loop {
         let rem = submit_deadline
             .saturating_duration_since(tokio::time::Instant::now())
+            .min(SUBMIT_ATTEMPT_TIMEOUT)
             .max(Duration::from_millis(1));
         match client
             .submit_join_request(code.id, &code.secret, &clean_label, serves, rem)
@@ -885,7 +890,7 @@ pub async fn join(
             Ok(JoinSubmitStatus::Admitted) => break,
             Ok(JoinSubmitStatus::Busy) => return Ok(None),
             Ok(JoinSubmitStatus::Denied) => {
-                match try_recover_admitted_log(&client, deadline).await? {
+                match try_recover_admitted_log(&client, fetch_deadline).await? {
                     Some(v) => {
                         recovered = Some(v);
                         break;
@@ -895,6 +900,10 @@ pub async fn join(
             }
             Err(ControlError::Transport(err)) => {
                 if tokio::time::Instant::now() >= submit_deadline {
+                    if let Ok(Some(v)) = try_recover_admitted_log(&client, fetch_deadline).await {
+                        recovered = Some(v);
+                        break;
+                    }
                     return Err(err);
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -903,11 +912,11 @@ pub async fn join(
         }
     }
 
-    // 2. Wait phase.
+    // 2. Wait phase (bounded by wait_deadline so fetch_deadline retains a full IO_TIMEOUT).
     if need_wait {
         let mut admitted = false;
-        while tokio::time::Instant::now() < deadline {
-            let rem = deadline
+        while tokio::time::Instant::now() < wait_deadline {
+            let rem = wait_deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(Duration::from_secs(25))
                 .max(Duration::from_millis(1));
@@ -918,7 +927,7 @@ pub async fn join(
                     break;
                 }
                 Ok(JoinWaitStatus::Denied) => {
-                    match try_recover_admitted_log(&client, deadline).await? {
+                    match try_recover_admitted_log(&client, fetch_deadline).await? {
                         Some(v) => {
                             recovered = Some(v);
                             break;
@@ -927,7 +936,7 @@ pub async fn join(
                     }
                 }
                 Err(ControlError::Transport(_)) => {
-                    if tokio::time::Instant::now() >= deadline {
+                    if tokio::time::Instant::now() >= wait_deadline {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -936,7 +945,7 @@ pub async fn join(
             }
         }
         if !admitted && recovered.is_none() {
-            match try_recover_admitted_log(&client, deadline).await? {
+            match try_recover_admitted_log(&client, fetch_deadline).await? {
                 Some(v) => recovered = Some(v),
                 None => return Ok(None),
             }
@@ -947,7 +956,7 @@ pub async fn join(
     let verified = match recovered {
         Some(v) => v,
         None => loop {
-            let rem = deadline
+            let rem = fetch_deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(IO_TIMEOUT)
                 .max(Duration::from_millis(1));
@@ -955,7 +964,7 @@ pub async fn join(
                 Ok(v) => break v,
                 Err(ControlError::Revoked(_)) => return Ok(None),
                 Err(ControlError::Transport(err)) => {
-                    if tokio::time::Instant::now() >= deadline {
+                    if tokio::time::Instant::now() >= fetch_deadline {
                         return Err(err);
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;

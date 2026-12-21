@@ -454,11 +454,22 @@ final class RemoteAccess {
 
     // MARK: - Swarm Join Offers (v=2)
 
+    private var offerToken: UInt64 = 0
+
+    func terminatePendingOfferProcess() {
+        offerToken &+= 1
+        offerProcess?.terminate()
+        offerProcess = nil
+    }
+
     func startJoinOffer(
         onCode: @escaping @MainActor (String) -> Void,
         onPending: @escaping @MainActor (PendingJoin) -> Void
     ) async throws -> (id: String, label: String)? {
+        offerToken &+= 1
+        let myToken = offerToken
         try await cancelPairing()
+        guard offerToken == myToken else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: MuxPeerTransport.executablePath())
         process.arguments = ["--state-dir", MuxPeerTransport.stateDirectory, "offer", "--label", localName]

@@ -573,50 +573,52 @@ async fn swarm_offer_burn_cancel_recovery_and_already_enabled_reject() {
     pair::cancel_offer(&mac1).await.unwrap();
     assert!(pair::join(rejectee.clone(), &code2, "rejectee", false, None).await.unwrap().is_none());
 
-    // 3a. Outage recovery: response loss after durable commit.
-    //     Commit lands on relay, then relay restarts (clearing in-memory OfferTable).
-    //     Pending pair::join recovers via fetch_full_log without a second admission or duplicate epoch.
+    // 3a. Outage recovery: fenced commit lands on relay, then relay restarts (clearing OfferTable)
+    //     BEFORE joiner fetches the log. Joiner's pair::join recovers via fetch_full_log without
+    //     a second admission or duplicate epoch.
     let joiner = Arc::new(StateDir::open(world.dir.path().join("joiner")).unwrap());
     let code3 = pair::offer(&mac1, "mac1", pair::OFFER_TTL).await.unwrap();
-    let pending_a = Arc::new(tokio::sync::Notify::new());
-    let pending_a_cb = pending_a.clone();
-    let h3 = mac1.clone();
-    let s3 = code3.secret.clone();
-    let wait_a = tokio::spawn(async move {
-        pair::wait_offer(&h3, &s3, move |_, _, _| {
-            pending_a_cb.notify_one();
-        })
-        .await
-        .unwrap()
-    });
-    let joiner_a = joiner.clone();
-    let code3_a = code3.clone();
-    let join_a = tokio::spawn(async move {
-        pair::join(joiner_a, &code3_a, "joiner", false, Some(code3_a.id)).await
-    });
-    pending_a.notified().await;
+    let joiner_client =
+        ControlClient::new(&world.relay_url, &world.relay_ca, joiner.node_key().unwrap()).unwrap();
+    assert_eq!(
+        joiner_client
+            .submit_join_request(code3.id, &code3.secret, "joiner", false, Duration::from_secs(5))
+            .await
+            .unwrap(),
+        cterm_net::control::JoinSubmitStatus::Pending
+    );
 
-    // Commit joiner on relay, then immediately restart relay so OfferTable is wiped.
+    // Run a FENCED commit on the relay, then restart relay deterministically before joiner fetches.
     let key1 = mac1.node_key().unwrap();
     let client1 = ControlClient::from_state(&mac1).unwrap();
+    let secret3_hash = blake3::hash(code3.secret.as_bytes()).to_hex().to_string();
     let committed = client1
-        .commit_with_rebase(&mac1, Duration::from_secs(5), |cur| {
-            swarm::propose_add_member(
-                cur,
-                &key1,
-                MemberRecord { id: id(&joiner), label: "joiner".into(), role: Role::Admin, serves: false },
-            )
-        })
+        .commit_join_admission(
+            &mac1,
+            Duration::from_secs(5),
+            &secret3_hash,
+            id(&joiner),
+            |cur| {
+                swarm::propose_add_member(
+                    cur,
+                    &key1,
+                    MemberRecord { id: id(&joiner), label: "joiner".into(), role: Role::Admin, serves: false },
+                )
+            },
+            |_| Ok(()),
+        )
         .await
         .unwrap();
     assert_eq!(committed.epoch, 2);
     world.restart_relay().await;
-
-    let recovered = join_a.await.unwrap().unwrap().expect("joiner must recover durable admission after relay restart");
-    assert_eq!(recovered.epoch, 2, "must not mint a duplicate epoch on recovery");
-    // Clean up local pending offer on mac1 (inviter never received commit reply in this simulation).
     pair::cancel_offer(&mac1).await.unwrap();
-    assert!(wait_a.await.unwrap().is_none());
+
+    // OfferTable is now empty: pair::join gets Denied (404) and recovers epoch 2 via fetch_full_log.
+    let recovered = pair::join(joiner.clone(), &code3, "joiner", false, Some(code3.id))
+        .await
+        .unwrap()
+        .expect("joiner must recover durable admission after relay restart");
+    assert_eq!(recovered.epoch, 2, "must not mint a duplicate epoch on recovery");
     let latest = client1.pull(&mac1, Duration::from_secs(5)).await.unwrap();
     assert_eq!(latest.epoch, 2);
 
@@ -657,6 +659,199 @@ async fn swarm_offer_burn_cancel_recovery_and_already_enabled_reject() {
     // 4. Joining onto an already-swarm-enabled node is rejected immediately.
     let code4 = pair::offer(&mac1, "mac1", pair::OFFER_TTL).await.unwrap();
     assert!(pair::join(joiner.clone(), &code4, "joiner", false, None).await.is_err());
+}
+
+/// Spawns a local TCP passthrough proxy targeting `upstream` (the relay control port) that
+/// withholds the server->client HTTP response on the `drop_conn_idx`-th connection (1-indexed)
+/// after the client has transmitted its TLS-encrypted HTTP request (`client_bytes >= threshold`),
+/// while forwarding all other connections normally.
+async fn spawn_reply_drop_proxy(
+    upstream: std::net::SocketAddr,
+    drop_conn_idx: usize,
+    client_bytes_threshold: usize,
+) -> (iroh::RelayUrl, Arc<tokio::sync::Notify>, tokio::task::JoinHandle<()>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_ctrl_port = listener.local_addr().unwrap().port();
+    let proxy_relay_url: iroh::RelayUrl =
+        format!("https://127.0.0.1:{}", proxy_ctrl_port - 1).parse().unwrap();
+    let dropped = Arc::new(tokio::sync::Notify::new());
+    let dropped_tx = dropped.clone();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client_sock, _)) = listener.accept().await else {
+                return;
+            };
+            let idx = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let dropped_tx = dropped_tx.clone();
+            tokio::spawn(async move {
+                let Ok(mut server_sock) = tokio::net::TcpStream::connect(upstream).await else {
+                    return;
+                };
+                if idx != drop_conn_idx {
+                    let _ = tokio::io::copy_bidirectional(&mut client_sock, &mut server_sock).await;
+                    return;
+                }
+                let (mut cr, mut cw) = client_sock.split();
+                let (mut sr, mut sw) = server_sock.split();
+                let client_sent = Arc::new(AtomicUsize::new(0));
+                let client_sent_r = client_sent.clone();
+                let c2s = async {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match cr.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sw.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                                client_sent.fetch_add(n, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                };
+                let s2c = async {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match sr.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                // Once the client has sent its TLS Finished + HTTP request,
+                                // withhold the HTTP response and stall until the client times out.
+                                if client_sent_r.load(Ordering::SeqCst) >= client_bytes_threshold {
+                                    dropped_tx.notify_one();
+                                    std::future::pending::<()>().await;
+                                }
+                                if cw.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = c2s => {}
+                    _ = s2c => {}
+                }
+            });
+        }
+    });
+    (proxy_relay_url, dropped, task)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_offer_silent_submit_and_fenced_commit_reply_drop_recover() {
+    let world = World::new().await;
+    let mac1 = world.machine("mac1", false);
+    world.init_swarm(&mac1, "mac1", vec![]);
+    let real_ctrl_addr = std::net::SocketAddr::new(
+        world.relay_listen.ip(),
+        world.relay_listen.port() + cterm_net::control::CONTROL_PORT_OFFSET,
+    );
+
+    // 1. Withheld submit reply: connection #1 is /v1/join/challenge, connection #2 is
+    //    /v1/join/request. The proxy forwards the request to the relay (transitioning Open ->
+    //    Pending) and stalls the HTTP response. pair::join must time out the first attempt
+    //    within SUBMIT_ATTEMPT_TIMEOUT, retry idempotently, and complete admission.
+    let (submit_proxy_url, submit_dropped, submit_proxy_task) =
+        spawn_reply_drop_proxy(real_ctrl_addr, 2, 500).await;
+    let joiner1 = Arc::new(StateDir::open(world.dir.path().join("joiner1")).unwrap());
+    let mut code1 = pair::offer(&mac1, "mac1", pair::OFFER_TTL).await.unwrap();
+    code1.relay = submit_proxy_url.to_string();
+
+    let s1 = code1.secret.clone();
+    let h1 = mac1.clone();
+    let wait1 = tokio::spawn(async move {
+        let h2 = h1.clone();
+        let s2 = s1.clone();
+        pair::wait_offer(&h1, &s1, move |remote, _, _| {
+            pair::decide_offer(&h2, &s2, remote, true).unwrap();
+        })
+        .await
+        .unwrap()
+    });
+    let joined1 = pair::join(joiner1.clone(), &code1, "joiner1", false, Some(code1.id))
+        .await
+        .unwrap()
+        .expect("join must recover from silent submit reply drop via idempotent retry");
+    submit_dropped.notified().await;
+    assert_eq!(joined1.epoch, 2);
+    assert_eq!(wait1.await.unwrap(), Some((id(&joiner1), "joiner1".to_string())));
+    submit_proxy_task.abort();
+
+    // 2. Dropped fenced commit reply after durable write: connection #1 is /v1/auth/challenge,
+    //    connection #2 is POST /v1/swarm/commit?offer_hash=...&offer_joiner=...
+    //    The relay durably commits epoch 3, then the proxy drops the 200 OK response.
+    //    commit_join_admission returns Transport error while pairing-outcome.json is preserved,
+    //    and reconcile_offer confirms admission without minting epoch 4.
+    let (commit_proxy_url, commit_dropped, commit_proxy_task) =
+        spawn_reply_drop_proxy(real_ctrl_addr, 2, 500).await;
+    let joiner2 = Arc::new(StateDir::open(world.dir.path().join("joiner2")).unwrap());
+    let code2 = pair::offer(&mac1, "mac1", pair::OFFER_TTL).await.unwrap();
+    let joiner2_client =
+        ControlClient::new(&world.relay_url, &world.relay_ca, joiner2.node_key().unwrap()).unwrap();
+    assert_eq!(
+        joiner2_client
+            .submit_join_request(code2.id, &code2.secret, "joiner2", false, Duration::from_secs(5))
+            .await
+            .unwrap(),
+        cterm_net::control::JoinSubmitStatus::Pending
+    );
+
+    let key1 = mac1.node_key().unwrap();
+    let proxy_client = ControlClient::new(&commit_proxy_url, &world.relay_ca, key1.clone()).unwrap();
+    let hash2 = blake3::hash(code2.secret.as_bytes()).to_hex().to_string();
+    let commit_err = proxy_client
+        .commit_join_admission(
+            &mac1,
+            Duration::from_secs(2),
+            &hash2,
+            id(&joiner2),
+            |cur| {
+                swarm::propose_add_member(
+                    cur,
+                    &key1,
+                    MemberRecord {
+                        id: id(&joiner2),
+                        label: "joiner2".into(),
+                        role: Role::Admin,
+                        serves: false,
+                    },
+                )
+            },
+            |cur| {
+                let receipt = serde_json::json!({
+                    "swarm_id": cur.swarm_id,
+                    "remote": id(&joiner2),
+                    "label": "joiner2",
+                    "epoch": cur.epoch + 1,
+                });
+                cterm_net::state::write_private(
+                    &mac1.path("pairing-outcome.json"),
+                    receipt.to_string().as_bytes(),
+                )
+            },
+        )
+        .await
+        .expect_err("dropped fenced commit reply must surface as Transport error");
+    assert!(matches!(commit_err, cterm_net::control::ControlError::Transport(_)));
+    commit_dropped.notified().await;
+    commit_proxy_task.abort();
+
+    // Relay durably committed epoch 3 despite the dropped reply; reconcile_offer confirms it
+    // without minting a duplicate epoch, and joiner2 installs epoch 3.
+    assert_eq!(
+        pair::reconcile_offer(&mac1).await.unwrap(),
+        Some((id(&joiner2), "joiner2".into(), true))
+    );
+    let installed2 = pair::join(joiner2.clone(), &code2, "joiner2", false, Some(code2.id))
+        .await
+        .unwrap()
+        .expect("joiner2 must install durably committed epoch 3");
+    assert_eq!(installed2.epoch, 3, "must not mint a duplicate epoch");
 }
 
 #[tokio::test(flavor = "multi_thread")]
