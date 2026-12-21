@@ -107,6 +107,21 @@ if ! command -v rustup >/dev/null 2>&1; then
   echo "Missing rustup; install it from https://rustup.rs" >&2
   exit 1
 fi
+if ! command -v cargo >/dev/null 2>&1; then
+  rustup_bin="$(command -v rustup)"
+  for dir in \
+    "$(dirname "$(realpath "$rustup_bin" 2>/dev/null || echo "$rustup_bin")")" \
+    "${CARGO_HOME:-$HOME/.cargo}/bin"; do
+    if [[ -x "$dir/cargo" ]]; then
+      export PATH="$dir:$PATH"
+      break
+    fi
+  done
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "Missing cargo; add rustup's bin directory to PATH (Homebrew: /opt/homebrew/opt/rustup/bin)" >&2
+  exit 1
+fi
 if [[ "$needs_zig" == 1 ]] && ! command -v zig >/dev/null 2>&1; then
   echo "Missing zig; it compiles the C dependencies of the Linux builds" >&2
   exit 1
