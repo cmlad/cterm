@@ -1744,31 +1744,59 @@ final class IosAppTests: XCTestCase {
         scanViews(hosting.view)
         XCTAssertFalse(foundCollectionOrTable, "Empty TabsListView should render ContentUnavailableView outside List")
 
-        var visited = Set<ObjectIdentifier>()
-        func collectNewTabButtons(in object: AnyObject, into out: inout [CGRect]) {
-            let oid = ObjectIdentifier(object)
-            guard visited.insert(oid).inserted else { return }
-            if let obj = object as? NSObject {
-                if obj.accessibilityLabel == "New Tab", obj.accessibilityTraits.contains(.button) {
-                    out.append(obj.accessibilityFrame)
-                }
-                if let children = obj.accessibilityElements {
-                    for child in children {
-                        collectNewTabButtons(in: child as AnyObject, into: &out)
-                    }
-                }
-            }
-            if let view = object as? UIView {
-                for subview in view.subviews {
-                    collectNewTabButtons(in: subview, into: &out)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(bounds: window.bounds, format: format)
+        let image = renderer.image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let cgImage = try XCTUnwrap(image.cgImage)
+        let width = cgImage.width
+        let height = cgImage.height
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        let ctx = try XCTUnwrap(CGContext(
+            data: &rgba,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var minX = width, maxX = -1, minY = height, maxY = -1
+        for y in 200..<height {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                let r = rgba[i], g = rgba[i + 1], b = rgba[i + 2]
+                if b > 180 && r < 60 && g > 80 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
                 }
             }
         }
-        var frames: [CGRect] = []
-        collectNewTabButtons(in: hosting.view, into: &frames)
-        let actionButtonFrame = frames.first { $0.midY > 200 }
-        let frame = try XCTUnwrap(actionButtonFrame, "Expected New Tab action button in ContentUnavailableView")
-        XCTAssertGreaterThan(frame.width, frame.height, "New Tab button should be wider than tall, got \(frame)")
+        XCTAssertGreaterThan(maxX, minX, "Expected prominent blue New Tab button in empty state")
+        let buttonWidth = maxX - minX + 1
+        let buttonHeight = maxY - minY + 1
+        XCTAssertGreaterThan(
+            buttonWidth,
+            buttonHeight,
+            "New Tab button should be horizontal (got \(buttonWidth)x\(buttonHeight))"
+        )
+
+        var labelPixels = 0
+        for y in (minY + 4)...(maxY - 4) where y >= 0 && y < height {
+            for x in (minX + 4)...(maxX - 4) where x >= 0 && x < width {
+                let i = (y * width + x) * 4
+                if rgba[i] > 180 && rgba[i + 1] > 180 && rgba[i + 2] > 180 {
+                    labelPixels += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(labelPixels, 20, "New Tab button should render visible label/icon content")
     }
 }
 
