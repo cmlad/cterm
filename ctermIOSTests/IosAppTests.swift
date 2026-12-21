@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import SwiftUI
+import UIKit
 import XCTest
 @testable import ctermIOS
 
@@ -1391,6 +1393,23 @@ final class IosAppTests: XCTestCase {
         // Shared syntax highlighter works on iOS.
         let highlighted = TspIosPalette.highlightedCode("let x = 42 // hello", lang: "swift")
         XCTAssertEqual(String(highlighted.characters), "let x = 42 // hello")
+
+        // Bundled Symbols Nerd Font Mono must resolve BMP & Plane-15 PUA glyphs on iOS (never LastResort).
+        func resolvedPostScriptName(_ ch: String, _ font: UIFont) -> String {
+            let resolved = CTFontCreateForString(font as CTFont, ch as CFString, CFRange(location: 0, length: ch.utf16.count))
+            return CTFontCopyPostScriptName(resolved) as String
+        }
+        let body = TspPalette.unscaledBodyFont(size: 15, weight: .medium)
+        let mono = TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: 13, weight: .regular))
+        let sys = TspPalette.withNerdFallback(UIFont.systemFont(ofSize: 17, weight: .medium))
+        for (label, font) in [("body", body), ("mono", mono), ("sys", sys)] {
+            for (name, glyph) in [("BMP U+F418", "\u{F418}"), ("Plane15 U+F062C", "\u{F062C}"), ("BMP U+E62B", "\u{E62B}")] {
+                let ps = resolvedPostScriptName(glyph, font)
+                XCTAssertFalse(ps.localizedCaseInsensitiveContains("LastResort"), "\(label) resolved \(name) to \(ps)")
+                XCTAssertEqual(ps, "SymbolsNFM", "\(label) should resolve \(name) via SymbolsNFM, got \(ps)")
+            }
+        }
+
     }
 
     @MainActor
@@ -1681,6 +1700,75 @@ final class IosAppTests: XCTestCase {
         XCTAssertNotNil(session.panes[commit.launches[0].paneID])
 
         session.detachAndClose()
+    }
+
+    @MainActor
+    func testTabsListViewEmptyStateRendersHorizontalNewTabButton() async throws {
+        let host = MuxPeerHost(id: "peer-empty", name: "Mac Studio", addrs: [], sshHost: nil)
+        let controller = TabsLoadController(
+            host: host,
+            loader: { [] }
+        )
+        await controller.load()
+        XCTAssertTrue(controller.hasLoadedOnce)
+        XCTAssertTrue(controller.tabs.isEmpty)
+
+        let root = NavigationStack {
+            TabsListView(host: host, controller: controller)
+        }
+        .preferredColorScheme(.dark)
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let hosting = UIHostingController(rootView: root)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        window.rootViewController = hosting
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        hosting.view.setNeedsLayout()
+        hosting.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+        hosting.view.layoutIfNeeded()
+
+        // ContentUnavailableView must not be hosted inside a List (which distorts its
+        // borderedProminent Label button into an elongated vertical empty pill).
+        var foundCollectionOrTable = false
+        func scanViews(_ view: UIView) {
+            if view is UICollectionView || view is UITableView {
+                foundCollectionOrTable = true
+            }
+            for subview in view.subviews {
+                scanViews(subview)
+            }
+        }
+        scanViews(hosting.view)
+        XCTAssertFalse(foundCollectionOrTable, "Empty TabsListView should render ContentUnavailableView outside List")
+
+        var visited = Set<ObjectIdentifier>()
+        func collectNewTabButtons(in object: AnyObject, into out: inout [CGRect]) {
+            let oid = ObjectIdentifier(object)
+            guard visited.insert(oid).inserted else { return }
+            if let obj = object as? NSObject {
+                if obj.accessibilityLabel == "New Tab", obj.accessibilityTraits.contains(.button) {
+                    out.append(obj.accessibilityFrame)
+                }
+                if let children = obj.accessibilityElements {
+                    for child in children {
+                        collectNewTabButtons(in: child as AnyObject, into: &out)
+                    }
+                }
+            }
+            if let view = object as? UIView {
+                for subview in view.subviews {
+                    collectNewTabButtons(in: subview, into: &out)
+                }
+            }
+        }
+        var frames: [CGRect] = []
+        collectNewTabButtons(in: hosting.view, into: &frames)
+        let actionButtonFrame = frames.first { $0.midY > 200 }
+        let frame = try XCTUnwrap(actionButtonFrame, "Expected New Tab action button in ContentUnavailableView")
+        XCTAssertGreaterThan(frame.width, frame.height, "New Tab button should be wider than tall, got \(frame)")
     }
 }
 

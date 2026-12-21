@@ -69,6 +69,10 @@ enum TspIosPalette {
         Font(TspPalette.unscaledBodyFont(size: size, weight: weight))
     }
 
+    static func systemFont(size: CGFloat = 17, weight: UIFont.Weight = .regular) -> Font {
+        Font(TspPalette.withNerdFallback(UIFont.systemFont(ofSize: size, weight: weight)))
+    }
+
     static func monoFont(size: CGFloat = 13, weight: UIFont.Weight = .regular) -> Font {
         Font(TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: size, weight: weight)))
     }

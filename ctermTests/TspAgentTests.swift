@@ -470,4 +470,103 @@ final class TspAgentTests: XCTestCase {
         }
         window.contentView = nil
     }
+
+    @MainActor
+    func testExpiredToolHeadSetsStrikethroughOnIcon() throws {
+        let (view, _) = makeView(#"""
+        ["add","t1","main",null,{"id":"t1","k":"tool","p":{"name":"wait","title":"wait","status":"done","expired":true}}],
+        ["add","t2","main",null,{"id":"t2","k":"tool","p":{"name":"wait","title":"wait","status":"done"}}]
+        """#)
+        view.layoutSubtreeIfNeeded()
+
+        func findIcons(in root: NSView) -> [TspAlignedIconView] {
+            var out: [TspAlignedIconView] = []
+            if let iv = root as? TspAlignedIconView { out.append(iv) }
+            for sub in root.subviews { out.append(contentsOf: findIcons(in: sub)) }
+            return out
+        }
+
+        let icons = findIcons(in: view)
+        XCTAssertEqual(icons.count, 2)
+        XCTAssertTrue(icons[0].strikethrough, "expired tool icon must draw a strikethrough")
+        XCTAssertFalse(icons[1].strikethrough, "non-expired tool icon must not draw a strikethrough")
+    }
+
+    @MainActor
+    func testEditorActionsOutsideCommitsOnCompletedOutsideClick() throws {
+        let (view, _) = makeView(#"""
+        ["add","u1","main",null,{"id":"u1","k":"md","p":{"text":"Prompt"}}],
+        ["add","ask","dock",null,{"id":"ask","k":"col","p":{"role":"omp.editor.ask"},"c":[
+          {"id":"note","k":"editor","p":{"text":"my note","cursor":7,"actions":{"outside":"note.save"}}},
+          {"id":"submit","k":"button","p":{"label":"Submit","actions":{"click":"ask.submit"}}}
+        ]}],
+        ["focus","note"]
+        """#)
+        events.removeAll()
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 700, height: 400),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+
+        func makeMouse(_ type: NSEvent.EventType, at point: NSPoint) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type,
+                location: point,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: type == .leftMouseDown ? 1 : 0
+            )!
+        }
+
+        let editorRect = view.nativeEditorBox.convert(view.nativeEditorBox.bounds, to: nil)
+        let insidePt = NSPoint(x: editorRect.midX, y: editorRect.midY)
+        let outsideEmptyPt = NSPoint(x: 20, y: 380)
+
+        // 1. Click inside editor does not fire outside.
+        view.handleEditorOutsideMouseDown(makeMouse(.leftMouseDown, at: insidePt))
+        view.handleEditorOutsideMouseUp(makeMouse(.leftMouseUp, at: insidePt))
+        XCTAssertTrue(events.isEmpty)
+
+        // 2. Drag starting inside editor and releasing outside does not fire outside.
+        view.handleEditorOutsideMouseDown(makeMouse(.leftMouseDown, at: insidePt))
+        view.handleEditorOutsideMouseUp(makeMouse(.leftMouseUp, at: outsideEmptyPt))
+        XCTAssertTrue(events.isEmpty)
+
+        // 3. Drag outside (>6pt) does not fire outside.
+        view.handleEditorOutsideMouseDown(makeMouse(.leftMouseDown, at: outsideEmptyPt))
+        view.handleEditorOutsideMouseUp(makeMouse(.leftMouseUp, at: NSPoint(x: outsideEmptyPt.x + 30, y: outsideEmptyPt.y)))
+        XCTAssertTrue(events.isEmpty)
+
+        // 4. Completed click outside fires actions.outside on mouseUp.
+        view.handleEditorOutsideMouseDown(makeMouse(.leftMouseDown, at: outsideEmptyPt))
+        XCTAssertTrue(events.isEmpty, "plain outside click waits for mouseUp")
+        view.handleEditorOutsideMouseUp(makeMouse(.leftMouseUp, at: outsideEmptyPt))
+        XCTAssertEqual(events.count, 1)
+        XCTAssertTrue(events[0].contains(#""act":"note.save""#), "expected note.save action, got \(events[0])")
+
+        // 5. Clicking an interactive control outside fires actions.outside immediately on mouseDown.
+        events.removeAll()
+        func findInteractive(in root: NSView, id: String) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews { if let found = findInteractive(in: sub, id: id) { return found } }
+            return nil
+        }
+        let submitView = try XCTUnwrap(findInteractive(in: view, id: "tsp:submit"))
+        let submitRect = submitView.convert(submitView.bounds, to: nil)
+        let submitPt = NSPoint(x: submitRect.midX, y: submitRect.midY)
+        view.handleEditorOutsideMouseDown(makeMouse(.leftMouseDown, at: submitPt))
+        XCTAssertEqual(events.count, 1)
+        XCTAssertTrue(events[0].contains(#""act":"note.save""#))
+
+        window.contentView = nil
+    }
 }

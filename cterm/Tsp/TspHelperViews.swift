@@ -11,6 +11,11 @@ final class FlippedView: NSView {
 /// (reserving descender space below the baseline), so an unadjusted symbol sits visibly low.
 final class TspAlignedIconView: NSImageView {
     var verticalNudge: CGFloat = 1
+    var strikethrough: Bool = false {
+        didSet {
+            if strikethrough != oldValue { needsDisplay = true }
+        }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -29,6 +34,24 @@ final class TspAlignedIconView: NSImageView {
         r.top += verticalNudge
         r.bottom -= verticalNudge
         return r
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard strikethrough, bounds.width > 4, bounds.height > 4 else { return }
+        let side = min(bounds.width, bounds.height)
+        let inset = max(1.5, (side - 10) * 0.5)
+        let cx = bounds.midX
+        let cy = bounds.midY
+        let half = max(2, side * 0.5 - inset)
+        let path = NSBezierPath()
+        // Top-left to bottom-right slash (unflipped coordinates: maxY is top, minY is bottom).
+        path.move(to: NSPoint(x: cx - half, y: cy + half))
+        path.line(to: NSPoint(x: cx + half, y: cy - half))
+        path.lineWidth = 1.25
+        path.lineCapStyle = .round
+        (contentTintColor ?? TspPalette.dim).setStroke()
+        path.stroke()
     }
 }
 

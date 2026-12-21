@@ -27,8 +27,8 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
     private nonisolated(unsafe) var rowIterator: GhosttyRenderStateRowIterator?
     private nonisolated(unsafe) var rowCells: GhosttyRenderStateRowCells?
 
-    private let baseFont = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-    private let boldFont = UIFont.monospacedSystemFont(ofSize: 13, weight: .bold)
+    private let baseFont = TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: 13, weight: .regular))
+    private let boldFont = TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: 13, weight: .bold))
     private var cellWidth: CGFloat = 8
     private var cellHeight: CGFloat = 17
     private var fontAscent: CGFloat = 13

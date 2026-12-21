@@ -655,7 +655,7 @@ final class TspEditorTextView: NSTextView {
     }
 
     /// Runs `action` once omp has applied every earlier local edit.
-    private func whenEditsAcknowledged(_ action: @escaping () -> Void) {
+    func whenEditsAcknowledged(_ action: @escaping () -> Void) {
         if hasUnackedEdits || !afterAckActions.isEmpty {
             afterAckActions.append(action)
         } else {

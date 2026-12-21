@@ -846,6 +846,15 @@ final class MuxTests: XCTestCase {
         }
         """
         XCTAssertEqual(MuxLaunchdSpawnState.parse(spawnFailed), .failed("OS_REASON_CODESIGNING"))
+
+        let keepAliveSpawnFailed = """
+        gui/501/com.cmlad.cterm.net = {
+        \tstate = spawn scheduled
+        \tlast exit code = 78: EX_CONFIG
+        \tjob state = spawn failed
+        }
+        """
+        XCTAssertEqual(MuxLaunchdSpawnState.parse(keepAliveSpawnFailed), .failed("78: EX_CONFIG"))
     }
 
     func testSshConfigParserReadsHostsIncludesAndFiltersWildcards() throws {

@@ -23,6 +23,10 @@ struct PanePagerView: View {
         return idx
     }
 
+    private var navTitle: String {
+        session.activePane?.displayTitle ?? session.host.name
+    }
+
     var body: some View {
         ZStack {
             TspIosPalette.canvasBg.ignoresSafeArea()
@@ -66,9 +70,18 @@ struct PanePagerView: View {
                 errorOverlay(err)
             }
         }
-        .navigationTitle(session.activePane?.displayTitle ?? session.host.name)
+        .navigationTitle(navTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                TspIosPalette.richText(
+                    navTitle,
+                    font: TspIosPalette.systemFont(size: 17, weight: .semibold),
+                    color: .primary
+                )
+                .lineLimit(1)
+                .truncationMode(.tail)
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     session.createTab()

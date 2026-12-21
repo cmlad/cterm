@@ -427,6 +427,7 @@ extension TspSurfaceView {
     ) -> NSView {
         let props = node.props
         let isError = status == "error" || props["tone"]?.stringValue == "error"
+        let isExpired = props["expired"]?.boolValue == true
         let collapsible = props["collapsible"]?.boolValue == true
         let isLive = status == "running" || status == "pending"
 
@@ -453,6 +454,7 @@ extension TspSurfaceView {
             let iv = TspAlignedIconView(image: image)
             iv.translatesAutoresizingMaskIntoConstraints = false
             iv.contentTintColor = iconTint
+            iv.strikethrough = isExpired
             iv.setContentCompressionResistancePriority(.required, for: .horizontal)
             iv.setContentHuggingPriority(.required, for: .horizontal)
             iv.widthAnchor.constraint(equalToConstant: 14).isActive = true

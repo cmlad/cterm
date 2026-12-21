@@ -118,82 +118,95 @@ struct TabsListView: View {
     @State private var controller: TabsLoadController
     @State private var selectedTab: HostTabSummary?
 
-    init(host: MuxPeerHost) {
+    init(host: MuxPeerHost, controller: TabsLoadController? = nil) {
         self.host = host
-        self._controller = State(initialValue: TabsLoadController(host: host))
+        self._controller = State(initialValue: controller ?? TabsLoadController(host: host))
     }
 
     var body: some View {
-        List {
-            if let errorMessage = controller.errorMessage, !errorMessage.isEmpty {
-                Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                            .font(.footnote)
-                            .foregroundStyle(TspIosPalette.error)
-                        Button("Retry") {
+        Group {
+            if !controller.isLoading && !controller.hasLoadedOnce && controller.errorMessage == nil {
+                ScrollView {
+                    ContentUnavailableView {
+                        Label("Not Connected", systemImage: "arrow.clockwise")
+                    } description: {
+                        Text("Connection to \(host.name) was paused before tabs loaded.")
+                    } actions: {
+                        Button("Load Tabs") {
                             controller.triggerLoad()
                         }
-                        .font(.footnote.weight(.semibold))
+                        .buttonStyle(.borderedProminent)
                     }
+                    .containerRelativeFrame([.horizontal, .vertical])
                 }
-            }
-
-            if controller.isLoading && controller.tabs.isEmpty {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("Connecting to \(host.name)…")
-                        .foregroundStyle(.secondary)
-                }
-            } else if !controller.hasLoadedOnce && controller.errorMessage == nil {
-                ContentUnavailableView {
-                    Label("Not Connected", systemImage: "arrow.clockwise")
-                } description: {
-                    Text("Connection to \(host.name) was paused before tabs loaded.")
-                } actions: {
-                    Button("Load Tabs") {
-                        controller.triggerLoad()
+            } else if !controller.isLoading && controller.tabs.isEmpty && controller.errorMessage == nil {
+                ScrollView {
+                    ContentUnavailableView {
+                        Label("No Open Tabs", systemImage: "macwindow")
+                    } description: {
+                        Text("\(host.name) has no active terminal tabs.")
+                    } actions: {
+                        Button {
+                            createNewTab()
+                        } label: {
+                            Label("New Tab", systemImage: "plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(controller.isCreatingTab)
                     }
-                }
-            } else if controller.tabs.isEmpty && controller.errorMessage == nil {
-                ContentUnavailableView {
-                    Label("No Open Tabs", systemImage: "macwindow")
-                } description: {
-                    Text("\(host.name) has no active terminal tabs.")
-                } actions: {
-                    Button {
-                        createNewTab()
-                    } label: {
-                        Label("New Tab", systemImage: "plus")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(controller.isCreatingTab)
+                    .containerRelativeFrame([.horizontal, .vertical])
                 }
             } else {
-                Section("Tabs") {
-                    ForEach(controller.tabs) { tab in
-                        Button {
-                            controller.cancel()
-                            selectedTab = tab
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(tab.title)
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(tab.paneIDs.count == 1 ? "1 pane" : "\(tab.paneIDs.count) panes")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                List {
+                    if let errorMessage = controller.errorMessage, !errorMessage.isEmpty {
+                        Section {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.footnote)
+                                    .foregroundStyle(TspIosPalette.error)
+                                Button("Retry") {
+                                    controller.triggerLoad()
                                 }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
+                                .font(.footnote.weight(.semibold))
                             }
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                    }
+
+                    if controller.isLoading && controller.tabs.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Connecting to \(host.name)…")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if !controller.tabs.isEmpty {
+                        Section("Tabs") {
+                            ForEach(controller.tabs) { tab in
+                                Button {
+                                    controller.cancel()
+                                    selectedTab = tab
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            TspIosPalette.richText(
+                                                tab.title,
+                                                font: TspIosPalette.systemFont(size: 17, weight: .medium),
+                                                color: .primary
+                                            )
+                                            .lineLimit(1)
+                                            Text(tab.paneIDs.count == 1 ? "1 pane" : "\(tab.paneIDs.count) panes")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
                 }
             }

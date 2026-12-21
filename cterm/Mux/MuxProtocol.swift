@@ -853,7 +853,7 @@ nonisolated enum MuxLaunchdSpawnState: Equatable, Sendable {
 
     static func parse(_ description: String) -> MuxLaunchdSpawnState {
         let state = field("state", in: description)
-        if state == "xpcproxy" || state == "spawn scheduled" {
+        if state == "xpcproxy" {
             return .pending
         }
         if field("job state", in: description) == "spawn failed" {
@@ -861,6 +861,9 @@ nonisolated enum MuxLaunchdSpawnState: Equatable, Sendable {
                 ?? field("last exit code", in: description)
                 ?? "spawn failed"
             return .failed(reason)
+        }
+        if state == "spawn scheduled" {
+            return .pending
         }
         if state == "not running", field("pid", in: description) == nil,
            let exitCode = field("last exit code", in: description),

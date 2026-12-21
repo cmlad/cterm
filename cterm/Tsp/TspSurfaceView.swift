@@ -105,6 +105,8 @@ final class TspSurfaceView: NSView {
     var focusedCaretUpdater: ((Bool) -> Void)?
     var selectionObserver: NSObjectProtocol?
     var selectionKeyMonitor: Any?
+    var editorOutsideClickMonitor: Any?
+    var pendingEditorOutsideClick: (surfaceId: String, nodeId: String, rawAction: String, downPoint: NSPoint)?
     var lastCopiedSelection: String = ""
     var copiedIconNodeIds: Set<String> = []
     var selectionFlashWorkItem: DispatchWorkItem?
@@ -258,6 +260,9 @@ final class TspSurfaceView: NSView {
         if let selectionKeyMonitor {
             NSEvent.removeMonitor(selectionKeyMonitor)
         }
+        if let editorOutsideClickMonitor {
+            NSEvent.removeMonitor(editorOutsideClickMonitor)
+        }
         if let optionMenuKeyMonitor {
             NSEvent.removeMonitor(optionMenuKeyMonitor)
         }
@@ -283,6 +288,112 @@ final class TspSurfaceView: NSView {
             }
             return consumed ? nil : event
         }
+        editorOutsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+            MainActor.assumeIsolated {
+                if event.type == .leftMouseDown {
+                    self?.handleEditorOutsideMouseDown(event)
+                } else if event.type == .leftMouseUp {
+                    self?.handleEditorOutsideMouseUp(event)
+                }
+            }
+            return event
+        }
+    }
+
+    private func activeOutsideClickEditorTarget() -> (surfaceId: String, nodeId: String, rawAction: String, view: NSView)? {
+        guard !isHidden,
+              let surface = session.activeSurface,
+              surface.listen,
+              let focusedId = surface.document.focusedId,
+              let node = surface.document.node(focusedId),
+              !node.isHidden,
+              node.kind == "editor" || node.kind == "input",
+              let rawAction = node.props["actions"]?["outside"]?.stringValue,
+              !rawAction.isEmpty else {
+            return nil
+        }
+        let view: NSView?
+        if nativeEditorView.activeNodeId == node.id, nativeEditorBox.superview != nil {
+            view = nativeEditorBox
+        } else if let fe = focusedEditorView, fe.superview != nil {
+            view = fe
+        } else {
+            view = findDescendantView(withIdentifier: "tsp:\(node.id)", in: self)
+        }
+        guard let editorView = view else { return nil }
+        return (surface.id, node.id, rawAction, editorView)
+    }
+
+    private func findDescendantView(withIdentifier rawId: String, in root: NSView) -> NSView? {
+        if root.identifier?.rawValue == rawId { return root }
+        for sub in root.subviews {
+            if let found = findDescendantView(withIdentifier: rawId, in: sub) { return found }
+        }
+        return nil
+    }
+
+    private func isInteractiveClickTarget(_ view: NSView?) -> Bool {
+        var cursor = view
+        while let v = cursor {
+            if v === self { return false }
+            if v is TspInteractiveBox || v is TspCodeCopyButton
+                || (v is NSControl && !(v is NSTextField) && !(v is NSImageView)) {
+                return true
+            }
+            cursor = v.superview
+        }
+        return false
+    }
+
+    private func emitEditorOutsideAction(surfaceId: String, nodeId: String, rawAction: String) {
+        let send: () -> Void = { [weak self] in
+            self?.session.sendAction(surfaceId: surfaceId, nodeId: nodeId, rawAction: rawAction)
+        }
+        if nativeEditorView.activeNodeId == nodeId {
+            nativeEditorView.whenEditsAcknowledged(send)
+        } else {
+            send()
+        }
+    }
+
+    func handleEditorOutsideMouseDown(_ event: NSEvent) {
+        pendingEditorOutsideClick = nil
+        guard let window,
+              event.window === window,
+              activeOptionMenu == nil,
+              imageViewer == nil,
+              let target = activeOutsideClickEditorTarget() else {
+            return
+        }
+        let localPt = target.view.convert(event.locationInWindow, from: nil)
+        guard !target.view.bounds.contains(localPt) else { return }
+
+        // Interactive controls (e.g. another ask option or Submit) act on mouseDown, so commit the
+        // note before their click handler sends its action; plain clicks commit on mouseUp so drags
+        // (such as selecting transcript text) never falsely dismiss the field.
+        let hitInSurface = hitTest(convert(event.locationInWindow, from: nil))
+        if isInteractiveClickTarget(hitInSurface) {
+            emitEditorOutsideAction(surfaceId: target.surfaceId, nodeId: target.nodeId, rawAction: target.rawAction)
+        } else {
+            pendingEditorOutsideClick = (target.surfaceId, target.nodeId, target.rawAction, event.locationInWindow)
+        }
+    }
+
+    func handleEditorOutsideMouseUp(_ event: NSEvent) {
+        guard let pending = pendingEditorOutsideClick else { return }
+        pendingEditorOutsideClick = nil
+        guard let window,
+              event.window === window,
+              let target = activeOutsideClickEditorTarget(),
+              target.surfaceId == pending.surfaceId,
+              target.nodeId == pending.nodeId else {
+            return
+        }
+        let localPt = target.view.convert(event.locationInWindow, from: nil)
+        guard !target.view.bounds.contains(localPt) else { return }
+        let dist = hypot(event.locationInWindow.x - pending.downPoint.x, event.locationInWindow.y - pending.downPoint.y)
+        guard dist <= 6 else { return }
+        emitEditorOutsideAction(surfaceId: pending.surfaceId, nodeId: pending.nodeId, rawAction: pending.rawAction)
     }
 
     func isOurSelectionFieldEditor(_ responder: NSResponder?) -> NSTextView? {

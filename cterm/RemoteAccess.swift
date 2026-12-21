@@ -62,6 +62,7 @@ final class RemoteAccess {
     private static let relayAdminHostKey = "RemoteRelaySshHost"
     private static let hostingKey = "RemoteHostingEnabled"
     private static let agentPlistName = "com.cmlad.cterm.net.plist"
+    private static let agentLabel = "com.cmlad.cterm.net"
 
     /// The local mux socket when it is not the default (`--mux-socket`): debug `serve` children
     /// hand connections to that mux instead of the default one.
@@ -397,10 +398,66 @@ final class RemoteAccess {
 
     func resumeHosting() {
         loadBundledNetVersion()
+        guard isSwarmEnabled && hostingEnabled else { return }
         #if CTERM_DEV
-        if isSwarmEnabled && hostingEnabled { try? startServe() }
+        try? startServe()
+        #else
+        Task { @MainActor [weak self] in
+            await self?.repairServeIfNotRunning()
+        }
         #endif
     }
+
+    #if !CTERM_DEV
+    /// Repairs `com.cmlad.cterm.net` on app launch when launchd cannot spawn it (for example after
+    /// `ship.sh` replaces the ad-hoc-signed `cterm-net` binary, leaving a stale LWCR CDHash and
+    /// `EX_CONFIG` / `spawn failed` retry loop), without disturbing a healthy running daemon.
+    private func repairServeIfNotRunning() async {
+        guard isSwarmEnabled && hostingEnabled else { return }
+        let service = SMAppService.agent(plistName: Self.agentPlistName)
+        guard service.status == .enabled || service.status == .notRegistered || service.status == .notFound else {
+            return
+        }
+        let target = "gui/\(getuid())/\(Self.agentLabel)"
+        let probe = await Task.detached(priority: .utility) { () -> (status: Int32, output: String)? in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            process.arguments = ["print", target]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            process.standardInput = FileHandle.nullDevice
+            do {
+                try process.run()
+            } catch {
+                return nil
+            }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+        }.value
+
+        guard let probe else { return }
+        let needsRepair: Bool
+        if probe.status != 0 {
+            needsRepair = true
+        } else {
+            switch MuxLaunchdSpawnState.parse(probe.output) {
+            case .failed:
+                needsRepair = true
+            case .ran, .pending:
+                needsRepair = MuxLaunchdSpawnState.field("pid", in: probe.output) == nil
+                    && probe.output.contains("needs LWCR update")
+            }
+        }
+        guard needsRepair else { return }
+        do {
+            try await restartServe()
+        } catch {
+            NSLog("cterm: failed to repair %@ on launch: %@", Self.agentLabel, error.localizedDescription)
+        }
+    }
+    #endif
 
     func shutdown() {
         stopSwarmWatcher()
