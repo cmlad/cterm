@@ -1,12 +1,16 @@
 #!/usr/bin/env swift
-// Generates the 1024x1024 macOS app icon PNG for cterm.
-// Usage: ./Scripts/generate-icon.swift [output-path]
+// Generates the 1024x1024 macOS (or --ios full-bleed opaque) app icon PNG for cterm.
+// Usage: ./Scripts/generate-icon.swift [--ios] [output-path]
 // Default output: <repo-root>/cterm-icon.png
 
 import AppKit
 import CoreGraphics
 import Foundation
 import SwiftUI
+
+let args = Array(CommandLine.arguments.dropFirst())
+let iosMode = args.contains("--ios")
+let outputArg = args.first(where: { $0 != "--ios" })
 
 let size = 1024
 let canvas = CGFloat(size)
@@ -39,7 +43,7 @@ guard let ctx = CGContext(
     bitsPerComponent: 8,
     bytesPerRow: 0,
     space: cs,
-    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    bitmapInfo: (iosMode ? CGImageAlphaInfo.noneSkipLast : CGImageAlphaInfo.premultipliedLast).rawValue
 ) else {
     fatalError("Failed to create CGContext")
 }
@@ -48,7 +52,8 @@ ctx.setAllowsAntialiasing(true)
 ctx.setShouldAntialias(true)
 ctx.interpolationQuality = .high
 
-// macOS Big Sur+ icon metrics: 824x824 centered inside 1024x1024, continuous radius 185.4
+// macOS Big Sur+ icon metrics: 824x824 centered inside 1024x1024, continuous radius 185.4.
+// In --ios mode, scale the 824x824 icon full-bleed into 1024x1024 with no drop shadow or alpha.
 let inset: CGFloat = 100.0
 let outerRect = CGRect(x: inset, y: inset, width: canvas - 2 * inset, height: canvas - 2 * inset)
 let outerRadius: CGFloat = 185.4
@@ -59,25 +64,35 @@ let innerRect = outerRect.insetBy(dx: bezelWidth, dy: bezelWidth)
 let innerRadius: CGFloat = outerRadius - bezelWidth
 let innerPath = squirclePath(in: innerRect, radius: innerRadius)
 
-// 1. Two-pass macOS drop shadow (ambient + contact)
-ctx.saveGState()
-ctx.setShadow(offset: CGSize(width: 0, height: -18), blur: 34, color: color(0x000000, alpha: 0.36))
-ctx.addPath(outerPath)
-ctx.setFillColor(color(0x101216, alpha: 1.0))
-ctx.fillPath()
-ctx.restoreGState()
+if iosMode {
+    let scale = canvas / outerRect.width
+    ctx.scaleBy(x: scale, y: scale)
+    ctx.translateBy(x: -outerRect.minX, y: -outerRect.minY)
+} else {
+    // 1. Two-pass macOS drop shadow (ambient + contact)
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -18), blur: 34, color: color(0x000000, alpha: 0.36))
+    ctx.addPath(outerPath)
+    ctx.setFillColor(color(0x101216, alpha: 1.0))
+    ctx.fillPath()
+    ctx.restoreGState()
 
-ctx.saveGState()
-ctx.setShadow(offset: CGSize(width: 0, height: -5), blur: 10, color: color(0x000000, alpha: 0.28))
-ctx.addPath(outerPath)
-ctx.setFillColor(color(0x101216, alpha: 1.0))
-ctx.fillPath()
-ctx.restoreGState()
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -5), blur: 10, color: color(0x000000, alpha: 0.28))
+    ctx.addPath(outerPath)
+    ctx.setFillColor(color(0x101216, alpha: 1.0))
+    ctx.fillPath()
+    ctx.restoreGState()
+}
 
 // 2. Sculpted machined chrome bezel
 ctx.saveGState()
-ctx.addPath(outerPath)
-ctx.clip()
+if iosMode {
+    ctx.clip(to: outerRect)
+} else {
+    ctx.addPath(outerPath)
+    ctx.clip()
+}
 
 let chromeBase = makeGradient([
     (0.00, 0xFFFFFF, 1.0),
@@ -298,8 +313,8 @@ guard let pngData = rep.representation(using: .png, properties: [:]) else {
 }
 
 let outURL: URL
-if CommandLine.arguments.count > 1 {
-    outURL = URL(fileURLWithPath: CommandLine.arguments[1])
+if let outputArg {
+    outURL = URL(fileURLWithPath: outputArg)
 } else {
     let repoRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
