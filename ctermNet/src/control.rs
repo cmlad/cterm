@@ -407,6 +407,7 @@ impl ControlClient {
         path_and_query: &str,
         body: &[u8],
         deadline: Instant,
+        before_send: impl FnOnce() -> Result<()>,
     ) -> Result<(u16, Vec<u8>), ControlError> {
         let challenge = self.fetch_challenge_by(deadline).await?;
         let sig = self
@@ -424,6 +425,7 @@ impl ControlClient {
         );
         let rem = remaining_timeout(deadline, path_and_query)?;
         let resp = tokio::time::timeout(rem, async {
+            before_send()?;
             tls.write_all(req.as_bytes()).await?;
             if !body.is_empty() {
                 tls.write_all(body).await?;
@@ -485,7 +487,7 @@ impl ControlClient {
 
         while has_more || local.epoch < target_epoch {
             let path = format!("/v1/swarm/log?since={}", local.epoch);
-            let (status, body) = self.authed_request_by("GET", &path, b"", deadline).await?;
+            let (status, body) = self.authed_request_by("GET", &path, b"", deadline, || Ok(())).await?;
             if status != 200 {
                 return Err(ControlError::Transport(anyhow!(
                     "GET {path} returned HTTP {status}: {}",
@@ -543,7 +545,7 @@ impl ControlClient {
         let local = load_state_swarm(state)?
             .ok_or_else(|| anyhow!("swarm mode is not enabled on this machine"))?;
         let path = format!("/v1/swarm/log?since={}", local.epoch);
-        let (status, body) = self.authed_request_by("GET", &path, b"", deadline).await?;
+        let (status, body) = self.authed_request_by("GET", &path, b"", deadline, || Ok(())).await?;
         if status != 200 {
             return Err(ControlError::Transport(anyhow!(
                 "GET {path} returned HTTP {status}: {}",
@@ -575,7 +577,7 @@ impl ControlClient {
 
         let sent_at = Instant::now();
         let (status, body) = self
-            .authed_request_by("POST", "/v1/swarm/freshness", &req_body, deadline)
+            .authed_request_by("POST", "/v1/swarm/freshness", &req_body, deadline, || Ok(()))
             .await?;
         if status != 200 {
             return Err(ControlError::Transport(anyhow!(
@@ -613,18 +615,18 @@ impl ControlClient {
         timeout: Duration,
         build: impl FnMut(&VerifiedSwarm) -> Result<Option<SignedEntry>>,
     ) -> Result<VerifiedSwarm, ControlError> {
-        self.commit_with_rebase_guarded(state, timeout, build, || Ok(()))
+        self.commit_with_rebase_guarded(state, timeout, build, |_| Ok(()))
             .await
     }
 
-    /// Like `commit_with_rebase`, invoking `before_submit` immediately before each initial and
-    /// `409`-rebased `POST /v1/swarm/commit` attempt so cancelled offers never submit late.
+    /// Give the caller the candidate's parent at the last cancellable point, after challenge
+    /// and TLS setup and before the first request byte, including on every rebased attempt.
     pub async fn commit_with_rebase_guarded(
         &self,
         state: &StateDir,
         timeout: Duration,
         mut build: impl FnMut(&VerifiedSwarm) -> Result<Option<SignedEntry>>,
-        mut before_submit: impl FnMut() -> Result<()>,
+        mut before_submit: impl FnMut(&VerifiedSwarm) -> Result<()>,
     ) -> Result<VerifiedSwarm, ControlError> {
         let deadline = Instant::now() + timeout;
         for _ in 0..16 {
@@ -633,10 +635,9 @@ impl ControlClient {
             let Some(entry) = build(&local)? else {
                 return Ok(local);
             };
-            before_submit()?;
             let body = serde_json::to_vec(&entry).context("serializing commit entry")?;
             let (status, resp_body) = self
-                .authed_request_by("POST", "/v1/swarm/commit", &body, deadline)
+                .authed_request_by("POST", "/v1/swarm/commit", &body, deadline, || before_submit(&local))
                 .await?;
             match status {
                 200 => {
@@ -1038,11 +1039,14 @@ pub mod server {
     use tokio::{
         io::AsyncWrite,
         net::TcpListener,
-        sync::{RwLock, broadcast},
+        sync::{Notify, RwLock, broadcast},
     };
     use tokio_rustls::TlsAcceptor;
 
-    use crate::state::{lock_file, read_private, write_private};
+    use crate::{
+        relay::RelayAdmissions,
+        state::{lock_file, read_private, write_private},
+    };
 
     const CHALLENGE_TTL: Duration = Duration::from_secs(30);
     const MAX_PENDING_CHALLENGES: usize = 4096;
@@ -1056,7 +1060,7 @@ pub mod server {
 
     struct RelaySwarmInner {
         state: Option<VerifiedSwarm>,
-        tx: broadcast::Sender<SignedEntry>,
+        tx: broadcast::Sender<(u64, SignedEntry)>,
     }
 
     pub struct RelaySwarmStore {
@@ -1064,6 +1068,8 @@ pub mod server {
         inner: RwLock<RelaySwarmInner>,
         challenges: Mutex<HashMap<String, (EndpointId, Instant)>>,
         batch_byte_budget: usize,
+        pub(crate) relay_admissions: RelayAdmissions,
+        watch_revocations: Notify,
     }
 
     impl std::fmt::Debug for RelaySwarmStore {
@@ -1102,6 +1108,8 @@ pub mod server {
                 inner: RwLock::new(RelaySwarmInner { state, tx }),
                 challenges: Mutex::new(HashMap::new()),
                 batch_byte_budget,
+                relay_admissions: RelayAdmissions::default(),
+                watch_revocations: Notify::new(),
             })
         }
 
@@ -1129,9 +1137,22 @@ pub mod server {
         }
 
         pub async fn is_active_member(&self, id: &EndpointId) -> Result<bool> {
+            self.with_active_member(id, || {}).await
+        }
+
+        // Record relay admissions under the same lock that orders membership commits.
+        pub(crate) async fn with_active_member(
+            &self,
+            id: &EndpointId,
+            on_active: impl FnOnce(),
+        ) -> Result<bool> {
             self.reload_if_needed().await?;
             let guard = self.inner.read().await;
-            Ok(guard.state.as_ref().is_some_and(|s| s.is_member(id)))
+            let active = guard.state.as_ref().is_some_and(|s| s.is_member(id));
+            if active {
+                on_active();
+            }
+            Ok(active)
         }
 
         pub fn issue_challenge(&self, id: EndpointId) -> Result<String> {
@@ -1255,18 +1276,23 @@ pub mod server {
             })?;
             let epoch = next.epoch;
             let tip_hash = next.tip_hash_hex();
+            if current.revoked.len() != next.revoked.len() {
+                self.relay_admissions.revoke(next.revoked.difference(&current.revoked).copied());
+                self.watch_revocations.notify_waiters();
+            }
             guard.state = Some(next);
-            let _ = guard.tx.send(entry);
+            let _ = guard.tx.send((epoch, entry));
             Ok(CommitOutcome::Committed { epoch, tip_hash })
         }
 
-        pub async fn entries_since(
+        async fn entries_since(
             &self,
+            caller: EndpointId,
             since: u64,
         ) -> Result<Option<(u64, String, Vec<SignedEntry>, bool)>> {
             self.reload_if_needed().await?;
             let guard = self.inner.read().await;
-            let Some(current) = guard.state.as_ref() else {
+            let Some(current) = guard.state.as_ref().filter(|s| s.is_member(&caller)) else {
                 return Ok(None);
             };
             let start = (since as usize).min(current.entries.len());
@@ -1489,8 +1515,8 @@ pub mod server {
             }
             ("GET", "/v1/swarm/log") => {
                 let since = parse_since(query);
-                let Some((epoch, tip_hash, entries, has_more)) = store.entries_since(since).await? else {
-                    return write_json_response(&mut tls, 403, "Forbidden", b"{\"error\":\"swarm not initialized\"}").await;
+                let Some((epoch, tip_hash, entries, has_more)) = store.entries_since(caller, since).await? else {
+                    return write_json_response(&mut tls, 403, "Forbidden", b"{\"error\":\"not an active member\"}").await;
                 };
                 let resp = serde_json::to_vec(&LogResp { epoch, tip_hash, entries, has_more })?;
                 write_json_response(&mut tls, 200, "OK", &resp).await
@@ -1503,9 +1529,9 @@ pub mod server {
                     }
                 };
                 let Some((epoch, tip_hash, entries, has_more)) =
-                    store.entries_since(req_obj.since_epoch).await?
+                    store.entries_since(caller, req_obj.since_epoch).await?
                 else {
-                    return write_json_response(&mut tls, 403, "Forbidden", b"{\"error\":\"swarm not initialized\"}").await;
+                    return write_json_response(&mut tls, 403, "Forbidden", b"{\"error\":\"not an active member\"}").await;
                 };
                 let resp = serde_json::to_vec(&FreshnessResp {
                     nonce: req_obj.nonce,
@@ -1550,15 +1576,40 @@ pub mod server {
         0
     }
 
-    async fn write_watch_frame<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> Result<()> {
-        tokio::time::timeout(WATCH_WRITE_TIMEOUT, async {
+    async fn write_watch_frame<W: AsyncWrite + Unpin>(
+        writer: &mut W,
+        bytes: &[u8],
+        store: &RelaySwarmStore,
+        caller: &EndpointId,
+    ) -> Result<bool> {
+        use std::task::{Poll, ready};
+
+        let write = async {
             writer.write_all(bytes).await?;
-            writer.flush().await?;
-            Ok::<(), std::io::Error>(())
-        })
-        .await
-        .map_err(|_| anyhow!("watch stream write timed out"))??;
-        Ok(())
+            writer.flush().await
+        };
+        let membership = store.inner.read();
+        let revoked = store.watch_revocations.notified();
+        tokio::pin!(write, membership, revoked);
+        let write_if_active = std::future::poll_fn(|cx| {
+            // A revocation must wake this task even when the socket is not writable.
+            while revoked.as_mut().poll(cx).is_ready() {
+                revoked.set(store.watch_revocations.notified());
+            }
+            let guard = ready!(membership.as_mut().poll(cx));
+            if !guard.state.as_ref().is_some_and(|s| s.is_member(caller)) {
+                return Poll::Ready(Ok(false));
+            }
+            // Order each write poll against commits without holding the lock while blocked.
+            let result = write.as_mut().poll(cx);
+            if result.is_pending() {
+                membership.set(store.inner.read());
+            }
+            result.map(|r| r.map(|()| true))
+        });
+        Ok(tokio::time::timeout(WATCH_WRITE_TIMEOUT, write_if_active)
+            .await
+            .map_err(|_| anyhow!("watch stream write timed out"))??)
     }
 
     async fn handle_watch(
@@ -1570,56 +1621,46 @@ pub mod server {
         _watch_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<()> {
         // Subscribe BEFORE reading catch-up so no committed entry is missed.
-        let (mut rx, mut cursor, target_epoch) = {
+        let (mut rx, mut cursor, target) = {
             let guard = store.inner.read().await;
-            let Some(current) = guard.state.as_ref() else {
+            let Some(current) = guard.state.as_ref().filter(|s| s.is_member(&caller)) else {
                 return Ok(());
             };
-            if !current.is_member(&caller) {
-                return Ok(());
-            }
-            let rx = guard.tx.subscribe();
-            let start = (since as usize).min(current.entries.len());
-            (rx, start, current.epoch)
+            let target = current.entries.len();
+            (guard.tx.subscribe(), (since as usize).min(target), target)
         };
 
         let upgrade_head = format!(
             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {WATCH_UPGRADE_PROTO}\r\n\r\n"
         );
-        write_watch_frame(&mut tls, upgrade_head.as_bytes()).await?;
+        if !write_watch_frame(&mut tls, upgrade_head.as_bytes(), &store, &caller).await? {
+            return Ok(());
+        }
 
         let (read_half, mut write_half) = tokio::io::split(tls);
         let mut reader = BufReader::new(std::io::Cursor::new(leftover).chain(read_half));
 
         // Stream catch-up in bounded batches rather than cloning the entire history at once.
-        let mut last_sent_epoch = since;
-        while cursor < target_epoch as usize {
-            let batch: Vec<SignedEntry> = {
+        let mut out = Vec::new();
+        while cursor < target {
+            out.clear();
+            let end = (cursor + WATCH_CATCHUP_BATCH).min(target);
+            {
                 let guard = store.inner.read().await;
-                let Some(current) = guard.state.as_ref() else {
+                let Some(current) = guard.state.as_ref().filter(|s| s.is_member(&caller)) else {
                     return Ok(());
                 };
-                let end = (cursor + WATCH_CATCHUP_BATCH).min(target_epoch as usize).min(current.entries.len());
-                if cursor >= end {
-                    break;
+                for entry in &current.entries[cursor..end] {
+                    append_watch_entry(&mut out, entry)?;
                 }
-                current.entries[cursor..end].to_vec()
-            };
-            if batch.is_empty() {
-                break;
             }
-            let mut chunk = Vec::new();
-            for entry in batch {
-                if let Some(ep) = entry_epoch(&entry) {
-                    last_sent_epoch = last_sent_epoch.max(ep);
-                }
-                serde_json::to_writer(&mut chunk, &WatchServerMsg::Entry { entry })?;
-                chunk.push(b'\n');
-                cursor += 1;
+            if !write_watch_frame(&mut write_half, &out, &store, &caller).await? {
+                return Ok(());
             }
-            write_watch_frame(&mut write_half, &chunk).await?;
+            cursor = end;
         }
 
+        let mut last_sent_epoch = since.max(cursor as u64);
         let mut line_buf = Vec::new();
         let mut idle_deadline = tokio::time::Instant::now() + WATCH_IDLE_TIMEOUT;
         loop {
@@ -1629,14 +1670,17 @@ pub mod server {
                 }
                 recv = rx.recv() => {
                     match recv {
-                        Ok(entry) => {
-                            if let Some(ep) = entry_epoch(&entry) && ep > last_sent_epoch {
-                                last_sent_epoch = ep;
-                                let line = format!("{}\n", serde_json::to_string(&WatchServerMsg::Entry { entry })?);
-                                write_watch_frame(&mut write_half, line.as_bytes()).await?;
-                                if !store.is_active_member(&caller).await.unwrap_or(false) {
+                        Ok((epoch, entry)) => {
+                            if epoch > last_sent_epoch {
+                                last_sent_epoch = epoch;
+                                out.clear();
+                                append_watch_entry(&mut out, &entry)?;
+                                if !write_watch_frame(&mut write_half, &out, &store, &caller).await? {
                                     return Ok(());
                                 }
+                            } else if !store.is_active_member(&caller).await? {
+                                // Even an entry below the requested cursor can revoke this watch.
+                                return Ok(());
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => return Ok(()),
@@ -1654,40 +1698,34 @@ pub mod server {
                     let msg: WatchClientMsg = serde_json::from_str(&line)?;
                     match msg {
                         WatchClientMsg::Ping { nonce } => {
-                            let mut pending_out = Vec::new();
-                            loop {
-                                match rx.try_recv() {
-                                    Ok(entry) => {
-                                        if let Some(ep) = entry_epoch(&entry) && ep > last_sent_epoch {
-                                            last_sent_epoch = ep;
-                                            serde_json::to_writer(&mut pending_out, &WatchServerMsg::Entry { entry })?;
-                                            pending_out.push(b'\n');
-                                        }
-                                    }
-                                    Err(broadcast::error::TryRecvError::Empty) => break,
-                                    Err(broadcast::error::TryRecvError::Lagged(_))
-                                    | Err(broadcast::error::TryRecvError::Closed) => return Ok(()),
-                                }
-                            }
-                            let (is_member, epoch, tip_hash) = {
+                            out.clear();
+                            {
                                 let guard = store.inner.read().await;
-                                let Some(cur) = guard.state.as_ref() else {
+                                let Some(cur) = guard.state.as_ref().filter(|s| s.is_member(&caller)) else {
                                     return Ok(());
                                 };
-                                (cur.is_member(&caller), cur.epoch, cur.tip_hash_hex())
-                            };
-                            if !is_member {
-                                if !pending_out.is_empty() {
-                                    let _ = write_watch_frame(&mut write_half, &pending_out).await;
+                                loop {
+                                    match rx.try_recv() {
+                                        Ok((epoch, entry)) if epoch > last_sent_epoch => {
+                                            last_sent_epoch = epoch;
+                                            append_watch_entry(&mut out, &entry)?;
+                                        }
+                                        Ok(_) => {}
+                                        Err(broadcast::error::TryRecvError::Empty) => break,
+                                        Err(broadcast::error::TryRecvError::Lagged(_))
+                                        | Err(broadcast::error::TryRecvError::Closed) => return Ok(()),
+                                    }
                                 }
+                                serde_json::to_writer(&mut out, &WatchServerMsg::Pong {
+                                    nonce,
+                                    epoch: cur.epoch,
+                                    tip_hash: cur.tip_hash_hex(),
+                                })?;
+                                out.push(b'\n');
+                            }
+                            if !write_watch_frame(&mut write_half, &out, &store, &caller).await? {
                                 return Ok(());
                             }
-                            serde_json::to_writer(
-                                &mut pending_out,
-                                &WatchServerMsg::Pong { nonce, epoch, tip_hash },
-                            )?;
-                            pending_out.push(b'\n');
-                            write_watch_frame(&mut write_half, &pending_out).await?;
                         }
                     }
                 }
@@ -1695,10 +1733,15 @@ pub mod server {
         }
     }
 
-    fn entry_epoch(entry: &SignedEntry) -> Option<u64> {
-        let bytes = BASE64URL_NOPAD.decode(entry.payload_b64.as_bytes()).ok()?;
-        let payload: swarm::EntryPayload = serde_json::from_slice(&bytes).ok()?;
-        Some(payload.epoch)
+    fn append_watch_entry(out: &mut Vec<u8>, entry: &SignedEntry) -> Result<()> {
+        #[derive(Serialize)]
+        #[serde(tag = "op", rename_all = "lowercase")]
+        enum EntryFrame<'a> {
+            Entry { entry: &'a SignedEntry },
+        }
+        serde_json::to_writer(&mut *out, &EntryFrame::Entry { entry })?;
+        out.push(b'\n');
+        Ok(())
     }
 }
 
@@ -1849,6 +1892,68 @@ mod tests {
             .unwrap();
         assert_eq!(advanced.epoch, 6);
         assert_eq!(advanced.tip_hash, tip2.tip_hash);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn revoked_watch_with_future_cursor_cannot_read_later_roster() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay_dir = dir.path().join("relay");
+        let ip = "127.0.0.1".parse().unwrap();
+        let ca = relay::root(&relay_dir, ip).unwrap();
+        let tls = relay::server_tls_config(&relay_dir, ip).unwrap();
+        let founder = SecretKey::generate();
+        let member = StateDir::open(dir.path().join("member")).unwrap();
+        let member_id = member.node_key().unwrap().public();
+        let store = Arc::new(server::RelaySwarmStore::open(&relay_dir).unwrap());
+        let (addr, _shutdown, _task) = server::spawn_control_server(
+            (ip, 0).into(),
+            tls,
+            store.clone(),
+        ).await.unwrap();
+        let url: RelayUrl = format!("https://127.0.0.1:{}", addr.port() - 1).parse().unwrap();
+        member.set_relay(&url, &ca).unwrap();
+        let genesis = swarm::create_genesis(
+            &founder,
+            "founder",
+            true,
+            swarm::RelayInfo::from_der(url, &ca),
+            vec![swarm::MemberRecord {
+                id: member_id,
+                label: "member".into(),
+                role: swarm::Role::Member,
+                serves: false,
+            }],
+        ).unwrap();
+        relay::init_swarm(&relay_dir, &swarm::serialize_log(&genesis.entries).unwrap()).unwrap();
+
+        let timeout = Duration::from_secs(5);
+        let (mut watch, leftover) = ControlClient::from_state(&member).unwrap()
+            .open_watch(2, timeout).await.unwrap();
+        assert!(leftover.is_empty(), "future cursor must not have catch-up entries");
+
+        let kick = swarm::propose_kick(&genesis, &founder, member_id).unwrap().unwrap();
+        let kicked = verify_next_entry(&genesis, &kick).unwrap();
+        let later = swarm::propose_add_member(&kicked, &founder, swarm::MemberRecord {
+            id: SecretKey::generate().public(),
+            label: "new member".into(),
+            role: swarm::Role::Member,
+            serves: false,
+        }).unwrap().unwrap();
+        for entry in [kick, later] {
+            assert!(matches!(
+                store.commit_entry(founder.public(), entry).await.unwrap(),
+                server::CommitOutcome::Committed { .. }
+            ));
+        }
+
+        let mut leaked = [0u8; 1];
+        match tokio::time::timeout(timeout, watch.read(&mut leaked)).await
+            .expect("revoked watch stayed open")
+        {
+            Ok(0) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            result => panic!("revoked watch received roster data instead of closing: {result:?}"),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

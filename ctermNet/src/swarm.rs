@@ -1,18 +1,38 @@
 //! Swarm membership log (`swarm.log`): single linear, append-only, hash-chained history signed by
 //! per-Mac Ed25519 admin keys.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use iroh::{EndpointId, RelayUrl, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
-use crate::state::{StateDir, read_private, sanitize_label, write_private};
+use crate::{
+    control::{ControlClient, ControlError},
+    pair,
+    state::{StateDir, read_private, sanitize_label, write_private},
+};
 
 pub const ENTRY_VERSION: u8 = 1;
 pub const MAX_ENTRY_BYTES: usize = 256 * 1024;
 const ENTRY_SIGN_DOMAIN: &[u8] = b"cterm-swarm-entry-v1\0";
+const LEGACY_STATE: &[&str] = &[
+    "authorized_devices",
+    "swarm.enabled",
+    "hosts.json",
+    "migration-state.json",
+    "migration-genesis.log",
+    "migration-plan.json",
+    "pending-linux.json",
+    "pairing",
+    "pairing.done",
+    "pairing.pending",
+    "pairing.decision",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -346,6 +366,32 @@ pub fn create_genesis(
     verify_genesis(&signed)
 }
 
+fn propose_entry(
+    current: &VerifiedSwarm,
+    key: &SecretKey,
+    members: impl IntoIterator<Item = MemberRecord>,
+    revoked: impl IntoIterator<Item = EndpointId>,
+) -> Result<SignedEntry> {
+    let payload = EntryPayload {
+        version: ENTRY_VERSION,
+        swarm_id: current.swarm_id,
+        epoch: current.epoch + 1,
+        prev_hash: current.tip_hash_hex(),
+        signer: key.public(),
+        relay: current.relay.clone(),
+        members: members.into_iter().collect(),
+        revoked: revoked.into_iter().collect(),
+    };
+    let entry = sign_entry(&payload, key)?;
+    verify_next_entry(current, &entry)?;
+    Ok(entry)
+}
+
+/// Claims the next epoch without changing membership, fencing out an older pending proposal.
+pub(crate) fn propose_barrier(current: &VerifiedSwarm, key: &SecretKey) -> Result<SignedEntry> {
+    propose_entry(current, key, current.members.values().cloned(), current.revoked.iter().copied())
+}
+
 /// Proposes adding `member` (or updating its label/serves if already active with the same role).
 /// Returns `Ok(None)` if `member` is already active with identical role, label, and serves.
 pub fn propose_add_member(
@@ -371,19 +417,7 @@ pub fn propose_add_member(
         }
     }
     members.insert(member.id, member);
-    let payload = EntryPayload {
-        version: ENTRY_VERSION,
-        swarm_id: current.swarm_id,
-        epoch: current.epoch + 1,
-        prev_hash: current.tip_hash_hex(),
-        signer,
-        relay: current.relay.clone(),
-        members: members.into_values().collect(),
-        revoked: current.revoked.iter().copied().collect(),
-    };
-    let entry = sign_entry(&payload, key)?;
-    verify_next_entry(current, &entry)?;
-    Ok(Some(entry))
+    propose_entry(current, key, members.into_values(), current.revoked.iter().copied()).map(Some)
 }
 
 /// Proposes kicking `target`, permanently adding it to `revoked`.
@@ -410,19 +444,7 @@ pub fn propose_kick(
     }
     let mut revoked = current.revoked.clone();
     revoked.insert(target);
-    let payload = EntryPayload {
-        version: ENTRY_VERSION,
-        swarm_id: current.swarm_id,
-        epoch: current.epoch + 1,
-        prev_hash: current.tip_hash_hex(),
-        signer,
-        relay: current.relay.clone(),
-        members: members.into_values().collect(),
-        revoked: revoked.into_iter().collect(),
-    };
-    let entry = sign_entry(&payload, key)?;
-    verify_next_entry(current, &entry)?;
-    Ok(Some(entry))
+    propose_entry(current, key, members.into_values(), revoked).map(Some)
 }
 
 /// Proposes updating `serves` for `target`. Returns `Ok(None)` if unchanged.
@@ -444,19 +466,7 @@ pub fn propose_set_serves(
         return Ok(None);
     }
     rec.serves = serves;
-    let payload = EntryPayload {
-        version: ENTRY_VERSION,
-        swarm_id: current.swarm_id,
-        epoch: current.epoch + 1,
-        prev_hash: current.tip_hash_hex(),
-        signer,
-        relay: current.relay.clone(),
-        members: members.into_values().collect(),
-        revoked: current.revoked.iter().copied().collect(),
-    };
-    let entry = sign_entry(&payload, key)?;
-    verify_next_entry(current, &entry)?;
-    Ok(Some(entry))
+    propose_entry(current, key, members.into_values(), current.revoked.iter().copied()).map(Some)
 }
 
 /// Loads and verifies this node's `swarm.log`. Returns `Ok(None)` if absent, `Err` if corrupt or
@@ -471,6 +481,7 @@ pub fn load_state_swarm(state: &StateDir) -> Result<Option<VerifiedSwarm>> {
 fn save_state_swarm_monotonic_unlocked(
     state: &StateDir,
     incoming: &VerifiedSwarm,
+    allow_install: bool,
 ) -> Result<VerifiedSwarm> {
     let log_path = state.path("swarm.log");
     if let Some(existing_bytes) = read_private(&log_path)? {
@@ -497,18 +508,20 @@ fn save_state_swarm_monotonic_unlocked(
         if incoming.entries.get(..existing.entries.len()) != Some(existing.entries.as_slice()) {
             bail!("incoming swarm.log does not strictly extend existing swarm.log");
         }
+    } else if !allow_install {
+        bail!("local swarm enrollment was removed; refusing to restore it");
     }
     let bytes = serialize_log(&incoming.entries)?;
     write_private(&log_path, &bytes)?;
     Ok(incoming.clone())
 }
 
-/// Persists `incoming` monotonically under `swarm.lock`, never rolling back or forking.
+/// Updates an installed swarm monotonically under `swarm.lock` without re-enrolling it.
 pub fn save_state_swarm_monotonic(
     state: &StateDir,
     incoming: &VerifiedSwarm,
 ) -> Result<VerifiedSwarm> {
-    state.with_lock("swarm.lock", || save_state_swarm_monotonic_unlocked(state, incoming))
+    state.with_lock("swarm.lock", || save_state_swarm_monotonic_unlocked(state, incoming, false))
 }
 
 /// Verifies `log_bytes`, merges monotonically into `swarm.log`, ensures relay config is set, and
@@ -526,35 +539,105 @@ pub fn install_verified_log_expecting(
 ) -> Result<VerifiedSwarm> {
     let incoming = verify_log(log_bytes, None).context("verifying incoming swarm.log")?;
     let ca_der = incoming.relay.ca_der()?;
-    if let Some(expected) = expect_self {
-        let actual = state.node_key()?.public();
-        if actual != expected {
-            bail!("local node id {actual} does not match --expect-self {expected}");
-        }
-        if !incoming.is_member(&expected) {
-            bail!("expected node id {expected} is not an active member of the incoming swarm.log");
-        }
-    }
     state.with_lock("swarm.lock", || {
-        let merged = save_state_swarm_monotonic_unlocked(state, &incoming)?;
+        if let Some(expected) = expect_self {
+            let actual = state.existing_node_key()?.context("local node.key is missing")?.public();
+            if actual != expected {
+                bail!("local node id {actual} does not match --expect-self {expected}");
+            }
+            if !incoming.is_member(&expected) {
+                bail!("expected node id {expected} is not an active member of the incoming swarm.log");
+            }
+        }
+        let merged = save_state_swarm_monotonic_unlocked(state, &incoming, true)?;
         state.set_relay(&merged.relay.url, &ca_der)?;
-        for legacy in [
-            "authorized_devices",
-            "swarm.enabled",
-            "hosts.json",
-            "migration-state.json",
-            "migration-genesis.log",
-            "migration-plan.json",
-            "pending-linux.json",
-            "pairing",
-            "pairing.done",
-            "pairing.pending",
-            "pairing.decision",
-        ] {
+        for legacy in LEGACY_STATE {
             let _ = std::fs::remove_file(state.path(legacy));
         }
         Ok(merged)
     })
+}
+
+fn with_leave_locks<T>(state: &StateDir, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    state.with_lock("pairing.lock", || state.with_lock("swarm.lock", f))
+}
+
+fn forget_local_state(state: &StateDir, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    with_leave_locks(state, || {
+        check()?;
+        state.remove_files(LEGACY_STATE.iter().copied().chain([
+            "pairing.json",
+            "pairing-outcome.json",
+            "addresses",
+            "serve-addrs",
+            "relay",
+            "relay-ca.der",
+            "swarm.log",
+            "node.key",
+        ]))
+    })
+}
+
+/// Leaves the swarm through its pinned relay before forgetting local state. An explicit
+/// `forget_only` reset does not inspect or contact the relay and cannot revoke the old identity.
+pub async fn leave(state: &StateDir, forget_only: bool) -> Result<()> {
+    if forget_only {
+        return forget_local_state(state, || Ok(()));
+    }
+
+    pair::cancel_offer(state)?;
+    let (key, local) = state.with_lock("swarm.lock", || {
+        Ok((state.existing_node_key()?, load_state_swarm(state)?))
+    })?;
+    let self_id = key.as_ref().map(SecretKey::public);
+    let swarm_id = local.as_ref().map(|v| v.swarm_id);
+    let check_local = || {
+        if read_private(&state.path("pairing-outcome.json"))?.is_some() {
+            bail!("pairing admission already submitted; run offer-reconcile before leaving");
+        }
+        if state.existing_node_key()?.as_ref().map(SecretKey::public) != self_id
+            || load_state_swarm(state)?.map(|v| v.swarm_id) != swarm_id
+        {
+            bail!("local swarm or node identity changed during leave; refusing to forget it");
+        }
+        Ok(())
+    };
+
+    if let Some(local) = local {
+        let key = key.context("local node.key is missing; cannot confirm swarm revocation")?;
+        let target = key.public();
+        if !local.revoked.contains(&target) {
+            let client = ControlClient::new(&local.relay.url, &local.relay.ca_der()?, key.clone())?;
+            let timeout = Duration::from_secs(5);
+            // The pinned relay checks active membership when issuing a challenge and when
+            // authenticating the read. A 403 during this read is not a commit rejection.
+            match client.pull(state, timeout).await {
+                Ok(current) if current.revoked.contains(&target) => {}
+                Ok(_) => {
+                    let committed = client
+                        .commit_with_rebase_guarded(
+                            state,
+                            timeout,
+                            |cur| {
+                                if cur.revoked.contains(&target) {
+                                    return Ok(None);
+                                }
+                                propose_kick(cur, &key, target)
+                            },
+                            |_| with_leave_locks(state, check_local),
+                        )
+                        .await
+                        .context("could not confirm self-revocation at the relay")?;
+                    if !committed.revoked.contains(&target) {
+                        bail!("relay commit did not revoke this node");
+                    }
+                }
+                Err(ControlError::Revoked(_)) if local.is_member(&target) => {}
+                Err(err) => return Err(err).context("could not confirm membership at the relay"),
+            }
+        }
+    }
+    forget_local_state(state, check_local)
 }
 
 /// Canonical JSON projection for `cterm-net swarm status` and `cterm-net swarm watch`.

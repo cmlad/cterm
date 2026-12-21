@@ -77,8 +77,6 @@ final class RemoteAccess {
     /// Explicit in-memory pending `set-serves` change from this session only.
     private var pendingServesChange: Bool?
     private var reconcilingServes = false
-    /// Window-independent tracking of approved joiners whose final ACK has not yet been confirmed.
-    private(set) var outstandingApprovedJoins: [String: PendingJoin] = [:]
 
     var localName: String { Host.current().localizedName ?? ProcessInfo.processInfo.hostName }
 
@@ -327,7 +325,8 @@ final class RemoteAccess {
                 throw error
             }
         } else {
-            cancelPairing()
+            // An unconfirmed admission must not prevent disabling hosting.
+            try? cancelPairing()
             do {
                 try await stopServe()
             } catch {
@@ -344,19 +343,23 @@ final class RemoteAccess {
         }
     }
 
-    /// Removes local relay and mesh configuration on this Mac and stops hosting.
-    func removeRelayAndLeaveMesh() async {
-        cancelPairing()
-        stopSwarmWatcher()
-        try? await stopServe()
-        let fm = FileManager.default
-        for file in ["swarm.log", "relay", "relay-ca.der", "serve-addrs"] {
-            try? fm.removeItem(atPath: statePath(file))
+    func removeRelayAndLeaveMesh(forgetOnly: Bool) async throws {
+        if forgetOnly {
+            try? cancelPairing()
+        } else {
+            try cancelPairing()
         }
+        try await stopServe()
         UserDefaults.standard.set(false, forKey: Self.hostingKey)
-        relayAdminHost = nil
         pendingServesChange = nil
-        outstandingApprovedJoins.removeAll()
+        stopSwarmWatcher()
+        do {
+            _ = try await net(["swarm", "leave"] + (forgetOnly ? ["--forget-only"] : []))
+        } catch {
+            startSwarmWatcher()
+            throw RemoteAccessError("Hosting stopped. Could not leave the mesh: \(error.localizedDescription)")
+        }
+        relayAdminHost = nil
         latestSwarmStatus = nil
         lastSwarmError = nil
         NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
@@ -370,7 +373,7 @@ final class RemoteAccess {
 
     func shutdown() {
         stopSwarmWatcher()
-        cancelPairing()
+        try? cancelPairing()
         devServe?.terminate()
         devServe = nil
     }
@@ -476,7 +479,7 @@ final class RemoteAccess {
         onCode: @escaping @MainActor (String) -> Void,
         onPending: @escaping @MainActor (PendingJoin) -> Void
     ) async throws -> (id: String, label: String)? {
-        cancelPairing()
+        try cancelPairing()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: MuxPeerTransport.executablePath())
         var args = ["--state-dir", MuxPeerTransport.stateDirectory, "offer", "--wait", "--label", localName]
@@ -522,34 +525,28 @@ final class RemoteAccess {
         return result
     }
 
-    func recordApprovedJoin(_ pending: PendingJoin) {
-        outstandingApprovedJoins[pending.id] = pending
-    }
-
-    func clearOutstandingApprovedJoin(id: String) {
-        outstandingApprovedJoins.removeValue(forKey: id)
-    }
-
-    func reconcileOutstandingApprovedJoins() async -> String? {
-        guard !outstandingApprovedJoins.isEmpty else { return nil }
-        let pending = Array(outstandingApprovedJoins.values)
-        do {
-            let fresh = try await fetchStrictSwarmStatus(timeoutMs: 5000)
-            let activeIDs = Set((fresh.members ?? []).map(\.id))
-            var admittedMsgs: [String] = []
-            for p in pending {
-                outstandingApprovedJoins.removeValue(forKey: p.id)
-                if activeIDs.contains(p.id) {
-                    admittedMsgs.append("\(p.label) (\(Self.fingerprint(p.id)))")
-                }
-            }
-            if !admittedMsgs.isEmpty {
-                return "\(admittedMsgs.joined(separator: ", ")) was admitted to the mesh (final confirmation was lost). Kick it below if unintended."
-            }
+    /// Only settle abandoned offers. The helper keeps the submission across restarts and
+    /// relay outages, and rules out late commits before reporting a negative outcome.
+    func reconcileJoin() async -> String? {
+        guard offerProcess == nil, FileManager.default.fileExists(atPath: statePath("pairing-outcome.json")) else {
             return nil
+        }
+        struct Outcome: Decodable {
+            let id: String
+            let label: String
+            let admitted: Bool
+        }
+        do {
+            let output = try await net(["offer-reconcile"])
+            guard !output.isEmpty else { return nil }
+            let result = try JSONDecoder().decode(Outcome.self, from: Data(output.utf8))
+            await refreshSwarmStatus(refresh: false)
+            let device = "\(result.label) (\(Self.fingerprint(result.id)))"
+            return result.admitted
+                ? "\(device) was admitted before confirmation was lost. Kick it below if unintended."
+                : "\(device) is not a member. The interrupted approval can no longer admit it."
         } catch {
-            let list = pending.map { "\($0.label) (\(Self.fingerprint($0.id)))" }.joined(separator: ", ")
-            return "Admission outcome for \(list) is unknown (relay unreachable). Check Members once the relay is reachable and Kick if unintended."
+            return "Join approval is unconfirmed. Refresh to retry before inviting another device. \(error.localizedDescription)"
         }
     }
 
@@ -559,10 +556,10 @@ final class RemoteAccess {
         _ = try await net(["offer-decide", "--secret", secret, "--id", id, flag])
     }
 
-    func cancelPairing() {
+    func cancelPairing() throws {
         offerProcess?.terminate()
         offerProcess = nil
-        _ = try? Self.runNet(["offer-cancel"])
+        _ = try Self.runNet(["offer-cancel"])
     }
 
     func joinSwarm(code rawCode: String, expectedInviterID: String? = nil, serves: Bool) async throws -> SwarmStatus {

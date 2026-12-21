@@ -178,6 +178,76 @@ async fn relay_refuses_an_unlisted_device() {
     assert_eq!(denied.as_deref(), Some("not allowed"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_kick_disconnects_duplicate_transports() {
+    use iroh_relay::{
+        client::ClientBuilder,
+        protos::relay::{ClientToRelayMsg, RelayToClientMsg},
+    };
+    use n0_future::{SinkExt, StreamExt};
+
+    let world = World::new().await;
+    let founder = world.machine("founder", false);
+    let member = world.machine("member", false);
+    let member_id = id(&member);
+    world.init_swarm(&founder, "founder", vec![MemberRecord {
+        id: member_id,
+        label: "member".into(),
+        role: Role::Member,
+        serves: false,
+    }]);
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(rustls_pki_types::CertificateDer::from(world.relay_ca.clone())).unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let builder = ClientBuilder::new(
+        world.relay_url.clone(),
+        member.node_key().unwrap(),
+        iroh::dns::DnsResolver::new(),
+    )
+    .tls_client_config(tls);
+    let timeout = Duration::from_secs(5);
+
+    // Use raw relay connections (no QUIC, reconnection, or control-plane lease to
+    // obscure whether the already-admitted transport itself was closed).
+    let mut clients = Vec::new();
+    for token in [*b"firstcon", *b"secondcn"] {
+        let client = tokio::time::timeout(timeout, async {
+            let mut client = builder.connect().await.unwrap();
+            client.send(ClientToRelayMsg::Ping(token)).await.unwrap();
+            loop {
+                let frame = client.next().await.expect("relay transport closed before pong").unwrap();
+                if frame == RelayToClientMsg::Pong(token) {
+                    break client;
+                }
+            }
+        })
+        .await
+        .expect("relay transport was never registered");
+        clients.push(client);
+    }
+
+    let key = founder.node_key().unwrap();
+    ControlClient::from_state(&founder).unwrap()
+        .commit_with_rebase(&founder, timeout, |swarm| swarm::propose_kick(swarm, &key, member_id))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(timeout, async {
+        for client in &mut clients {
+            while let Some(Ok(_)) = client.next().await {}
+        }
+    })
+    .await
+    .expect("kick left an admitted relay transport open");
+}
+
 // ---------------------------------------------------------------------------
 // Swarm Acceptance Tests
 // ---------------------------------------------------------------------------
@@ -615,6 +685,170 @@ async fn swarm_relay_init_cleans_legacy_and_enforces_locks_and_fail_closed() {
     assert!(!marker.exists(), "corrupt swarm.log must fail closed");
 }
 
+async fn leave_command(state: &StateDir, flags: &[&str]) -> std::process::Output {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_cterm-net"))
+        .arg("--state-dir")
+        .arg(state.path(""))
+        .args(["swarm", "leave"])
+        .args(flags)
+        .output()
+        .await
+        .unwrap()
+}
+
+const LEAVE_LOCAL_FILES: &[&str] = &["addresses", "serve-addrs", "pairing.json"];
+const LEAVE_REMOVED_FILES: &[&str] =
+    &["relay", "relay-ca.der", "swarm.log", "node.key", "pairing-outcome.json"];
+
+fn seed_leave_local_files(state: &StateDir) {
+    for file in LEAVE_LOCAL_FILES {
+        cterm_net::state::write_private(&state.path(file), b"previous enrollment\n").unwrap();
+    }
+}
+
+fn assert_left(state: &StateDir, old_id: EndpointId) {
+    for file in LEAVE_LOCAL_FILES.iter().chain(LEAVE_REMOVED_FILES) {
+        assert!(!state.path(file).exists(), "{file} survived leave");
+    }
+    assert_ne!(id(state), old_id);
+}
+
+fn assert_leave_success(output: std::process::Output) {
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_leave_commits_self_kick_and_rejects_late_log_save() {
+    let world = World::new().await;
+    let leaving = world.machine("leaving", false);
+    let remaining = world.machine("remaining", false);
+    let old_key = leaving.node_key().unwrap();
+    let old_id = old_key.public();
+    world.init_swarm(
+        &leaving,
+        "leaving",
+        vec![MemberRecord { id: id(&remaining), label: "remaining".into(), role: Role::Admin, serves: false }],
+    );
+    let local = swarm::load_state_swarm(&leaving).unwrap().unwrap();
+    let bytes = swarm::serialize_log(&local.entries).unwrap();
+    swarm::install_verified_log(&remaining, &bytes).unwrap();
+    let proof = swarm::propose_kick(&local, &old_key, old_id).unwrap().unwrap();
+    seed_leave_local_files(&leaving);
+
+    assert_leave_success(leave_command(&leaving, &[]).await);
+    assert_left(&leaving, old_id);
+    let updated = ControlClient::from_state(&remaining)
+        .unwrap()
+        .pull(&remaining, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(updated.entries.last(), Some(&proof));
+    assert!(updated.revoked.contains(&old_id));
+    assert!(updated.is_admin(&id(&remaining)));
+
+    assert!(swarm::save_state_swarm_monotonic(&leaving, &updated).is_err());
+    assert!(!leaving.path("swarm.log").exists(), "late save recreated enrollment");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_leave_refuses_last_admin() {
+    let world = World::new().await;
+    let founder = world.machine("founder", false);
+    world.init_swarm(&founder, "founder", vec![]);
+    let old_id = id(&founder);
+    let before = std::fs::read(founder.path("swarm.log")).unwrap();
+    seed_leave_local_files(&founder);
+
+    let output = leave_command(&founder, &[]).await;
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("last remaining admin"), "{err}");
+    assert_eq!(id(&founder), old_id);
+    assert_eq!(std::fs::read(founder.path("swarm.log")).unwrap(), before);
+    assert!(founder.path("addresses").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_leave_offline_preserves_state_until_explicit_forget() {
+    let mut world = World::new().await;
+    let founder = world.machine("founder", false);
+    let other = world.machine("other", false);
+    world.init_swarm(
+        &founder,
+        "founder",
+        vec![MemberRecord { id: id(&other), label: "other".into(), role: Role::Admin, serves: false }],
+    );
+    let old_id = id(&founder);
+    let before = std::fs::read(founder.path("swarm.log")).unwrap();
+    seed_leave_local_files(&founder);
+    world.stop_relay();
+
+    let output = leave_command(&founder, &[]).await;
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("could not confirm membership"), "{err}");
+    assert_eq!(id(&founder), old_id);
+    assert_eq!(std::fs::read(founder.path("swarm.log")).unwrap(), before);
+    assert!(founder.path("addresses").exists());
+
+    for file in ["swarm.log", "node.key", "relay", "pairing-outcome.json"] {
+        cterm_net::state::write_private(&founder.path(file), b"corrupt\n").unwrap();
+    }
+    assert_leave_success(leave_command(&founder, &["--forget-only"]).await);
+    assert_left(&founder, old_id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_leave_accepts_fresh_or_persisted_revocation() {
+    let mut world = World::new().await;
+    let founder = world.machine("founder", false);
+    let fresh = world.machine("fresh", false);
+    let cached = world.machine("cached", false);
+    let fresh_id = id(&fresh);
+    let cached_id = id(&cached);
+    world.init_swarm(
+        &founder,
+        "founder",
+        vec![
+            MemberRecord { id: fresh_id, label: "fresh".into(), role: Role::Admin, serves: false },
+            MemberRecord { id: cached_id, label: "cached".into(), role: Role::Admin, serves: false },
+        ],
+    );
+    let local = swarm::load_state_swarm(&founder).unwrap().unwrap();
+    let bytes = swarm::serialize_log(&local.entries).unwrap();
+    swarm::install_verified_log(&fresh, &bytes).unwrap();
+    swarm::install_verified_log(&cached, &bytes).unwrap();
+    let client = ControlClient::from_state(&founder).unwrap();
+    let key = founder.node_key().unwrap();
+    for kicked in [fresh_id, cached_id] {
+        client
+            .commit_with_rebase(&founder, Duration::from_secs(2), |cur| {
+                swarm::propose_kick(cur, &key, kicked)
+            })
+            .await
+            .unwrap();
+    }
+
+    assert_leave_success(leave_command(&fresh, &[]).await);
+    assert_left(&fresh, fresh_id);
+    let revoked = swarm::load_state_swarm(&founder).unwrap().unwrap();
+    swarm::save_state_swarm_monotonic(&cached, &revoked).unwrap();
+    world.stop_relay();
+    assert_leave_success(leave_command(&cached, &[]).await);
+    assert_left(&cached, cached_id);
+}
+
+#[tokio::test]
+async fn swarm_leave_resets_configured_relay_without_enrollment() {
+    let mut world = World::new().await;
+    let state = world.machine("unenrolled", false);
+    let old_id = id(&state);
+    seed_leave_local_files(&state);
+    world.stop_relay();
+    assert_leave_success(leave_command(&state, &[]).await);
+    assert_left(&state, old_id);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn swarm_host_started_before_relay_init_recovers_without_restart() {
     // Models Stage 2 -> Stage 3 migration: serving host installs genesis and starts serving
@@ -999,6 +1233,96 @@ async fn swarm_continuous_watch_enforces_local_disk_kick_on_heartbeat() {
     ep_peer.close().await;
 }
 
+/// Read the actual wire reply without the stock joiner's checks or final ACK.
+async fn unacked_join(joiner: &StateDir, code: &PairingCode) -> serde_json::Value {
+    use tokio::io::AsyncBufReadExt;
+
+    let endpoint = endpoint::bind(joiner, &[], Relay::Off).await.unwrap();
+    let addr = EndpointAddr::new(code.id).with_ip_addr(code.addrs[0]);
+    let conn = endpoint.connect(addr, endpoint::PAIR_ALPN).await.unwrap();
+    let (mut send, recv) = conn.open_bi().await.unwrap();
+    let request = serde_json::json!({"secret": code.secret, "label": "guest", "serves": false});
+    send.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), tokio::io::BufReader::new(recv).read_line(&mut line))
+        .await.unwrap().unwrap();
+    conn.close(0u32.into(), b"lost ack");
+    endpoint.close().await;
+    serde_json::from_str(&line).unwrap()
+}
+
+async fn approve_without_ack(host: Arc<StateDir>, joiner: &StateDir) -> PairingCode {
+    let code = loopback_code(pair::offer(&host, "host", pair::OFFER_TTL).unwrap());
+    let secret = code.secret.clone();
+    let waiter = tokio::spawn(async move {
+        pair::wait_offer(&host, &secret, |remote, _, _| {
+            pair::decide_offer(&host, &secret, remote, true).unwrap();
+        }).await.unwrap()
+    });
+    assert_eq!(unacked_join(joiner, &code).await["status"], "ok");
+    waiter.abort();
+    code
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_kicked_joiner_cannot_replay_unacked_offer_for_roster() {
+    let world = World::new().await;
+    let host = world.machine("host", false);
+    world.init_swarm(&host, "host", vec![]);
+    world.host(host.clone()).await;
+    let guest = world.machine("guest", false);
+    let code = approve_without_ack(host.clone(), &guest).await;
+    let key = host.node_key().unwrap();
+    ControlClient::from_state(&host).unwrap()
+        .commit_with_rebase(&host, Duration::from_secs(5), |cur| {
+            swarm::propose_kick(cur, &key, id(&guest))
+        }).await.unwrap();
+
+    let reply = unacked_join(&guest, &code).await;
+    assert_eq!(reply["status"], "denied");
+    assert!(reply.get("total_entries").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_cancel_after_submit_preserves_admission_through_relay_outage() {
+    let mut world = World::new().await;
+    let host = world.machine("host", false);
+    world.init_swarm(&host, "host", vec![]);
+    world.host(host.clone()).await;
+    let guest = world.machine("guest", false);
+    approve_without_ack(host.clone(), &guest).await;
+    assert!(pair::cancel_offer(&host).is_err(), "cannot claim the submission was cancelled");
+    world.stop_relay();
+    assert!(pair::reconcile_offer(&host).await.is_err());
+    assert!(pair::offer(&host, "new", pair::OFFER_TTL).is_err());
+    world.restart_relay().await;
+    assert_eq!(pair::reconcile_offer(&host).await.unwrap(), Some((id(&guest), "guest".into(), true)));
+    pair::offer(&host, "new", pair::OFFER_TTL).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_cancel_fences_a_late_admission_before_reporting_absence() {
+    let world = World::new().await;
+    let host = world.machine("host", false);
+    world.init_swarm(&host, "host", vec![]);
+    let key = host.node_key().unwrap();
+    let guest = iroh::SecretKey::generate().public();
+    let original = swarm::load_state_swarm(&host).unwrap().unwrap();
+    let late = swarm::propose_add_member(&original, &key, MemberRecord {
+        id: guest, label: "late".into(), role: Role::Admin, serves: false,
+    }).unwrap().unwrap();
+
+    // Crash after recording the submission but before its HTTP request reaches the relay.
+    let receipt = serde_json::json!({
+        "swarm_id": original.swarm_id, "remote": guest, "label": "late", "epoch": original.epoch + 1
+    });
+    cterm_net::state::write_private(&host.path("pairing-outcome.json"), receipt.to_string().as_bytes()).unwrap();
+    assert_eq!(pair::reconcile_offer(&host).await.unwrap(), Some((guest, "late".into(), false)));
+    let current = ControlClient::from_state(&host).unwrap().pull(&host, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(current.members, original.members);
+    assert!(swarm::verify_next_entry(&current, &late).is_err(), "a late request cannot take the slot");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn swarm_cancel_during_committing_prevents_recovery_admission() {
     let world = World::new().await;
@@ -1046,7 +1370,7 @@ async fn swarm_cancel_before_commit_retry_prevents_admission() {
                     MemberRecord { id: target, label: "late".into(), role: Role::Admin, serves: false },
                 )
             },
-            || anyhow::bail!("offer cancelled before commit submission"),
+            |_| anyhow::bail!("offer cancelled before commit submission"),
         )
         .await;
     assert!(res.is_err(), "guarded commit must abort when cancellation hook fires");

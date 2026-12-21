@@ -27,7 +27,8 @@ const USAGE: &str = "usage: cterm-net [--state-dir DIR] <command>
   serve [--mux PATH]               accept swarm members (runs `cterm-mux proxy` per connection)
   dial [--addr IP:PORT]... <id>    connect stdin/stdout to a swarm host's mux
   offer [--label L] [--wait]       print a v=2 join code; --wait prints pending/paired events
-  offer-cancel                     invalidate the active join offer on this machine
+  offer-cancel                     invalidate an offer; reports admissions already submitted
+  offer-reconcile                  settle an interrupted approval and print its outcome
   offer-decide --secret S --id ID (--approve | --reject)
                                    approve or reject a pending join request
   pair [--label L] [--serves] [--expect-id ID] <code>
@@ -39,6 +40,7 @@ const USAGE: &str = "usage: cterm-net [--state-dir DIR] <command>
   swarm status [--refresh] [--strict] [--timeout MS]
   swarm add-linux --id ID --label L
   swarm kick <id>
+  swarm leave [--forget-only]       revoke this node and reset locally; --forget-only skips revocation
   swarm set-serves <true|false>
   swarm watch                      stream verified status JSON lines on membership changes
   use-relay <url> <ca>             set this machine's relay and its root (base64url, from `relay ca`)
@@ -60,7 +62,8 @@ impl Args {
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--wait" | "--standalone" | "--serves" | "--refresh" | "--strict" | "--approve" | "--reject" => {
+                "--wait" | "--standalone" | "--serves" | "--refresh" | "--strict" | "--approve"
+                | "--reject" | "--forget-only" => {
                     switches.push(arg)
                 }
                 "-h" | "--help" => bail!("{USAGE}"),
@@ -237,6 +240,14 @@ async fn run() -> Result<ExitCode> {
         "offer-cancel" => {
             let state = args.state()?;
             pair::cancel_offer(&state)?;
+        }
+        "offer-reconcile" => {
+            let state = args.state()?;
+            if let Some((id, label, admitted)) = pair::reconcile_offer(&state).await? {
+                println!("{}", serde_json::json!({
+                    "id": id.to_string(), "label": label, "admitted": admitted,
+                }));
+            }
         }
         "offer-decide" => {
             let secret = args.get("secret").ok_or_else(|| anyhow!("--secret is required"))?;
@@ -434,6 +445,9 @@ async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
                 }
                 Err(err) => bail!("{err}"),
             }
+        }
+        "leave" => {
+            swarm::leave(&state, args.has("--forget-only")).await?;
         }
         "set-serves" => {
             let serves: bool = args.pos(2, "true|false")?.parse().context("true|false")?;

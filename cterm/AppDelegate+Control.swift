@@ -137,7 +137,7 @@ extension AppDelegate {
                 try await access.decideJoinOffer(secret: secret, id: id, approve: approve)
                 return ["ok": true]
             case "offer_cancel":
-                access.cancelPairing()
+                try access.cancelPairing()
                 return ["ok": true]
             case "pair_with":
                 let status = try await access.joinSwarm(
@@ -148,6 +148,9 @@ extension AppDelegate {
                     connectToPeerHost(first)
                 }
                 return ["ok": true, "epoch": status.epoch ?? 0, "servers": status.peerHosts.map(\.name)]
+            case "leave_mesh", "forget_mesh":
+                try await access.removeRelayAndLeaveMesh(forgetOnly: command["op"] as? String == "forget_mesh")
+                return ["ok": true]
             case "kick":
                 let id = command["id"] as? String ?? ""
                 let status = try await access.kickMember(id: id)
@@ -156,7 +159,7 @@ extension AppDelegate {
                 let host = try await access.enableLinuxHost(sshHost: command["ssh_host"] as? String ?? "") { _ in }
                 return ["ok": true, "id": host.id, "name": host.name]
             default:
-                return ["ok": false, "error": "remote_access needs op: status, setup_relay, hosting, pair_offer, offer_decide, offer_cancel, pair_with, kick, enable_linux_host"]
+                return ["ok": false, "error": "remote_access needs op: status, setup_relay, hosting, pair_offer, offer_decide, offer_cancel, pair_with, kick, leave_mesh, forget_mesh, enable_linux_host"]
             }
         } catch {
             return ["ok": false, "error": error.localizedDescription]

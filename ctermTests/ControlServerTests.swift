@@ -2591,6 +2591,57 @@ final class ControlServerTests: XCTestCase {
         XCTAssertEqual(runRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "VIA_REAL_CTERM_NET")
     }
 
+    func testRemoteAccessOfflineLeaveRequiresExplicitForget() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let net = root.appendingPathComponent("ctermNet/target/debug/cterm-net")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: net.path), "Build debug cterm-net first")
+        let daemon = try launchIsolatedCliDaemon(tag: "leave")
+        defer { daemon.stop() }
+        let dir = URL(fileURLWithPath: "/tmp/cterm-mesh-leave-\(daemon.runID)")
+        let state = dir.appendingPathComponent("node").path
+        let sock = dir.appendingPathComponent("control.sock").path
+        let log = dir.appendingPathComponent("genesis").path
+        let env = Self.cliBaseEnvironment(netStateDir: state, netPath: net.path)
+        let app = Process()
+        defer {
+            if app.isRunning { app.terminate(); app.waitUntilExit() }
+            try? FileManager.default.removeItem(at: dir)
+        }
+        func helper(_ args: [String]) throws -> String {
+            let result = try Self.runCLI(cliBin: net, arguments: ["--state-dir", state] + args, environment: env)
+            XCTAssertEqual(result.status, 0, result.stderr)
+            return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let ca = try helper(["relay", "ca", "--ip", "127.0.0.1", "--dir", dir.appendingPathComponent("relay").path])
+        _ = try helper(["use-relay", "https://127.0.0.1:40000", ca])
+        _ = try helper(["swarm", "init", "--label", "test Mac", "--out", log])
+        _ = try helper(["swarm", "install-log", "--in", log])
+        let oldID = try helper(["id"])
+        app.executableURL = daemon.appBin
+        app.arguments = ["--mux-socket", daemon.muxSock, "--control-socket", sock, "--no-activate"]
+        app.environment = env
+        try app.run()
+        XCTAssertTrue(Self.waitForFile(sock, timeoutSeconds: 8))
+        func remote(_ op: String) throws -> [String: Any] {
+            try Self.sendControl(socketPath: sock, command: ["cmd": "remote_access", "op": op])
+        }
+        let refused = try remote("leave_mesh")
+        XCTAssertEqual(refused["ok"] as? Bool, false)
+        XCTAssertEqual(try remote("status")["swarm_enabled"] as? Bool, true)
+        XCTAssertEqual(try helper(["id"]), oldID)
+        if let shots = env["CTERM_E2E_SHOTS_DIR"] {
+            try FileManager.default.createDirectory(atPath: shots, withIntermediateDirectories: true)
+            let capture = try Self.sendControl(socketPath: sock, command: [
+                "cmd": "screenshot", "target": "remote_access", "path": "\(shots)/mesh-leave.png",
+            ])
+            XCTAssertEqual(capture["ok"] as? Bool, true, "\(capture)")
+        }
+        let forgot = try remote("forget_mesh")
+        XCTAssertEqual(forgot["ok"] as? Bool, true, "\(forgot)")
+        XCTAssertEqual(try remote("status")["swarm_enabled"] as? Bool, false)
+        XCTAssertNotEqual(try helper(["id"]), oldID)
+    }
+
     /// Verifies that an open Connect to Server panel on a non-hosting Mac updates live in place
     /// when swarm peers are added and removed, while keeping SSH hosts visible.
     func testConnectToServerLiveSwarmRosterUpdate() throws {

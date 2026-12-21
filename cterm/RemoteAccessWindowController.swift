@@ -52,7 +52,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private let relayCard = CardContainerView()
     private let relayDot = NSView()
     private let relayAddressLabel = NSTextField(labelWithString: "")
-    private let removeRelayButton = NSButton(title: "Remove", target: nil, action: nil)
+    private let removeRelayButton = NSButton(title: "Leave…", target: nil, action: nil)
 
     private var joinActionRow: NSStackView!
     private let copyJoinButton = NSButton(title: "Copy Join URL", target: nil, action: nil)
@@ -320,6 +320,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         // Configured relay card
         relayCard.isHidden = !hasRelayOrMesh
         relayAddressLabel.stringValue = relayURL ?? "Configured"
+        removeRelayButton.title = enrolled ? "Leave…" : "Forget…"
         removeRelayButton.isEnabled = activeButton !== removeRelayButton
 
         // Copy Join URL row — available to any enrolled admin Mac (viewer or hosting)
@@ -350,7 +351,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         if refreshRemoteStatus && access.isSwarmEnabled {
             Task {
                 await access.refreshSwarmStatus(refresh: true)
-                if let warning = await access.reconcileOutstandingApprovedJoins() {
+                if let warning = await access.reconcileJoin() {
                     setStatus(joinStatus, warning)
                 }
             }
@@ -463,7 +464,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                     onCode: { [weak self] code in
                         guard let self else { return }
                         guard self.isWindowOpen else {
-                            self.access.cancelPairing()
+                            try? self.access.cancelPairing()
                             return
                         }
                         guard self.offerGeneration == gen else { return }
@@ -484,11 +485,10 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 if self.activeButton === self.copyJoinButton { self.activeButton = nil }
                 self.copyJoinButton.isEnabled = self.access.isSwarmEnabled
                 if let joined {
-                    self.access.clearOutstandingApprovedJoin(id: joined.id)
                     self.setStatus(self.joinStatus, "Admitted \(joined.label) (\(RemoteAccess.fingerprint(joined.id))) to the mesh.")
                 } else if let deniedLabel = self.lastOfferDeniedLabel {
                     self.setStatus(self.joinStatus, "Denied join request from \(deniedLabel) and invalidated the join URL.")
-                } else if let warning = await self.access.reconcileOutstandingApprovedJoins() {
+                } else if let warning = await self.access.reconcileJoin() {
                     self.setStatus(self.joinStatus, warning)
                 } else {
                     self.setStatus(self.joinStatus, "Join URL expired. Click Copy Join URL to create another.")
@@ -516,17 +516,13 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         Role: Admin (Mac)
         Hosting: \(pending.serves ? "Yes" : "No")
 
-        Verify this fingerprint matches the joining device’s screen. Approving grants Admin authority to admit or kick members and reciprocal terminal access to all hosting mesh members. Denying immediately invalidates this join URL.
+        Verify this fingerprint on the joining device. Allow grants admin rights and terminal access to every hosting member. Closing this window cannot undo a submitted approval. Deny invalidates this URL.
         """
         alert.addButton(withTitle: "Deny")
         alert.addButton(withTitle: "Allow")
         let response = alert.runModal()
         let approve = (response == .alertSecondButtonReturn)
-        if approve {
-            access.recordApprovedJoin(pending)
-        } else {
-            lastOfferDeniedLabel = pending.label
-        }
+        if !approve { lastOfferDeniedLabel = pending.label }
         Task {
             do {
                 try await access.decideJoinOffer(secret: pending.secret, id: pending.id, approve: approve)
@@ -571,19 +567,35 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func confirmRemoveRelay() {
         let alert = NSAlert()
-        alert.messageText = "Remove Relay and Leave Mesh?"
-        alert.informativeText = "This stops remote hosting on this Mac and clears its local relay and mesh configuration. Other devices in the mesh are unaffected."
+        let enrolled = access.isSwarmEnabled
+        alert.messageText = enrolled ? "Leave Mesh and Revoke This Mac?" : "Forget Relay?"
+        alert.informativeText = enrolled
+            ? "Stops hosting, revokes this Mac’s identity on the relay, then clears local mesh data. Another admin must remain. If the relay cannot confirm removal, this Mac keeps its identity for retry."
+            : "Clears local relay settings and replaces this Mac’s device identity."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Remove")
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        alert.addButton(withTitle: enrolled ? "Leave and Revoke" : "Forget")
+        if enrolled { alert.addButton(withTitle: "Forget Locally…") }
+        let response = alert.runModal()
+        guard response == .alertSecondButtonReturn || response == .alertThirdButtonReturn else { return }
+        let forgetOnly = !enrolled || response == .alertThirdButtonReturn
+        if enrolled && forgetOnly {
+            let warning = NSAlert()
+            warning.alertStyle = .warning
+            warning.messageText = "Forget Without Revoking?"
+            warning.informativeText = "This stops hosting and replaces the local key, but copies of the old key still grant access. Ask another admin to kick this Mac. If this is the last admin you could lose control of the mesh."
+            warning.addButton(withTitle: "Cancel")
+            warning.addButton(withTitle: "Forget Without Revoking")
+            guard warning.runModal() == .alertSecondButtonReturn else { return }
+        }
 
+        offerGeneration &+= 1
         pairingTask?.cancel()
         pairingTask = nil
         pairingCode = nil
         run(removeRelayButton, status: meshSetupStatus) { [access] _ in
-            await access.removeRelayAndLeaveMesh()
-            return ""
+            try await access.removeRelayAndLeaveMesh(forgetOnly: forgetOnly)
+            return enrolled && forgetOnly ? "Forgot local settings only. The old identity was not revoked." : ""
         }
     }
 
@@ -591,7 +603,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         run(refreshButton, status: hostingStatus) { [access] _ in
             if access.isSwarmEnabled {
                 await access.refreshSwarmStatus(refresh: true)
-                if let warning = await access.reconcileOutstandingApprovedJoins() {
+                if let warning = await access.reconcileJoin() {
                     self.setStatus(self.joinStatus, warning)
                 }
             }
@@ -758,11 +770,11 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         pairingTask?.cancel()
         pairingTask = nil
         pairingCode = nil
-        access.cancelPairing()
-        if !access.outstandingApprovedJoins.isEmpty {
-            Task { [access] in
-                _ = await access.reconcileOutstandingApprovedJoins()
-            }
+        // Keep the durable outcome for the next visible refresh, not a hidden task.
+        do {
+            try access.cancelPairing()
+        } catch {
+            setStatus(joinStatus, error.localizedDescription)
         }
     }
 }

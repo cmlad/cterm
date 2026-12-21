@@ -57,19 +57,37 @@ impl StateDir {
 
     /// This machine's key, created on first use.
     pub fn node_key(&self) -> Result<SecretKey> {
-        let path = self.path("node.key");
-        match read_private(&path)? {
-            Some(bytes) => {
-                let bytes: [u8; 32] =
-                    bytes.as_slice().try_into().context("node.key must hold 32 bytes")?;
-                Ok(SecretKey::from_bytes(&bytes))
+        if let Some(key) = self.existing_node_key()? {
+            return Ok(key);
+        }
+        self.with_lock("swarm.lock", || {
+            if let Some(key) = self.existing_node_key()? {
+                return Ok(key);
             }
-            None => {
-                let key = SecretKey::generate();
-                write_private(&path, &key.to_bytes())?;
-                Ok(key)
+            let key = SecretKey::generate();
+            write_private(&self.path("node.key"), &key.to_bytes())?;
+            Ok(key)
+        })
+    }
+
+    pub(crate) fn existing_node_key(&self) -> Result<Option<SecretKey>> {
+        let Some(bytes) = read_private(&self.path("node.key"))? else { return Ok(None) };
+        let bytes: [u8; 32] = bytes.as_slice().try_into().context("node.key must hold 32 bytes")?;
+        Ok(Some(SecretKey::from_bytes(&bytes)))
+    }
+
+    pub(crate) fn remove_files<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        for name in names {
+            let path = self.path(name);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err).with_context(|| format!("removing {}", path.display())),
             }
         }
+        fs::File::open(&self.root)
+            .and_then(|dir| dir.sync_all())
+            .with_context(|| format!("syncing {}", self.root.display()))
     }
 
     /// The relay this machine uses, if one is configured.

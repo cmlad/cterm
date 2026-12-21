@@ -20,7 +20,7 @@ use crate::{
     state::{StateDir, read_private, sanitize_label, write_private},
     swarm::{
         self, MAX_ENTRY_BYTES, MemberRecord, Role, SignedEntry, VerifiedSwarm,
-        install_verified_log, load_state_swarm, propose_add_member, serialize_log,
+        install_verified_log_expecting, load_state_swarm, propose_add_member, serialize_log,
     },
 };
 
@@ -35,6 +35,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 const PAIRING_FILE: &str = "pairing.json";
 const PAIRING_LOCK: &str = "pairing.lock";
+const OUTCOME_FILE: &str = "pairing-outcome.json";
 
 /// Compact `v=2` join code: inviter identity, display name, CSPRNG secret, and direct addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,8 +212,37 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn remove_pairing_file(state: &StateDir) {
-    let _ = std::fs::remove_file(state.path(PAIRING_FILE));
+fn remove_file(state: &StateDir, name: &str) -> Result<()> {
+    match std::fs::remove_file(state.path(name)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Written before sending an admission. Survives cancellation, expiry and process death; an
+/// absent member alone is not proof of cancellation while this epoch is still open.
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Submission {
+    swarm_id: EndpointId,
+    remote: EndpointId,
+    label: String,
+    epoch: u64,
+}
+
+impl Submission {
+    fn read(state: &StateDir) -> Result<Option<Self>> {
+        read_private(&state.path(OUTCOME_FILE))?
+            .map(|bytes| serde_json::from_slice(&bytes).context("parsing pending admission"))
+            .transpose()
+    }
+}
+
+fn require_no_submission(state: &StateDir) -> Result<()> {
+    if Submission::read(state)?.is_some() {
+        bail!("Join approval already submitted. Refresh Members or run cterm-net offer-reconcile to confirm the outcome.");
+    }
+    Ok(())
 }
 
 fn remove_if_secret_matches(state: &StateDir, secret: &str) -> Result<()> {
@@ -220,7 +250,7 @@ fn remove_if_secret_matches(state: &StateDir, secret: &str) -> Result<()> {
         if let Some(offer) = PairingFile::read(state)?
             && constant_time_eq(offer.secret.as_bytes(), secret.as_bytes())
         {
-            remove_pairing_file(state);
+            remove_file(state, PAIRING_FILE)?;
         }
         Ok(())
     })
@@ -274,16 +304,62 @@ pub fn offer_with_addrs(
         failures: 0,
         state: OfferState::Open,
     };
-    state.with_lock(PAIRING_LOCK, || file.write(state))?;
+    state.with_lock(PAIRING_LOCK, || {
+        require_no_submission(state)?;
+        file.write(state)
+    })?;
     Ok(PairingCode { id: state.node_key()?.public(), name: label, secret, addrs, relay, relay_ca })
 }
 
-/// Explicitly deletes `pairing.json` under `pairing.lock` so `serve` immediately rejects future attempts.
+/// A successful cancel excludes even a sender still establishing its TLS connection.
 pub fn cancel_offer(state: &StateDir) -> Result<()> {
     state.with_lock(PAIRING_LOCK, || {
-        remove_pairing_file(state);
-        Ok(())
+        remove_file(state, PAIRING_FILE)?;
+        require_no_submission(state)
     })
+}
+
+/// Stop retries and resolve an interrupted submission against the relay's ordered log.
+pub async fn reconcile_offer(state: &StateDir) -> Result<Option<(EndpointId, String, bool)>> {
+    let Some(pending) = state.with_lock(PAIRING_LOCK, || {
+        let pending = Submission::read(state)?;
+        if pending.is_some() {
+            remove_file(state, PAIRING_FILE)?;
+        }
+        Ok(pending)
+    })? else {
+        return Ok(None);
+    };
+
+    let client = ControlClient::from_state(state)?;
+    let mut current = client.pull(state, IO_TIMEOUT).await?;
+    if current.swarm_id != pending.swarm_id {
+        bail!("pending admission belongs to a different mesh");
+    }
+    if current.epoch < pending.epoch {
+        // A request may still be in transit. Occupy its slot with unchanged membership;
+        // if the admission won instead, the 409 rebase observes it and stops.
+        let key = state.node_key()?;
+        current = client.commit_with_rebase(state, IO_TIMEOUT, |cur| {
+            if cur.swarm_id != pending.swarm_id {
+                bail!("mesh changed during admission reconciliation");
+            }
+            if cur.epoch >= pending.epoch {
+                return Ok(None);
+            }
+            if cur.epoch + 1 != pending.epoch {
+                bail!("relay has not reached the parent of the pending admission");
+            }
+            Ok(Some(swarm::propose_barrier(cur, &key)?))
+        }).await?;
+    }
+    state.with_lock(PAIRING_LOCK, || {
+        if Submission::read(state)?.as_ref() == Some(&pending) {
+            remove_file(state, OUTCOME_FILE)?;
+        }
+        Ok(())
+    })?;
+    Ok(Some((pending.remote, pending.label, current.is_member(&pending.remote))))
 }
 
 /// Approves or rejects a pending join request bound to `(secret, remote)`.
@@ -302,7 +378,7 @@ pub fn decide_offer(
             bail!("pairing offer secret does not match");
         }
         if offer.expires <= now() {
-            remove_pairing_file(state);
+            remove_file(state, PAIRING_FILE)?;
             bail!("pairing offer expired");
         }
         match offer.state {
@@ -311,7 +387,7 @@ pub fn decide_offer(
                     offer.state = OfferState::Approved { remote, label, serves };
                     offer.write(state)?;
                 } else {
-                    remove_pairing_file(state);
+                    remove_file(state, PAIRING_FILE)?;
                 }
                 Ok(())
             }
@@ -338,12 +414,13 @@ pub async fn wait_offer(
                 return Ok(WaitStep::Gone);
             }
             if offer.expires <= now() {
-                remove_pairing_file(state);
+                remove_file(state, PAIRING_FILE)?;
                 return Ok(WaitStep::Gone);
             }
             match offer.state {
                 OfferState::Done { remote, label, .. } => {
-                    remove_pairing_file(state);
+                    remove_file(state, OUTCOME_FILE)?;
+                    remove_file(state, PAIRING_FILE)?;
                     Ok(WaitStep::Done(remote, label))
                 }
                 OfferState::Pending { remote, label, serves, .. } => {
@@ -439,13 +516,13 @@ pub async fn accept(state: &StateDir, conn: Connection) -> Result<()> {
             return Ok(AcceptAction::Denied { sleep_backoff: true });
         };
         if offer.expires <= now() {
-            remove_pairing_file(state);
+            remove_file(state, PAIRING_FILE)?;
             return Ok(AcceptAction::Denied { sleep_backoff: false });
         }
         if !constant_time_eq(offer.secret.as_bytes(), my_secret.as_bytes()) {
             offer.failures += 1;
             if offer.failures >= MAX_FAILURES {
-                remove_pairing_file(state);
+                remove_file(state, PAIRING_FILE)?;
             } else {
                 offer.write(state)?;
             }
@@ -589,9 +666,20 @@ pub async fn accept(state: &StateDir, conn: Connection) -> Result<()> {
         }
     };
 
-    // Stream committed swarm.log as bounded per-entry NDJSON lines so history of any length transfers safely.
-    let verified = load_state_swarm(state)?
-        .ok_or_else(|| anyhow!("swarm.log missing after commit"))?;
+    // A lost ACK is not a continuing entitlement to membership history. Authorize the
+    // exact snapshot we send, even on Committed/Done retries and racing claims.
+    let client = ControlClient::from_state(state)?;
+    let verified = match client.freshness_check(state, Some(remote), IO_TIMEOUT).await {
+        Ok((verified, _)) => verified,
+        Err(ControlError::PeerRevoked(_) | ControlError::Revoked(_)) => {
+            remove_if_secret_matches(state, &my_secret)?;
+            send_reply(&mut send, &JoinReply { status: "denied".into(), total_entries: None, message: None }).await?;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
     send_reply(
         &mut send,
         &JoinReply {
@@ -694,21 +782,28 @@ async fn commit_and_mark(
             state,
             IO_TIMEOUT,
             |cur| propose_add_member(cur, &key, rec.clone()),
-            || {
-                let still_committing = state.with_lock(PAIRING_LOCK, || {
-                    Ok(matches!(
-                        PairingFile::read(state)?,
-                        Some(offer)
-                            if constant_time_eq(offer.secret.as_bytes(), my_secret.as_bytes())
-                                && offer.expires > now()
-                                && matches!(offer.state, OfferState::Committing { remote: r, .. } if r == remote)
-                    ))
-                })?;
-                if !still_committing {
+            |cur| state.with_lock(PAIRING_LOCK, || {
+                if !matches!(
+                    PairingFile::read(state)?,
+                    Some(offer)
+                        if constant_time_eq(offer.secret.as_bytes(), my_secret.as_bytes())
+                            && offer.expires > now()
+                            && matches!(offer.state, OfferState::Committing { remote: r, .. } if r == remote)
+                ) {
                     bail!("pairing offer was cancelled before commit submission");
                 }
-                Ok(())
-            },
+                let epoch = cur.epoch + 1;
+                if Submission::read(state)?.is_some_and(|s| s.epoch >= epoch) {
+                    return Ok(());
+                }
+                let submission = Submission {
+                    swarm_id: cur.swarm_id,
+                    remote,
+                    label: rec.label.clone(),
+                    epoch,
+                };
+                write_private(&state.path(OUTCOME_FILE), &serde_json::to_vec(&submission)?)
+            }),
         )
         .await
     {
@@ -847,7 +942,7 @@ pub async fn join(
             me.serves
         );
     }
-    let installed = install_verified_log(&state, &log_bytes)?;
+    let installed = install_verified_log_expecting(&state, &log_bytes, Some(self_id))?;
     let _ = send.write_all(b"ack\n").await;
     let _ = send.finish();
     let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;

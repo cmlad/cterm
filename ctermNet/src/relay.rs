@@ -6,19 +6,22 @@
 //! `allowed`, each proven by the client signing the relay's challenge.
 
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use iroh::EndpointId;
 use iroh_relay::server::{
-    Access, AccessControl, CertConfig, ClientRateLimit, ClientRequest, Limits, QuicConfig,
-    RelayConfig, Server, ServerConfig, TlsConfig,
+    Access, AccessControl, CertConfig, ClientRateLimit, ClientRequest, ConnectionId, Limits,
+    QuicConfig, RelayConfig, Server, ServerConfig, TlsConfig, clients::Clients,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio::task::JoinHandle;
+use tokio::{sync::Notify, task::JoinHandle};
 
 use crate::{
     control::server::{RelaySwarmStore, spawn_control_server},
@@ -37,6 +40,7 @@ pub struct RelayHandle {
     control_addr: SocketAddr,
     control_shutdown: tokio::sync::watch::Sender<bool>,
     control_task: JoinHandle<()>,
+    eviction_task: JoinHandle<()>,
     _relay_lock: std::fs::File,
 }
 
@@ -63,6 +67,7 @@ impl Drop for RelayHandle {
     fn drop(&mut self) {
         let _ = self.control_shutdown.send(true);
         self.control_task.abort();
+        self.eviction_task.abort();
     }
 }
 
@@ -86,7 +91,7 @@ pub async fn spawn(ip: IpAddr, dir: &Path, listen: SocketAddr) -> Result<RelayHa
     // Plain HTTP only answers the captive-portal probe; keep it off the network.
     let mut relay = RelayConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
     relay.tls = Some(TlsConfig::new(listen, CertConfig::Manual { server_config: tls.clone() }));
-    relay.access = Arc::new(Allowed { swarm: store });
+    relay.access = Arc::new(Allowed { swarm: store.clone() });
     let mut limits = Limits::default();
     let mut rate = ClientRateLimit::new(NonZeroU32::new(8 * 1024 * 1024).expect("nonzero"));
     rate.max_burst_bytes = NonZeroU32::new(16 * 1024 * 1024);
@@ -97,20 +102,26 @@ pub async fn spawn(ip: IpAddr, dir: &Path, listen: SocketAddr) -> Result<RelayHa
     let mut config = ServerConfig::default();
     config.relay = Some(relay);
     config.quic = Some(quic);
-    match Server::spawn(config).await {
-        Ok(server) => Ok(RelayHandle {
-            server,
-            control_addr,
-            control_shutdown,
-            control_task,
-            _relay_lock: relay_lock,
-        }),
+    let server = match Server::spawn(config).await {
+        Ok(server) => server,
         Err(err) => {
             let _ = control_shutdown.send(true);
             control_task.abort();
-            Err(err.into())
+            return Err(err.into());
         }
-    }
+    };
+    // Keep the registry out of both the store and AccessControl: iroh's clients
+    // own disconnect guards that already reference AccessControl.
+    let clients = server.relay_service().expect("relay configured").clients().clone();
+    let eviction_task = tokio::spawn(async move { store.relay_admissions.evict(&clients).await });
+    Ok(RelayHandle {
+        server,
+        control_addr,
+        control_shutdown,
+        control_task,
+        eviction_task,
+        _relay_lock: relay_lock,
+    })
 }
 
 /// Write-once, serialized initialization of the relay's swarm log.
@@ -172,6 +183,56 @@ fn ensure_dir(dir: &Path) -> Result<()> {
     crate::state::StateDir::open(dir).map(|_| ())
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct RelayAdmissions {
+    connections: Mutex<Admissions>,
+    revoked: Notify,
+}
+
+#[derive(Debug, Default)]
+struct Admissions {
+    active: HashMap<EndpointId, usize>,
+    revoking: HashMap<EndpointId, usize>,
+}
+
+impl RelayAdmissions {
+    pub(crate) fn revoke(&self, ids: impl IntoIterator<Item = EndpointId>) {
+        let mut connections = self.connections.lock().expect("relay admissions lock");
+        let mut changed = false;
+        for id in ids {
+            if let Some(count) = connections.active.remove(&id) {
+                connections.revoking.insert(id, count);
+                changed = true;
+            }
+        }
+        if changed {
+            self.revoked.notify_one();
+        }
+    }
+
+    async fn evict(&self, clients: &Clients) {
+        let mut pending = Vec::new();
+        loop {
+            pending.extend(
+                self.connections.lock().expect("relay admissions lock").revoking.keys().copied(),
+            );
+            if pending.is_empty() {
+                self.revoked.notified().await;
+                continue;
+            }
+            // on_connect runs before iroh registers the transport. Repeat until every
+            // admission has disconnected, including ones not yet visible to disconnect().
+            for id in pending.drain(..) {
+                clients.disconnect(id, None);
+            }
+            tokio::select! {
+                _ = self.revoked.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    }
+}
+
 /// Admits only active members of the relay's verified `swarm.log`.
 #[derive(Debug)]
 struct Allowed {
@@ -181,7 +242,11 @@ struct Allowed {
 impl AccessControl for Allowed {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let id = request.endpoint_id();
-        match self.swarm.is_active_member(&id).await {
+        let admissions = &self.swarm.relay_admissions.connections;
+        match self.swarm.with_active_member(&id, || {
+            let mut connections = admissions.lock().expect("relay admissions lock");
+            *connections.active.entry(id).or_default() += 1;
+        }).await {
             Ok(true) => Access::Allow,
             Ok(false) => {
                 eprintln!("cterm-net relay: refused {id}");
@@ -191,6 +256,23 @@ impl AccessControl for Allowed {
                 eprintln!("cterm-net relay: refused {id}: {err:#}");
                 Access::Deny { reason: Some("not allowed".into()) }
             }
+        }
+    }
+
+    fn on_disconnect(&self, id: EndpointId, _connection: ConnectionId) {
+        use std::collections::hash_map::Entry;
+        let mut connections = self.swarm.relay_admissions.connections.lock().expect("relay admissions lock");
+        let Admissions { active, revoking } = &mut *connections;
+        let mut entry = match revoking.entry(id) {
+            Entry::Occupied(entry) => entry,
+            Entry::Vacant(_) => match active.entry(id) {
+                Entry::Occupied(entry) => entry,
+                Entry::Vacant(_) => return,
+            },
+        };
+        *entry.get_mut() -= 1;
+        if *entry.get() == 0 {
+            entry.remove();
         }
     }
 }
