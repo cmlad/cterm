@@ -206,7 +206,8 @@ impl Host {
         let self_id = endpoint.id();
 
         let (dial_proxy_listener, dial_proxy_cleanup) = bind_dial_proxy_socket(&state)?;
-        write_private(&state.path("serve-ready"), b"ready\n")
+        let ready = format!("{}\n", crate::build_version());
+        write_private(&state.path("serve-ready"), ready.as_bytes())
             .context("writing serve-ready marker")?;
 
         let initial = load_state_swarm(&state).ok().flatten();

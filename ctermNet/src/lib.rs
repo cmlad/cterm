@@ -13,3 +13,12 @@ pub mod serve;
 pub mod sleep;
 pub mod state;
 pub mod swarm;
+
+/// Version string printed by `cterm-net version` and recorded in `serve-ready`.
+pub fn build_version() -> String {
+    format!(
+        "cterm-net {} {}",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("CTERM_NET_BUILD").unwrap_or("dev")
+    )
+}

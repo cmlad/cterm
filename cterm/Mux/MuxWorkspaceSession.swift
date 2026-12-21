@@ -831,7 +831,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             """
             \(remoteHost) is running \(muxClient.serverBuild ?? "an older cterm-mux"); \
             this cTerm ships \(MuxProtocolVersion.daemonBuildTag). cTerm never restarts a running \
-            server on its own. Use File > Restart Server on \(remoteHost) to update; that ends its sessions.
+            server on its own. Use File > Restart Terminal Server on \(remoteHost) to update; that ends its sessions.
             """
         )
     }

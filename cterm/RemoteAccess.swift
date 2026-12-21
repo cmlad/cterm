@@ -74,6 +74,8 @@ final class RemoteAccess {
 
     private(set) var latestSwarmStatus: SwarmStatus?
     private(set) var lastSwarmError: String?
+    private(set) var bundledNetVersion: String?
+    private var loadingBundledNetVersion = false
     /// Explicit in-memory pending `set-serves` change from this session only.
     private var pendingServesChange: Bool?
     private var reconcilingServes = false
@@ -244,7 +246,35 @@ final class RemoteAccess {
         }
     }
 
+    func loadBundledNetVersion() {
+        guard bundledNetVersion == nil, !loadingBundledNetVersion else { return }
+        loadingBundledNetVersion = true
+        Task { @MainActor [weak self] in
+            defer { self?.loadingBundledNetVersion = false }
+            guard let self else { return }
+            if let version = try? await self.net(["version"]), !version.isEmpty {
+                self.bundledNetVersion = version
+            }
+        }
+    }
+
+    var canRestartNetServer: Bool {
+        isSwarmEnabled && hostingEnabled
+    }
+
+    var isNetServerOutdated: Bool {
+        guard canRestartNetServer else { return false }
+        guard let bundled = bundledNetVersion, !bundled.isEmpty else {
+            loadBundledNetVersion()
+            return false
+        }
+        let running = (try? String(contentsOfFile: statePath("serve-ready"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return running != bundled
+    }
+
     func startSwarmWatcher() {
+        loadBundledNetVersion()
         guard isSwarmEnabled else { return }
         if watcherProcess?.isRunning == true { return }
         stopSwarmWatcher()
@@ -366,6 +396,7 @@ final class RemoteAccess {
     }
 
     func resumeHosting() {
+        loadBundledNetVersion()
         #if CTERM_DEV
         if isSwarmEnabled && hostingEnabled { try? startServe() }
         #endif

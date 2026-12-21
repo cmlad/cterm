@@ -123,7 +123,7 @@ async fn run() -> Result<ExitCode> {
     let args = Args::parse()?;
     match args.pos(0, "command")? {
         "version" => {
-            println!("cterm-net {} {}", env!("CARGO_PKG_VERSION"), option_env!("CTERM_NET_BUILD").unwrap_or("dev"));
+            println!("{}", cterm_net::build_version());
         }
         "id" => {
             println!("{}", args.state()?.node_key()?.public());
