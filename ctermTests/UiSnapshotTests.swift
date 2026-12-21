@@ -1313,6 +1313,122 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tsp_markdown_directives_narrow", view: narrow, window: narrowWindow)
     }
 
+    func testSnapshotTspToolsAndWebSearchAlignment() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let ops = #"""
+        ["add","main","s:1",null,{"id":"main","k":"col"}],
+        ["add","a1","main",null,{"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[
+          {"id":"t.run","k":"tool","p":{"name":"bash","title":"Bash","target":"xcodebuild test","status":"done","took":2100,"exit":0,"collapsible":true,"collapsed":true,"preview":"children"},"c":[
+            {"id":"t.run/box","k":"col","p":{"role":"omp.run","gap":"none"},"c":[
+              {"id":"t.run/foot","k":"row","p":{"role":"omp.run.foot"},"c":[
+                {"id":"t.run/state","k":"text","p":{"role":"omp.run.state","tone":"success","spans":[{"t":"Done"}]}},
+                {"id":"t.run/time","k":"elapsed","p":{"role":"omp.run.time","age":2100,"stopped":2100}}
+              ]}
+            ]}
+          ]},
+          {"id":"t.r1","k":"tool","p":{"name":"read","title":"Read","target":"git://log?limit=10&grep=nerd","targetKind":"path","frame":"inline","status":"done","took":12}},
+          {"id":"t.r2","k":"tool","p":{"name":"read","title":"Read","target":"git://commit/460bc4c","targetKind":"path","frame":"inline","status":"done","took":8}},
+          {"id":"t.g1","k":"tool","p":{"name":"glob","title":"Glob","target":"cterm/GhosttyBridge/*","frame":"inline","status":"done","took":15},"c":[
+            {"id":"t.g1/files","k":"col","p":{"role":"omp.tool.files"},"c":[
+              {"id":"t.g1/f0","k":"row","p":{"role":"omp.tool.file","href":"file:///tmp/NSEvent+Ghostty.swift"},"c":[
+                {"id":"t.g1/f0/i","k":"icon","p":{"name":"file"}},
+                {"id":"t.g1/f0/p","k":"text","p":{"spans":[{"t":"cterm/GhosttyBridge/NSEvent+Ghostty.swift","s":"path"}]}}
+              ]}
+            ]}
+          ]},
+          {"id":"t.g2","k":"tool","p":{"name":"glob","title":"Glob","target":"cterm/Tsp/**/*","meta":["8 files in cterm/Tsp"],"frame":"inline","status":"done","took":18},"c":[
+            {"id":"t.g2/files","k":"row","p":{"role":"omp.tool.files","wrap":true,"gap":"md"},"c":[
+              {"id":"t.g2/f0","k":"row","p":{"role":"omp.tool.file","href":"file:///tmp/TspPalette.swift"},"c":[{"id":"t.g2/f0/i","k":"icon","p":{"name":"file"}},{"id":"t.g2/f0/p","k":"text","p":{"spans":[{"t":"TspPalette.swift","s":"path"}]}}]},
+              {"id":"t.g2/f1","k":"row","p":{"role":"omp.tool.file","href":"file:///tmp/TspSurfaceView.swift"},"c":[{"id":"t.g2/f1/i","k":"icon","p":{"name":"file"}},{"id":"t.g2/f1/p","k":"text","p":{"spans":[{"t":"TspSurfaceView.swift","s":"path"}]}}]},
+              {"id":"t.g2/f2","k":"row","p":{"role":"omp.tool.file","href":"file:///tmp/TspSurfaceView+Code.swift"},"c":[{"id":"t.g2/f2/i","k":"icon","p":{"name":"file"}},{"id":"t.g2/f2/p","k":"text","p":{"spans":[{"t":"TspSurfaceView+Code.swift","s":"path"}]}}]},
+              {"id":"t.g2/f3","k":"row","p":{"role":"omp.tool.file","href":"file:///tmp/TspSurfaceView+Renderers.swift"},"c":[{"id":"t.g2/f3/i","k":"icon","p":{"name":"file"}},{"id":"t.g2/f3/p","k":"text","p":{"spans":[{"t":"TspSurfaceView+Renderers.swift","s":"path"}]}}]},
+              {"id":"t.g2/f4","k":"row","p":{"role":"omp.tool.file","href":"file:///tmp/TspEditorTextView.swift"},"c":[{"id":"t.g2/f4/i","k":"icon","p":{"name":"file"}},{"id":"t.g2/f4/p","k":"text","p":{"spans":[{"t":"TspEditorTextView.swift","s":"path"}]}}]},
+              {"id":"t.g2/f5","k":"row","p":{"role":"omp.tool.file","href":"file:///tmp/TspMermaidRenderer.swift"},"c":[{"id":"t.g2/f5/i","k":"icon","p":{"name":"file"}},{"id":"t.g2/f5/p","k":"text","p":{"spans":[{"t":"TspMermaidRenderer.swift","s":"path"}]}}]},
+              {"id":"t.g2/f6","k":"row","p":{"role":"omp.tool.file","href":"file:///tmp/TspSyntaxHighlighter.swift"},"c":[{"id":"t.g2/f6/i","k":"icon","p":{"name":"file"}},{"id":"t.g2/f6/p","k":"text","p":{"spans":[{"t":"TspSyntaxHighlighter.swift","s":"path"}]}}]},
+              {"id":"t.g2/f7","k":"row","p":{"role":"omp.tool.file","href":"file:///tmp/TspSurfaceView+Tools.swift"},"c":[{"id":"t.g2/f7/i","k":"icon","p":{"name":"file"}},{"id":"t.g2/f7/p","k":"text","p":{"spans":[{"t":"TspSurfaceView+Tools.swift","s":"path"}]}}]}
+            ]}
+          ]},
+          {"id":"t.ws","k":"tool","p":{"name":"web_search","title":"Web search","target":"oMLX mac local llm","meta":["Parallel · 3 sources"],"frame":"inline","status":"done","took":840},"c":[
+            {"id":"t.ws/srcs","k":"col","p":{"role":"omp.tool.sources"},"c":[
+              {"id":"t.ws/s0","k":"row","p":{"role":"omp.tool.source","href":"https://vdf.ai/omlx"},"c":[
+                {"id":"t.ws/s0/b","k":"badge","p":{"text":"V","tone":"muted"}},
+                {"id":"t.ws/s0/t","k":"text","p":{"spans":[{"t":"oMLX: Install, Setup and oMLX vs LM Studio vs Ollama on Mac","s":"link","href":"https://vdf.ai/omlx"}]}},
+                {"id":"t.ws/s0/h","k":"text","p":{"role":"omp.tool.stats","text":"vdf.ai · 1w"}}
+              ]},
+              {"id":"t.ws/s1","k":"row","p":{"role":"omp.tool.source","href":"https://github.com/jundot/omlx"},"c":[
+                {"id":"t.ws/s1/b","k":"badge","p":{"text":"G","tone":"muted"}},
+                {"id":"t.ws/s1/t","k":"text","p":{"spans":[{"t":"Release 0.8.7 · jundot/omlx","s":"link","href":"https://github.com/jundot/omlx"}]}},
+                {"id":"t.ws/s1/h","k":"text","p":{"role":"omp.tool.stats","text":"github.com · 2d"}}
+              ]},
+              {"id":"t.ws/s2","k":"row","p":{"role":"omp.tool.source","href":"https://llamaperf.com/omlx"},"c":[
+                {"id":"t.ws/s2/b","k":"badge","p":{"text":"L","tone":"muted"}},
+                {"id":"t.ws/s2/t","k":"text","p":{"spans":[{"t":"oMLX performance: local LLM benchmarks | llamaperf","s":"link","href":"https://llamaperf.com/omlx"}]}},
+                {"id":"t.ws/s2/h","k":"text","p":{"role":"omp.tool.stats","text":"llamaperf.com"}}
+              ]}
+            ]}
+          ]}
+        ]}]
+        """#
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[\#(ops)]}"#.utf8))
+
+        let view = TspSurfaceView(session: session)
+        let window = makeOffscreenWindow(width: 760, height: 620, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_tools_websearch_alignment", view: view, window: window)
+
+        func allLabels(in root: NSView) -> [NSTextField] {
+            var out: [NSTextField] = []
+            if let tf = root as? NSTextField { out.append(tf) }
+            for sub in root.subviews { out.append(contentsOf: allLabels(in: sub)) }
+            return out
+        }
+        let labels = allLabels(in: view)
+        func rectInWindow(_ v: NSView) -> NSRect { v.convert(v.bounds, to: nil) }
+
+        let pairs: [(badge: String, title: String, host: String)] = [
+            ("V", "oMLX: Install, Setup and oMLX vs LM Studio vs Ollama on Mac", "vdf.ai · 1w"),
+            ("G", "Release 0.8.7 · jundot/omlx", "github.com · 2d"),
+            ("L", "oMLX performance: local LLM benchmarks | llamaperf", "llamaperf.com"),
+        ]
+        var titleXs: [CGFloat] = []
+        var badgeWidths: [CGFloat] = []
+        for pair in pairs {
+            let badgeLabel = try XCTUnwrap(labels.first { $0.stringValue == pair.badge })
+            let badgePill = try XCTUnwrap(badgeLabel.superview)
+            let titleLabel = try XCTUnwrap(labels.first { $0.stringValue == pair.title })
+            let hostLabel = try XCTUnwrap(labels.first { $0.stringValue == pair.host })
+
+            let br = rectInWindow(badgePill)
+            let tr = rectInWindow(titleLabel)
+            let hr = rectInWindow(hostLabel)
+            XCTAssertLessThanOrEqual(abs(br.midY - tr.midY), 2.0, "badge \(pair.badge) must center vertically with its title")
+            XCTAssertLessThanOrEqual(abs(tr.minX - hr.minX), 1.0, "host line \(pair.host) must align with title leading edge")
+            titleXs.append(tr.minX)
+            badgeWidths.append(br.width)
+        }
+        XCTAssertLessThanOrEqual((titleXs.max() ?? 0) - (titleXs.min() ?? 0), 0.5, "all web search titles must share one leading column")
+        XCTAssertLessThanOrEqual((badgeWidths.max() ?? 0) - (badgeWidths.min() ?? 0), 0.5, "single-letter source badges must have uniform square width")
+
+        let globFiles = [
+            "TspPalette.swift", "TspSurfaceView.swift", "TspSurfaceView+Code.swift",
+            "TspSurfaceView+Renderers.swift", "TspEditorTextView.swift",
+            "TspMermaidRenderer.swift", "TspSyntaxHighlighter.swift", "TspSurfaceView+Tools.swift",
+        ]
+        let globRects: [NSRect] = try globFiles.map { name in
+            let lbl = try XCTUnwrap(labels.first { $0.stringValue == name }, "missing glob file \(name)")
+            return rectInWindow(lbl)
+        }
+        for i in 0..<globRects.count {
+            for j in (i + 1)..<globRects.count {
+                XCTAssertFalse(globRects[i].intersects(globRects[j]), "glob files \(globFiles[i]) and \(globFiles[j]) must not overlap")
+            }
+        }
+        let distinctRows = Set(globRects.map { Int($0.midY.rounded()) })
+        XCTAssertGreaterThanOrEqual(distinctRows.count, 2, "8 glob files must wrap across multiple lines")
+    }
+
     // MARK: - Fixture 11: Non-TSP PaneTree Chrome (Splits, Dimming, SearchBar, ProgressBar, LinkPreview, MaximizedBadge)
 
     func testSnapshotPaneTreeChromeOverlays() throws {

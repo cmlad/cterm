@@ -3,7 +3,7 @@ import AppKit
 // MARK: - Markdown (`md`): blocks, directives, chips and links
 
 extension TspSurfaceView {
-    func buildMarkdown(_ node: TspNode, sans: Bool) -> NSView {
+    func buildMarkdown(_ node: TspNode, sans: Bool, thinking: Bool = false) -> NSView {
         let marks = node.props["marks"]?.arrayValue ?? []
         // Marks place by UTF-16 offsets into the source as sent, so they go in before normalizing.
         // Pasted prompts may carry `\r` / `\r\n`; AppKit would draw each `\r` as an extra paragraph.
@@ -14,10 +14,12 @@ extension TspSurfaceView {
             let streamState = markdownStreamState
             streamState.noteMarkdownPass(surfaceKey: activeSurfaceStreamKey, version: activeDocumentVersion)
             if node.props["stream"]?.boolValue == true, !node.id.isEmpty {
-                return streamingMarkdownView(for: node, source: text, sans: sans)
+                return streamingMarkdownView(for: node, source: text, sans: sans, thinking: thinking)
             }
             streamState.views.removeObject(forKey: node.id as NSString)
-            return buildMarkdownContent(text.trimmingCharacters(in: .whitespacesAndNewlines), sans: sans)
+            let view = buildMarkdownContent(text.trimmingCharacters(in: .whitespacesAndNewlines), sans: sans)
+            if thinking { restyleThinking(view) }
+            return view
         }
     }
 

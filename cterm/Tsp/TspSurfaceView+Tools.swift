@@ -201,9 +201,18 @@ extension TspSurfaceView {
             )
         case "omp.tool.file" where node.kind == "row":
             return buildToolFileRow(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
-        case "omp.tool.files", "omp.tool.sources":
+        case "omp.tool.files":
+            if node.kind == "col" {
+                return buildToolColumn(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 6)
+            }
+            if node.kind == "row" {
+                let gap = node.props["gap"]?.stringValue.map(gapPoints) ?? 12
+                return buildToolFlow(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, hSpacing: gap, vSpacing: 4)
+            }
+            return nil
+        case "omp.tool.sources":
             guard node.kind == "col" else { return nil }
-            return buildToolColumn(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: role == "omp.tool.files" ? 6 : 8)
+            return buildToolColumn(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 8)
         case "omp.tool.source" where node.kind == "row":
             return buildToolSource(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "omp.tool.chip" where node.kind == "text":
@@ -441,7 +450,7 @@ extension TspSurfaceView {
         default: iconTint = isError ? TspPalette.error : TspPalette.dim
         }
         if let image = Self.toolSymbolImage(iconName, pointSize: 11) {
-            let iv = NSImageView(image: image)
+            let iv = TspAlignedIconView(image: image)
             iv.translatesAutoresizingMaskIntoConstraints = false
             iv.contentTintColor = iconTint
             iv.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -602,7 +611,7 @@ extension TspSurfaceView {
         }
 
         if collapsible, let chevron = Self.toolSymbolImage(folded ? "chevron-right" : "chevron-down", pointSize: 9) {
-            let iv = NSImageView(image: chevron)
+            let iv = TspAlignedIconView(image: chevron)
             iv.translatesAutoresizingMaskIntoConstraints = false
             iv.contentTintColor = TspPalette.dim
             hoverGroup.addArrangedSubview(iv)
@@ -1052,7 +1061,7 @@ extension TspSurfaceView {
         label.setContentCompressionResistancePriority(.required, for: .horizontal)
         row.addArrangedSubview(label)
         if let chevron = Self.toolSymbolImage(chevronUp ? "chevron-up" : "chevron-down", pointSize: 9) {
-            let iv = NSImageView(image: chevron)
+            let iv = TspAlignedIconView(image: chevron)
             iv.translatesAutoresizingMaskIntoConstraints = false
             iv.contentTintColor = TspPalette.muted
             row.addArrangedSubview(iv)
@@ -1266,6 +1275,23 @@ extension TspSurfaceView {
         return stack
     }
 
+    private func buildToolFlow(
+        _ node: TspNode,
+        doc: TspDocument,
+        surface: TspSurface,
+        sans: Bool,
+        nowMs: Double,
+        hSpacing: CGFloat,
+        vSpacing: CGFloat
+    ) -> NSView {
+        let flow = TspFlowView(hSpacing: hSpacing, vSpacing: vSpacing)
+        for cid in node.children {
+            guard let child = doc.node(cid), hasVisibleContent(child, in: doc) else { continue }
+            flow.addItem(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs))
+        }
+        return flow
+    }
+
     /// A file row: its `path` span split into dim directory and bold name; clicking opens `href`.
     private func buildToolFileRow(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
         let row = NSStackView()
@@ -1301,21 +1327,26 @@ extension TspSurfaceView {
         return tap
     }
 
-    /// A web source: domain badge + linked title, then host line and excerpt (hidden while folded).
+    /// A web source: domain badge on the leading edge, linked title + host line + excerpt stacked beside it.
     private func buildToolSource(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
         let folded: Bool
         if case .folded = disclosureState(for: node, in: doc) { folded = true } else { folded = false }
         let children = node.children.compactMap { doc.node($0) }.filter { hasVisibleContent($0, in: doc) }
-        let top = NSStackView()
-        top.translatesAutoresizingMaskIntoConstraints = false
-        top.orientation = .horizontal
-        top.alignment = .firstBaseline
-        top.spacing = 8
-        let below = NSStackView()
-        below.translatesAutoresizingMaskIntoConstraints = false
-        below.orientation = .vertical
-        below.alignment = .leading
-        below.spacing = 2
+        let leading = NSStackView()
+        leading.translatesAutoresizingMaskIntoConstraints = false
+        leading.orientation = .horizontal
+        leading.alignment = .centerY
+        leading.spacing = 6
+        leading.setContentHuggingPriority(.required, for: .horizontal)
+        leading.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let body = NSStackView()
+        body.translatesAutoresizingMaskIntoConstraints = false
+        body.orientation = .vertical
+        body.alignment = .leading
+        body.spacing = 2
+
+        var titleView: NSView?
         var textIndex = 0
         for child in children {
             if child.role == "omp.tool.excerpt" && folded { continue }
@@ -1324,38 +1355,58 @@ extension TspSurfaceView {
                 if textIndex == 1 {
                     let title = toolRoleLabel(child, sans: sans, size: 12.5, color: TspPalette.fg, wraps: false)
                     title.setContentCompressionResistancePriority(.init(150), for: .horizontal)
-                    top.addArrangedSubview(title)
+                    body.addArrangedSubview(title)
+                    title.widthAnchor.constraint(lessThanOrEqualTo: body.widthAnchor).isActive = true
+                    titleView = title
                 } else {
                     let cv = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-                    below.addArrangedSubview(cv)
-                    pinVerticalChildWidth(cv, node: child, to: below)
+                    body.addArrangedSubview(cv)
+                    pinVerticalChildWidth(cv, node: child, to: body)
                 }
             } else {
-                top.addArrangedSubview(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs))
+                leading.addArrangedSubview(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs))
             }
         }
-        let stack = NSStackView()
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 2
-        stack.addArrangedSubview(top)
-        if !below.arrangedSubviews.isEmpty {
-            let indented = askPadded(below, NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0))
-            stack.addArrangedSubview(indented)
-            indented.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        let content: NSView
+        if leading.arrangedSubviews.isEmpty {
+            content = body
+        } else {
+            let box = FlippedView()
+            box.translatesAutoresizingMaskIntoConstraints = false
+            box.addSubview(leading)
+            box.addSubview(body)
+            var constraints: [NSLayoutConstraint] = [
+                leading.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+                body.leadingAnchor.constraint(equalTo: leading.trailingAnchor, constant: 8),
+                body.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+                body.topAnchor.constraint(equalTo: box.topAnchor),
+                body.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+                leading.topAnchor.constraint(greaterThanOrEqualTo: box.topAnchor),
+                leading.bottomAnchor.constraint(lessThanOrEqualTo: box.bottomAnchor),
+            ]
+            if let titleView {
+                let align = leading.centerYAnchor.constraint(equalTo: titleView.centerYAnchor, constant: -0.5)
+                align.priority = .init(900)
+                constraints.append(align)
+            } else {
+                constraints.append(leading.topAnchor.constraint(equalTo: box.topAnchor))
+            }
+            NSLayoutConstraint.activate(constraints)
+            content = box
         }
-        guard node.props["actions"] == nil, let url = Self.toolOpenURL(node) else { return stack }
+
+        guard node.props["actions"] == nil, let url = Self.toolOpenURL(node) else { return content }
         let tap = TspInteractiveBox()
         tap.translatesAutoresizingMaskIntoConstraints = false
         tap.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
         tap.onClick = { _ in NSWorkspace.shared.open(url) }
-        tap.addSubview(stack)
+        tap.addSubview(content)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: tap.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: tap.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: tap.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: tap.bottomAnchor),
+            content.leadingAnchor.constraint(equalTo: tap.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: tap.trailingAnchor),
+            content.topAnchor.constraint(equalTo: tap.topAnchor),
+            content.bottomAnchor.constraint(equalTo: tap.bottomAnchor),
         ])
         return tap
     }
@@ -1441,7 +1492,7 @@ extension TspSurfaceView {
         row.alignment = .centerY
         row.spacing = 4
         if let icon, let image = Self.toolSymbolImage(icon, pointSize: 10) {
-            let iv = NSImageView(image: image)
+            let iv = TspAlignedIconView(image: image)
             iv.translatesAutoresizingMaskIntoConstraints = false
             iv.contentTintColor = TspPalette.muted
             row.addArrangedSubview(iv)

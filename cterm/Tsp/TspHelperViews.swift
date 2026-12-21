@@ -6,6 +6,112 @@ final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// `NSImageView` for SF Symbols sitting beside `Geist` labels in a `.centerY`-aligned row.
+/// `NSTextFieldCell` draws single-line `Geist` ink ~1pt above its frame's vertical center
+/// (reserving descender space below the baseline), so an unadjusted symbol sits visibly low.
+final class TspAlignedIconView: NSImageView {
+    var verticalNudge: CGFloat = 1
+
+    override var alignmentRectInsets: NSEdgeInsets {
+        var r = super.alignmentRectInsets
+        r.top += verticalNudge
+        r.bottom -= verticalNudge
+        return r
+    }
+}
+
+/// Horizontal wrapping flow container for `row` nodes with `wrap: true` and `omp.tool.files` rows.
+/// Places each child at its natural `fittingSize` (clamped to available width) and wraps to new
+/// lines instead of squeezing or overlapping items on one line.
+final class TspFlowView: NSView {
+    override var isFlipped: Bool { true }
+
+    let hSpacing: CGFloat
+    let vSpacing: CGFloat
+    private var items: [NSView] = []
+    private var lastLayoutWidth: CGFloat = 0
+    private var computedHeight: CGFloat = 0
+
+    init(hSpacing: CGFloat = 10, vSpacing: CGFloat = 4) {
+        self.hSpacing = hSpacing
+        self.vSpacing = vSpacing
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        setContentHuggingPriority(.init(1), for: .horizontal)
+        setContentCompressionResistancePriority(.init(1), for: .horizontal)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func addItem(_ view: NSView) {
+        let fit = view.fittingSize
+        view.frame = NSRect(x: 0, y: 0, width: max(ceil(fit.width), 1), height: max(ceil(fit.height), 1))
+        view.translatesAutoresizingMaskIntoConstraints = true
+        view.autoresizingMask = []
+        addSubview(view)
+        items.append(view)
+    }
+
+    private func layoutItems(forWidth width: CGFloat, applyFrames: Bool) -> CGFloat {
+        guard !items.isEmpty else { return 0 }
+        let availWidth = width > 1 ? width : 600
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var line: [(view: NSView, x: CGFloat, width: CGFloat, height: CGFloat)] = []
+
+        func flushLine() {
+            guard !line.isEmpty else { return }
+            if applyFrames {
+                for entry in line {
+                    let iy = y + floor((lineHeight - entry.height) / 2)
+                    entry.view.frame = NSRect(x: entry.x, y: iy, width: entry.width, height: entry.height)
+                    entry.view.layoutSubtreeIfNeeded()
+                }
+            }
+            line.removeAll(keepingCapacity: true)
+        }
+
+        for item in items {
+            let fit = item.fittingSize
+            let itemW = min(max(ceil(fit.width), 1), availWidth)
+            let itemH = max(ceil(fit.height), 1)
+            if x > 0 && x + itemW > availWidth + 0.5 {
+                flushLine()
+                y += lineHeight + vSpacing
+                x = 0
+                lineHeight = 0
+            }
+            line.append((item, x, itemW, itemH))
+            lineHeight = max(lineHeight, itemH)
+            x += itemW + hSpacing
+        }
+        flushLine()
+        return y + lineHeight
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = layoutItems(forWidth: w, applyFrames: true)
+        if abs(w - lastLayoutWidth) > 0.5 || abs(h - computedHeight) > 0.5 {
+            lastLayoutWidth = w
+            computedHeight = h
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let h = computedHeight > 0
+            ? computedHeight
+            : layoutItems(forWidth: bounds.width > 1 ? bounds.width : 600, applyFrames: false)
+        return NSSize(width: NSView.noIntrinsicMetric, height: h)
+    }
+}
+
 /// Flipped document view for `mainScrollView` that ignores AppKit's implicit `scrollToVisible`
 /// requests triggered by clicking `NSTextField` labels, activating/resigning field editors, or
 /// switching pane focus, while still permitting explicit TSP `reveal` ops.

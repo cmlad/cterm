@@ -421,4 +421,53 @@ final class TspAgentTests: XCTestCase {
         XCTAssertEqual(TspSurfaceView.toastStayMs(node(["text": .string("a"), "ttl": .number(1000)])), 1000)
         XCTAssertEqual(TspSurfaceView.toastStayMs(node(["text": .string("a"), "action": .string("undo")])), 6000)
     }
+
+    @MainActor
+    func testStreamingThinkingKeepsMutedItalicAcrossRevealTicks() throws {
+        let (view, session) = makeView(#"["add","u1","main",null,{"id":"u1","k":"md","p":{"text":"hello"}}]"#)
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 700, height: 400),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+
+        send(session, view, seq: 2, #"""
+        ["add","th","main",null,{"id":"th","k":"section","p":{"role":"omp.thinking.live","head":"th/h","collapsible":true,"collapsed":false},"c":[
+          {"id":"th/h","k":"text","p":{"text":"Thinking"}},
+          {"id":"th/m","k":"md","p":{"stream":true,"text":"Checking the streaming markdown renderer for color flicker."}}
+        ]}]
+        """#)
+
+        func findStreaming(in root: NSView) -> TspStreamingMarkdownView? {
+            if let s = root as? TspStreamingMarkdownView { return s }
+            for sub in root.subviews { if let found = findStreaming(in: sub) { return found } }
+            return nil
+        }
+        func allLabels(in root: NSView) -> [NSTextField] {
+            var out: [NSTextField] = []
+            if let tf = root as? NSTextField { out.append(tf) }
+            for sub in root.subviews { out.append(contentsOf: allLabels(in: sub)) }
+            return out
+        }
+
+        let streaming = try XCTUnwrap(findStreaming(in: view))
+        let settled = expectation(description: "reveal ticks")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { settled.fulfill() }
+        wait(for: [settled], timeout: 2)
+
+        XCTAssertFalse(streaming.displayedText.isEmpty, "streaming thinking view should reveal text on timer ticks")
+        let renderedLabels = allLabels(in: streaming).filter { !$0.attributedStringValue.string.isEmpty }
+        XCTAssertFalse(renderedLabels.isEmpty)
+        for lbl in renderedLabels {
+            let attr = lbl.attributedStringValue
+            let color = attr.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+            let obliqueness = (attr.attribute(.obliqueness, at: 0, effectiveRange: nil) as? NSNumber)?.doubleValue ?? 0
+            XCTAssertEqual(color, TspPalette.muted, "streaming thinking text must stay muted, never flash white")
+            XCTAssertGreaterThan(obliqueness, 0.05, "streaming thinking text must stay italic across reveal ticks")
+        }
+        window.contentView = nil
+    }
 }

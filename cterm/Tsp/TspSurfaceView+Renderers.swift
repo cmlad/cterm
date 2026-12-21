@@ -249,6 +249,15 @@ extension TspSurfaceView {
             }
         }
 
+        if orientation == .horizontal && node.props["wrap"]?.boolValue == true {
+            let hGap = gapPoints(node.props["gap"]?.stringValue)
+            let flow = TspFlowView(hSpacing: hGap, vSpacing: 4)
+            for child in visibleChildren {
+                flow.addItem(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs))
+            }
+            return flow
+        }
+
         let stack = NSStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = orientation
@@ -2296,12 +2305,19 @@ extension TspSurfaceView {
             .foregroundColor: accentColor,
         ]), selectable: false, wraps: false)
         pill.addSubview(label)
+        let hugWidth = pill.widthAnchor.constraint(equalToConstant: 0)
+        hugWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 6),
-            label.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -6),
-            label.topAnchor.constraint(equalTo: pill.topAnchor, constant: 2),
-            label.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -2),
+            label.leadingAnchor.constraint(greaterThanOrEqualTo: pill.leadingAnchor, constant: 5),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: pill.trailingAnchor, constant: -5),
+            label.centerXAnchor.constraint(equalTo: pill.centerXAnchor),
+            label.topAnchor.constraint(equalTo: pill.topAnchor, constant: 1.5),
+            label.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -1.5),
+            pill.widthAnchor.constraint(greaterThanOrEqualTo: pill.heightAnchor),
+            hugWidth,
         ])
+        pill.setContentHuggingPriority(.required, for: .horizontal)
+        pill.setContentCompressionResistancePriority(.required, for: .horizontal)
         return pill
     }
 
@@ -2366,7 +2382,7 @@ extension TspSurfaceView {
         if let symbolName, let baseImg = NSImage(systemSymbolName: symbolName, accessibilityDescription: name) {
             let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)
             let img = baseImg.withSymbolConfiguration(cfg) ?? baseImg
-            let iv = NSImageView(image: img)
+            let iv = TspAlignedIconView(image: img)
             iv.translatesAutoresizingMaskIntoConstraints = false
             iv.contentTintColor = color
             iv.symbolConfiguration = cfg
@@ -2374,6 +2390,8 @@ extension TspSurfaceView {
             iv.imageAlignment = .alignCenter
             iv.setContentHuggingPriority(.required, for: .horizontal)
             iv.setContentHuggingPriority(.required, for: .vertical)
+            iv.setContentCompressionResistancePriority(.required, for: .horizontal)
+            iv.setContentCompressionResistancePriority(.required, for: .vertical)
             let box = ceil(pointSize + 2)
             NSLayoutConstraint.activate([
                 iv.widthAnchor.constraint(equalToConstant: box),
@@ -3941,16 +3959,16 @@ extension TspSurfaceView {
 
     /// The streaming view for `node`, kept across transcript rebuilds so its reveal continues
     /// instead of restarting; it re-renders only its trailing block per reveal step.
-    func streamingMarkdownView(for node: TspNode, source: String, sans: Bool) -> NSView {
+    func streamingMarkdownView(for node: TspNode, source: String, sans: Bool, thinking: Bool = false) -> NSView {
         let state = markdownStreamState
         let key = node.id as NSString
         if let existing = state.views.object(forKey: key) {
-            existing.update(source: source, sans: sans)
+            existing.update(source: source, sans: sans, thinking: thinking)
             return existing
         }
         let revealAll = !state.isLaterPass(surfaceKey: activeSurfaceStreamKey, version: activeDocumentVersion)
             || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let view = TspStreamingMarkdownView(owner: self, source: source, sans: sans, revealAll: revealAll)
+        let view = TspStreamingMarkdownView(owner: self, source: source, sans: sans, thinking: thinking, revealAll: revealAll)
         state.views.setObject(view, forKey: key)
         return view
     }
@@ -4095,6 +4113,7 @@ final class TspStreamingMarkdownView: NSView {
     private weak var owner: TspSurfaceView?
     private(set) var source: String
     private var sans: Bool
+    private var thinking: Bool
     private(set) var typing: TspMarkdownTyping
     private let stack: NSStackView
     private var blocks: [(key: String, item: TspSurfaceView.MarkdownBlockItem)] = []
@@ -4106,10 +4125,11 @@ final class TspStreamingMarkdownView: NSView {
     /// (reveal ticks render outside it).
     private var markdownContext = TspTextFormatter.markdownContext
 
-    init(owner: TspSurfaceView, source: String, sans: Bool, revealAll: Bool) {
+    init(owner: TspSurfaceView, source: String, sans: Bool, thinking: Bool = false, revealAll: Bool) {
         self.owner = owner
         self.source = source
         self.sans = sans
+        self.thinking = thinking
         typing = TspMarkdownTyping(shown: revealAll ? source.utf8.count : 0)
         stack = owner.makeMarkdownStack()
         super.init(frame: .zero)
@@ -4133,10 +4153,11 @@ final class TspStreamingMarkdownView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    func update(source newSource: String, sans newSans: Bool) {
+    func update(source newSource: String, sans newSans: Bool, thinking newThinking: Bool = false) {
         markdownContext = TspTextFormatter.markdownContext
-        if newSans != sans {
+        if newSans != sans || newThinking != thinking {
             sans = newSans
+            thinking = newThinking
             hasRendered = false
         }
         if newSource != source {
@@ -4237,6 +4258,9 @@ final class TspStreamingMarkdownView: NSView {
         for index in keep..<parsed.count {
             var item = TspTextFormatter.withMarkdownContext(markdownContext) {
                 owner.buildMarkdownBlock(parsed[index], sans: sans)
+            }
+            if thinking {
+                owner.restyleThinking(item.view)
             }
             if item.isProse, let label = item.view as? NSTextField {
                 item = TspSurfaceView.MarkdownBlockItem(

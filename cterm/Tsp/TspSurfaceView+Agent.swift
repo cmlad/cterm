@@ -648,7 +648,7 @@ extension TspSurfaceView {
 
     func agentSymbol(_ symbol: String, size: CGFloat, color: NSColor, weight: NSFont.Weight = .regular) -> NSView? {
         guard let base = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) else { return nil }
-        let view = NSImageView(image: base.withSymbolConfiguration(.init(pointSize: size, weight: weight)) ?? base)
+        let view = TspAlignedIconView(image: base.withSymbolConfiguration(.init(pointSize: size, weight: weight)) ?? base)
         view.translatesAutoresizingMaskIntoConstraints = false
         view.contentTintColor = color
         view.setContentHuggingPriority(.required, for: .horizontal)
@@ -1557,9 +1557,7 @@ extension TspSurfaceView {
 
     private func thinkingChunkView(_ text: String, id: String, sans: Bool) -> NSView {
         let chunk = TspNode(id: id, kind: "md", props: ["text": .string(text)], parentId: nil, version: 0, nowMs: 0)
-        let view = buildMarkdown(chunk, sans: sans)
-        restyleThinking(view)
-        return view
+        return buildMarkdown(chunk, sans: sans, thinking: true)
     }
 
     /// A thought's markdown as a step rail: one step reads as plain prose; several fold to their
@@ -1568,8 +1566,7 @@ extension TspSurfaceView {
         let streaming = md.props["stream"]?.boolValue == true
         let rail = Self.thinkingRail(md.props["text"]?.stringValue ?? "", streaming: streaming)
         if rail.steps.count <= 1 && rail.hidden.isEmpty {
-            let view = buildMarkdown(md, sans: sans)
-            restyleThinking(view)
+            let view = buildMarkdown(md, sans: sans, thinking: true)
             return (view, false)
         }
         let multi = rail.steps.count > 1
@@ -1583,7 +1580,6 @@ extension TspSurfaceView {
 
             let content = agentStack(.vertical, spacing: 4)
             let headRow = agentStack(.horizontal, spacing: 6)
-            headRow.alignment = .firstBaseline
             let headView: NSView
             if step.title {
                 let plain = shown.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "**", with: "")
@@ -1603,6 +1599,7 @@ extension TspSurfaceView {
                     .obliqueness: 0.12,
                 ]), selectable: false, wraps: false)
             }
+            headRow.alignment = (headView is NSTextField) ? .firstBaseline : .top
             headView.setContentCompressionResistancePriority(.init(200), for: .horizontal)
             headRow.addArrangedSubview(headView)
             if step.n > 1 {
