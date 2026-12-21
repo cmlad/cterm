@@ -60,7 +60,7 @@ impl Args {
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--wait" | "--serves" | "--refresh" | "--strict" | "--approve" | "--reject" => {
+                "--wait" | "--standalone" | "--serves" | "--refresh" | "--strict" | "--approve" | "--reject" => {
                     switches.push(arg)
                 }
                 "-h" | "--help" => bail!("{USAGE}"),

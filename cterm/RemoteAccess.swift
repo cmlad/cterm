@@ -269,17 +269,15 @@ final class RemoteAccess {
         }
         watcherProcess = process
         watcherTask = Task.detached { [weak self] in
-            do {
-                for try await line in out.fileHandleForReading.bytes.lines {
-                    guard let data = line.data(using: .utf8),
-                          let status = try? JSONDecoder().decode(SwarmStatus.self, from: data) else {
-                        continue
-                    }
-                    await MainActor.run {
-                        self?.applySwarmStatus(status)
-                    }
+            Self.readLinesUnbuffered(from: out.fileHandleForReading) { line in
+                guard let data = line.data(using: .utf8),
+                      let status = try? JSONDecoder().decode(SwarmStatus.self, from: data) else {
+                    return
                 }
-            } catch {}
+                Task { @MainActor [weak self] in
+                    self?.applySwarmStatus(status)
+                }
+            }
             let errData = err.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
             if process.terminationStatus == 2 {
@@ -497,7 +495,7 @@ final class RemoteAccess {
 
         let result: (id: String, label: String)? = try await Task.detached {
             var paired: (id: String, label: String)?
-            for try await line in out.fileHandleForReading.bytes.lines {
+            Self.readLinesUnbuffered(from: out.fileHandleForReading) { line in
                 if line.hasPrefix("cterm://") {
                     Task { @MainActor in onCode(line) }
                 } else if line.hasPrefix("{"),
@@ -769,6 +767,37 @@ final class RemoteAccess {
     }
 
     // MARK: - Helpers
+
+    /// Reads newline-delimited UTF-8 lines directly via POSIX `read(2)` so lines from live
+    /// subprocess pipes arrive immediately (Foundation's `FileHandle.bytes.lines` buffers 16 KB
+    /// before yielding).
+    private nonisolated static func readLinesUnbuffered(from handle: FileHandle, _ onLine: (String) -> Void) {
+        let fd = handle.fileDescriptor
+        var pending = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n > 0 {
+                pending.append(contentsOf: buf[0..<n])
+                while let nl = pending.firstIndex(of: 0x0A) {
+                    var lineData = pending[pending.startIndex..<nl]
+                    if lineData.last == 0x0D { lineData = lineData.dropLast() }
+                    let line = String(decoding: lineData, as: UTF8.self)
+                    pending.removeSubrange(pending.startIndex...nl)
+                    onLine(line)
+                }
+            } else if n == 0 {
+                if !pending.isEmpty {
+                    onLine(String(decoding: pending, as: UTF8.self))
+                }
+                return
+            } else if errno == EINTR {
+                continue
+            } else {
+                return
+            }
+        }
+    }
 
     @discardableResult
     nonisolated static func ssh(_ host: String, _ command: String, stdin: String? = nil) async throws -> String {
