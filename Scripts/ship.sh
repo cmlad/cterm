@@ -143,7 +143,7 @@ if [ "$fast" = 1 ]; then
 fi
 xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Release \
   -derivedDataPath "$DERIVED" CTERM_SKIP_LINUX_MUX="$mux_skipped" \
-  "${xcode_extra[@]}" build >"$log" 2>&1 || {
+  ${xcode_extra[@]+"${xcode_extra[@]}"} build >"$log" 2>&1 || {
   grep -E "error:" "$log" | tail -20 >&2
   echo "Build failed; full log: $log" >&2
   exit 1
