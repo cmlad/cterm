@@ -327,7 +327,7 @@ pub unsafe extern "C" fn cterm_net_start_join(
             Ok(s) => Arc::new(s),
             Err(e) => return OpOutcome::Err(CTERM_NET_ERR_IO, format!("{e:#}")),
         };
-        match pair::join(state.clone(), &parsed, &label_str, serves_flag).await {
+        match pair::join(state.clone(), &parsed, &label_str, serves_flag, None).await {
             Ok(Some(verified)) => match swarm::status_json(&state, &verified, false) {
                 Ok(val) => OpOutcome::Json(val.to_string()),
                 Err(e) => OpOutcome::Err(CTERM_NET_ERR_IO, format!("{e:#}")),
