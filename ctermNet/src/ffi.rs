@@ -469,9 +469,9 @@ pub unsafe extern "C" fn cterm_net_start_dial(
             return CTERM_NET_ERR_IO;
         }
     };
-    match state.is_swarm_enabled() {
-        Ok(true) => {}
-        Ok(false) => {
+    match swarm::load_state_swarm(&state) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
             unsafe { write_out_string(out_err, "swarm mode is not enabled on this device") };
             return CTERM_NET_ERR_DENIED;
         }
