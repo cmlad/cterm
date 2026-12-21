@@ -561,18 +561,18 @@ async fn swarm_relay_init_cleans_legacy_and_enforces_locks_and_fail_closed() {
     world.restart_relay().await;
     swarm::install_verified_log(&mac1, &gbytes).unwrap();
     let client1 = ControlClient::from_state(&mac1).unwrap();
-    let mac2_id = iroh::SecretKey::generate().public();
     let ep2 = client1
         .commit_with_rebase(&mac1, Duration::from_secs(5), |cur| {
             swarm::propose_add_member(
                 cur,
                 &key1,
-                MemberRecord { id: mac2_id, label: "m2".into(), role: Role::Member, serves: true },
+                MemberRecord { id: id(&peer), label: "peer".into(), role: Role::Member, serves: false },
             )
         })
         .await
         .unwrap();
     assert_eq!(ep2.epoch, 2);
+    swarm::install_verified_log(&peer, &swarm::serialize_log(&ep2.entries).unwrap()).unwrap();
     assert!(
         relay::init_swarm(&world.relay_dir, &gbytes).is_err(),
         "live init_swarm re-import while initialized relay holds relay.lock must fail"
@@ -584,7 +584,7 @@ async fn swarm_relay_init_cleans_legacy_and_enforces_locks_and_fail_closed() {
     // 4. Stopping relay makes strict pull fail (never succeeds on stale cache).
     assert!(client1.pull(&mac1, Duration::from_secs(1)).await.is_err());
 
-    // 5. Corrupt swarm.log fails closed.
+    // 5. Corrupt host swarm.log fails closed even when dialed by an enrolled swarm member.
     world.restart_relay().await;
     let marker = world.host(mac1.clone()).await;
     std::fs::write(mac1.path("swarm.log"), b"corrupt!\n").unwrap();
@@ -602,7 +602,16 @@ async fn swarm_relay_init_cleans_legacy_and_enforces_locks_and_fail_closed() {
         Duration::from_secs(10),
     )
     .await;
-    assert!(res.is_err());
+    // Enrolled peer passes its own dial-side checks and connects to mac1; write to trigger
+    // QUIC stream delivery so mac1's serve_mux executes load_state_swarm and rejects it.
+    let mut stream = res.expect("enrolled peer should pass local dial checks and reach mac1");
+    let _ = stream.send.write_all(b"ping\n").await;
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(5), stream.recv.read(&mut buf))
+        .await
+        .expect("host must close stream promptly on corrupt swarm.log")
+        .unwrap_or(None);
+    assert!(n.is_none(), "corrupt host must not serve mux data");
     assert!(!marker.exists(), "corrupt swarm.log must fail closed");
 }
 
