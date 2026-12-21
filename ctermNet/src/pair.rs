@@ -415,7 +415,11 @@ pub fn decide_offer(
             bail!("pairing offer expired");
         }
         match offer.state {
-            OfferState::Pending { remote: r, label, serves, .. } if r == remote => {
+            OfferState::Pending { remote: r, label, serves, requested_at } if r == remote => {
+                if requested_at.saturating_add(APPROVAL_WAIT_TIMEOUT.as_secs()) <= now() {
+                    remove_file(state, PAIRING_FILE)?;
+                    bail!("pending join request expired");
+                }
                 if approve {
                     offer.state = OfferState::Approved { remote, label, serves };
                     offer.write(state)?;
@@ -480,7 +484,12 @@ pub async fn wait_offer(
             }
             match offer.state.clone() {
                 OfferState::Open => Ok(LocalStep::Open),
-                OfferState::Pending { remote, label, serves, .. } => {
+                OfferState::Pending { remote, label, serves, requested_at } => {
+                    if requested_at.saturating_add(APPROVAL_WAIT_TIMEOUT.as_secs()) <= now() {
+                        remove_file(state, PAIRING_FILE)?;
+                        let cancel_seq = next_offer_seq(state)?;
+                        return Ok(LocalStep::Expired(cancel_seq));
+                    }
                     Ok(LocalStep::Pending { remote, label, serves })
                 }
                 OfferState::Approved { remote, label, serves } => {

@@ -1613,12 +1613,6 @@ pub mod server {
             self.with_active_member(id, || {}).await
         }
 
-        pub async fn is_active_admin(&self, id: &EndpointId) -> Result<bool> {
-            self.reload_if_needed().await?;
-            let guard = self.inner.read().await;
-            Ok(guard.state.as_ref().is_some_and(|s| s.is_admin(id)))
-        }
-
         pub fn has_active_offer_for(&self, inviter: &EndpointId) -> bool {
             let mut table = self.offers.lock().expect("offers lock");
             table.prune(Instant::now());
@@ -3560,6 +3554,29 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        // Mismatched offer_hash or offer_joiner against an active Pending offer returns OfferGone.
+        assert!(matches!(
+            store
+                .commit_entry(
+                    founder.public(),
+                    entry_before.clone(),
+                    Some((blake3::hash(b"wrong-secret"), joiner_before.public())),
+                )
+                .await
+                .unwrap(),
+            server::CommitOutcome::OfferGone
+        ));
+        assert!(matches!(
+            store
+                .commit_entry(
+                    founder.public(),
+                    entry_before.clone(),
+                    Some((hash1, outsider.public())),
+                )
+                .await
+                .unwrap(),
+            server::CommitOutcome::OfferGone
+        ));
         assert!(matches!(
             store
                 .commit_entry(founder.public(), entry_before.clone(), Some((hash1, joiner_before.public())))

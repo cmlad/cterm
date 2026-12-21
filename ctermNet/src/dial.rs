@@ -66,8 +66,8 @@ pub struct MuxStream {
     pub lease_revoked: Option<tokio::sync::watch::Receiver<Option<String>>>,
 }
 
-/// Connects to `host` (trying its remembered direct address, `extra` addresses, mDNS and the
-/// relay together) and opens the mux stream.
+/// Connects to `host` over the pinned relay (outbound-only; `extra` is accepted for CLI
+/// compatibility and ignored) and opens the mux stream.
 pub async fn connect(
     state: Arc<StateDir>,
     host: EndpointId,
