@@ -22,6 +22,7 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSBonjourServices</key>
 	<array>
+		<string>_irohv1._udp</string>
 		<string>_iroh._udp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>

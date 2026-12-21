@@ -476,7 +476,10 @@ nonisolated final class ControlConnection {
 
     private func performHandshake() throws {
         try sendControl(.clientHello(major: MuxProtocolVersion.major))
-        let hello = try nextControlMessage(timeoutMs: 20_000)
+        // Allow peer dials (cterm-net dial has a 20s deadline) to exit and report their
+        // real DialError before the CLI times out the handshake.
+        let helloTimeoutMs: Int = if case .peer = resolvedHost { 25_000 } else { 20_000 }
+        let hello = try nextControlMessage(timeoutMs: helloTimeoutMs)
         guard case .serverHello(let major, _, let build, let capabilities) = hello else {
             if case .attachRejected(let err) = hello {
                 throw ControlConnectionError.protocolError(err.message)
@@ -627,14 +630,23 @@ nonisolated final class ControlConnection {
         }
     }
 
+    private func proxyDiagnosticDetail() -> String {
+        let raw = String(decoding: stderrBuffer, as: UTF8.self)
+        let lines = raw
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("cterm-net: path ") }
+        var detail = lines.joined(separator: "\n")
+        if detail.hasPrefix("cterm-net: ") {
+            detail = String(detail.dropFirst("cterm-net: ".count))
+        }
+        return detail
+    }
+
     private func formattedDisconnectReason() -> String {
-        var detail = String(decoding: stderrBuffer, as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = proxyDiagnosticDetail()
         switch resolvedHost {
         case .peer(let host):
-            if detail.hasPrefix("cterm-net: ") {
-                detail = String(detail.dropFirst("cterm-net: ".count))
-            }
             return MuxPeerError.dialFailed(host: host.name, detail: detail).localizedDescription
         case .ssh(let host):
             return detail.isEmpty
@@ -809,6 +821,11 @@ nonisolated final class ControlConnection {
             }
             let now = cliMonotonicNowNs()
             if now >= deadline {
+                drainProxyStderr()
+                let detail = proxyDiagnosticDetail()
+                if !detail.isEmpty {
+                    throw ControlConnectionError.timeout("Timed out waiting for reply from cterm-mux: \(detail)")
+                }
                 throw ControlConnectionError.timeout("Timed out waiting for reply from cterm-mux.")
             }
             let waitMs = Int(min(UInt64(Int32.max), (deadline - now) / 1_000_000 + 1))

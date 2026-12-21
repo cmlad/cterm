@@ -6,5 +6,12 @@
 	<string>AppIcon</string>
 	<key>ATSApplicationFontsPath</key>
 	<string>Fonts</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_irohv1._udp</string>
+		<string>_iroh._udp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>cTerm uses your local network to discover and connect directly to nearby mesh hosts with low latency.</string>
 </dict>
 </plist>

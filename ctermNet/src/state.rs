@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
@@ -53,6 +53,20 @@ impl StateDir {
 
     pub fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
+    }
+
+    /// Unix socket path where `cterm-net serve` accepts local `cterm-net dial` requests so
+    /// outbound dials share `serve`'s single iroh endpoint instead of colliding on the relay.
+    pub fn dial_proxy_socket_path(&self) -> PathBuf {
+        let candidate = self.path("serve.sock");
+        // macOS sun_path limit is 104 bytes (108 on Linux); leave headroom for NUL.
+        if candidate.as_os_str().as_encoded_bytes().len() <= 96 {
+            return candidate;
+        }
+        let canonical = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let hash = blake3::hash(canonical.as_os_str().as_encoded_bytes());
+        let short = &HEXLOWER.encode(hash.as_bytes())[..16];
+        std::env::temp_dir().join(format!("cterm-net-dial-{short}.sock"))
     }
 
     /// This machine's key, created on first use.
@@ -112,26 +126,73 @@ impl StateDir {
     }
 
 
-    /// The last direct address each host answered at.
-    pub fn addresses(&self) -> Result<HashMap<EndpointId, SocketAddr>> {
+    /// The remembered direct addresses each host answered at (most recent first, keeping both
+    /// local/LAN and public addresses when available).
+    pub fn addresses(&self) -> Result<HashMap<EndpointId, Vec<SocketAddr>>> {
         let Some(text) = read_private(&self.path("addresses"))? else { return Ok(HashMap::new()) };
-        Ok(String::from_utf8_lossy(&text)
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.split_whitespace();
-                Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
-            })
-            .collect())
+        let mut map: HashMap<EndpointId, Vec<SocketAddr>> = HashMap::new();
+        for line in String::from_utf8_lossy(&text).lines() {
+            let mut parts = line.split_whitespace();
+            let Some(id) = parts.next().and_then(|s| s.parse::<EndpointId>().ok()) else {
+                continue;
+            };
+            let entry = map.entry(id).or_default();
+            for token in parts {
+                if let Ok(addr) = token.parse::<SocketAddr>()
+                    && !entry.contains(&addr)
+                {
+                    entry.push(addr);
+                }
+            }
+        }
+        map.retain(|_, addrs| !addrs.is_empty());
+        Ok(map)
     }
 
     pub fn remember_address(&self, id: &EndpointId, addr: SocketAddr) -> Result<()> {
-        let mut all = self.addresses()?;
-        if all.get(id) == Some(&addr) {
-            return Ok(());
-        }
-        all.insert(*id, addr);
-        let text: String = all.iter().map(|(id, addr)| format!("{id} {addr}\n")).collect();
-        write_private(&self.path("addresses"), text.as_bytes())
+        self.with_lock("addresses.lock", || {
+            let mut all = self.addresses()?;
+            let existing = all.entry(*id).or_default();
+            if existing.first() == Some(&addr) {
+                return Ok(());
+            }
+            let mut next = Vec::with_capacity(4);
+            next.push(addr);
+            let target_local = is_local_ip(addr.ip());
+            let mut same_class = 1usize;
+            let mut other_class = 0usize;
+            for &prev in existing.iter() {
+                if prev == addr {
+                    continue;
+                }
+                if is_local_ip(prev.ip()) == target_local {
+                    if same_class < 2 {
+                        next.push(prev);
+                        same_class += 1;
+                    }
+                } else if other_class < 2 {
+                    next.push(prev);
+                    other_class += 1;
+                }
+            }
+            *existing = next;
+            let mut ids: Vec<_> = all.keys().copied().collect();
+            ids.sort_by_key(|k| k.to_string());
+            let mut text = String::new();
+            for peer_id in ids {
+                if let Some(addrs) = all.get(&peer_id)
+                    && !addrs.is_empty()
+                {
+                    text.push_str(&peer_id.to_string());
+                    for a in addrs {
+                        text.push(' ');
+                        text.push_str(&a.to_string());
+                    }
+                    text.push('\n');
+                }
+            }
+            write_private(&self.path("addresses"), text.as_bytes())
+        })
     }
 
 
@@ -210,6 +271,23 @@ pub(crate) fn try_lock_file_exclusive(path: &Path) -> Result<Option<fs::File>> {
     }
 }
 
+
+fn is_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_loopback()
+                // CGNAT 100.64.0.0/10 (Tailscale, etc.)
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
 
 /// A label kept to one printable line.
 pub(crate) fn sanitize_label(label: &str) -> String {
@@ -307,5 +385,38 @@ mod tests {
         fs::create_dir(&open).unwrap();
         fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(StateDir::open(&open).is_err());
+    }
+
+    #[test]
+    fn remember_address_preserves_both_local_and_public_ips() {
+        let (_dir, state) = state();
+        let peer = SecretKey::generate().public();
+        let lan: SocketAddr = "192.168.68.84:57527".parse().unwrap();
+        let wan: SocketAddr = "24.4.192.178:57527".parse().unwrap();
+        let wan2: SocketAddr = "24.4.192.178:57528".parse().unwrap();
+        let wan3: SocketAddr = "24.4.192.178:57529".parse().unwrap();
+
+        state.remember_address(&peer, lan).unwrap();
+        state.remember_address(&peer, wan).unwrap();
+        state.remember_address(&peer, wan2).unwrap();
+        state.remember_address(&peer, wan3).unwrap();
+
+        let addrs = state.addresses().unwrap().remove(&peer).unwrap();
+        assert_eq!(addrs[0], wan3);
+        assert!(addrs.contains(&lan), "WAN updates must not evict remembered LAN address: {addrs:?}");
+        assert!(addrs.len() <= 4);
+    }
+
+    #[test]
+    fn dial_proxy_socket_path_respects_unix_path_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir
+            .path()
+            .join("a_very_long_directory_name_segment_one")
+            .join("a_very_long_directory_name_segment_two")
+            .join("a_very_long_directory_name_segment_three");
+        let state = StateDir::open(&deep).unwrap();
+        let sock = state.dial_proxy_socket_path();
+        assert!(sock.as_os_str().as_encoded_bytes().len() <= 100, "sock path too long: {}", sock.display());
     }
 }

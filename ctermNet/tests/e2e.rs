@@ -1378,3 +1378,87 @@ async fn swarm_cancel_before_commit_retry_prevents_admission() {
     let latest = client.pull(&host, Duration::from_secs(5)).await.unwrap();
     assert!(!latest.is_member(&target), "cancelled commit must not land on relay");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_and_dial_share_endpoint_without_relay_collision() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let world = World::new().await;
+    let host_a = world.machine("host-a", false);
+    let host_b = world.machine("host-b", false);
+    let id_a = id(&host_a);
+    let id_b = id(&host_b);
+
+    world.init_swarm(
+        &host_a,
+        "host-a",
+        vec![MemberRecord { id: id_b, label: "host-b".into(), role: Role::Admin, serves: true }],
+    );
+    // Install the same genesis log on host-b.
+    let log_bytes = std::fs::read(host_a.path("swarm.log")).unwrap();
+    swarm::install_verified_log(&host_b, &log_bytes).unwrap();
+
+    world.host(host_a.clone()).await;
+    world.host(host_b.clone()).await;
+
+    assert!(host_a.dial_proxy_socket_path().exists(), "host-a serve.sock must exist");
+    assert!(host_b.dial_proxy_socket_path().exists(), "host-b serve.sock must exist");
+
+    let bin = env!("CARGO_BIN_EXE_cterm-net");
+
+    // 1. Open persistent dial A -> B through host-a's serve.sock.
+    let mut a_to_b = tokio::process::Command::new(bin)
+        .args(["--state-dir", host_a.path("").to_str().unwrap(), "dial", &id_b.to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut a_in = a_to_b.stdin.take().unwrap();
+    let mut a_out = BufReader::new(a_to_b.stdout.take().unwrap());
+    a_in.write_all(b"ping-a-to-b\n").await.unwrap();
+    a_in.flush().await.unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), a_out.read_line(&mut line))
+        .await
+        .expect("A->B echo timed out")
+        .unwrap();
+    assert_eq!(line, "ping-a-to-b\n");
+
+    // 2. While A -> B is STILL OPEN, dial B -> A (previously timed out because A's dial
+    //    replaced A's serve as the active EndpointId on the relay).
+    let mut b_to_a = tokio::process::Command::new(bin)
+        .args(["--state-dir", host_b.path("").to_str().unwrap(), "dial", &id_a.to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut b_in = b_to_a.stdin.take().unwrap();
+    let mut b_out = BufReader::new(b_to_a.stdout.take().unwrap());
+    b_in.write_all(b"ping-b-to-a\n").await.unwrap();
+    b_in.flush().await.unwrap();
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(10), b_out.read_line(&mut line))
+        .await
+        .expect("B->A echo timed out while A->B was open")
+        .unwrap();
+    assert_eq!(line, "ping-b-to-a\n");
+
+    // 3. Verify original A -> B stream is still healthy while B -> A is open.
+    a_in.write_all(b"still-alive\n").await.unwrap();
+    a_in.flush().await.unwrap();
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(10), a_out.read_line(&mut line))
+        .await
+        .expect("A->B second echo timed out")
+        .unwrap();
+    assert_eq!(line, "still-alive\n");
+
+    drop(a_in);
+    drop(b_in);
+    let _ = tokio::time::timeout(Duration::from_secs(5), a_to_b.wait()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), b_to_a.wait()).await;
+}

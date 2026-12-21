@@ -11,6 +11,12 @@ use iroh::{
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
 use n0_future::StreamExt;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    sync::mpsc,
+};
 
 use crate::{
     control::{
@@ -79,6 +85,40 @@ pub async fn connect_with_lease_config(
     timeout: Duration,
     lease: LeaseConfig,
 ) -> Result<MuxStream, DialError> {
+    connect_with_endpoint(None, state, host, extra, timeout, lease, None).await
+}
+
+/// Connects to `host` reusing an existing `Endpoint` (e.g. `cterm-net serve`'s endpoint) so
+/// outbound dials never open a second relay connection with the same `EndpointId`.
+pub async fn connect_on_endpoint(
+    endpoint: Endpoint,
+    state: Arc<StateDir>,
+    host: EndpointId,
+    extra: &[SocketAddr],
+    timeout: Duration,
+    lease: LeaseConfig,
+    path_tx: Option<mpsc::UnboundedSender<&'static str>>,
+) -> Result<MuxStream, DialError> {
+    connect_with_endpoint(Some(endpoint), state, host, extra, timeout, lease, path_tx).await
+}
+
+async fn connect_with_endpoint(
+    shared_endpoint: Option<Endpoint>,
+    state: Arc<StateDir>,
+    host: EndpointId,
+    extra: &[SocketAddr],
+    timeout: Duration,
+    lease: LeaseConfig,
+    path_tx: Option<mpsc::UnboundedSender<&'static str>>,
+) -> Result<MuxStream, DialError> {
+    let deadline = Instant::now() + timeout;
+    let remaining = |cap: Duration| -> Duration {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(cap)
+            .max(Duration::from_millis(1))
+    };
+
     let local = load_state_swarm(&state)
         .map_err(|err| DialError::Denied(format!("swarm state unavailable: {err:#}")))?
         .ok_or_else(|| DialError::Denied("this machine is not enrolled in a swarm".into()))?;
@@ -96,7 +136,7 @@ pub async fn connect_with_lease_config(
         .map_err(|err| DialError::Unreachable(format!("relay control init: {err:#}")))?;
     // Verify with relay before dialing so offline/kicked peers fail closed with Denied immediately.
     let _ = client
-        .freshness_check(&state, Some(host), timeout.min(Duration::from_secs(10)))
+        .freshness_check(&state, Some(host), remaining(Duration::from_secs(10)))
         .await
         .map_err(|err| match err {
             ControlError::Revoked(msg) => DialError::Denied(format!("revoked: {msg}")),
@@ -108,18 +148,34 @@ pub async fn connect_with_lease_config(
             }
         })?;
 
-    let endpoint = endpoint::bind(&state, &[], Relay::Configured).await?;
+    let endpoint = match shared_endpoint {
+        Some(ep) => ep,
+        None => endpoint::bind(&state, &[], Relay::Configured).await?,
+    };
     let mut addr = EndpointAddr::new(host);
     if let Some(relay) = state.relay()? {
         addr = addr.with_relay_url(relay);
     }
+    let mut seen_addrs = Vec::new();
     if let Some(remembered) = state.addresses()?.get(&host) {
-        addr = addr.with_ip_addr(*remembered);
+        for &a in remembered {
+            if !seen_addrs.contains(&a) {
+                seen_addrs.push(a);
+                addr = addr.with_ip_addr(a);
+            }
+        }
     }
-    for extra in extra {
-        addr = addr.with_ip_addr(*extra);
+    for &extra in extra {
+        if !seen_addrs.contains(&extra) {
+            seen_addrs.push(extra);
+            addr = addr.with_ip_addr(extra);
+        }
     }
-    let conn = match tokio::time::timeout(timeout, endpoint.connect(addr, MUX_ALPN)).await {
+    let connect_budget = deadline.saturating_duration_since(Instant::now());
+    if connect_budget.is_zero() {
+        return Err(DialError::Unreachable(format!("{host}: no answer within {timeout:?}")));
+    }
+    let conn = match tokio::time::timeout(connect_budget, endpoint.connect(addr, MUX_ALPN)).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(err)) => {
             return Err(relay_denial(&endpoint)
@@ -135,7 +191,7 @@ pub async fn connect_with_lease_config(
     // Relay-ordered outbound admission AFTER QUIC handshake and immediately BEFORE open_bi(),
     // so a kick that committed during the handshake denies before any application stream opens.
     let (_verified, sent_at) = match client
-        .freshness_check(&state, Some(host), timeout.min(Duration::from_secs(10)))
+        .freshness_check(&state, Some(host), remaining(Duration::from_secs(10)))
         .await
     {
         Ok(res) => res,
@@ -186,11 +242,12 @@ pub async fn connect_with_lease_config(
     ));
     let lease_revoked = Some(revoke_rx);
 
-    let (send, recv) = conn
-        .open_bi()
+    let open_budget = remaining(Duration::from_secs(10));
+    let (send, recv) = tokio::time::timeout(open_budget, conn.open_bi())
         .await
+        .map_err(|_| DialError::Unreachable(format!("{host}: opening mux stream timed out")))?
         .map_err(|err| closed_error(&conn).unwrap_or(DialError::Unreachable(err.to_string())))?;
-    watch_path(state, conn.clone());
+    watch_path(state, conn.clone(), path_tx);
     Ok(MuxStream { endpoint, conn, send, recv, _lease: lease_handle, lease_revoked })
 }
 
@@ -225,9 +282,13 @@ fn relay_denial(endpoint: &Endpoint) -> Option<DialError> {
 /// reads it to show how a window is connected; it is not an error message.
 pub const PATH_REPORT_PREFIX: &str = "cterm-net: path ";
 
-/// Reports each change of the selected path on stderr, and records the direct address the
-/// connection settles on, so the next dial tries it first.
-fn watch_path(state: Arc<StateDir>, conn: Connection) {
+/// Reports each change of the selected path on stderr (or `path_tx`), and records the direct
+/// address the connection settles on, so the next dial tries it first.
+fn watch_path(
+    state: Arc<StateDir>,
+    conn: Connection,
+    path_tx: Option<mpsc::UnboundedSender<&'static str>>,
+) {
     tokio::spawn(async move {
         let host = conn.remote_id();
         let mut last = None;
@@ -238,7 +299,11 @@ fn watch_path(state: Arc<StateDir>, conn: Connection) {
             let kind = if path.is_ip() { "direct" } else { "relay" };
             if last_kind != Some(kind) {
                 last_kind = Some(kind);
-                eprintln!("{PATH_REPORT_PREFIX}{kind}");
+                if let Some(tx) = &path_tx {
+                    let _ = tx.send(kind);
+                } else {
+                    eprintln!("{PATH_REPORT_PREFIX}{kind}");
+                }
             }
             let selected = match path.remote_addr() {
                 iroh::TransportAddr::Ip(addr) => Some(*addr),
@@ -254,4 +319,279 @@ fn watch_path(state: Arc<StateDir>, conn: Connection) {
             }
         }
     });
+}
+
+// Local dial proxy protocol between `cterm-net dial` and a running `cterm-net serve`.
+// Sharing `serve`'s single iroh `Endpoint` prevents outbound dials from opening a second relay
+// connection with the same `EndpointId` (which causes `iroh-relay` to deactivate `serve`).
+
+const PROXY_TAG_READY: u8 = 0x00;
+const PROXY_TAG_DATA: u8 = 0x01;
+const PROXY_TAG_PATH: u8 = 0x02;
+const PROXY_TAG_ERR_DENIED: u8 = 0x03;
+const PROXY_TAG_ERR_UNREACHABLE: u8 = 0x04;
+const PROXY_TAG_EOF: u8 = 0x05;
+const MAX_PROXY_FRAME_LEN: usize = 4 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct ProxyDialRequest {
+    host: String,
+    addrs: Vec<SocketAddr>,
+    timeout_ms: u64,
+}
+
+async fn write_proxy_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    tag: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut header = [0u8; 5];
+    header[0] = tag;
+    header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    writer.write_all(&header).await?;
+    if !payload.is_empty() {
+        writer.write_all(payload).await?;
+    }
+    writer.flush().await
+}
+
+async fn read_proxy_frame<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    let mut header = [0u8; 5];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let tag = header[0];
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if len > MAX_PROXY_FRAME_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("dial proxy frame too large ({len} bytes)"),
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut payload).await?;
+    }
+    Ok(Some((tag, payload)))
+}
+
+/// Handles one local `cterm-net dial` client connected to `serve.sock` using `serve`'s endpoint.
+pub(crate) async fn serve_dial_proxy_stream(
+    endpoint: Endpoint,
+    state: Arc<StateDir>,
+    lease: LeaseConfig,
+    stream: UnixStream,
+) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    match tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await {
+        Ok(Ok(n)) if n > 0 && n <= 65536 => {}
+        _ => {
+            let _ = write_proxy_frame(&mut write_half, PROXY_TAG_ERR_UNREACHABLE, b"invalid dial request").await;
+            return;
+        }
+    }
+    let req: ProxyDialRequest = match serde_json::from_str(line.trim_end()) {
+        Ok(req) => req,
+        Err(err) => {
+            let msg = format!("invalid dial request: {err}");
+            let _ = write_proxy_frame(&mut write_half, PROXY_TAG_ERR_UNREACHABLE, msg.as_bytes()).await;
+            return;
+        }
+    };
+    let host: EndpointId = match req.host.parse() {
+        Ok(id) => id,
+        Err(err) => {
+            let msg = format!("invalid host id: {err}");
+            let _ = write_proxy_frame(&mut write_half, PROXY_TAG_ERR_UNREACHABLE, msg.as_bytes()).await;
+            return;
+        }
+    };
+    let timeout = Duration::from_millis(req.timeout_ms.clamp(100, 120_000));
+    let (path_tx, mut path_rx) = mpsc::unbounded_channel::<&'static str>();
+
+    let mux_stream = match connect_on_endpoint(
+        endpoint,
+        state,
+        host,
+        &req.addrs,
+        timeout,
+        lease,
+        Some(path_tx),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(DialError::Denied(msg)) => {
+            let _ = write_proxy_frame(&mut write_half, PROXY_TAG_ERR_DENIED, msg.as_bytes()).await;
+            return;
+        }
+        Err(DialError::Unreachable(msg)) => {
+            let _ = write_proxy_frame(&mut write_half, PROXY_TAG_ERR_UNREACHABLE, msg.as_bytes()).await;
+            return;
+        }
+    };
+
+    if write_proxy_frame(&mut write_half, PROXY_TAG_READY, &[]).await.is_err() {
+        mux_stream.conn.close(0u32.into(), b"");
+        return;
+    }
+
+    let MuxStream { endpoint: _shared, conn, mut send, mut recv, _lease, lease_revoked } = mux_stream;
+
+    // Upload: raw bytes from local client -> remote QUIC send stream.
+    let up = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut reader, &mut send).await;
+        let _ = send.finish();
+    });
+
+    // Download + path notifications -> framed local Unix socket writes.
+    let mut buf = vec![0u8; 65536];
+    let mut down_err: Option<DialError> = None;
+    loop {
+        tokio::select! {
+            biased;
+            Some(kind) = path_rx.recv() => {
+                if write_proxy_frame(&mut write_half, PROXY_TAG_PATH, kind.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            res = recv.read(&mut buf) => {
+                match res {
+                    Ok(Some(n)) => {
+                        if write_proxy_frame(&mut write_half, PROXY_TAG_DATA, &buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        down_err = Some(closed_error(&conn).unwrap_or_else(|| {
+                            DialError::Unreachable(format!("connection lost: {err}"))
+                        }));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    up.abort();
+    let refused = closed_error(&conn).or_else(|| {
+        lease_revoked
+            .as_ref()
+            .and_then(|rx| rx.borrow().clone())
+            .map(DialError::Denied)
+    });
+    // Close only this peer connection — NEVER close the shared serve endpoint.
+    conn.close(0u32.into(), b"");
+    drop(_lease);
+
+    match refused.or(down_err) {
+        Some(DialError::Denied(msg)) => {
+            let _ = write_proxy_frame(&mut write_half, PROXY_TAG_ERR_DENIED, msg.as_bytes()).await;
+        }
+        Some(DialError::Unreachable(msg)) => {
+            let _ = write_proxy_frame(&mut write_half, PROXY_TAG_ERR_UNREACHABLE, msg.as_bytes()).await;
+        }
+        None => {
+            let _ = write_proxy_frame(&mut write_half, PROXY_TAG_EOF, &[]).await;
+        }
+    }
+}
+
+/// Attempts to dial `host` through a locally running `cterm-net serve` daemon's Unix socket.
+/// Returns `None` if `serve` is not running (so caller can fall back to binding its own endpoint).
+pub async fn dial_stdio_via_proxy(
+    state: &StateDir,
+    host: EndpointId,
+    extra: &[SocketAddr],
+    timeout: Duration,
+) -> Option<Result<(), DialError>> {
+    let sock_path = state.dial_proxy_socket_path();
+    let stream = match tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(&sock_path)).await {
+        Ok(Ok(stream)) => stream,
+        _ => return None,
+    };
+
+    let (mut read_half, mut write_half) = stream.into_split();
+    let req = ProxyDialRequest {
+        host: host.to_string(),
+        addrs: extra.to_vec(),
+        timeout_ms: timeout.as_millis() as u64,
+    };
+    let mut req_line = match serde_json::to_string(&req) {
+        Ok(s) => s,
+        Err(err) => return Some(Err(DialError::Unreachable(format!("encoding dial request: {err}")))),
+    };
+    req_line.push('\n');
+    if write_half.write_all(req_line.as_bytes()).await.is_err() || write_half.flush().await.is_err() {
+        return None;
+    }
+
+    // Wait for TAG_READY (or early error) before reading stdin.
+    loop {
+        match read_proxy_frame(&mut read_half).await {
+            Ok(Some((PROXY_TAG_READY, _))) => break,
+            Ok(Some((PROXY_TAG_PATH, payload))) => {
+                if let Ok(kind) = std::str::from_utf8(&payload) {
+                    eprintln!("{PATH_REPORT_PREFIX}{kind}");
+                }
+            }
+            Ok(Some((PROXY_TAG_ERR_DENIED, payload))) => {
+                return Some(Err(DialError::Denied(
+                    String::from_utf8_lossy(&payload).into_owned(),
+                )));
+            }
+            Ok(Some((PROXY_TAG_ERR_UNREACHABLE, payload))) => {
+                return Some(Err(DialError::Unreachable(
+                    String::from_utf8_lossy(&payload).into_owned(),
+                )));
+            }
+            Ok(Some((PROXY_TAG_EOF, _))) => return Some(Ok(())),
+            Ok(None) | Err(_) => return None,
+            Ok(Some(_)) => {}
+        }
+    }
+
+    let up = tokio::spawn(async move {
+        let mut stdin = tokio::io::stdin();
+        let _ = tokio::io::copy(&mut stdin, &mut write_half).await;
+        let _ = write_half.shutdown().await;
+    });
+
+    let mut stdout = tokio::io::stdout();
+    let outcome = loop {
+        match read_proxy_frame(&mut read_half).await {
+            Ok(Some((PROXY_TAG_DATA, payload))) => {
+                if let Err(err) = stdout.write_all(&payload).await {
+                    break Err(DialError::Unreachable(format!("stdout write failed: {err}")));
+                }
+                let _ = stdout.flush().await;
+            }
+            Ok(Some((PROXY_TAG_PATH, payload))) => {
+                if let Ok(kind) = std::str::from_utf8(&payload) {
+                    eprintln!("{PATH_REPORT_PREFIX}{kind}");
+                }
+            }
+            Ok(Some((PROXY_TAG_ERR_DENIED, payload))) => {
+                break Err(DialError::Denied(
+                    String::from_utf8_lossy(&payload).into_owned(),
+                ));
+            }
+            Ok(Some((PROXY_TAG_ERR_UNREACHABLE, payload))) => {
+                break Err(DialError::Unreachable(
+                    String::from_utf8_lossy(&payload).into_owned(),
+                ));
+            }
+            Ok(Some((PROXY_TAG_EOF, _))) | Ok(None) => break Ok(()),
+            Err(err) => break Err(DialError::Unreachable(format!("dial proxy lost: {err}"))),
+            Ok(Some(_)) => {}
+        }
+    };
+
+    up.abort();
+    Some(outcome)
 }

@@ -657,7 +657,7 @@ pub fn status_json(
     for m in verified.members.values() {
         let addrs: Vec<String> = addrs_map
             .get(&m.id)
-            .map(|a| vec![a.to_string()])
+            .map(|list| list.iter().map(ToString::to_string).collect())
             .unwrap_or_default();
         members.push(serde_json::json!({
             "id": m.id.to_string(),

@@ -4,6 +4,7 @@
 
 use std::{
     collections::HashMap,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -12,13 +13,14 @@ use std::{
 
 use anyhow::{Context, Result};
 use iroh::{Endpoint, EndpointId, Watcher, endpoint::Connection};
-use tokio::process::Command;
+use tokio::{net::UnixListener, process::Command};
 
 use crate::{
     control::{
         ControlClient, LeaseConfig, LeaseEvent, LeaseWatcherHandle, RevokeReason,
         spawn_lease_watcher,
     },
+    dial,
     endpoint::{self, MUX_ALPN, PAIR_ALPN, Relay},
     pair,
     sleep::{DEFAULT_KEEP_AWAKE, SleepInhibitor},
@@ -152,6 +154,21 @@ impl Drop for ConnGuard {
     }
 }
 
+struct DialProxySocketCleanup {
+    path: PathBuf,
+    ino: u64,
+}
+
+impl Drop for DialProxySocketCleanup {
+    fn drop(&mut self) {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && meta.ino() == self.ino
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 pub struct Host {
     endpoint: Endpoint,
     state: Arc<StateDir>,
@@ -159,6 +176,8 @@ pub struct Host {
     lease: LeaseConfig,
     sleep: SleepInhibitor,
     _watcher: Option<LeaseWatcherHandle>,
+    dial_proxy_listener: Option<UnixListener>,
+    _dial_proxy_cleanup: Option<DialProxySocketCleanup>,
 }
 
 impl Host {
@@ -196,6 +215,8 @@ impl Host {
             gate_cb.on_watcher_event(ev);
         });
 
+        let (dial_proxy_listener, _dial_proxy_cleanup) = bind_dial_proxy_socket(&state);
+
         Ok(Self {
             endpoint,
             state,
@@ -203,6 +224,8 @@ impl Host {
             lease,
             sleep: SleepInhibitor::new(DEFAULT_KEEP_AWAKE),
             _watcher: Some(watcher),
+            dial_proxy_listener,
+            _dial_proxy_cleanup,
         })
     }
 
@@ -217,6 +240,26 @@ impl Host {
         let lease = self.lease;
         let sleep = self.sleep;
         let _watcher = self._watcher;
+        let _dial_proxy_cleanup = self._dial_proxy_cleanup;
+        let dial_proxy_task = self.dial_proxy_listener.map(|listener| {
+            let endpoint = self.endpoint.clone();
+            let state = self.state.clone();
+            tokio::spawn(async move {
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _)) => {
+                            let ep = endpoint.clone();
+                            let st = state.clone();
+                            tokio::spawn(dial::serve_dial_proxy_stream(ep, st, lease, stream));
+                        }
+                        Err(err) => {
+                            eprintln!("cterm-net: dial proxy accept error: {err}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            })
+        });
         while let Some(incoming) = self.endpoint.accept().await {
             let state = self.state.clone();
             let mux_exe = mux_exe.clone();
@@ -241,7 +284,30 @@ impl Host {
                 }
             });
         }
+        if let Some(task) = dial_proxy_task {
+            task.abort();
+        }
         Ok(())
+    }
+}
+
+fn bind_dial_proxy_socket(state: &StateDir) -> (Option<UnixListener>, Option<DialProxySocketCleanup>) {
+    let sock_path = state.dial_proxy_socket_path();
+    let _ = std::fs::remove_file(&sock_path);
+    match UnixListener::bind(&sock_path) {
+        Ok(listener) => {
+            if let Err(err) = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)) {
+                eprintln!("cterm-net: chmod {}: {err}", sock_path.display());
+            }
+            let cleanup = std::fs::symlink_metadata(&sock_path)
+                .ok()
+                .map(|m| DialProxySocketCleanup { path: sock_path, ino: m.ino() });
+            (Some(listener), cleanup)
+        }
+        Err(err) => {
+            eprintln!("cterm-net: binding dial proxy {}: {err}", sock_path.display());
+            (None, None)
+        }
     }
 }
 
