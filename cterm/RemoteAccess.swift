@@ -845,17 +845,21 @@ final class RemoteAccess {
 
         let showOut = try await ssh(
             host,
-            "systemctl --user show cterm-net -p ActiveState -p FragmentPath -p MainPID --value"
+            "systemctl --user show cterm-net -p ActiveState -p FragmentPath -p MainPID"
         )
-        let parts = showOut.split(separator: "\n", omittingEmptySubsequences: false).map {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        var props: [String: String] = [:]
+        for rawLine in showOut.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<eq])
+            let value = String(line[line.index(after: eq)...])
+            props[key] = value
         }
-        guard parts.count >= 3 else {
+        guard let activeState = props["ActiveState"],
+              let fragmentPath = props["FragmentPath"],
+              let mainPID = props["MainPID"] else {
             throw RemoteAccessError("Unexpected systemd status for cterm-net on \(host): \(showOut)")
         }
-        let activeState = parts[0]
-        let fragmentPath = parts[1]
-        let mainPID = parts[2]
         guard activeState == "active" else {
             throw RemoteAccessError("cterm-net service on \(host) is \(activeState), expected active.")
         }
