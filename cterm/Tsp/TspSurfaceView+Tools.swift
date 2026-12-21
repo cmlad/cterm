@@ -435,7 +435,7 @@ extension TspSurfaceView {
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 6
-        row.setHuggingPriority(.required, for: .vertical)
+        row.setHuggingPriority(.init(740), for: .vertical)
 
         // Icon
         let name = props["name"]?.stringValue
@@ -658,8 +658,9 @@ extension TspSurfaceView {
         NSLayoutConstraint.activate([
             row.leadingAnchor.constraint(equalTo: tap.leadingAnchor),
             row.trailingAnchor.constraint(equalTo: tap.trailingAnchor),
-            row.topAnchor.constraint(equalTo: tap.topAnchor),
-            row.bottomAnchor.constraint(equalTo: tap.bottomAnchor),
+            row.centerYAnchor.constraint(equalTo: tap.centerYAnchor),
+            row.topAnchor.constraint(greaterThanOrEqualTo: tap.topAnchor),
+            row.bottomAnchor.constraint(lessThanOrEqualTo: tap.bottomAnchor),
             tap.heightAnchor.constraint(greaterThanOrEqualToConstant: 22),
         ])
 

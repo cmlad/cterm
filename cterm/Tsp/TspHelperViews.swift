@@ -12,6 +12,18 @@ final class FlippedView: NSView {
 final class TspAlignedIconView: NSImageView {
     var verticalNudge: CGFloat = 1
 
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+    }
+
     override var alignmentRectInsets: NSEdgeInsets {
         var r = super.alignmentRectInsets
         r.top += verticalNudge

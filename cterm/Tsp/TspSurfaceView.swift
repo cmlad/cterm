@@ -1883,7 +1883,7 @@ final class TspSurfaceView: NSView {
                 return node.children.isEmpty || (isFoldCollapsed(node) && Self.toolPreview(node) == .none)
             }
             var previousCompactToolView: NSView?
-            for entry in resolvedEntries {
+            for (index, entry) in resolvedEntries.enumerated() {
                 let role = entry.node.role ?? ""
                 let view = entry.view
                 let isCompactTool = isCompactToolRow(entry.node)
@@ -1912,8 +1912,16 @@ final class TspSurfaceView: NSView {
                 } else if role == "omp.assistant" {
                     // A turn cut short by a follow-up prompt has no hover usage row; pad by that row's
                     // height so the gap below the reply matches the user tools strip above it.
+                    // Intermediate thinking/assistant turns followed by tool calls keep normal stack spacing.
                     let hasUsage = entry.node.children.contains { doc.node($0).map { $0.role == "omp.turn.usage" && !$0.isHidden } ?? false }
-                    setSpacingIfChanged(hasUsage ? 4 : 20, after: view)
+                    let nextRole = index + 1 < resolvedEntries.count ? (resolvedEntries[index + 1].node.role ?? "") : nil
+                    if hasUsage {
+                        setSpacingIfChanged(4, after: view)
+                    } else if nextRole == "omp.user" {
+                        setSpacingIfChanged(20, after: view)
+                    } else {
+                        setSpacingIfChanged(mainStack.spacing, after: view)
+                    }
                 }
             }
         }

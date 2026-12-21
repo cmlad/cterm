@@ -1472,6 +1472,7 @@ extension TspSurfaceView {
             }
         }
         if canToggle, let chevron = agentSymbol(collapsed ? "chevron.right" : "chevron.down", size: 8, color: TspPalette.muted, weight: .semibold) {
+            (chevron as? TspAlignedIconView)?.verticalNudge = -0.5
             chevron.alphaValue = 0.7
             if let last = head.arrangedSubviews.last { head.setCustomSpacing(4, after: last) }
             head.addArrangedSubview(chevron)

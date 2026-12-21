@@ -1429,6 +1429,76 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(distinctRows.count, 2, "8 glob files must wrap across multiple lines")
     }
 
+    func testSnapshotTspThinkingAndToolsMarginsAndAlignment() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let ops = #"""
+        ["add","main","s:1",null,{"id":"main","k":"col"}],
+        ["add","a1","main",null,{"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[
+          {"id":"th1","k":"section","p":{"role":"omp.thinking","head":"th1/h","collapsible":true,"collapsed":true},"c":[
+            {"id":"th1/h","k":"text","p":{"text":"Thought for 3s"}},
+            {"id":"th1/m","k":"md","p":{"text":"Inspecting git log and swarm."}}
+          ]}
+        ]}],
+        ["add","t1","main",null,{"id":"t1","k":"tool","p":{"name":"read","title":"Read","target":"git://log?limit=5","targetKind":"path","frame":"inline","status":"done","took":12}}],
+        ["add","t2","main",null,{"id":"t2","k":"tool","p":{"name":"read","title":"Read","target":"ctermNet/src/swarm.rs:510-580","targetKind":"path","frame":"inline","status":"done","took":9}}],
+        ["add","a2","main",null,{"id":"a2","k":"col","p":{"role":"omp.assistant"},"c":[
+          {"id":"th2","k":"section","p":{"role":"omp.thinking","head":"th2/h","collapsible":true,"collapsed":true},"c":[
+            {"id":"th2/h","k":"text","p":{"text":"Thought for 1s"}},
+            {"id":"th2/m","k":"md","p":{"text":"Checking main.rs."}}
+          ]}
+        ]}],
+        ["add","t3","main",null,{"id":"t3","k":"tool","p":{"name":"read","title":"Read","target":"ctermNet/src/main.rs:140-260","targetKind":"path","frame":"inline","status":"done","took":11}}],
+        ["add","a3","main",null,{"id":"a3","k":"col","p":{"role":"omp.assistant"},"c":[
+          {"id":"th3","k":"section","p":{"role":"omp.thinking","head":"th3/h","collapsible":true,"collapsed":true},"c":[
+            {"id":"th3/h","k":"text","p":{"text":"Thought for 2s"}},
+            {"id":"th3/m","k":"md","p":{"text":"Running date."}}
+          ]}
+        ]}],
+        ["add","t4","main",null,{"id":"t4","k":"tool","p":{"name":"bash","title":"Bash","target":"Checking current time and installed cTerm binary","status":"done","took":400,"exit":0,"collapsible":true,"collapsed":true,"preview":"children"},"c":[
+          {"id":"t4/box","k":"col","p":{"role":"omp.run","gap":"none"},"c":[
+            {"id":"t4/cmd","k":"code","p":{"text":"date","lang":"sh"}}
+          ]}
+        ]}]
+        """#
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[\#(ops)]}"#.utf8))
+
+        let view = TspSurfaceView(session: session)
+        let window = makeOffscreenWindow(width: 680, height: 340, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_thinking_tools_alignment", view: view, window: window)
+
+        func allLabels(in root: NSView) -> [NSTextField] {
+            var out: [NSTextField] = []
+            if let tf = root as? NSTextField { out.append(tf) }
+            for sub in root.subviews { out.append(contentsOf: allLabels(in: sub)) }
+            return out
+        }
+        func rectInWindow(_ v: NSView) -> NSRect { v.convert(v.bounds, to: nil) }
+        let labels = allLabels(in: view)
+        let th1 = try XCTUnwrap(labels.first { $0.stringValue == "Thought for 3s" })
+        let th2 = try XCTUnwrap(labels.first { $0.stringValue == "Thought for 1s" })
+        let reads = labels.filter { $0.stringValue == "Read" }
+        XCTAssertEqual(reads.count, 3)
+
+        // Gap above Thought 1s (below Read 2) and below Thought 1s (above Read 3) must be symmetric.
+        // Note: window coords have y=0 at bottom, so higher items have larger minY/maxY.
+        let r2 = rectInWindow(reads[1])
+        let t2 = rectInWindow(th2)
+        let r3 = rectInWindow(reads[2])
+        let gapAboveTh2 = r2.minY - t2.maxY
+        let gapBelowTh2 = t2.minY - r3.maxY
+        XCTAssertLessThanOrEqual(abs(gapAboveTh2 - gapBelowTh2), 4.0, "thinking margins above (\(gapAboveTh2)) and below (\(gapBelowTh2)) must be symmetric")
+        XCTAssertLessThanOrEqual(gapBelowTh2, 18.0, "thinking turn followed by tool must not carry 20pt follow-up padding")
+
+        // Tool head labels must not be stretched taller than their intrinsic height (which pushes text up relative to the icon).
+        for read in reads {
+            XCTAssertLessThanOrEqual(read.frame.height, 19.0, "tool head title label must not stretch to 22pt row height")
+        }
+        _ = th1
+    }
+
     // MARK: - Fixture 11: Non-TSP PaneTree Chrome (Splits, Dimming, SearchBar, ProgressBar, LinkPreview, MaximizedBadge)
 
     func testSnapshotPaneTreeChromeOverlays() throws {
