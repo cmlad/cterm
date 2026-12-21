@@ -29,6 +29,9 @@ use crate::{
 /// How long an offer stays valid.
 pub const OFFER_TTL: Duration = Duration::from_secs(10 * 60);
 const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Small slack past `APPROVAL_WAIT_TIMEOUT` so the relay's `PENDING_APPROVAL_TTL` cutoff has
+/// definitely elapsed before the joiner treats a final `403` as permanent non-membership.
+const WAIT_CUTOFF_SLACK: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBMIT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -860,6 +863,18 @@ pub async fn join(
     serves: bool,
     expect_id: Option<EndpointId>,
 ) -> Result<Option<VerifiedSwarm>> {
+    join_with_approval_wait(state, code, label, serves, expect_id, APPROVAL_WAIT_TIMEOUT).await
+}
+
+#[doc(hidden)]
+pub async fn join_with_approval_wait(
+    state: Arc<StateDir>,
+    code: &PairingCode,
+    label: &str,
+    serves: bool,
+    expect_id: Option<EndpointId>,
+    approval_wait: Duration,
+) -> Result<Option<VerifiedSwarm>> {
     if state.path("swarm.log").exists() {
         bail!("this machine is already in a swarm");
     }
@@ -874,15 +889,12 @@ pub async fn join(
     let client = ControlClient::new(&relay_url, &code.relay_ca, self_key)?;
     let clean_label = sanitize_label(label);
 
-    // Reserve full IO_TIMEOUT after APPROVAL_WAIT_TIMEOUT for the final recovery/fetch phase.
-    let wait_deadline = tokio::time::Instant::now() + APPROVAL_WAIT_TIMEOUT;
-    let fetch_deadline = wait_deadline + IO_TIMEOUT;
     let mut recovered: Option<VerifiedSwarm> = None;
     let mut need_wait = false;
 
     // 1. Submit phase (idempotent for the same joiner EndpointId; shorter per-attempt timeout so
     //    a silent response drop retries within IO_TIMEOUT).
-    let submit_deadline = wait_deadline.min(tokio::time::Instant::now() + IO_TIMEOUT);
+    let submit_deadline = tokio::time::Instant::now() + IO_TIMEOUT;
     loop {
         let rem = submit_deadline
             .saturating_duration_since(tokio::time::Instant::now())
@@ -899,7 +911,8 @@ pub async fn join(
             Ok(JoinSubmitStatus::Admitted) => break,
             Ok(JoinSubmitStatus::Busy) => return Ok(None),
             Ok(JoinSubmitStatus::Denied) => {
-                match try_recover_admitted_log(&client, fetch_deadline).await? {
+                let recovery_deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+                match try_recover_admitted_log(&client, recovery_deadline).await? {
                     Some(v) => {
                         recovered = Some(v);
                         break;
@@ -909,7 +922,9 @@ pub async fn join(
             }
             Err(ControlError::Transport(err)) => {
                 if tokio::time::Instant::now() >= submit_deadline {
-                    if let Ok(Some(v)) = try_recover_admitted_log(&client, fetch_deadline).await {
+                    let recovery_deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+                    if let Ok(Some(v)) = try_recover_admitted_log(&client, recovery_deadline).await
+                    {
                         recovered = Some(v);
                         break;
                     }
@@ -920,6 +935,12 @@ pub async fn join(
             Err(err) => return Err(err.into()),
         }
     }
+
+    // Start the approval-wait clock AFTER submit succeeded (plus slack) so the relay's
+    // `PENDING_APPROVAL_TTL` cutoff has definitely elapsed before a final `403` is treated as
+    // permanent non-membership; reserve a full IO_TIMEOUT afterwards for fetch/recovery.
+    let wait_deadline = tokio::time::Instant::now() + approval_wait + WAIT_CUTOFF_SLACK;
+    let fetch_deadline = wait_deadline + IO_TIMEOUT;
 
     // 2. Wait phase (bounded by wait_deadline so fetch_deadline retains a full IO_TIMEOUT).
     if need_wait {
@@ -1036,5 +1057,133 @@ mod tests {
         assert!(PairingCode::decode(&format!("{encoded}&name=other")).is_err());
         assert!(PairingCode::decode(&format!("{encoded}&r=https://1.2.3.4:40000")).is_err());
         assert!(PairingCode::decode(&format!("{encoded}&ca=AA")).is_err());
+    }
+
+    #[cfg(feature = "relay")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delayed_submit_approves_before_relay_cutoff() {
+        // Regression test: if submit takes ~350ms, the old client clock (started before submit
+        // with approval_wait=500ms) would time out at t=500ms while the relay's pending window
+        // runs until t=350ms+500ms=850ms. Starting wait_deadline after submit succeeds keeps
+        // joiner waiting through an approval at t=600ms.
+        let dir = tempfile::tempdir().unwrap();
+        let relay_dir = dir.path().join("relay");
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let ca = crate::relay::root(&relay_dir, ip).unwrap();
+
+        let host = Arc::new(StateDir::open(dir.path().join("host")).unwrap());
+        let joiner = Arc::new(StateDir::open(dir.path().join("joiner")).unwrap());
+        let host_key = host.node_key().unwrap();
+        let joiner_id = joiner.node_key().unwrap().public();
+
+        let ctrl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control_port = ctrl_listener.local_addr().unwrap().port();
+        drop(ctrl_listener);
+        let relay_url: iroh::RelayUrl =
+            format!("https://127.0.0.1:{}", control_port - 1).parse().unwrap();
+        let real_ctrl_addr = std::net::SocketAddr::from(([127, 0, 0, 1], control_port));
+
+        let genesis = swarm::create_genesis(
+            &host_key,
+            "host",
+            true,
+            swarm::RelayInfo::from_der(relay_url.clone(), &ca),
+            vec![],
+        )
+        .unwrap();
+        let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
+        swarm::install_verified_log(&host, &gbytes).unwrap();
+        crate::relay::init_swarm(&relay_dir, &gbytes).unwrap();
+
+        let pending_ttl = Duration::from_millis(500);
+        let store = Arc::new(
+            crate::control::server::RelaySwarmStore::open(&relay_dir)
+                .unwrap()
+                .with_pending_approval_ttl(pending_ttl),
+        );
+        let tls = crate::relay::server_tls_config(&relay_dir, ip).unwrap();
+        let (_addr, _shutdown, _task) =
+            crate::control::server::spawn_control_server(real_ctrl_addr, tls, store)
+                .await
+                .unwrap();
+
+        // Proxy that delays connection #1 (/v1/join/challenge) by 350ms to simulate a slow submit.
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_ctrl_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_url: iroh::RelayUrl =
+            format!("https://127.0.0.1:{}", proxy_ctrl_port - 1).parse().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let mut first = true;
+            loop {
+                let Ok((mut client_sock, _)) = proxy_listener.accept().await else {
+                    return;
+                };
+                let delay = if first {
+                    first = false;
+                    Duration::from_millis(350)
+                } else {
+                    Duration::ZERO
+                };
+                tokio::spawn(async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let Ok(mut server_sock) = tokio::net::TcpStream::connect(real_ctrl_addr).await
+                    else {
+                        return;
+                    };
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut client_sock, &mut server_sock).await;
+                });
+            }
+        });
+
+        let mut code = offer(&host, "host", OFFER_TTL).await.unwrap();
+        code.relay = proxy_url.to_string();
+
+        let pending_notify = Arc::new(tokio::sync::Notify::new());
+        let pending_cb = pending_notify.clone();
+        let h_wait = host.clone();
+        let s_wait = code.secret.clone();
+        let wait_task = tokio::spawn(async move {
+            wait_offer(&h_wait, &s_wait, move |_, _, _| {
+                pending_cb.notify_one();
+            })
+            .await
+            .unwrap()
+        });
+
+        let join_task = tokio::spawn({
+            let joiner = joiner.clone();
+            let code = code.clone();
+            async move {
+                join_with_approval_wait(
+                    joiner,
+                    &code,
+                    "joiner",
+                    false,
+                    Some(code.id),
+                    pending_ttl,
+                )
+                .await
+            }
+        });
+
+        // Wait for submit to arrive (~350ms), then wait another 250ms (t=600ms > old client cutoff
+        // 500ms, < relay cutoff 850ms) and approve.
+        tokio::time::timeout(Duration::from_secs(5), pending_notify.notified())
+            .await
+            .expect("joiner should reach pending");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        decide_offer(&host, &code.secret, joiner_id, true).unwrap();
+
+        let installed = join_task
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("joiner must still accept approval before relay cutoff after delayed submit");
+        assert_eq!(installed.epoch, 2);
+        assert_eq!(wait_task.await.unwrap(), Some((joiner_id, "joiner".to_string())));
+        proxy_task.abort();
     }
 }

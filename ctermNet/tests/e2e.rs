@@ -777,7 +777,9 @@ async fn swarm_offer_silent_submit_and_fenced_commit_reply_drop_recover() {
         .await
         .unwrap()
         .expect("join must recover from silent submit reply drop via idempotent retry");
-    submit_dropped.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), submit_dropped.notified())
+        .await
+        .expect("proxy must have injected submit reply drop");
     assert_eq!(joined1.epoch, 2);
     assert_eq!(wait1.await.unwrap(), Some((id(&joiner1), "joiner1".to_string())));
     submit_proxy_task.abort();
@@ -838,7 +840,9 @@ async fn swarm_offer_silent_submit_and_fenced_commit_reply_drop_recover() {
         .await
         .expect_err("dropped fenced commit reply must surface as Transport error");
     assert!(matches!(commit_err, cterm_net::control::ControlError::Transport(_)));
-    commit_dropped.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), commit_dropped.notified())
+        .await
+        .expect("proxy must have injected fenced commit reply drop");
     commit_proxy_task.abort();
 
     // Relay durably committed epoch 3 despite the dropped reply; reconcile_offer confirms it
@@ -853,6 +857,7 @@ async fn swarm_offer_silent_submit_and_fenced_commit_reply_drop_recover() {
         .expect("joiner2 must install durably committed epoch 3");
     assert_eq!(installed2.epoch, 3, "must not mint a duplicate epoch");
 }
+
 
 #[tokio::test(flavor = "multi_thread")]
 async fn swarm_relay_init_cleans_legacy_and_enforces_locks_and_fail_closed() {

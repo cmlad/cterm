@@ -455,6 +455,7 @@ final class RemoteAccess {
     // MARK: - Swarm Join Offers (v=2)
 
     private var offerToken: UInt64 = 0
+    private var pendingUnscopedCancel: Task<Void, Never>?
 
     func terminatePendingOfferProcess() {
         offerToken &+= 1
@@ -468,6 +469,14 @@ final class RemoteAccess {
     ) async throws -> (id: String, label: String)? {
         offerToken &+= 1
         let myToken = offerToken
+        offerProcess?.terminate()
+        offerProcess = nil
+        // Serialize against any in-flight unscoped cancel so a superseded startup can never
+        // launch or complete a detached offer-cancel after this replacement registers.
+        if let prev = pendingUnscopedCancel {
+            await prev.value
+        }
+        guard offerToken == myToken else { return nil }
         try await cancelPairing()
         guard offerToken == myToken else { return nil }
         let process = Process()
@@ -546,12 +555,28 @@ final class RemoteAccess {
         if secret == nil {
             offerProcess?.terminate()
             offerProcess = nil
+            if let prev = pendingUnscopedCancel {
+                await prev.value
+            }
+            var capturedError: Error?
+            let task = Task { @MainActor in
+                do {
+                    _ = try await self.net(["offer-cancel"])
+                } catch {
+                    capturedError = error
+                }
+            }
+            pendingUnscopedCancel = task
+            await task.value
+            if pendingUnscopedCancel == task {
+                pendingUnscopedCancel = nil
+            }
+            if let capturedError {
+                throw capturedError
+            }
+            return
         }
-        var args = ["offer-cancel"]
-        if let secret {
-            args.append(contentsOf: ["--secret", secret])
-        }
-        _ = try await net(args)
+        _ = try await net(["offer-cancel", "--secret", secret!])
     }
 
     func joinSwarm(code rawCode: String, expectedInviterID: String? = nil, serves: Bool) async throws -> SwarmStatus {

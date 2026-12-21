@@ -1463,7 +1463,8 @@ pub mod server {
     const MAX_PENDING_CHALLENGES: usize = 4096;
     const MAX_CHALLENGES_PER_ID: usize = 32;
     pub(super) const MAX_ACTIVE_OFFERS: usize = 64;
-    const MAX_ACTIVE_JOIN_REQUESTS: usize = 32;
+    const MAX_ACTIVE_JOIN_SUBMITS: usize = 32;
+    const MAX_ACTIVE_JOIN_WAITS: usize = 64;
     pub(super) const MAX_PENDING_JOIN_CHALLENGES: usize = 256;
     const MAX_JOIN_CHALLENGES_PER_ID: usize = 8;
     const MAX_OFFER_TTL: Duration = Duration::from_secs(600);
@@ -2191,6 +2192,15 @@ pub mod server {
         tls: rustls::ServerConfig,
         store: Arc<RelaySwarmStore>,
     ) -> Result<(SocketAddr, tokio::sync::watch::Sender<bool>, JoinHandle<()>)> {
+        spawn_control_server_with_join_wait_cap(listen, tls, store, MAX_ACTIVE_JOIN_WAITS).await
+    }
+
+    pub(super) async fn spawn_control_server_with_join_wait_cap(
+        listen: SocketAddr,
+        tls: rustls::ServerConfig,
+        store: Arc<RelaySwarmStore>,
+        max_join_waits: usize,
+    ) -> Result<(SocketAddr, tokio::sync::watch::Sender<bool>, JoinHandle<()>)> {
         let listener = TcpListener::bind(listen)
             .await
             .with_context(|| format!("binding relay control listener on {listen}"))?;
@@ -2198,7 +2208,8 @@ pub mod server {
         let acceptor = TlsAcceptor::from(Arc::new(tls));
         let preauth_sem = Arc::new(tokio::sync::Semaphore::new(MAX_PREAUTH_CONNECTIONS));
         let watch_sem = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_WATCHES));
-        let join_sem = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_JOIN_REQUESTS));
+        let join_submit_sem = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_JOIN_SUBMITS));
+        let join_wait_sem = Arc::new(tokio::sync::Semaphore::new(max_join_waits));
         let offer_wait_sem = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_OFFERS));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(async move {
@@ -2218,7 +2229,8 @@ pub mod server {
                 let acceptor = acceptor.clone();
                 let store = store.clone();
                 let watch_sem = watch_sem.clone();
-                let join_sem = join_sem.clone();
+                let join_submit_sem = join_submit_sem.clone();
+                let join_wait_sem = join_wait_sem.clone();
                 let offer_wait_sem = offer_wait_sem.clone();
                 let mut conn_shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
@@ -2236,7 +2248,8 @@ pub mod server {
                             store,
                             permit,
                             watch_sem,
-                            join_sem,
+                            join_submit_sem,
+                            join_wait_sem,
                             offer_wait_sem,
                         ) => {
                             if let Err(err) = res {
@@ -2292,7 +2305,8 @@ pub mod server {
         store: Arc<RelaySwarmStore>,
         preauth_permit: tokio::sync::OwnedSemaphorePermit,
         watch_sem: Arc<tokio::sync::Semaphore>,
-        join_sem: Arc<tokio::sync::Semaphore>,
+        join_submit_sem: Arc<tokio::sync::Semaphore>,
+        join_wait_sem: Arc<tokio::sync::Semaphore>,
         offer_wait_sem: Arc<tokio::sync::Semaphore>,
     ) -> Result<()> {
         let intake_deadline = Instant::now() + PREAUTH_IO_TIMEOUT;
@@ -2437,8 +2451,14 @@ pub mod server {
                     return write_json_response(&mut tls, code, http_reason(code), &err_body).await;
                 }
             };
-            // Acquire post-auth join semaphore BEFORE releasing preauth_permit.
-            let Ok(_join_permit) = join_sem.try_acquire_owned() else {
+            // Acquire separate post-auth semaphores for short submits vs long-polling waits
+            // BEFORE releasing preauth_permit so active waits can never starve new submits.
+            let target_sem = if path == "/v1/join/request" {
+                &join_submit_sem
+            } else {
+                &join_wait_sem
+            };
+            let Ok(_join_permit) = target_sem.clone().try_acquire_owned() else {
                 return write_json_response(
                     &mut tls,
                     503,
@@ -3623,5 +3643,102 @@ mod tests {
             server::CommitOutcome::OfferGone
         ));
         assert!(!store.is_active_member(&joiner_after.public()).await.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_join_wait_pool_does_not_starve_new_submit() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay_dir = dir.path().join("relay");
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let ca = relay::root(&relay_dir, ip).unwrap();
+
+        let admin1 = SecretKey::generate();
+        let admin2 = SecretKey::generate();
+        let joiner1 = SecretKey::generate();
+        let joiner2 = SecretKey::generate();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let relay_url: RelayUrl = format!("https://127.0.0.1:{}", control_port - 1).parse().unwrap();
+
+        let genesis = swarm::create_genesis(
+            &admin1,
+            "admin1",
+            true,
+            swarm::RelayInfo::from_der(relay_url.clone(), &ca),
+            vec![swarm::MemberRecord {
+                id: admin2.public(),
+                label: "admin2".into(),
+                role: swarm::Role::Admin,
+                serves: false,
+            }],
+        )
+        .unwrap();
+        relay::init_swarm(&relay_dir, &swarm::serialize_log(&genesis.entries).unwrap()).unwrap();
+
+        // Cap the join-wait pool at 1 permit so one long-polling waiter fills it completely.
+        let store = Arc::new(server::RelaySwarmStore::open(&relay_dir).unwrap());
+        let tls = relay::server_tls_config(&relay_dir, ip).unwrap();
+        let (_addr, _shutdown, _task) = server::spawn_control_server_with_join_wait_cap(
+            std::net::SocketAddr::from(([127, 0, 0, 1], control_port)),
+            tls,
+            store.clone(),
+            1,
+        )
+        .await
+        .unwrap();
+
+        let secret1 = "secret-wait-1";
+        let secret2 = "secret-submit-2";
+        store
+            .register_offer(admin1.public(), blake3::hash(secret1.as_bytes()), Duration::from_secs(60), 1)
+            .await
+            .unwrap();
+        store
+            .register_offer(admin2.public(), blake3::hash(secret2.as_bytes()), Duration::from_secs(60), 1)
+            .await
+            .unwrap();
+
+        // joiner1 submits and holds the single join-wait permit in a long-poll.
+        let c1 = ControlClient::new(&relay_url, &ca, joiner1.clone()).unwrap();
+        assert_eq!(
+            c1.submit_join_request(admin1.public(), secret1, "j1", false, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            JoinSubmitStatus::Pending
+        );
+        let c1_wait = c1.clone();
+        let admin1_id = admin1.public();
+        let wait_task = tokio::spawn(async move {
+            c1_wait
+                .wait_join_request(admin1_id, secret1, Duration::from_secs(5))
+                .await
+        });
+
+        // Wait until joiner1's /v1/join/wait holds the sole wait permit (verified by a second wait returning 503 Transport error).
+        let c2 = ControlClient::new(&relay_url, &ca, joiner2.clone()).unwrap();
+        let mut wait_pool_full = false;
+        for _ in 0..40 {
+            if matches!(
+                c1.wait_join_request(admin1.public(), secret1, Duration::from_secs(2)).await,
+                Err(ControlError::Transport(_))
+            ) {
+                wait_pool_full = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(wait_pool_full, "join wait pool should be saturated by joiner1");
+
+        // While the wait pool is 100% full, joiner2's fresh submit MUST succeed with Pending.
+        assert_eq!(
+            c2.submit_join_request(admin2.public(), secret2, "j2", false, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            JoinSubmitStatus::Pending
+        );
+
+        wait_task.abort();
     }
 }
