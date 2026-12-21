@@ -8,5 +8,6 @@ pub mod pair;
 #[cfg(feature = "relay")]
 pub mod relay;
 pub mod serve;
+pub mod sleep;
 pub mod state;
 pub mod swarm;

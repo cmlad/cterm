@@ -21,6 +21,7 @@ use crate::{
     },
     endpoint::{self, MUX_ALPN, PAIR_ALPN, Relay},
     pair,
+    sleep::{DEFAULT_KEEP_AWAKE, SleepInhibitor},
     state::{StateDir, write_private},
     swarm::{VerifiedSwarm, load_state_swarm},
 };
@@ -156,6 +157,7 @@ pub struct Host {
     state: Arc<StateDir>,
     gate: SessionGate,
     lease: LeaseConfig,
+    sleep: SleepInhibitor,
     _watcher: Option<LeaseWatcherHandle>,
 }
 
@@ -194,7 +196,14 @@ impl Host {
             gate_cb.on_watcher_event(ev);
         });
 
-        Ok(Self { endpoint, state, gate, lease, _watcher: Some(watcher) })
+        Ok(Self {
+            endpoint,
+            state,
+            gate,
+            lease,
+            sleep: SleepInhibitor::new(DEFAULT_KEEP_AWAKE),
+            _watcher: Some(watcher),
+        })
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -206,11 +215,13 @@ impl Host {
         let mux_exe = Arc::new(mux_exe);
         let gate = self.gate;
         let lease = self.lease;
+        let sleep = self.sleep;
         let _watcher = self._watcher;
         while let Some(incoming) = self.endpoint.accept().await {
             let state = self.state.clone();
             let mux_exe = mux_exe.clone();
             let gate = gate.clone();
+            let sleep = sleep.clone();
             tokio::spawn(async move {
                 let conn = match incoming.accept() {
                     Ok(accepting) => match accepting.await {
@@ -221,7 +232,7 @@ impl Host {
                 };
                 let remote = conn.remote_id();
                 let result = match conn.alpn() {
-                    MUX_ALPN => serve_mux(&state, &gate, lease, conn, &mux_exe).await,
+                    MUX_ALPN => serve_mux(&state, &gate, &sleep, lease, conn, &mux_exe).await,
                     PAIR_ALPN => pair::accept(&state, conn).await,
                     _ => Ok(()),
                 };
@@ -237,6 +248,7 @@ impl Host {
 async fn serve_mux(
     state: &StateDir,
     gate: &SessionGate,
+    sleep: &SleepInhibitor,
     lease: LeaseConfig,
     conn: Connection,
     mux_exe: &Path,
@@ -303,6 +315,7 @@ async fn serve_mux(
             return Err(err).with_context(|| format!("starting {} proxy", mux_exe.display()));
         }
     };
+    let _awake = sleep.session_started();
     eprintln!("cterm-net: {remote} attached");
     let mut child_in = child.stdin.take().expect("piped stdin");
     let mut child_out = child.stdout.take().expect("piped stdout");
