@@ -1518,6 +1518,14 @@ pub mod server {
         }
     }
 
+    #[derive(Debug, Clone, Copy)]
+    struct JoinChallengeEntry {
+        joiner: EndpointId,
+        inviter: EndpointId,
+        offer_seq: u64,
+        issued_at: Instant,
+    }
+
     struct RelaySwarmInner {
         state: Option<VerifiedSwarm>,
         tx: broadcast::Sender<(u64, SignedEntry)>,
@@ -1527,7 +1535,7 @@ pub mod server {
         dir: PathBuf,
         inner: RwLock<RelaySwarmInner>,
         challenges: Mutex<HashMap<String, (EndpointId, Instant)>>,
-        join_challenges: Mutex<HashMap<String, (EndpointId, Instant)>>,
+        join_challenges: Mutex<HashMap<String, JoinChallengeEntry>>,
         offers: Mutex<OfferTable>,
         join_notify: Notify,
         pending_approval_ttl: Duration,
@@ -1625,13 +1633,14 @@ pub mod server {
             inviter: &EndpointId,
             joiner: &EndpointId,
             proof: &blake3::Hash,
-        ) -> bool {
+        ) -> Option<u64> {
             let mut table = self.offers.lock().expect("offers lock");
             table.prune(Instant::now());
             table
                 .offers
                 .get(inviter)
-                .is_some_and(|o| join_challenge_proof(&o.secret_hash, joiner) == *proof)
+                .filter(|o| join_challenge_proof(&o.secret_hash, joiner) == *proof)
+                .map(|o| o.seq)
         }
 
         // Record relay admissions under the same lock that orders membership commits.
@@ -1689,22 +1698,45 @@ pub mod server {
             )
         }
 
-        pub fn issue_join_challenge(&self, id: EndpointId) -> Result<String> {
-            Self::issue_challenge_in(
-                &self.join_challenges,
-                id,
-                MAX_JOIN_CHALLENGES_PER_ID,
-                MAX_PENDING_JOIN_CHALLENGES,
-            )
+        pub fn issue_join_challenge(
+            &self,
+            joiner: EndpointId,
+            inviter: EndpointId,
+            offer_seq: u64,
+        ) -> Result<String> {
+            let challenge = random_hex(32)?;
+            let mut map = self.join_challenges.lock().expect("join challenge lock");
+            let now = Instant::now();
+            map.retain(|_, entry| now.duration_since(entry.issued_at) <= CHALLENGE_TTL);
+
+            let id_count = map.values().filter(|entry| entry.joiner == joiner).count();
+            if id_count >= MAX_JOIN_CHALLENGES_PER_ID
+                && let Some(oldest_key) = map
+                    .iter()
+                    .filter(|(_, entry)| entry.joiner == joiner)
+                    .min_by_key(|(_, entry)| entry.issued_at)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+
+            if map.len() >= MAX_PENDING_JOIN_CHALLENGES {
+                bail!("too many pending join challenges");
+            }
+            map.insert(
+                challenge.clone(),
+                JoinChallengeEntry { joiner, inviter, offer_seq, issued_at: now },
+            );
+            Ok(challenge)
         }
 
-        fn verify_signature_from(
-            challenges: &Mutex<HashMap<String, (EndpointId, Instant)>>,
+        fn verify_signature_with<T>(
             headers: &HashMap<String, String>,
             method: &str,
             path_and_query: &str,
             body: &[u8],
-        ) -> Result<EndpointId, AuthError> {
+            consume: impl FnOnce(&str) -> Option<(EndpointId, Instant, T)>,
+        ) -> Result<(EndpointId, T), AuthError> {
             let id_str = headers
                 .get("x-cterm-id")
                 .ok_or_else(|| AuthError::Retryable(401, "missing X-Cterm-Id".into()))?;
@@ -1719,11 +1751,7 @@ pub mod server {
                 .map_err(|_| AuthError::Retryable(401, "bad X-Cterm-Id".into()))?;
 
             // Atomically consume single-use challenge.
-            let issued = {
-                let mut map = challenges.lock().expect("challenge lock");
-                map.remove(challenge_hex)
-            };
-            let (issued_id, issued_at) = issued.ok_or_else(|| {
+            let (issued_id, issued_at, extra) = consume(challenge_hex).ok_or_else(|| {
                 AuthError::Retryable(401, "unknown or already used challenge".into())
             })?;
             if issued_id != id || issued_at.elapsed() > CHALLENGE_TTL {
@@ -1743,7 +1771,7 @@ pub mod server {
             let sig = Signature::from_bytes(&sig_arr);
             id.verify(&auth_sign_message(&challenge_bytes, method, path_and_query, body), &sig)
                 .map_err(|_| AuthError::Retryable(401, "invalid auth signature".into()))?;
-            Ok(id)
+            Ok((id, extra))
         }
 
         pub async fn verify_auth(
@@ -1753,13 +1781,11 @@ pub mod server {
             path_and_query: &str,
             body: &[u8],
         ) -> Result<EndpointId, AuthError> {
-            let id = Self::verify_signature_from(
-                &self.challenges,
-                headers,
-                method,
-                path_and_query,
-                body,
-            )?;
+            let (id, ()) =
+                Self::verify_signature_with(headers, method, path_and_query, body, |ch| {
+                    let mut map = self.challenges.lock().expect("challenge lock");
+                    map.remove(ch).map(|(issued_id, issued_at)| (issued_id, issued_at, ()))
+                })?;
             if !self.is_initialized().await.unwrap_or(false) {
                 return Err(AuthError::Retryable(503, "swarm not yet initialized on relay".into()));
             }
@@ -1776,18 +1802,17 @@ pub mod server {
             method: &str,
             path_and_query: &str,
             body: &[u8],
-        ) -> Result<EndpointId, AuthError> {
-            let id = Self::verify_signature_from(
-                &self.join_challenges,
-                headers,
-                method,
-                path_and_query,
-                body,
-            )?;
+        ) -> Result<(EndpointId, EndpointId, u64), AuthError> {
+            let (id, (inviter, offer_seq)) =
+                Self::verify_signature_with(headers, method, path_and_query, body, |ch| {
+                    let mut map = self.join_challenges.lock().expect("join challenge lock");
+                    map.remove(ch)
+                        .map(|e| (e.joiner, e.issued_at, (e.inviter, e.offer_seq)))
+                })?;
             if !self.is_initialized().await.unwrap_or(false) {
                 return Err(AuthError::Retryable(503, "swarm not yet initialized on relay".into()));
             }
-            Ok(id)
+            Ok((id, inviter, offer_seq))
         }
 
         pub async fn register_offer(
@@ -1944,11 +1969,26 @@ pub mod server {
             label: &str,
             serves: bool,
         ) -> JoinSubmitResp {
+            self.submit_join_with_seq(joiner, inviter, None, secret, label, serves)
+                .await
+                .unwrap_or(JoinSubmitResp { status: "denied".into() })
+        }
+
+        pub async fn submit_join_with_seq(
+            &self,
+            joiner: EndpointId,
+            inviter: EndpointId,
+            expected_seq: Option<u64>,
+            secret: &str,
+            label: &str,
+            serves: bool,
+        ) -> Result<JoinSubmitResp, (u16, String)> {
             let candidate_hash = blake3::hash(secret.as_bytes());
             enum Action {
                 Reply(&'static str),
                 BackoffDenied,
                 CheckMember,
+                SeqMismatch,
             }
             let action = {
                 let mut table = self.offers.lock().expect("offers lock");
@@ -1957,7 +1997,9 @@ pub mod server {
                 match table.offers.get_mut(&inviter) {
                     None => Action::Reply("denied"),
                     Some(offer) => {
-                        if offer.secret_hash != candidate_hash {
+                        if expected_seq.is_some_and(|seq| offer.seq != seq) {
+                            Action::SeqMismatch
+                        } else if offer.secret_hash != candidate_hash {
                             if matches!(offer.state, RelayOfferState::Open) {
                                 offer.failures += 1;
                                 if offer.failures >= JOIN_MAX_FAILURES {
@@ -2000,14 +2042,15 @@ pub mod server {
                 }
             };
             match action {
-                Action::Reply(s) => JoinSubmitResp { status: s.into() },
+                Action::SeqMismatch => Err((401, "challenge offer sequence mismatch".into())),
+                Action::Reply(s) => Ok(JoinSubmitResp { status: s.into() }),
                 Action::BackoffDenied => {
                     tokio::time::sleep(JOIN_FAILURE_BACKOFF).await;
-                    JoinSubmitResp { status: "denied".into() }
+                    Ok(JoinSubmitResp { status: "denied".into() })
                 }
                 Action::CheckMember => {
                     let active = self.is_active_member(&joiner).await.unwrap_or(false);
-                    JoinSubmitResp { status: if active { "admitted" } else { "denied" }.into() }
+                    Ok(JoinSubmitResp { status: if active { "admitted" } else { "denied" }.into() })
                 }
             }
         }
@@ -2018,6 +2061,18 @@ pub mod server {
             inviter: EndpointId,
             secret: &str,
         ) -> JoinWaitResp {
+            self.wait_join_with_seq(joiner, inviter, None, secret)
+                .await
+                .unwrap_or(JoinWaitResp { status: "denied".into() })
+        }
+
+        pub async fn wait_join_with_seq(
+            &self,
+            joiner: EndpointId,
+            inviter: EndpointId,
+            expected_seq: Option<u64>,
+            secret: &str,
+        ) -> Result<JoinWaitResp, (u16, String)> {
             let candidate_hash = blake3::hash(secret.as_bytes());
             let deadline = tokio::time::Instant::now() + JOIN_WAIT_POLL_TIMEOUT;
             loop {
@@ -2029,6 +2084,7 @@ pub mod server {
                     Wait(tokio::time::Instant),
                     CheckMember,
                     Denied,
+                    SeqMismatch,
                 }
                 let step = {
                     let mut table = self.offers.lock().expect("offers lock");
@@ -2036,6 +2092,9 @@ pub mod server {
                     table.prune(now);
                     match table.offers.get(&inviter) {
                         None => Step::Denied,
+                        Some(offer) if expected_seq.is_some_and(|seq| offer.seq != seq) => {
+                            Step::SeqMismatch
+                        }
                         Some(offer) => {
                             // Match offer.state against joiner BEFORE comparing secret_hash so
                             // wait_join never acts as a secret oracle on Open or foreign offers.
@@ -2064,12 +2123,13 @@ pub mod server {
                 };
 
                 match step {
-                    Step::Denied => return JoinWaitResp { status: "denied".into() },
+                    Step::SeqMismatch => return Err((401, "challenge offer sequence mismatch".into())),
+                    Step::Denied => return Ok(JoinWaitResp { status: "denied".into() }),
                     Step::CheckMember => {
                         let active = self.is_active_member(&joiner).await.unwrap_or(false);
-                        return JoinWaitResp {
+                        return Ok(JoinWaitResp {
                             status: if active { "admitted" } else { "denied" }.into(),
-                        };
+                        });
                     }
                     Step::Wait(wait_until) => {
                         tokio::select! {
@@ -2078,7 +2138,7 @@ pub mod server {
                                 if wait_until < deadline {
                                     continue;
                                 }
-                                return JoinWaitResp { status: "pending".into() };
+                                return Ok(JoinWaitResp { status: "pending".into() });
                             }
                         }
                     }
@@ -2412,10 +2472,10 @@ pub mod server {
                 )
                 .await;
             }
-            if !store.has_active_offer_matching(&inviter, &id, &proof) {
+            let Some(offer_seq) = store.has_active_offer_matching(&inviter, &id, &proof) else {
                 return write_json_response(&mut tls, 404, "Not Found", b"{\"error\":\"no active join offer\"}").await;
-            }
-            let challenge = match store.issue_join_challenge(id) {
+            };
+            let challenge = match store.issue_join_challenge(id, inviter, offer_seq) {
                 Ok(c) => c,
                 Err(_) => {
                     return write_json_response(
@@ -2437,11 +2497,11 @@ pub mod server {
             let body = tokio::time::timeout(body_rem, read_exact_body(&mut tls, leftover, content_length))
                 .await
                 .map_err(|_| anyhow!("HTTP body read timed out"))??;
-            let joiner = match store
+            let (joiner, bound_inviter, bound_seq) = match store
                 .verify_join_auth(&headers, &method, &path_and_query, &body)
                 .await
             {
-                Ok(id) => id,
+                Ok(triple) => triple,
                 Err(AuthError::NotMember(msg)) => {
                     let err_body = serde_json::to_vec(&serde_json::json!({"error": msg}))?;
                     return write_json_response(&mut tls, 403, "Forbidden", &err_body).await;
@@ -2479,11 +2539,29 @@ pub mod server {
                 let Ok(inviter) = req_obj.inviter.parse::<EndpointId>() else {
                     return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad inviter\"}").await;
                 };
-                let resp = store
-                    .submit_join(joiner, inviter, &req_obj.secret, &req_obj.label, req_obj.serves)
-                    .await;
-                let resp_bytes = serde_json::to_vec(&resp)?;
-                write_json_response(&mut tls, 200, "OK", &resp_bytes).await
+                if inviter != bound_inviter {
+                    return write_json_response(&mut tls, 401, "Unauthorized", b"{\"error\":\"challenge inviter mismatch\"}").await;
+                }
+                match store
+                    .submit_join_with_seq(
+                        joiner,
+                        inviter,
+                        Some(bound_seq),
+                        &req_obj.secret,
+                        &req_obj.label,
+                        req_obj.serves,
+                    )
+                    .await
+                {
+                    Ok(resp) => {
+                        let resp_bytes = serde_json::to_vec(&resp)?;
+                        write_json_response(&mut tls, 200, "OK", &resp_bytes).await
+                    }
+                    Err((code, msg)) => {
+                        let resp = serde_json::to_vec(&serde_json::json!({"error": msg}))?;
+                        write_json_response(&mut tls, code, http_reason(code), &resp).await
+                    }
+                }
             } else {
                 let req_obj: JoinWaitReq = match serde_json::from_slice(&body) {
                     Ok(r) => r,
@@ -2494,9 +2572,22 @@ pub mod server {
                 let Ok(inviter) = req_obj.inviter.parse::<EndpointId>() else {
                     return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad inviter\"}").await;
                 };
-                let resp = store.wait_join(joiner, inviter, &req_obj.secret).await;
-                let resp_bytes = serde_json::to_vec(&resp)?;
-                write_json_response(&mut tls, 200, "OK", &resp_bytes).await
+                if inviter != bound_inviter {
+                    return write_json_response(&mut tls, 401, "Unauthorized", b"{\"error\":\"challenge inviter mismatch\"}").await;
+                }
+                match store
+                    .wait_join_with_seq(joiner, inviter, Some(bound_seq), &req_obj.secret)
+                    .await
+                {
+                    Ok(resp) => {
+                        let resp_bytes = serde_json::to_vec(&resp)?;
+                        write_json_response(&mut tls, 200, "OK", &resp_bytes).await
+                    }
+                    Err((code, msg)) => {
+                        let resp = serde_json::to_vec(&serde_json::json!({"error": msg}))?;
+                        write_json_response(&mut tls, code, http_reason(code), &resp).await
+                    }
+                }
             };
         }
 
@@ -3245,10 +3336,10 @@ mod tests {
         // Join challenge cap does not evict member challenges.
         let member_ch = store.issue_challenge(admin1.public()).unwrap();
         for _ in 0..server::MAX_PENDING_JOIN_CHALLENGES {
-            let _ = store.issue_join_challenge(SecretKey::generate().public());
+            let _ = store.issue_join_challenge(SecretKey::generate().public(), admin1.public(), 1);
         }
         assert!(
-            store.issue_join_challenge(SecretKey::generate().public()).is_err(),
+            store.issue_join_challenge(SecretKey::generate().public(), admin1.public(), 1).is_err(),
             "join challenge table should be full"
         );
         let member_sig = admin1.sign(&auth_sign_message(
@@ -3366,7 +3457,7 @@ mod tests {
         relay::init_swarm(&relay_dir, &swarm::serialize_log(&genesis.entries).unwrap()).unwrap();
         let store = server::RelaySwarmStore::open(&relay_dir).unwrap();
 
-        let ch = store.issue_join_challenge(joiner.public()).unwrap();
+        let ch = store.issue_join_challenge(joiner.public(), founder.public(), 1).unwrap();
         let ch_bytes = HEXLOWER.decode(ch.as_bytes()).unwrap();
         let sig = joiner.sign(&auth_sign_message(&ch_bytes, "POST", "/v1/join/request", b"orig"));
         let mut headers = HashMap::new();
@@ -3389,14 +3480,14 @@ mod tests {
         assert!(matches!(err, server::AuthError::Retryable(401, _)));
 
         // Fresh challenge succeeds once, then replay fails.
-        let ch2 = store.issue_join_challenge(joiner.public()).unwrap();
+        let ch2 = store.issue_join_challenge(joiner.public(), founder.public(), 1).unwrap();
         let ch2_bytes = HEXLOWER.decode(ch2.as_bytes()).unwrap();
         let sig2 = joiner.sign(&auth_sign_message(&ch2_bytes, "POST", "/v1/join/request", b"orig"));
         headers.insert("x-cterm-challenge".into(), ch2);
         headers.insert("x-cterm-sig".into(), BASE64URL_NOPAD.encode(&sig2.to_bytes()));
         assert_eq!(
             store.verify_join_auth(&headers, "POST", "/v1/join/request", b"orig").await.unwrap(),
-            joiner.public()
+            (joiner.public(), founder.public(), 1)
         );
         assert!(matches!(
             store.verify_join_auth(&headers, "POST", "/v1/join/request", b"orig").await.unwrap_err(),
@@ -3716,20 +3807,20 @@ mod tests {
                 .await
         });
 
-        // Wait until joiner1's /v1/join/wait holds the sole wait permit (verified by a second wait returning 503 Transport error).
+        // Wait until joiner1's /v1/join/wait holds the sole wait permit (verified by a second wait returning HTTP 503).
         let c2 = ControlClient::new(&relay_url, &ca, joiner2.clone()).unwrap();
         let mut wait_pool_full = false;
         for _ in 0..40 {
-            if matches!(
-                c1.wait_join_request(admin1.public(), secret1, Duration::from_secs(2)).await,
-                Err(ControlError::Transport(_))
-            ) {
+            if let Err(ControlError::Transport(err)) =
+                c1.wait_join_request(admin1.public(), secret1, Duration::from_secs(2)).await
+                && err.to_string().contains("503")
+            {
                 wait_pool_full = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(wait_pool_full, "join wait pool should be saturated by joiner1");
+        assert!(wait_pool_full, "join wait pool should be saturated by joiner1 (HTTP 503)");
 
         // While the wait pool is 100% full, joiner2's fresh submit MUST succeed with Pending.
         assert_eq!(
@@ -3738,7 +3829,113 @@ mod tests {
                 .unwrap(),
             JoinSubmitStatus::Pending
         );
+        assert!(!wait_task.is_finished(), "joiner1 long-poll must still hold the wait permit");
 
         wait_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_challenge_is_scoped_to_inviter_and_offer_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay_dir = dir.path().join("relay");
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let ca = relay::root(&relay_dir, ip).unwrap();
+
+        let admin_a = SecretKey::generate();
+        let admin_b = SecretKey::generate();
+        let attacker = SecretKey::generate();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let relay_url: RelayUrl = format!("https://127.0.0.1:{}", control_port - 1).parse().unwrap();
+
+        let genesis = swarm::create_genesis(
+            &admin_a,
+            "admin-a",
+            true,
+            swarm::RelayInfo::from_der(relay_url.clone(), &ca),
+            vec![swarm::MemberRecord {
+                id: admin_b.public(),
+                label: "admin-b".into(),
+                role: swarm::Role::Admin,
+                serves: false,
+            }],
+        )
+        .unwrap();
+        relay::init_swarm(&relay_dir, &swarm::serialize_log(&genesis.entries).unwrap()).unwrap();
+
+        let store = Arc::new(server::RelaySwarmStore::open(&relay_dir).unwrap());
+        let tls = relay::server_tls_config(&relay_dir, ip).unwrap();
+        let (_addr, _shutdown, _task) = server::spawn_control_server(
+            std::net::SocketAddr::from(([127, 0, 0, 1], control_port)),
+            tls,
+            store.clone(),
+        )
+        .await
+        .unwrap();
+
+        let secret_a = "secret-offer-a";
+        let secret_b = "secret-offer-b";
+        store
+            .register_offer(admin_a.public(), blake3::hash(secret_a.as_bytes()), Duration::from_secs(60), 1)
+            .await
+            .unwrap();
+        store
+            .register_offer(admin_b.public(), blake3::hash(secret_b.as_bytes()), Duration::from_secs(60), 1)
+            .await
+            .unwrap();
+
+        let attacker_client = ControlClient::new(&relay_url, &ca, attacker.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Obtain 6 challenges legitimately for Offer A, and try to spend them against Offer B
+        // with wrong secrets. Each must be rejected with 401 and must NEVER burn Offer B.
+        for i in 0..6 {
+            let ch = attacker_client
+                .fetch_join_challenge_by(admin_a.public(), secret_a, deadline)
+                .await
+                .unwrap()
+                .expect("challenge for Offer A should succeed");
+            let body = serde_json::to_vec(&JoinSubmitReq {
+                inviter: admin_b.public().to_string(),
+                secret: format!("wrong-{i}"),
+                label: "attacker".into(),
+                serves: false,
+            })
+            .unwrap();
+            let (status, _) = attacker_client
+                .signed_request_by(&ch, "POST", "/v1/join/request", &body, deadline, || Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(status, 401, "challenge for Offer A must not apply to Offer B");
+        }
+        assert!(
+            store.has_active_offer_for(&admin_b.public()),
+            "Offer B must not be burned by challenges issued for Offer A"
+        );
+
+        // Challenge issued for Offer A seq=1 must also be rejected (401) once Offer A is replaced by seq=2.
+        let ch_seq1 = attacker_client
+            .fetch_join_challenge_by(admin_a.public(), secret_a, deadline)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .register_offer(admin_a.public(), blake3::hash(b"secret-offer-a-v2"), Duration::from_secs(60), 2)
+            .await
+            .unwrap();
+        let body_a = serde_json::to_vec(&JoinSubmitReq {
+            inviter: admin_a.public().to_string(),
+            secret: secret_a.into(),
+            label: "attacker".into(),
+            serves: false,
+        })
+        .unwrap();
+        let (status, _) = attacker_client
+            .signed_request_by(&ch_seq1, "POST", "/v1/join/request", &body_a, deadline, || Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(status, 401, "challenge for seq=1 must not apply to replacement seq=2");
     }
 }

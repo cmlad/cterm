@@ -863,7 +863,16 @@ pub async fn join(
     serves: bool,
     expect_id: Option<EndpointId>,
 ) -> Result<Option<VerifiedSwarm>> {
-    join_with_approval_wait(state, code, label, serves, expect_id, APPROVAL_WAIT_TIMEOUT).await
+    join_with_approval_wait(
+        state,
+        code,
+        label,
+        serves,
+        expect_id,
+        APPROVAL_WAIT_TIMEOUT,
+        WAIT_CUTOFF_SLACK,
+    )
+    .await
 }
 
 #[doc(hidden)]
@@ -874,6 +883,7 @@ pub async fn join_with_approval_wait(
     serves: bool,
     expect_id: Option<EndpointId>,
     approval_wait: Duration,
+    wait_cutoff_slack: Duration,
 ) -> Result<Option<VerifiedSwarm>> {
     if state.path("swarm.log").exists() {
         bail!("this machine is already in a swarm");
@@ -939,7 +949,7 @@ pub async fn join_with_approval_wait(
     // Start the approval-wait clock AFTER submit succeeded (plus slack) so the relay's
     // `PENDING_APPROVAL_TTL` cutoff has definitely elapsed before a final `403` is treated as
     // permanent non-membership; reserve a full IO_TIMEOUT afterwards for fetch/recovery.
-    let wait_deadline = tokio::time::Instant::now() + approval_wait + WAIT_CUTOFF_SLACK;
+    let wait_deadline = tokio::time::Instant::now() + approval_wait + wait_cutoff_slack;
     let fetch_deadline = wait_deadline + IO_TIMEOUT;
 
     // 2. Wait phase (bounded by wait_deadline so fetch_deadline retains a full IO_TIMEOUT).
@@ -1164,6 +1174,7 @@ mod tests {
                     false,
                     Some(code.id),
                     pending_ttl,
+                    Duration::ZERO,
                 )
                 .await
             }
