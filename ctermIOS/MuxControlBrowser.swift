@@ -10,11 +10,11 @@ nonisolated struct HostTabSummary: Identifiable, Equatable, Hashable, Sendable {
 }
 
 nonisolated enum MuxControlBrowser {
-    static func listWorkspace(
+    private static func dial(
         host: MuxPeerHost,
-        timeout: Duration = .seconds(30),
-        stateDir: URL? = nil
-    ) async throws -> [HostTabSummary] {
+        timeout: Duration,
+        stateDir: URL?
+    ) throws -> (dial: CtermNetDialHandle, totalSeconds: Double) {
         let components = timeout.components
         let rawMs = max(
             Int64(1_000),
@@ -25,10 +25,40 @@ nonisolated enum MuxControlBrowser {
         // surface their actual dial/relay error rather than being cut off by the mux timer.
         let dialTimeoutMs = max(UInt64(1_000), totalMs > 10_000 ? totalMs - 10_000 : (totalMs * 2) / 3)
         let dial = try CtermNetBridge.dialMux(host: host, timeoutMs: dialTimeoutMs, stateDir: stateDir)
+        return (dial, Double(totalMs) / 1_000.0)
+    }
+
+    static func listWorkspace(
+        host: MuxPeerHost,
+        timeout: Duration = .seconds(30),
+        stateDir: URL? = nil
+    ) async throws -> [HostTabSummary] {
+        let (dial, totalSeconds) = try Self.dial(host: host, timeout: timeout, stateDir: stateDir)
         return try await runControlListExchange(
             host: host,
             fd: dial.socketFD,
-            timeoutSeconds: Double(totalMs) / 1_000.0,
+            timeoutSeconds: totalSeconds,
+            cancelHandle: { CtermNetBridge.cancel(dial.handleID) },
+            takeDialError: { CtermNetBridge.takeDialError(dial.handleID) }
+        )
+    }
+
+    static func createTab(
+        host: MuxPeerHost,
+        windowID: MuxWindowID? = nil,
+        title: String? = nil,
+        initialSize: MuxPaneSize = .initial,
+        timeout: Duration = .seconds(30),
+        stateDir: URL? = nil
+    ) async throws -> HostTabSummary {
+        let (dial, totalSeconds) = try Self.dial(host: host, timeout: timeout, stateDir: stateDir)
+        return try await runControlCreateTabExchange(
+            host: host,
+            fd: dial.socketFD,
+            windowID: windowID,
+            title: title,
+            initialSize: initialSize,
+            timeoutSeconds: totalSeconds,
             cancelHandle: { CtermNetBridge.cancel(dial.handleID) },
             takeDialError: { CtermNetBridge.takeDialError(dial.handleID) }
         )
@@ -41,12 +71,100 @@ nonisolated enum MuxControlBrowser {
         cancelHandle: @escaping @Sendable () -> Void = {},
         takeDialError: @escaping @Sendable () -> (denied: Bool, message: String)? = { nil }
     ) async throws -> [HostTabSummary] {
-        let exchange = ControlListExchange(
+        try await runControlExchange(
             host: host,
             fd: fd,
             timeoutSeconds: timeoutSeconds,
+            replyTimeoutDetail: "Timed out waiting for tab list.",
             cancelHandle: cancelHandle,
-            takeDialError: takeDialError
+            takeDialError: takeDialError,
+            makeRequest: { .controlList(requestID: $0) },
+            handleReply: { expected, message in
+                switch message {
+                case .controlListResult(let requestID, let manifest, let panes) where requestID == expected:
+                    return .success(projectTabs(manifest: manifest, panes: panes))
+                case .controlError(let requestID, let error) where requestID == expected:
+                    return .failure(MuxPeerError.dialFailed(host: host.name, detail: error.message))
+                default:
+                    return nil
+                }
+            }
+        )
+    }
+
+    static func runControlCreateTabExchange(
+        host: MuxPeerHost,
+        fd: Int32,
+        windowID: MuxWindowID? = nil,
+        title: String? = nil,
+        initialSize: MuxPaneSize = .initial,
+        timeoutSeconds: Double = 30,
+        cancelHandle: @escaping @Sendable () -> Void = {},
+        takeDialError: @escaping @Sendable () -> (denied: Bool, message: String)? = { nil }
+    ) async throws -> HostTabSummary {
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
+        let launch = MuxPaneLaunch(
+            paneID: MuxPaneID(),
+            inheritWorkingDirectoryFrom: nil,
+            initialSize: initialSize
+        )
+        return try await runControlExchange(
+            host: host,
+            fd: fd,
+            timeoutSeconds: timeoutSeconds,
+            replyTimeoutDetail: "Timed out waiting for new tab.",
+            cancelHandle: cancelHandle,
+            takeDialError: takeDialError,
+            makeRequest: { requestID in
+                .controlCreateTab(
+                    requestID: requestID,
+                    windowID: windowID,
+                    title: resolvedTitle,
+                    launch: launch,
+                    focus: true,
+                    subscribe: false,
+                    ephemeral: false
+                )
+            },
+            handleReply: { expected, message in
+                switch message {
+                case .controlCreateResult(let requestID, let createdWindowID, let tabID, let paneID) where requestID == expected:
+                    return .success(HostTabSummary(
+                        id: tabID,
+                        windowID: createdWindowID,
+                        title: resolvedTitle ?? "Terminal",
+                        paneIDs: [paneID],
+                        focusedPaneID: paneID
+                    ))
+                case .controlError(let requestID, let error) where requestID == expected:
+                    return .failure(MuxPeerError.dialFailed(host: host.name, detail: error.message))
+                default:
+                    return nil
+                }
+            }
+        )
+    }
+
+    private static func runControlExchange<Value: Sendable>(
+        host: MuxPeerHost,
+        fd: Int32,
+        timeoutSeconds: Double,
+        replyTimeoutDetail: String,
+        cancelHandle: @escaping @Sendable () -> Void,
+        takeDialError: @escaping @Sendable () -> (denied: Bool, message: String)?,
+        makeRequest: @escaping @Sendable (UUID) -> MuxMessage,
+        handleReply: @escaping @Sendable (UUID, MuxMessage) -> Result<Value, Error>?
+    ) async throws -> Value {
+        let exchange = ControlExchange<Value>(
+            host: host,
+            fd: fd,
+            timeoutSeconds: timeoutSeconds,
+            replyTimeoutDetail: replyTimeoutDetail,
+            cancelHandle: cancelHandle,
+            takeDialError: takeDialError,
+            makeRequest: makeRequest,
+            handleReply: handleReply
         )
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -95,19 +213,22 @@ nonisolated enum MuxControlBrowser {
     }
 }
 
-private nonisolated final class ControlListExchange: @unchecked Sendable {
+private nonisolated final class ControlExchange<Value: Sendable>: @unchecked Sendable {
     private enum Phase {
         case awaitingHello
         case awaitingAttach(UUID)
-        case awaitingList(UUID)
+        case awaitingReply(UUID)
         case finished
     }
 
     private let host: MuxPeerHost
     private var fd: Int32
     private let timeoutSeconds: Double
+    private let replyTimeoutDetail: String
     private let cancelHandle: @Sendable () -> Void
     private let takeDialError: @Sendable () -> (denied: Bool, message: String)?
+    private let makeRequest: @Sendable (UUID) -> MuxMessage
+    private let handleReply: @Sendable (UUID, MuxMessage) -> Result<Value, Error>?
     private let queue = DispatchQueue(label: "com.cmlad.cterm.ios.control.browser")
 
     private var readSource: DispatchSourceRead?
@@ -116,23 +237,29 @@ private nonisolated final class ControlListExchange: @unchecked Sendable {
     private var outbound = Data()
     private var decoder = MuxFrameDecoder()
     private var phase: Phase = .awaitingHello
-    private var continuation: CheckedContinuation<[HostTabSummary], Error>?
+    private var continuation: CheckedContinuation<Value, Error>?
 
     init(
         host: MuxPeerHost,
         fd: Int32,
         timeoutSeconds: Double,
+        replyTimeoutDetail: String,
         cancelHandle: @escaping @Sendable () -> Void,
-        takeDialError: @escaping @Sendable () -> (denied: Bool, message: String)?
+        takeDialError: @escaping @Sendable () -> (denied: Bool, message: String)?,
+        makeRequest: @escaping @Sendable (UUID) -> MuxMessage,
+        handleReply: @escaping @Sendable (UUID, MuxMessage) -> Result<Value, Error>?
     ) {
         self.host = host
         self.fd = fd
         self.timeoutSeconds = timeoutSeconds
+        self.replyTimeoutDetail = replyTimeoutDetail
         self.cancelHandle = cancelHandle
         self.takeDialError = takeDialError
+        self.makeRequest = makeRequest
+        self.handleReply = handleReply
     }
 
-    func start(continuation: CheckedContinuation<[HostTabSummary], Error>) {
+    func start(continuation: CheckedContinuation<Value, Error>) {
         queue.async { [weak self] in
             guard let self else {
                 continuation.resume(throwing: CancellationError())
@@ -161,8 +288,8 @@ private nonisolated final class ControlListExchange: @unchecked Sendable {
                     detail = "Timed out waiting for host mux handshake."
                 case .awaitingAttach:
                     detail = "Timed out attaching control session."
-                case .awaitingList:
-                    detail = "Timed out waiting for tab list."
+                case .awaitingReply:
+                    detail = self.replyTimeoutDetail
                 case .finished:
                     return
                 }
@@ -268,19 +395,17 @@ private nonisolated final class ControlListExchange: @unchecked Sendable {
             send(.controlAttach(requestID: attachID))
 
         case (.awaitingAttach(let expected), .controlOk(let requestID, _)) where requestID == expected:
-            let listID = UUID()
-            phase = .awaitingList(listID)
-            send(.controlList(requestID: listID))
+            let reqID = UUID()
+            phase = .awaitingReply(reqID)
+            send(makeRequest(reqID))
 
         case (.awaitingAttach(let expected), .controlError(let requestID, let error)) where requestID == expected:
             finish(with: .failure(MuxPeerError.dialFailed(host: host.name, detail: error.message)))
 
-        case (.awaitingList(let expected), .controlListResult(let requestID, let manifest, let panes)) where requestID == expected:
-            let tabs = MuxControlBrowser.projectTabs(manifest: manifest, panes: panes)
-            finish(with: .success(tabs))
-
-        case (.awaitingList(let expected), .controlError(let requestID, let error)) where requestID == expected:
-            finish(with: .failure(MuxPeerError.dialFailed(host: host.name, detail: error.message)))
+        case (.awaitingReply(let expected), _):
+            if let result = handleReply(expected, message) {
+                finish(with: result)
+            }
 
         case (_, .attachRejected(let error)), (_, .error(let error)):
             finish(with: .failure(MuxPeerError.dialFailed(host: host.name, detail: error.message)))
@@ -299,7 +424,7 @@ private nonisolated final class ControlListExchange: @unchecked Sendable {
         finish(with: .failure(MuxPeerError.dialFailed(host: host.name, detail: detail)))
     }
 
-    private func finish(with result: Result<[HostTabSummary], Error>) {
+    private func finish(with result: Result<Value, Error>) {
         if case .finished = phase { return }
         phase = .finished
         timer?.cancel()

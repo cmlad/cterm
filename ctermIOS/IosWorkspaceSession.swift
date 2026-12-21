@@ -13,6 +13,7 @@ final class IosWorkspaceSession {
     private(set) var tabDismissedByServer = false
     private(set) var isReady = false
     private(set) var isDisplaced = false
+    private(set) var isCreatingTab = false
     private(set) var errorMessage: String?
     private(set) var inputRejectedBanner: String?
 
@@ -20,6 +21,7 @@ final class IosWorkspaceSession {
     @ObservationIgnored private var lastMeasuredSize: MuxPaneSize?
     @ObservationIgnored private var tspTransfers: [String: Data] = [:]
     @ObservationIgnored private var inputBannerTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingTabCreation: (commitID: UUID, tabID: MuxTabID, paneID: MuxPaneID)?
 
     init(
         host: MuxPeerHost,
@@ -77,6 +79,8 @@ final class IosWorkspaceSession {
     func detachAndClose() {
         inputBannerTask?.cancel()
         inputBannerTask = nil
+        pendingTabCreation = nil
+        isCreatingTab = false
         client.disconnectPermanently()
     }
 
@@ -128,6 +132,66 @@ final class IosWorkspaceSession {
         if nextIdx != idx {
             selectPane(ids[nextIdx])
         }
+    }
+
+    func createTab() {
+        guard client.canSendOperations, !isCreatingTab else { return }
+
+        let newPaneID = MuxPaneID()
+        let newTabID = MuxTabID()
+        let newTab = MuxTabManifest(
+            id: newTabID,
+            customTitle: nil,
+            root: .pane(newPaneID),
+            focusedPaneID: newPaneID,
+            zoomedPaneID: nil
+        )
+
+        var nextManifest = manifest
+        let targetWindowIdx: Int? = {
+            if let idx = nextManifest.windows.firstIndex(where: {
+                $0.isQuickOmp != true && $0.tabs.contains(where: { $0.id == selectedTabID })
+            }) {
+                return idx
+            }
+            if let activeID = nextManifest.effectiveActiveWindowID,
+               let idx = nextManifest.windows.firstIndex(where: { $0.id == activeID && $0.isQuickOmp != true }) {
+                return idx
+            }
+            return nextManifest.windows.firstIndex(where: { $0.isQuickOmp != true })
+        }()
+
+        if let idx = targetWindowIdx {
+            nextManifest.windows[idx].tabs.append(newTab)
+            nextManifest.windows[idx].selectedTabID = newTabID
+            nextManifest.activeWindowID = nextManifest.windows[idx].id
+        } else {
+            let newWindowID = MuxWindowID()
+            let newWindow = MuxWindowManifest(
+                id: newWindowID,
+                frame: MuxRect(x: 100, y: 100, width: 920, height: 620),
+                tabs: [newTab],
+                selectedTabID: newTabID,
+                isQuickOmp: nil
+            )
+            nextManifest.windows.append(newWindow)
+            nextManifest.activeWindowID = newWindowID
+        }
+
+        let commitID = UUID()
+        let launch = MuxPaneLaunch(
+            paneID: newPaneID,
+            inheritWorkingDirectoryFrom: activePaneID,
+            initialSize: lastMeasuredSize ?? .initial
+        )
+        pendingTabCreation = (commitID: commitID, tabID: newTabID, paneID: newPaneID)
+        isCreatingTab = true
+        client.commit(MuxStructuralCommit(
+            id: commitID,
+            manifest: nextManifest,
+            launches: [launch],
+            destroy: []
+        ))
     }
 
     func requestResize(paneID: MuxPaneID, size: MuxPaneSize) {
@@ -247,6 +311,8 @@ final class IosWorkspaceSession {
 extension IosWorkspaceSession: MuxClientDelegate {
     func muxClient(_ client: MuxClient, attached manifest: MuxWorkspaceManifest) {
         tspTransfers.removeAll()
+        pendingTabCreation = nil
+        isCreatingTab = false
         isReady = false
         isDisplaced = false
         errorMessage = nil
@@ -267,7 +333,16 @@ extension IosWorkspaceSession: MuxClientDelegate {
         switch message {
         case .workspaceSync(let synced, _, _):
             reconcileWorkspace(synced)
-        case .structuralResult(_, let authoritative, _, _):
+        case .structuralResult(let commitID, let authoritative, let error, _):
+            if let pending = pendingTabCreation, pending.commitID == commitID {
+                pendingTabCreation = nil
+                isCreatingTab = false
+                if let error {
+                    showInputRejectedBanner("Couldn't create tab: \(error.message)")
+                } else {
+                    selectedTabID = pending.tabID
+                }
+            }
             reconcileWorkspace(authoritative)
         case .paneBootstrapBegin(let paneID, let generation):
             panes[paneID]?.beginBootstrap(generation: generation)
@@ -317,18 +392,24 @@ extension IosWorkspaceSession: MuxClientDelegate {
     }
 
     func muxClient(_ client: MuxClient, failed error: Error) {
+        pendingTabCreation = nil
+        isCreatingTab = false
         isReady = false
         errorMessage = error.localizedDescription
     }
 
     func muxClientWasDisplaced(_ client: MuxClient) {
         tspTransfers.removeAll()
+        pendingTabCreation = nil
+        isCreatingTab = false
         isReady = false
         isDisplaced = true
     }
 
     func muxClientTransportClosed(_ client: MuxClient) {
         tspTransfers.removeAll()
+        pendingTabCreation = nil
+        isCreatingTab = false
         isReady = false
     }
 }

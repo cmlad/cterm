@@ -68,6 +68,21 @@ struct PanePagerView: View {
         }
         .navigationTitle(session.activePane?.displayTitle ?? session.host.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    session.createTab()
+                } label: {
+                    if session.isCreatingTab {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "plus")
+                    }
+                }
+                .disabled(!session.isReady || session.isCreatingTab || session.isDisplaced)
+                .accessibilityLabel("New Tab")
+            }
+        }
         .onAppear {
             session.connect()
         }

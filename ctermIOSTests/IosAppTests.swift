@@ -1520,6 +1520,168 @@ final class IosAppTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testControlCreateTabExchangeReturnsCreatedTab() async throws {
+        let harness = try SocketPairHarness()
+        let host = MuxPeerHost(id: "peer-create-tab", name: "Mac Studio", addrs: [], sshHost: nil)
+        let windowID = MuxWindowID(rawValue: UUID())
+        let tabID = MuxTabID(rawValue: UUID())
+
+        let serverTask = Task {
+            let hello = try await harness.readControl()
+            guard case .clientHello = hello else {
+                XCTFail("Expected clientHello, got \(hello)")
+                return
+            }
+            try harness.sendControl(.serverHello(
+                major: MuxProtocolVersion.major,
+                instance: UUID(),
+                build: "test",
+                capabilities: nil
+            ))
+
+            let attach = try await harness.readControl()
+            guard case .controlAttach(let attachID) = attach else {
+                XCTFail("Expected controlAttach, got \(attach)")
+                return
+            }
+            try harness.sendControl(.controlOk(requestID: attachID))
+
+            let create = try await harness.readControl()
+            guard case .controlCreateTab(let reqID, let reqWindow, let reqTitle, let launch, let focus, let subscribe, let ephemeral) = create else {
+                XCTFail("Expected controlCreateTab, got \(create)")
+                return
+            }
+            XCTAssertNil(reqWindow)
+            XCTAssertEqual(reqTitle, "Build")
+            XCTAssertTrue(focus)
+            XCTAssertFalse(subscribe)
+            XCTAssertFalse(ephemeral)
+            try harness.sendControl(.controlCreateResult(
+                requestID: reqID,
+                windowID: windowID,
+                tabID: tabID,
+                paneID: launch.paneID
+            ))
+        }
+
+        let created = try await MuxControlBrowser.runControlCreateTabExchange(
+            host: host,
+            fd: harness.clientFD,
+            title: "Build",
+            timeoutSeconds: 2.0
+        )
+        try await serverTask.value
+
+        XCTAssertEqual(created.id, tabID)
+        XCTAssertEqual(created.windowID, windowID)
+        XCTAssertEqual(created.title, "Build")
+        XCTAssertEqual(created.paneIDs, [created.focusedPaneID])
+    }
+
+    @MainActor
+    func testTabsLoadControllerCreateTabAppendsAndSurfacesErrors() async {
+        let host = MuxPeerHost(id: "peer-tabs-ctrl", name: "Dev Mac", addrs: [], sshHost: nil)
+        let newTab = HostTabSummary(
+            id: MuxTabID(),
+            windowID: MuxWindowID(),
+            title: "Terminal",
+            paneIDs: [MuxPaneID()],
+            focusedPaneID: MuxPaneID()
+        )
+        let controller = TabsLoadController(
+            host: host,
+            loader: { [] },
+            creator: { newTab }
+        )
+
+        let created = await controller.createTab()
+        XCTAssertEqual(created, newTab)
+        XCTAssertEqual(controller.tabs, [newTab])
+        XCTAssertTrue(controller.hasLoadedOnce)
+        XCTAssertFalse(controller.isCreatingTab)
+        XCTAssertNil(controller.errorMessage)
+
+        let failing = TabsLoadController(
+            host: host,
+            loader: { [] },
+            creator: { throw MuxPeerError.dialFailed(host: host.name, detail: "viewer unsupported") }
+        )
+        let failed = await failing.createTab()
+        XCTAssertNil(failed)
+        XCTAssertFalse(failing.isCreatingTab)
+        XCTAssertTrue(failing.errorMessage?.contains("viewer unsupported") == true)
+    }
+
+    @MainActor
+    func testWorkspaceSessionCreateTabCommitsAndSwitchesOnResult() async throws {
+        let serverEnd = try SocketPairHarness()
+        let host = MuxPeerHost(id: "peer-session-tab", name: "Session Mac", addrs: [], sshHost: nil)
+        let windowID = MuxWindowID(rawValue: UUID())
+        let tab1 = MuxTabID(rawValue: UUID())
+        let pane1 = MuxPaneID(rawValue: UUID())
+        let manifest = MuxWorkspaceManifest(
+            windows: [
+                MuxWindowManifest(
+                    id: windowID,
+                    frame: MuxRect(x: 0, y: 0, width: 800, height: 600),
+                    tabs: [
+                        MuxTabManifest(
+                            id: tab1,
+                            customTitle: "First",
+                            root: .pane(pane1),
+                            focusedPaneID: pane1,
+                            zoomedPaneID: nil
+                        ),
+                    ],
+                    selectedTabID: tab1
+                ),
+            ],
+            activeWindowID: windowID
+        )
+
+        let client = MuxClient(peer: host)
+        client.peerDialer = { _ in serverEnd.clientDialResult() }
+        let session = IosWorkspaceSession(host: host, initialTabID: tab1, initialPaneID: pane1, client: client)
+        session.connect()
+
+        _ = try await serverEnd.readControl() // clientHello
+        try serverEnd.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: UUID(), build: "test", capabilities: nil))
+        _ = try await serverEnd.readControl() // attach
+        try serverEnd.sendControl(.attachManifest(manifest, revision: 1))
+        try serverEnd.sendControl(.attachReady)
+        try await waitUntil { session.isReady }
+
+        // Drain initial focus/visibility messages from attached + ready.
+        try await serverEnd.drainMessages(count: 4)
+
+        session.createTab()
+        XCTAssertTrue(session.isCreatingTab)
+
+        let commitMsg = try await serverEnd.readControl()
+        guard case .structuralCommit(let commit) = commitMsg else {
+            XCTFail("Expected structuralCommit, got \(commitMsg)")
+            return
+        }
+        XCTAssertEqual(commit.launches.count, 1)
+        XCTAssertEqual(commit.launches[0].inheritWorkingDirectoryFrom, pane1)
+        let createdTab = try XCTUnwrap(commit.manifest.windows.first?.tabs.last)
+        XCTAssertNotEqual(createdTab.id, tab1)
+
+        try serverEnd.sendControl(.structuralResult(
+            id: commit.id,
+            manifest: commit.manifest,
+            error: nil,
+            revision: 2
+        ))
+        try await waitUntil { !session.isCreatingTab && session.selectedTabID == createdTab.id }
+
+        XCTAssertEqual(session.activePaneID, commit.launches[0].paneID)
+        XCTAssertNotNil(session.panes[commit.launches[0].paneID])
+
+        session.detachAndClose()
+    }
 }
 
 // MARK: - Test Helpers

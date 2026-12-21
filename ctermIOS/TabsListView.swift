@@ -5,22 +5,27 @@ import SwiftUI
 @Observable
 final class TabsLoadController {
     typealias Loader = @Sendable () async throws -> [HostTabSummary]
+    typealias Creator = @Sendable () async throws -> HostTabSummary
 
     private(set) var tabs: [HostTabSummary] = []
     private(set) var hasLoadedOnce = false
     private(set) var isLoading = true
+    private(set) var isCreatingTab = false
     private(set) var errorMessage: String?
 
     @ObservationIgnored private let loader: Loader
+    @ObservationIgnored private let creator: Creator
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var interruptedInitialLoad = false
 
     init(
         host: MuxPeerHost,
-        loader: Loader? = nil
+        loader: Loader? = nil,
+        creator: Creator? = nil
     ) {
         self.loader = loader ?? { try await MuxControlBrowser.listWorkspace(host: host) }
+        self.creator = creator ?? { try await MuxControlBrowser.createTab(host: host) }
     }
 
     func load() async {
@@ -78,6 +83,32 @@ final class TabsLoadController {
             triggerLoad()
         }
     }
+
+    func createTab() async -> HostTabSummary? {
+        guard !isCreatingTab else { return nil }
+        cancel()
+        isCreatingTab = true
+        errorMessage = nil
+        do {
+            let created = try await creator()
+            if !tabs.contains(where: { $0.id == created.id }) {
+                tabs.append(created)
+            }
+            hasLoadedOnce = true
+            isCreatingTab = false
+            return created
+        } catch is CancellationError {
+            isCreatingTab = false
+            return nil
+        } catch CtermNetError.cancelled {
+            isCreatingTab = false
+            return nil
+        } catch {
+            isCreatingTab = false
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
 }
 
 struct TabsListView: View {
@@ -125,11 +156,19 @@ struct TabsListView: View {
                     }
                 }
             } else if controller.tabs.isEmpty && controller.errorMessage == nil {
-                ContentUnavailableView(
-                    "No Open Tabs",
-                    systemImage: "macwindow",
-                    description: Text("\(host.name) has no active terminal tabs.")
-                )
+                ContentUnavailableView {
+                    Label("No Open Tabs", systemImage: "macwindow")
+                } description: {
+                    Text("\(host.name) has no active terminal tabs.")
+                } actions: {
+                    Button {
+                        createNewTab()
+                    } label: {
+                        Label("New Tab", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(controller.isCreatingTab)
+                }
             } else {
                 Section("Tabs") {
                     ForEach(controller.tabs) { tab in
@@ -160,6 +199,21 @@ struct TabsListView: View {
             }
         }
         .navigationTitle(host.name)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    createNewTab()
+                } label: {
+                    if controller.isCreatingTab {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "plus")
+                    }
+                }
+                .disabled(controller.isCreatingTab)
+                .accessibilityLabel("New Tab")
+            }
+        }
         .navigationDestination(item: $selectedTab) { tab in
             PanePagerView(
                 host: host,
@@ -183,6 +237,14 @@ struct TabsListView: View {
                 controller.cancel()
             } else if newPhase == .active && selectedTab == nil {
                 controller.resumeIfNeeded()
+            }
+        }
+    }
+
+    private func createNewTab() {
+        Task {
+            if let created = await controller.createTab() {
+                selectedTab = created
             }
         }
     }
