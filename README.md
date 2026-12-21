@@ -92,6 +92,15 @@ Manual OpenSSH Unix-socket forwarding against `cterm-mux serve` + `--mux-socket`
 
 Checkpoint streaming is bounded. If live output grows faster than a forwarded connection can carry it during bootstrap, cterm disconnects and retries from a fresh complete checkpoint rather than truncating retained state; a continuously saturated link may therefore keep retrying until it can catch up.
 
+### Remote Access & Relay (`cterm-net`)
+
+**File → Remote Access…** sets up a private peer-to-peer mesh over `cterm-net` (bundled in `cterm.app`, built via `./Scripts/build-net.sh`):
+
+- **Relay setup (Linux host over SSH):** Installs `~/.local/bin/cterm-net`, creates its relay CA (`cterm-net relay ca --ip <ip>`), and installs a **systemd user service** at `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/cterm-relay.service` (`ExecStart=%h/.local/bin/cterm-net relay serve --ip <ip>`). It runs `systemctl --user daemon-reload`, `enable`, and `restart`, enables lingering (`loginctl enable-linger "$USER"`) so the relay survives SSH logout, and initializes the mesh (`cterm-net relay init-swarm`). Requires a working systemd user manager on the relay host.
+- **Required relay ports:** `TCP/UDP 40000` (HTTPS relay and QUIC address discovery) and `TCP 40001` (pinned TLS 1.3 mesh control plane).
+- **Adding Linux servers:** Installs `~/.local/bin/cterm-net` and `cterm-mux`, enrolls the host in the mesh, and installs/verifies a `systemctl --user` service at `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/cterm-net.service` pinned to `--state-dir ${XDG_CONFIG_HOME:-$HOME/.config}/cterm/remote`.
+- **macOS host:** No systemd service is created locally; Release builds register the `com.cmlad.cterm.net` LaunchAgent when hosting is enabled (Debug builds run `cterm-net serve` as a child process).
+
 ### CLI & Agent Control
 
 `cTerm.app` bundles a standalone `cterm` CLI at `Contents/Helpers/cterm` (`Scripts/ship.sh` symlinks `~/.local/bin/cterm` to it) that talks directly to `cterm-mux` without displacing an attached GUI window:
