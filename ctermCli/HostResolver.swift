@@ -38,11 +38,9 @@ nonisolated enum PeerRosterResult: Sendable {
 }
 
 nonisolated enum HostResolver {
-    private static func isSwarmEnabled(stateDirectory: String) -> Bool {
-        let fm = FileManager.default
-        let marker = (stateDirectory as NSString).appendingPathComponent("swarm.enabled")
+    private static func hasSwarmLog(stateDirectory: String) -> Bool {
         let log = (stateDirectory as NSString).appendingPathComponent("swarm.log")
-        return fm.fileExists(atPath: marker) || fm.fileExists(atPath: log)
+        return FileManager.default.fileExists(atPath: log)
     }
 
     private struct SwarmStatusProjection: Decodable {
@@ -55,17 +53,14 @@ nonisolated enum HostResolver {
         let servers: [Server]?
     }
 
-    /// Loads verified swarm peers via `cterm-net swarm status` when `swarm.enabled` exists (never
-    /// falling back to `hosts.json`), or legacy `hosts.json` paired hosts pre-cutover.
+    /// Loads verified swarm peers via `cterm-net swarm status`. Never falls back to legacy `hosts.json`.
     static func loadPeerHosts(
         stateDirectory: String,
         environment: [String: String],
         refresh: Bool
     ) -> PeerRosterResult {
-        guard isSwarmEnabled(stateDirectory: stateDirectory) else {
-            let registry = (try? MuxHostStore.load(stateDirectory: stateDirectory))
-                ?? MuxHostRegistry(pairedHosts: [], recentSshHosts: [])
-            return .peers(registry.pairedHosts, source: "paired")
+        guard hasSwarmLog(stateDirectory: stateDirectory) else {
+            return .peers([], source: "swarm")
         }
 
         let netPath = MuxPeerTransport.executablePath(environment: environment)
@@ -130,25 +125,19 @@ nonisolated enum HostResolver {
         }
 
         let stateDir = MuxPeerTransport.stateDirectory(environment: environment)
-        let swarmEnabled = isSwarmEnabled(stateDirectory: stateDir)
+        let enrolled = hasSwarmLog(stateDirectory: stateDir)
 
         if rawHost.hasPrefix("peer:") {
             let query = String(rawHost.dropFirst("peer:".count))
+            guard enrolled else {
+                throw HostResolverError.swarmUnavailable("this machine is not enrolled in a swarm")
+            }
             switch loadPeerHosts(stateDirectory: stateDir, environment: environment, refresh: true) {
             case .swarmUnavailable(let reason):
                 throw HostResolverError.swarmUnavailable(reason)
             case .peers(let peers, _):
                 if let matched = try matchPeer(query: query, in: peers) {
                     return .peer(matched)
-                }
-                if !swarmEnabled && isFullNodeID(query) {
-                    let lowered = query.lowercased()
-                    return .peer(MuxPeerHost(
-                        id: lowered,
-                        name: String(lowered.prefix(12)),
-                        addrs: [],
-                        sshHost: nil
-                    ))
                 }
                 throw HostResolverError.unknownPeer(query)
             }
@@ -169,7 +158,7 @@ nonisolated enum HostResolver {
         }
 
         // 3. Unknown bare host: try bounded swarm refresh before falling through to raw SSH.
-        if swarmEnabled,
+        if enrolled,
            case .peers(let refreshedPeers, _) = loadPeerHosts(stateDirectory: stateDir, environment: environment, refresh: true),
            let matched = try matchPeer(query: rawHost, in: refreshedPeers) {
             return .peer(matched)

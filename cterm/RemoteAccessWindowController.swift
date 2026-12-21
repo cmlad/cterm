@@ -1,8 +1,8 @@
 import AppKit
 import CoreImage.CIFilterBuiltins
 
-/// File › Remote Access…: swarm relay setup / migration, immediate join QR/URL when hosting,
-/// explicit join confirmation, live Swarm Members with Kick, and adding Linux servers.
+/// File › Remote Access…: swarm relay setup, immediate join QR/URL when hosting,
+/// explicit fingerprint confirmation, live Swarm Members with Kick, and adding Linux servers.
 @MainActor
 final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private static var shared: RemoteAccessWindowController?
@@ -17,8 +17,6 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// Side-effect-free content inspection for `screenshot`/`audit` target `remote_access`
-    /// (isolated instances must not put windows on screen or start background offers).
     static func contentForInspection(pairingCode: String? = nil) -> NSView {
         let controller = shared ?? RemoteAccessWindowController()
         shared = controller
@@ -32,18 +30,6 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private static let width: CGFloat = 520
 
     private let access = RemoteAccess.shared
-
-    // Migration / Mode banner
-    private let migrationSection = NSStackView()
-    private let migrationHeading = RemoteAccessWindowController.heading("Swarm Migration")
-    private let migrationNote = RemoteAccessWindowController.note("")
-    private let migrationPrimaryButton = NSButton(title: "Migrate to Swarm…", target: nil, action: nil)
-    private let migrationSecondaryButton = NSButton(title: "Migrate with SSH hosts…", target: nil, action: nil)
-    private let secondarySshBox = NSStackView()
-    private let secondaryRelayField = NSTextField()
-    private let secondaryLinuxField = NSTextField()
-    private let secondaryRunMigrateButton = NSButton(title: "Run Migration", target: nil, action: nil)
-    private let migrationStatus = RemoteAccessWindowController.status()
 
     // Relay setup
     private let relayHostField = NSTextField()
@@ -76,7 +62,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: Self.width + 40, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: Self.width + 40, height: 520),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -101,36 +87,6 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     private func buildContent(in window: NSWindow) {
-        migrationPrimaryButton.target = self
-        migrationPrimaryButton.action = #selector(migrationPrimaryAction)
-        migrationSecondaryButton.target = self
-        migrationSecondaryButton.action = #selector(toggleSecondarySshMigration)
-        secondaryRelayField.placeholderString = "Relay SSH host, e.g. devbox-cterm-relay"
-        secondaryLinuxField.placeholderString = "Optional Linux SSH hosts (comma-separated)"
-        secondaryRunMigrateButton.target = self
-        secondaryRunMigrateButton.action = #selector(runSecondaryMigration)
-
-        secondarySshBox.orientation = .vertical
-        secondarySshBox.alignment = .leading
-        secondarySshBox.spacing = 6
-        secondaryRelayField.widthAnchor.constraint(equalToConstant: 340).isActive = true
-        secondaryLinuxField.widthAnchor.constraint(equalToConstant: 340).isActive = true
-        secondarySshBox.addArrangedSubview(secondaryRelayField)
-        secondarySshBox.addArrangedSubview(secondaryLinuxField)
-        secondarySshBox.addArrangedSubview(secondaryRunMigrateButton)
-        secondarySshBox.isHidden = true
-
-        let migrationButtons = NSStackView(views: [migrationPrimaryButton, migrationSecondaryButton])
-        migrationButtons.spacing = 8
-        migrationSection.orientation = .vertical
-        migrationSection.alignment = .leading
-        migrationSection.spacing = 8
-        migrationSection.addArrangedSubview(migrationHeading)
-        migrationSection.addArrangedSubview(migrationNote)
-        migrationSection.addArrangedSubview(migrationButtons)
-        migrationSection.addArrangedSubview(secondarySshBox)
-        migrationSection.addArrangedSubview(migrationStatus)
-
         relayHostField.placeholderString = "SSH host, e.g. devbox-cterm-relay"
         relayButton.target = self
         relayButton.action = #selector(setUpRelay)
@@ -165,21 +121,19 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let codeButtons = NSStackView(views: [copyButton, newCodeButton, joinSwarmButton])
         codeButtons.spacing = 8
 
+        let relayRow = Self.row(relayHostField, relayButton)
+        relaySetupRow = relayRow
+
         let stack = Self.column(spacing: 20, [
-            migrationSection,
-            {
-                let row = Self.row(relayHostField, relayButton)
-                relaySetupRow = row
-                return Self.column(spacing: 8, [
-                    Self.heading("Swarm Relay"),
-                    Self.note("A Linux server all swarm nodes reach. Needs TCP/UDP \(RemoteAccess.relayPort) and TCP \(RemoteAccess.relayControlPort) open."),
-                    row,
-                    relayStatus,
-                ])
-            }(),
+            Self.column(spacing: 8, [
+                Self.heading("Swarm Relay"),
+                Self.note("A Linux server all swarm nodes reach. Needs TCP/UDP \(RemoteAccess.relayPort) and TCP \(RemoteAccess.relayControlPort) open."),
+                relayRow,
+                relayStatus,
+            ]),
             Self.column(spacing: 8, [
                 Self.heading("This Mac & Join Code"),
-                Self.note("When hosting is on, a single-use join QR code and URL appear immediately. Joining requires explicit confirmation on this Mac."),
+                Self.note("When hosting is on, a single-use join QR code and URL appear immediately. Joining requires explicit fingerprint confirmation on this Mac."),
                 hostingCheckbox,
                 codeButtons,
                 joinUrlField,
@@ -244,107 +198,68 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private func refresh(startOfferIfHosting: Bool) {
         if relayHostField.stringValue.isEmpty { relayHostField.stringValue = access.relayAdminHost ?? "" }
         setStatus(relayStatus, access.relayURL.map { "Relay: \($0)" } ?? "No relay configured yet.")
+        let enrolled = access.isSwarmEnabled
         hostingCheckbox.state = access.hostingEnabled ? .on : .off
-
-        let mode = access.migrationMode
-        switch mode {
-        case .migrationInProgress:
-            migrationSection.isHidden = false
-            migrationHeading.stringValue = "Resume Swarm Migration"
-            migrationNote.stringValue = "A previous swarm migration did not finish. Click Resume to complete cutover using the exact same staged genesis."
-            migrationPrimaryButton.title = "Resume Swarm Migration"
-            migrationSecondaryButton.isHidden = true
-            secondarySshBox.isHidden = true
-        case .provisioningMac:
-            migrationSection.isHidden = false
-            migrationHeading.stringValue = "Migrate to Swarm"
-            migrationNote.stringValue = "Upgrade your relay and Linux servers to swarm mode. Running cterm-mux sessions survive; open TCP \(RemoteAccess.relayControlPort) alongside TCP/UDP \(RemoteAccess.relayPort)."
-            migrationPrimaryButton.title = "Migrate to Swarm…"
-            migrationSecondaryButton.isHidden = true
-            secondarySshBox.isHidden = true
-        case .secondaryMac:
-            migrationSection.isHidden = false
-            migrationHeading.stringValue = "Join Existing Swarm"
-            migrationNote.stringValue = "This Mac was paired with a legacy host. Join the migrated swarm using the QR/URL shown on a hosting Mac, or run migration with SSH hosts if this Mac manages the relay."
-            migrationPrimaryButton.title = "Join Existing Swarm…"
-            migrationSecondaryButton.isHidden = false
-        case .swarmActive, .fresh:
-            migrationSection.isHidden = true
-            secondarySshBox.isHidden = true
-        }
-
-        let disableFreshRelaySetup = (mode == .swarmActive || mode == .migrationInProgress || mode == .provisioningMac)
-        relaySetupRow?.isHidden = disableFreshRelaySetup
-        relayHostField.isEnabled = !disableFreshRelaySetup
-        relayButton.isEnabled = !disableFreshRelaySetup
-        joinSwarmButton.isHidden = (mode == .swarmActive)
-        newCodeButton.isHidden = !(mode == .swarmActive && access.hostingEnabled && pairingCode == nil)
+        hostingCheckbox.isEnabled = enrolled
+        relaySetupRow?.isHidden = enrolled
+        relayHostField.isEnabled = !enrolled
+        relayButton.isEnabled = !enrolled
+        joinSwarmButton.isHidden = enrolled
+        newCodeButton.isHidden = !(enrolled && access.hostingEnabled && pairingCode == nil)
+        linuxHostField.isEnabled = enrolled
+        linuxButton.isEnabled = enrolled
 
         refreshMembersOnly()
 
-        if startOfferIfHosting {
-            if mode == .swarmActive {
-                Task {
-                    await access.refreshSwarmStatus(refresh: true)
-                    if let warning = await access.reconcileOutstandingApprovedJoins() {
-                        setStatus(macStatus, warning)
-                    }
+        if startOfferIfHosting && enrolled {
+            Task {
+                await access.refreshSwarmStatus(refresh: true)
+                if let warning = await access.reconcileOutstandingApprovedJoins() {
+                    setStatus(macStatus, warning)
                 }
-                if access.hostingEnabled && pairingCode == nil && pairingTask == nil {
-                    startLiveOffer()
-                }
+            }
+            if access.hostingEnabled && pairingCode == nil && pairingTask == nil {
+                startLiveOffer()
             }
         }
     }
 
-    /// Updates ONLY the Swarm Members list and error text — never clears an active QR code or re-mints an offer.
     private func refreshMembersOnly() {
         for view in membersStack.arrangedSubviews { view.removeFromSuperview() }
-        if access.isSwarmEnabled {
-            if let err = access.lastSwarmError, access.latestSwarmStatus == nil {
-                setStatus(macStatus, err)
-            }
-            let status = access.latestSwarmStatus
-            let selfID = status?.self_id
-            let members = status?.members ?? []
-            for member in members {
-                let isSelf = (member.id == selfID)
-                let roleTag = member.role == "admin" ? "Mac" : "Linux"
-                let serveTag = member.serves ? "hosting" : "client"
-                let selfTag = isSelf ? " (this Mac)" : ""
-                let label = NSTextField(labelWithString: "\(member.label)\(selfTag)  •  \(roleTag), \(serveTag)  (\(member.id.prefix(12))…)")
-                var views: [NSView] = [label]
-                if !isSelf {
-                    let kick = NSButton(title: "Kick", target: self, action: #selector(kickMember(_:)))
-                    kick.identifier = NSUserInterfaceItemIdentifier(member.id)
-                    kick.toolTip = member.label
-                    kick.controlSize = .small
-                    views.append(kick)
-                }
-                let row = NSStackView(views: views)
-                row.spacing = 8
-                membersStack.addArrangedSubview(row)
-            }
-            membersHeading.stringValue = status.map { "Swarm Members (epoch \($0.epoch ?? 0))" } ?? "Swarm Members"
-            membersHeading.isHidden = members.isEmpty
-            membersStack.isHidden = members.isEmpty
+        guard access.isSwarmEnabled else {
+            membersHeading.isHidden = true
+            membersStack.isHidden = true
             fitWindow()
             return
         }
-
-        // Legacy pre-migration view
-        Task {
-            let devices = (try? await access.devices()) ?? []
-            for view in membersStack.arrangedSubviews { view.removeFromSuperview() }
-            for device in devices {
-                let label = NSTextField(labelWithString: "\(device.label)  (\(device.id.prefix(12))…)")
-                membersStack.addArrangedSubview(label)
-            }
-            membersHeading.stringValue = "Legacy Paired Devices"
-            membersHeading.isHidden = devices.isEmpty
-            membersStack.isHidden = devices.isEmpty
-            fitWindow()
+        if let err = access.lastSwarmError, access.latestSwarmStatus == nil {
+            setStatus(macStatus, err)
         }
+        let status = access.latestSwarmStatus
+        let selfID = status?.self_id
+        let members = status?.members ?? []
+        for member in members {
+            let isSelf = (member.id == selfID)
+            let roleTag = member.role == "admin" ? "Mac" : "Linux"
+            let serveTag = member.serves ? "hosting" : "client"
+            let selfTag = isSelf ? " (this Mac)" : ""
+            let label = NSTextField(labelWithString: "\(member.label)\(selfTag)  •  \(roleTag), \(serveTag)  (\(RemoteAccess.fingerprint(member.id)))")
+            var views: [NSView] = [label]
+            if !isSelf {
+                let kick = NSButton(title: "Kick", target: self, action: #selector(kickMember(_:)))
+                kick.identifier = NSUserInterfaceItemIdentifier(member.id)
+                kick.toolTip = member.label
+                kick.controlSize = .small
+                views.append(kick)
+            }
+            let row = NSStackView(views: views)
+            row.spacing = 8
+            membersStack.addArrangedSubview(row)
+        }
+        membersHeading.stringValue = status.map { "Swarm Members (epoch \($0.epoch ?? 0))" } ?? "Swarm Members"
+        membersHeading.isHidden = members.isEmpty
+        membersStack.isHidden = members.isEmpty
+        fitWindow()
     }
 
     private func showCode(_ code: String?) {
@@ -354,7 +269,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         joinUrlField.isHidden = (code == nil)
         joinUrlField.stringValue = code ?? ""
         qrView.image = code.flatMap(Self.qrImage)
-        newCodeButton.isHidden = !(access.migrationMode == .swarmActive && access.hostingEnabled && code == nil)
+        newCodeButton.isHidden = !(access.isSwarmEnabled && access.hostingEnabled && code == nil)
         fitWindow()
     }
 
@@ -435,7 +350,6 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
 
         Verify this fingerprint matches the joining Mac’s screen. Approving grants Admin authority to admit or kick members and reciprocal terminal access to all hosting swarm members. Denying immediately invalidates this join code.
         """
-        // Default to Deny so accidental Return never admits an unverified device.
         alert.addButton(withTitle: "Deny")
         alert.addButton(withTitle: "Allow")
         let response = alert.runModal()
@@ -508,14 +422,10 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func generateNewJoinCode() {
-        guard access.migrationMode == .swarmActive, access.hostingEnabled else { return }
+        guard access.isSwarmEnabled, access.hostingEnabled else { return }
         startLiveOffer()
     }
 
-    /// Single shared two-step join prompt used by File › Remote Access… and File › Connect to Server….
-    /// Shows this Mac's own fingerprint, verifies the inviter's fingerprint from the v=2 URL,
-    /// defaults to Cancel, and requires an explicit unchecked-by-default opt-in to host.
-    /// Strictly parses a v=2 join URL, rejecting duplicate `v`, `id`, `name`, or `s` parameters.
     private static func parseJoinPreview(_ code: String) -> (inviterID: String, inviterName: String)? {
         guard let comps = URLComponents(string: code),
               comps.scheme == "cterm",
@@ -591,7 +501,6 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
 
         Joining grants this Mac Admin authority to admit or kick members and grants reciprocal terminal access to any swarm members that enable hosting.
         """
-        // Default to Cancel so accidental Return does not join an unverified swarm.
         step2.addButton(withTitle: "Cancel")
         step2.addButton(withTitle: "Join")
         let hostToggle = NSButton(checkboxWithTitle: "Allow other swarm members to connect to this Mac", target: nil, action: nil)
@@ -621,7 +530,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let name = sender.toolTip ?? String(id.prefix(12))
         let alert = NSAlert()
         alert.messageText = "Kick “\(name)” from the Swarm?"
-        alert.informativeText = "This permanently revokes \(name)’s cterm-net identity (\(id.prefix(16))…) across every node in the swarm—even if it is currently offline—so no future cterm-net connections can be made to or from it. It does not undo commands previously run via shell access."
+        alert.informativeText = "This permanently revokes \(name)’s cterm-net identity (\(RemoteAccess.fingerprint(id))) across every node in the swarm—even if it is currently offline—so no future cterm-net connections can be made to or from it. It does not undo commands previously run via shell access."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Kick")
         alert.addButton(withTitle: "Cancel")
@@ -635,170 +544,9 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     @objc private func setUpLinuxServer() {
         let host = linuxHostField.stringValue
         run(linuxButton, status: linuxStatus) { [access] progress in
-            var confirmed: ConfirmedHostIDChange?
-            while true {
-                do {
-                    let peer = try await access.enableLinuxHost(
-                        sshHost: host,
-                        confirmedChange: confirmed,
-                        onStatus: progress
-                    )
-                    return "\(peer.name) joined the swarm. Open File › Connect to Server… on any Mac."
-                } catch let changed as MigrationChangedHostIDError {
-                    let activeNote = changed.previousIDActive == true
-                        ? "\n\nNote: The previous identity is still active in Swarm Members. Kick it below if it should no longer have access."
-                        : ""
-                    let confirm = NSAlert()
-                    confirm.messageText = "Host Identity Changed for “\(changed.sshHost)”"
-                    confirm.informativeText = """
-                    Previous fingerprint: \(RemoteAccess.fingerprint(changed.oldID))
-                    Current fingerprint: \(RemoteAccess.fingerprint(changed.newID))\(activeNote)
-
-                    Only confirm if you intentionally rebuilt or replaced \(changed.sshHost).
-                    """
-                    confirm.alertStyle = .warning
-                    confirm.addButton(withTitle: "Cancel")
-                    confirm.addButton(withTitle: "Confirm Replacement")
-                    guard confirm.runModal() == .alertSecondButtonReturn else {
-                        throw RemoteAccessError("Cancelled adding \(changed.sshHost) because its identity changed.")
-                    }
-                    confirmed = ConfirmedHostIDChange(
-                        sshHost: changed.sshHost,
-                        previousID: changed.oldID,
-                        replacementID: changed.newID
-                    )
-                }
-            }
+            let peer = try await access.enableLinuxHost(sshHost: host, onStatus: progress)
+            return "\(peer.name) joined the swarm. Open File › Connect to Server… on any Mac."
         }
-    }
-
-    @objc private func migrationPrimaryAction() {
-        switch access.migrationMode {
-        case .secondaryMac:
-            promptJoinSwarm()
-        case .migrationInProgress:
-            guard let staged = access.stagedMigrationState else { return }
-            let stagedHosts = staged.linuxTargets.map(\.sshHost)
-            let knownHosts = access.linuxServers.compactMap(\.sshHost)
-            guard confirmMigrationInventory(
-                relayHost: staged.relayAdminHost,
-                selectedLinuxHosts: stagedHosts,
-                knownLinuxHosts: knownHosts
-            ) else {
-                return
-            }
-            runMigrationWithHostIDConfirmation(
-                button: migrationPrimaryButton,
-                relayHost: staged.relayAdminHost,
-                linuxHosts: stagedHosts
-            )
-        case .provisioningMac:
-            let knownHosts = access.linuxServers.compactMap(\.sshHost)
-            guard confirmMigrationInventory(
-                relayHost: access.relayAdminHost ?? "(from saved config)",
-                selectedLinuxHosts: knownHosts,
-                knownLinuxHosts: knownHosts
-            ) else {
-                return
-            }
-            // Pass the exact reviewed [String] inventory so migration cannot silently drift.
-            runMigrationWithHostIDConfirmation(
-                button: migrationPrimaryButton,
-                relayHost: access.relayAdminHost,
-                linuxHosts: knownHosts
-            )
-        case .swarmActive, .fresh:
-            break
-        }
-    }
-
-    private func confirmMigrationInventory(
-        relayHost: String,
-        selectedLinuxHosts: [String],
-        knownLinuxHosts: [String]
-    ) -> Bool {
-        let selectedSet = Set(selectedLinuxHosts)
-        let omitted = knownLinuxHosts.filter { !selectedSet.contains($0) }
-        let linuxSummary = selectedLinuxHosts.isEmpty
-            ? "None (warning: any existing Linux servers will remain on legacy authorized_devices)"
-            : selectedLinuxHosts.joined(separator: ", ")
-        let omittedWarning = omitted.isEmpty
-            ? ""
-            : "\n• Omitted known Linux servers (will remain on legacy authorized_devices): \(omitted.joined(separator: ", "))"
-
-        let alert = NSAlert()
-        alert.messageText = "Review Migration Inventory"
-        alert.informativeText = """
-        Relay SSH host: \(relayHost)
-        Linux servers to migrate: \(linuxSummary)\(omittedWarning)
-
-        • Running cterm-mux terminal sessions survive untouched; active cterm-net connections briefly reconnect.
-        • TCP \(RemoteAccess.relayControlPort) must be reachable on the relay alongside TCP/UDP \(RemoteAccess.relayPort).
-        • Unmigrated secondary Macs will lose access at cutover until they complete a one-time join using the QR/URL shown here.
-        """
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Migrate")
-        return alert.runModal() == .alertSecondButtonReturn
-    }
-
-    private func runMigrationWithHostIDConfirmation(
-        button: NSButton,
-        relayHost: String?,
-        linuxHosts: [String]?,
-        confirmed: Set<ConfirmedHostIDChange> = []
-    ) {
-        run(button, status: migrationStatus, startOfferAfter: true) { [access] progress in
-            var confirmedChanges = confirmed
-            while true {
-                do {
-                    let status = try await access.migrateToSwarm(
-                        relayHost: relayHost,
-                        linuxSshHosts: linuxHosts,
-                        confirmedChanges: confirmedChanges,
-                        onStatus: progress
-                    )
-                    return "Migration complete (epoch \(status.epoch ?? 1)). Secondary Macs can now join using the QR/URL below."
-                } catch let changed as MigrationChangedHostIDError {
-                    let confirm = NSAlert()
-                    confirm.messageText = "Host Identity Changed for “\(changed.sshHost)”"
-                    confirm.informativeText = """
-                    Previously saved fingerprint: \(RemoteAccess.fingerprint(changed.oldID))
-                    Current host fingerprint: \(RemoteAccess.fingerprint(changed.newID))
-
-                    Only confirm if you intentionally rebuilt or replaced \(changed.sshHost).
-                    """
-                    confirm.alertStyle = .warning
-                    confirm.addButton(withTitle: "Cancel")
-                    confirm.addButton(withTitle: "Confirm Replacement")
-                    guard confirm.runModal() == .alertSecondButtonReturn else {
-                        throw RemoteAccessError("Migration cancelled because \(changed.sshHost)’s identity changed.")
-                    }
-                    confirmedChanges.insert(ConfirmedHostIDChange(
-                        sshHost: changed.sshHost,
-                        previousID: changed.oldID,
-                        replacementID: changed.newID
-                    ))
-                }
-            }
-        }
-    }
-
-    @objc private func toggleSecondarySshMigration() {
-        secondarySshBox.isHidden.toggle()
-        fitWindow()
-    }
-
-    @objc private func runSecondaryMigration() {
-        let relayHost = secondaryRelayField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let linuxHosts = secondaryLinuxField.stringValue
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let knownHosts = access.linuxServers.compactMap(\.sshHost)
-        guard confirmMigrationInventory(relayHost: relayHost, selectedLinuxHosts: linuxHosts, knownLinuxHosts: knownHosts) else {
-            return
-        }
-        runMigrationWithHostIDConfirmation(button: secondaryRunMigrateButton, relayHost: relayHost, linuxHosts: linuxHosts)
     }
 
     func windowWillClose(_ notification: Notification) {

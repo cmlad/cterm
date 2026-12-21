@@ -76,41 +76,34 @@ pub async fn connect_with_lease_config(
     timeout: Duration,
     lease: LeaseConfig,
 ) -> Result<MuxStream, DialError> {
-    // Unified swarm state check: fails closed on corrupt/missing swarm.log OR ambiguous mixed state.
-    let local_swarm = load_state_swarm(&state)
-        .map_err(|err| DialError::Denied(format!("swarm state unavailable: {err:#}")))?;
-
-    // Fast pre-dial local check so an already-known kick fails immediately without dialing.
-    let control_client = if let Some(local) = local_swarm {
-        let self_id = state
-            .node_key()
-            .map_err(|err| DialError::Denied(format!("node key unavailable: {err:#}")))?
-            .public();
-        if !local.is_member(&self_id) {
-            return Err(DialError::Denied("this device was removed from the swarm".into()));
-        }
-        if !local.is_member(&host) {
-            return Err(DialError::Denied(format!("host {host} is not an active swarm member")));
-        }
-        let client = ControlClient::from_swarm(&state, &local)
-            .map_err(|err| DialError::Unreachable(format!("relay control init: {err:#}")))?;
-        // Verify with relay before dialing so offline/kicked peers fail closed with Denied immediately.
-        let _ = client
-            .freshness_check(&state, Some(host), timeout.min(Duration::from_secs(10)))
-            .await
-            .map_err(|err| match err {
-                ControlError::Revoked(msg) => DialError::Denied(format!("revoked: {msg}")),
-                ControlError::PeerRevoked(id) => {
-                    DialError::Denied(format!("host {id} is not an active swarm member"))
-                }
-                ControlError::Conflict { .. } | ControlError::Transport(_) => {
-                    DialError::Unreachable(format!("relay freshness check failed: {err}"))
-                }
-            })?;
-        Some(client)
-    } else {
-        None
-    };
+    let local = load_state_swarm(&state)
+        .map_err(|err| DialError::Denied(format!("swarm state unavailable: {err:#}")))?
+        .ok_or_else(|| DialError::Denied("this machine is not enrolled in a swarm".into()))?;
+    let self_id = state
+        .node_key()
+        .map_err(|err| DialError::Denied(format!("node key unavailable: {err:#}")))?
+        .public();
+    if !local.is_member(&self_id) {
+        return Err(DialError::Denied("this device was removed from the swarm".into()));
+    }
+    if !local.is_member(&host) {
+        return Err(DialError::Denied(format!("host {host} is not an active swarm member")));
+    }
+    let client = ControlClient::from_swarm(&state, &local)
+        .map_err(|err| DialError::Unreachable(format!("relay control init: {err:#}")))?;
+    // Verify with relay before dialing so offline/kicked peers fail closed with Denied immediately.
+    let _ = client
+        .freshness_check(&state, Some(host), timeout.min(Duration::from_secs(10)))
+        .await
+        .map_err(|err| match err {
+            ControlError::Revoked(msg) => DialError::Denied(format!("revoked: {msg}")),
+            ControlError::PeerRevoked(id) => {
+                DialError::Denied(format!("host {id} is not an active swarm member"))
+            }
+            ControlError::Conflict { .. } | ControlError::Transport(_) => {
+                DialError::Unreachable(format!("relay freshness check failed: {err}"))
+            }
+        })?;
 
     let endpoint = endpoint::bind(&state, &[], Relay::Configured).await?;
     let mut addr = EndpointAddr::new(host);
@@ -138,47 +131,43 @@ pub async fn connect_with_lease_config(
 
     // Relay-ordered outbound admission AFTER QUIC handshake and immediately BEFORE open_bi(),
     // so a kick that committed during the handshake denies before any application stream opens.
-    let lease_handle = if let Some(client) = control_client {
-        let (_verified, sent_at) = match client
-            .freshness_check(&state, Some(host), timeout.min(Duration::from_secs(10)))
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm freshness check denied");
-                return Err(match err {
-                    ControlError::Revoked(msg) => DialError::Denied(format!("revoked: {msg}")),
-                    ControlError::PeerRevoked(id) => {
-                        DialError::Denied(format!("host {id} is not an active swarm member"))
-                    }
-                    ControlError::Conflict { .. } | ControlError::Transport(_) => {
-                        DialError::Unreachable(format!("relay freshness check failed: {err}"))
-                    }
-                });
-            }
-        };
-        if Instant::now() >= sent_at + lease.ttl {
-            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"freshness lease expired");
-            return Err(DialError::Denied("freshness lease expired before opening mux stream".into()));
-        }
-        let conn_for_watcher = conn.clone();
-        Some(spawn_lease_watcher(
-            state.clone(),
-            lease,
-            Some(sent_at),
-            Some(host),
-            move |ev| {
-                if let LeaseEvent::Revoked(_) = ev {
-                    conn_for_watcher.close(
-                        CLOSE_NOT_AUTHORIZED.into(),
-                        b"swarm revoked or lease expired",
-                    );
+    let (_verified, sent_at) = match client
+        .freshness_check(&state, Some(host), timeout.min(Duration::from_secs(10)))
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm freshness check denied");
+            return Err(match err {
+                ControlError::Revoked(msg) => DialError::Denied(format!("revoked: {msg}")),
+                ControlError::PeerRevoked(id) => {
+                    DialError::Denied(format!("host {id} is not an active swarm member"))
                 }
-            },
-        ))
-    } else {
-        None
+                ControlError::Conflict { .. } | ControlError::Transport(_) => {
+                    DialError::Unreachable(format!("relay freshness check failed: {err}"))
+                }
+            });
+        }
     };
+    if Instant::now() >= sent_at + lease.ttl {
+        conn.close(CLOSE_NOT_AUTHORIZED.into(), b"freshness lease expired");
+        return Err(DialError::Denied("freshness lease expired before opening mux stream".into()));
+    }
+    let conn_for_watcher = conn.clone();
+    let lease_handle = Some(spawn_lease_watcher(
+        state.clone(),
+        lease,
+        Some(sent_at),
+        Some(host),
+        move |ev| {
+            if let LeaseEvent::Revoked(_) = ev {
+                conn_for_watcher.close(
+                    CLOSE_NOT_AUTHORIZED.into(),
+                    b"swarm revoked or lease expired",
+                );
+            }
+        },
+    ));
 
     let (send, recv) = conn
         .open_bi()

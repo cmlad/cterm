@@ -8,13 +8,11 @@
 use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::SystemTime,
+    path::Path,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use iroh::EndpointId;
 use iroh_relay::server::{
     Access, AccessControl, CertConfig, ClientRateLimit, ClientRequest, Limits, QuicConfig,
     RelayConfig, Server, ServerConfig, TlsConfig,
@@ -24,10 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::{
     control::server::{RelaySwarmStore, spawn_control_server},
-    state::{
-        lock_file, parse_id_lines, read_private, sanitize_label, try_lock_file_exclusive,
-        write_private,
-    },
+    state::{lock_file, read_private, try_lock_file_exclusive, write_private},
     swarm::{self, VerifiedSwarm},
 };
 
@@ -91,7 +86,7 @@ pub async fn spawn(ip: IpAddr, dir: &Path, listen: SocketAddr) -> Result<RelayHa
     // Plain HTTP only answers the captive-portal probe; keep it off the network.
     let mut relay = RelayConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
     relay.tls = Some(TlsConfig::new(listen, CertConfig::Manual { server_config: tls.clone() }));
-    relay.access = Arc::new(Allowed::new(dir.join("allowed"), store));
+    relay.access = Arc::new(Allowed { swarm: store });
     let mut limits = Limits::default();
     let mut rate = ClientRateLimit::new(NonZeroU32::new(8 * 1024 * 1024).expect("nonzero"));
     rate.max_burst_bytes = NonZeroU32::new(16 * 1024 * 1024);
@@ -125,15 +120,14 @@ pub fn init_swarm(dir: &Path, log_bytes: &[u8]) -> Result<VerifiedSwarm> {
     ensure_dir(dir)?;
     let incoming = swarm::verify_log(log_bytes, None).context("verifying incoming swarm.log")?;
     lock_file(&dir.join("swarm.lock"), || {
+        let log_path = dir.join("swarm.log");
         // Reject live re-import into an already-initialized running relay (disk would diverge
-        // from in-memory RelaySwarmStore). Initial Stage-3 genesis activation before swarm.enabled
-        // exists is allowed.
-        if read_private(&dir.join("swarm.enabled"))?.is_some()
+        // from in-memory RelaySwarmStore). Initial genesis activation before swarm.log exists is allowed.
+        if read_private(&log_path)?.is_some()
             && try_lock_file_exclusive(&dir.join("relay.lock"))?.is_none()
         {
             bail!("stop the running relay before importing a new swarm log");
         }
-        let log_path = dir.join("swarm.log");
         let chosen = if let Some(existing_bytes) = read_private(&log_path)? {
             let existing = swarm::verify_log(&existing_bytes, None)
                 .context("verifying existing relay swarm.log")?;
@@ -160,9 +154,9 @@ pub fn init_swarm(dir: &Path, log_bytes: &[u8]) -> Result<VerifiedSwarm> {
             write_private(&log_path, &swarm::serialize_log(&incoming.entries)?)?;
             incoming.clone()
         };
-        write_private(&dir.join("swarm.enabled"), b"1\n")?;
-        // Retire legacy pre-swarm relay allowlist after durable cutover.
-        let _ = std::fs::remove_file(dir.join("allowed"));
+        for legacy in ["allowed", "swarm.enabled"] {
+            let _ = std::fs::remove_file(dir.join(legacy));
+        }
         Ok(chosen)
     })
 }
@@ -174,77 +168,20 @@ pub fn root(dir: &Path, ip: IpAddr) -> Result<Vec<u8>> {
     Ok(read_private(&dir.join("ca.der"))?.expect("tls_config wrote ca.der"))
 }
 
-/// Adds `id` to the relay's `allowed` list.
-pub fn allow(dir: &Path, id: &EndpointId, label: &str) -> Result<()> {
-    ensure_dir(dir)?;
-    let mut ids = read_allowed(dir)?;
-    ids.retain(|(d, _)| d != id);
-    ids.push((*id, sanitize_label(label)));
-    write_allowed(dir, &ids)
-}
-
-/// Removes `id` from the relay's `allowed` list. Returns whether it was listed.
-pub fn revoke(dir: &Path, id: &EndpointId) -> Result<bool> {
-    let mut ids = read_allowed(dir)?;
-    let before = ids.len();
-    ids.retain(|(d, _)| d != id);
-    write_allowed(dir, &ids)?;
-    Ok(ids.len() != before)
-}
-
-fn read_allowed(dir: &Path) -> Result<Vec<(EndpointId, String)>> {
-    Ok(read_private(&dir.join("allowed"))?
-        .map(|bytes| parse_id_lines(&String::from_utf8_lossy(&bytes)))
-        .unwrap_or_default())
-}
-
-fn write_allowed(dir: &Path, ids: &[(EndpointId, String)]) -> Result<()> {
-    let mut text = String::from("# node-id label — devices allowed to use this relay\n");
-    for (id, label) in ids {
-        text.push_str(&format!("{id} {label}\n"));
-    }
-    write_private(&dir.join("allowed"), text.as_bytes())
-}
-
 fn ensure_dir(dir: &Path) -> Result<()> {
     crate::state::StateDir::open(dir).map(|_| ())
 }
 
-/// Admits active swarm members when `swarm.enabled` is set (failing closed on corrupt/missing
-/// `swarm.log`), or legacy `allowed` file entries before swarm cutover.
+/// Admits only active members of the relay's verified `swarm.log`.
 #[derive(Debug)]
 struct Allowed {
-    path: PathBuf,
-    cache: Mutex<Option<(SystemTime, Vec<EndpointId>)>>,
     swarm: Arc<RelaySwarmStore>,
-}
-
-impl Allowed {
-    fn new(path: PathBuf, swarm: Arc<RelaySwarmStore>) -> Self {
-        Self { path, cache: Mutex::new(None), swarm }
-    }
-
-    fn contains_legacy(&self, id: &EndpointId) -> Result<bool> {
-        let modified = std::fs::metadata(&self.path)?.modified()?;
-        let mut cache = self.cache.lock().expect("allowed cache lock");
-        if cache.as_ref().map(|(at, _)| *at) != Some(modified) {
-            let bytes = read_private(&self.path)?.unwrap_or_default();
-            let ids = parse_id_lines(&String::from_utf8_lossy(&bytes)).into_iter().map(|(id, _)| id).collect();
-            *cache = Some((modified, ids));
-        }
-        Ok(cache.as_ref().is_some_and(|(_, ids)| ids.contains(id)))
-    }
 }
 
 impl AccessControl for Allowed {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let id = request.endpoint_id();
-        let allowed = match self.swarm.is_swarm_enabled() {
-            Ok(true) => self.swarm.is_active_member(&id).await,
-            Ok(false) => self.contains_legacy(&id),
-            Err(err) => Err(err),
-        };
-        match allowed {
+        match self.swarm.is_active_member(&id).await {
             Ok(true) => Access::Allow,
             Ok(false) => {
                 eprintln!("cterm-net relay: refused {id}");

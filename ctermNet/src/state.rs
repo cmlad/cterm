@@ -3,7 +3,7 @@
 //! directory is `0700`, files are `0600`, and anything looser or owned by someone else is refused.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
     net::SocketAddr,
@@ -12,8 +12,6 @@ use std::{
         io::AsRawFd,
     },
     path::{Path, PathBuf},
-    sync::Mutex,
-    time::SystemTime,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -24,7 +22,6 @@ use iroh::{EndpointId, RelayUrl, SecretKey};
 #[derive(Debug)]
 pub struct StateDir {
     root: PathBuf,
-    authorized: Mutex<Option<(SystemTime, HashSet<EndpointId>)>>,
 }
 
 impl StateDir {
@@ -36,7 +33,7 @@ impl StateDir {
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         }
         check_private(&root, true)?;
-        Ok(Self { root, authorized: Mutex::new(None) })
+        Ok(Self { root })
     }
 
     /// The default directory: `~/Library/Application Support/cterm/remote` on macOS,
@@ -96,55 +93,6 @@ impl StateDir {
         write_private(&self.path("relay"), format!("{url}\n").as_bytes())
     }
 
-    /// Whether `id` is listed in `authorized_devices`. The file is re-read when it changes, so
-    /// edits (pairing, revoking by hand) apply to the next connection.
-    pub fn is_authorized(&self, id: &EndpointId) -> Result<bool> {
-        let path = self.path("authorized_devices");
-        let modified = match fs::metadata(&path) {
-            Ok(meta) => meta.modified()?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err.into()),
-        };
-        let mut cache = self.authorized.lock().expect("authorized cache lock");
-        if cache.as_ref().map(|(at, _)| *at) != Some(modified) {
-            let ids = self.devices()?.into_iter().map(|(id, _)| id).collect();
-            *cache = Some((modified, ids));
-        }
-        Ok(cache.as_ref().is_some_and(|(_, ids)| ids.contains(id)))
-    }
-
-    /// The devices in `authorized_devices`, with their labels.
-    pub fn devices(&self) -> Result<Vec<(EndpointId, String)>> {
-        let Some(text) = read_private(&self.path("authorized_devices"))? else {
-            return Ok(Vec::new());
-        };
-        Ok(parse_id_lines(&String::from_utf8_lossy(&text)))
-    }
-
-    /// Adds `id` (replacing an earlier line for it) to `authorized_devices`.
-    pub fn authorize(&self, id: &EndpointId, label: &str) -> Result<()> {
-        let mut devices = self.devices()?;
-        devices.retain(|(d, _)| d != id);
-        devices.push((*id, sanitize_label(label)));
-        self.write_devices(&devices)
-    }
-
-    /// Removes `id` from `authorized_devices`. Returns whether it was listed.
-    pub fn revoke(&self, id: &EndpointId) -> Result<bool> {
-        let mut devices = self.devices()?;
-        let before = devices.len();
-        devices.retain(|(d, _)| d != id);
-        self.write_devices(&devices)?;
-        Ok(devices.len() != before)
-    }
-
-    fn write_devices(&self, devices: &[(EndpointId, String)]) -> Result<()> {
-        let mut text = String::from("# node-id label — devices allowed to connect to this machine\n");
-        for (id, label) in devices {
-            text.push_str(&format!("{id} {label}\n"));
-        }
-        write_private(&self.path("authorized_devices"), text.as_bytes())
-    }
 
     /// The last direct address each host answered at.
     pub fn addresses(&self) -> Result<HashMap<EndpointId, SocketAddr>> {
@@ -168,15 +116,6 @@ impl StateDir {
         write_private(&self.path("addresses"), text.as_bytes())
     }
 
-    /// Whether this machine has been switched into swarm mode.
-    pub fn is_swarm_enabled(&self) -> Result<bool> {
-        Ok(read_private(&self.path("swarm.enabled"))?.is_some())
-    }
-
-    /// Durably marks this machine as operating in swarm mode.
-    pub fn mark_swarm_enabled(&self) -> Result<()> {
-        write_private(&self.path("swarm.enabled"), b"1\n")
-    }
 
     /// Runs `f` while holding an exclusive `flock` on a private `0600` lock file in this state dir.
     pub fn with_lock<T>(&self, name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -253,19 +192,6 @@ pub(crate) fn try_lock_file_exclusive(path: &Path) -> Result<Option<fs::File>> {
     }
 }
 
-/// `<node-id> <label…>` lines; blank lines, `#` comments and unparsable ids are skipped.
-pub(crate) fn parse_id_lines(text: &str) -> Vec<(EndpointId, String)> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return None;
-            }
-            let (id, label) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-            Some((id.parse().ok()?, label.trim().to_string()))
-        })
-        .collect()
-}
 
 /// A label kept to one printable line.
 pub(crate) fn sanitize_label(label: &str) -> String {
@@ -351,20 +277,6 @@ mod tests {
         (dir, state)
     }
 
-    #[test]
-    fn authorized_devices_reload_after_edit() {
-        let (_dir, state) = state();
-        let a = SecretKey::generate().public();
-        let b = SecretKey::generate().public();
-        assert!(!state.is_authorized(&a).unwrap());
-        state.authorize(&a, "laptop").unwrap();
-        assert!(state.is_authorized(&a).unwrap());
-        // A hand edit that replaces a with b is seen by the next check.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        write_private(&state.path("authorized_devices"), format!("{b} phone\n").as_bytes()).unwrap();
-        assert!(!state.is_authorized(&a).unwrap());
-        assert!(state.is_authorized(&b).unwrap());
-    }
 
     #[test]
     fn loose_permissions_are_refused() {

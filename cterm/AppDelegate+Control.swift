@@ -94,7 +94,6 @@ extension AppDelegate {
                 } else if access.isSwarmEnabled && access.latestSwarmStatus == nil {
                     await access.refreshSwarmStatus(refresh: false)
                 }
-                let devices = (try? await access.devices()) ?? []
                 let members: [[String: Any]] = (access.latestSwarmStatus?.members ?? []).map {
                     ["id": $0.id, "label": $0.label, "role": $0.role, "serves": $0.serves, "addrs": $0.addrs]
                 }
@@ -107,7 +106,6 @@ extension AppDelegate {
                     "swarm_enabled": access.isSwarmEnabled,
                     "epoch": access.latestSwarmStatus?.epoch ?? NSNull(),
                     "members": members,
-                    "devices": devices.map { ["id": $0.id, "label": $0.label] },
                     "paired_hosts": access.pairedHosts.map { ["id": $0.id, "name": $0.name, "addrs": $0.addrs] },
                 ]
             case "setup_relay":
@@ -154,16 +152,11 @@ extension AppDelegate {
                 let id = command["id"] as? String ?? ""
                 let status = try await access.kickMember(id: id)
                 return ["ok": true, "epoch": status.epoch ?? 0]
-            case "migrate":
-                let relayHost = command["relay_host"] as? String
-                let linuxHosts = command["linux_hosts"] as? [String]
-                let status = try await access.migrateToSwarm(relayHost: relayHost, linuxSshHosts: linuxHosts) { _ in }
-                return ["ok": true, "epoch": status.epoch ?? 1]
             case "enable_linux_host":
                 let host = try await access.enableLinuxHost(sshHost: command["ssh_host"] as? String ?? "") { _ in }
                 return ["ok": true, "id": host.id, "name": host.name]
             default:
-                return ["ok": false, "error": "remote_access needs op: status, setup_relay, hosting, pair_offer, offer_decide, offer_cancel, pair_with, kick, migrate, enable_linux_host"]
+                return ["ok": false, "error": "remote_access needs op: status, setup_relay, hosting, pair_offer, offer_decide, offer_cancel, pair_with, kick, enable_linux_host"]
             }
         } catch {
             return ["ok": false, "error": error.localizedDescription]

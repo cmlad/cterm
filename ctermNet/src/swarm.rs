@@ -459,18 +459,12 @@ pub fn propose_set_serves(
     Ok(Some(entry))
 }
 
-/// Loads this node's verified swarm log. Returns `Ok(None)` only when neither `swarm.enabled` nor
-/// `swarm.log` exists. Fails closed on missing/corrupt `swarm.log` when enabled, AND on ambiguous
-/// mixed state (`swarm.log` present without `swarm.enabled`).
+/// Loads and verifies this node's `swarm.log`. Returns `Ok(None)` if absent, `Err` if corrupt or
+/// unreadable.
 pub fn load_state_swarm(state: &StateDir) -> Result<Option<VerifiedSwarm>> {
-    if !state.is_swarm_enabled()? {
-        if std::fs::symlink_metadata(state.path("swarm.log")).is_ok() {
-            bail!("ambiguous mixed state: swarm.log exists without swarm.enabled marker");
-        }
+    let Some(bytes) = read_private(&state.path("swarm.log"))? else {
         return Ok(None);
-    }
-    let bytes = read_private(&state.path("swarm.log"))?
-        .ok_or_else(|| anyhow!("swarm is enabled but swarm.log is missing"))?;
+    };
     Ok(Some(verify_log(&bytes, None).context("verifying local swarm.log")?))
 }
 
@@ -544,9 +538,21 @@ pub fn install_verified_log_expecting(
     state.with_lock("swarm.lock", || {
         let merged = save_state_swarm_monotonic_unlocked(state, &incoming)?;
         state.set_relay(&merged.relay.url, &ca_der)?;
-        state.mark_swarm_enabled()?;
-        // Retire legacy pre-swarm authorization file after durable cutover.
-        let _ = std::fs::remove_file(state.path("authorized_devices"));
+        for legacy in [
+            "authorized_devices",
+            "swarm.enabled",
+            "hosts.json",
+            "migration-state.json",
+            "migration-genesis.log",
+            "migration-plan.json",
+            "pending-linux.json",
+            "pairing",
+            "pairing.done",
+            "pairing.pending",
+            "pairing.decision",
+        ] {
+            let _ = std::fs::remove_file(state.path(legacy));
+        }
         Ok(merged)
     })
 }
@@ -829,20 +835,42 @@ mod tests {
         write_private(&state.path("swarm.log"), b"corrupt json\n").unwrap();
         assert!(load_state_swarm(&state).is_err());
 
-        // Missing swarm.log fails closed.
+        // Missing swarm.log returns Ok(None) (unenrolled).
         std::fs::remove_file(state.path("swarm.log")).unwrap();
-        assert!(load_state_swarm(&state).is_err());
+        assert!(load_state_swarm(&state).unwrap().is_none());
 
-        // Ambiguous mixed state (swarm.log exists without swarm.enabled) fails closed.
-        write_private(&state.path("swarm.log"), &serialize_log(&s1.entries).unwrap()).unwrap();
-        std::fs::remove_file(state.path("swarm.enabled")).unwrap();
-        assert!(load_state_swarm(&state).is_err());
-
-        // install_verified_log retires legacy authorized_devices.
-        state.authorize(&peer.public(), "legacy").unwrap();
-        assert!(state.path("authorized_devices").exists());
+        // install_verified_log cleans up stale legacy files.
+        for legacy in [
+            "authorized_devices",
+            "swarm.enabled",
+            "hosts.json",
+            "migration-state.json",
+            "migration-genesis.log",
+            "migration-plan.json",
+            "pending-linux.json",
+            "pairing",
+            "pairing.done",
+            "pairing.pending",
+            "pairing.decision",
+        ] {
+            write_private(&state.path(legacy), b"old\n").unwrap();
+        }
         install_verified_log(&state, &serialize_log(&s1.entries).unwrap()).unwrap();
-        assert!(!state.path("authorized_devices").exists());
+        for legacy in [
+            "authorized_devices",
+            "swarm.enabled",
+            "hosts.json",
+            "migration-state.json",
+            "migration-genesis.log",
+            "migration-plan.json",
+            "pending-linux.json",
+            "pairing",
+            "pairing.done",
+            "pairing.pending",
+            "pairing.decision",
+        ] {
+            assert!(!state.path(legacy).exists(), "legacy file {legacy} should be removed");
+        }
     }
 
     #[test]
@@ -853,15 +881,13 @@ mod tests {
         let s1 = create_genesis(&founder, "mac1", true, test_relay(), vec![]).unwrap();
         let bytes = serialize_log(&s1.entries).unwrap();
 
-        // Wrong expect_self fails without creating swarm.log or swarm.enabled.
+        // Wrong expect_self fails without creating swarm.log.
         assert!(install_verified_log_expecting(&state, &bytes, Some(founder.public())).is_err());
         assert!(!state.path("swarm.log").exists());
-        assert!(!state.path("swarm.enabled").exists());
 
         // Matching local key that is NOT in swarm.log also fails without writing.
         let local_id = state.node_key().unwrap().public();
         assert!(install_verified_log_expecting(&state, &bytes, Some(local_id)).is_err());
         assert!(!state.path("swarm.log").exists());
-        assert!(!state.path("swarm.enabled").exists());
     }
 }

@@ -1673,16 +1673,25 @@ final class ControlServerTests: XCTestCase {
             try? FileManager.default.removeItem(atPath: netStateDir)
         }
 
+        let selfID = String(repeating: "ab", count: 32)
         let peerID = String(repeating: "cd", count: 32)
-        try MuxHostStore.save(
-            MuxHostRegistry(
-                pairedHosts: [MuxPeerHost(id: peerID, name: "peerbox", addrs: ["192.0.2.9:4242"], sshHost: nil)],
-                recentSshHosts: []
-            ),
-            stateDirectory: netStateDir
-        )
+        let logPath = (netStateDir as NSString).appendingPathComponent("swarm.log")
+        try "stub\n".write(toFile: logPath, atomically: true, encoding: .utf8)
+        let statusJSON = """
+        {"enabled":true,"stale":false,"swarm_id":"\(selfID)","epoch":1,"self_id":"\(selfID)","self_role":"admin","self_serves":false,"members":[],"servers":[{"id":"\(peerID)","name":"peerbox","addrs":["192.0.2.9:4242"]}]}
+        """
         try """
         #!/bin/sh
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --state-dir) shift 2 ;;
+            *) break ;;
+          esac
+        done
+        if [ "$1" = "swarm" ] && [ "$2" = "status" ]; then
+          printf '%s\\n' '\(statusJSON)'
+          exit 0
+        fi
         exec '\(d.muxBin.path)' proxy --socket '\(d.muxSock)'
         """.write(toFile: fakeNet, atomically: true, encoding: .utf8)
         chmod(fakeNet, 0o700)
@@ -2412,6 +2421,13 @@ final class ControlServerTests: XCTestCase {
         guard let netPath = netCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             throw XCTSkip("cterm-net binary not built/installed on this machine")
         }
+        let relayBinCandidates = [
+            repoRoot.appendingPathComponent("ctermNet/target/debug/cterm-net").path,
+            repoRoot.appendingPathComponent("ctermNet/target/release/cterm-net").path,
+        ]
+        guard let relayBinPath = relayBinCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            throw XCTSkip("relay-enabled cterm-net binary not built in ctermNet/target")
+        }
         try XCTSkipUnless(
             FileManager.default.isExecutableFile(atPath: appBin.path)
                 && FileManager.default.isExecutableFile(atPath: muxBin.path),
@@ -2421,25 +2437,72 @@ final class ControlServerTests: XCTestCase {
 
         let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
         let remoteSock = "/tmp/cterm-real-net-mux-\(runID).sock"
+        let relayDir = "/tmp/cterm-real-net-relay-\(runID)"
         let serverState = "/tmp/cterm-real-net-srv-\(runID)"
         let clientState = "/tmp/cterm-real-net-cli-\(runID)"
-        try FileManager.default.createDirectory(
-            atPath: serverState,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
+        let genesisPath = "/tmp/cterm-real-net-genesis-\(runID).log"
+        for dir in [relayDir, serverState, clientState] {
+            try FileManager.default.createDirectory(
+                atPath: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+
+        // Start a real local swarm relay on an ephemeral port pair (p, p+1).
+        let relayPort = Int.random(in: 42000...55000)
+        let caRes = try Self.runCLI(
+            cliBin: URL(fileURLWithPath: relayBinPath),
+            arguments: ["relay", "ca", "--ip", "127.0.0.1", "--dir", relayDir],
+            environment: Self.cliBaseEnvironment()
         )
-        try FileManager.default.createDirectory(
-            atPath: clientState,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
+        XCTAssertEqual(caRes.status, 0, caRes.stderr)
+        let relayCA = caRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let relayURL = "https://127.0.0.1:\(relayPort)"
+
+        for st in [clientState, serverState] {
+            let r = try Self.runCLI(
+                cliBin: URL(fileURLWithPath: netPath),
+                arguments: ["--state-dir", st, "use-relay", relayURL, relayCA],
+                environment: Self.cliBaseEnvironment()
+            )
+            XCTAssertEqual(r.status, 0, r.stderr)
+        }
+
+        // Initialize genesis on client (founder Admin), install on relay and client.
+        let initRes = try Self.runCLI(
+            cliBin: URL(fileURLWithPath: netPath),
+            arguments: ["--state-dir", clientState, "swarm", "init", "--label", "testclient", "--out", genesisPath],
+            environment: Self.cliBaseEnvironment()
         )
+        XCTAssertEqual(initRes.status, 0, initRes.stderr)
+
+        let relayInit = try Self.runCLI(
+            cliBin: URL(fileURLWithPath: relayBinPath),
+            arguments: ["relay", "init-swarm", "--dir", relayDir, "--in", genesisPath],
+            environment: Self.cliBaseEnvironment()
+        )
+        XCTAssertEqual(relayInit.status, 0, relayInit.stderr)
+
+        let clientInstall = try Self.runCLI(
+            cliBin: URL(fileURLWithPath: netPath),
+            arguments: ["--state-dir", clientState, "swarm", "install-log", "--in", genesisPath],
+            environment: Self.cliBaseEnvironment()
+        )
+        XCTAssertEqual(clientInstall.status, 0, clientInstall.stderr)
+
+        let relayProc = Process()
+        relayProc.executableURL = URL(fileURLWithPath: relayBinPath)
+        relayProc.arguments = ["relay", "serve", "--ip", "127.0.0.1", "--port", "\(relayPort)", "--dir", relayDir]
+        relayProc.standardOutput = FileHandle.nullDevice
+        let relayErrPipe = Pipe()
+        relayProc.standardError = relayErrPipe
 
         let remoteMux = Process()
         remoteMux.executableURL = muxBin
         remoteMux.arguments = ["serve", "--socket", remoteSock]
         remoteMux.standardOutput = FileHandle.nullDevice
         remoteMux.standardError = FileHandle.nullDevice
-        try remoteMux.run()
 
         let netServe = Process()
         netServe.executableURL = URL(fileURLWithPath: netPath)
@@ -2454,16 +2517,57 @@ final class ControlServerTests: XCTestCase {
         defer {
             if netServe.isRunning { netServe.terminate() }
             if remoteMux.isRunning { remoteMux.terminate() }
+            if relayProc.isRunning { relayProc.terminate() }
             unlink(remoteSock)
+            unlink(genesisPath)
+            try? FileManager.default.removeItem(atPath: relayDir)
             try? FileManager.default.removeItem(atPath: serverState)
             try? FileManager.default.removeItem(atPath: clientState)
         }
 
+        try relayProc.run()
+        let relayReady = LockedBox(false)
+        DispatchQueue.global().async {
+            while true {
+                let data = relayErrPipe.fileHandleForReading.availableData
+                if data.isEmpty { break }
+                if String(decoding: data, as: UTF8.self).contains("control ") {
+                    relayReady.set(true)
+                    break
+                }
+            }
+        }
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 8.0) { relayReady.get() }, "relay did not become ready")
+
+        // Admit server as `realbox` via swarm add-linux and install committed swarm.log on server.
+        let serverIDRes = try Self.runCLI(
+            cliBin: URL(fileURLWithPath: netPath),
+            arguments: ["--state-dir", serverState, "id"],
+            environment: Self.cliBaseEnvironment()
+        )
+        XCTAssertEqual(serverIDRes.status, 0, serverIDRes.stderr)
+        let serverID = serverIDRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let addRes = try Self.runCLI(
+            cliBin: URL(fileURLWithPath: netPath),
+            arguments: ["--state-dir", clientState, "swarm", "add-linux", "--id", serverID, "--label", "realbox"],
+            environment: Self.cliBaseEnvironment()
+        )
+        XCTAssertEqual(addRes.status, 0, addRes.stderr)
+
+        let committedLog = (clientState as NSString).appendingPathComponent("swarm.log")
+        let srvInstall = try Self.runCLI(
+            cliBin: URL(fileURLWithPath: netPath),
+            arguments: ["--state-dir", serverState, "swarm", "install-log", "--in", committedLog, "--expect-self", serverID],
+            environment: Self.cliBaseEnvironment()
+        )
+        XCTAssertEqual(srvInstall.status, 0, srvInstall.stderr)
+
+        try remoteMux.run()
         guard Self.waitForFile(remoteSock, timeoutSeconds: 5.0) else {
             return XCTFail("remote cterm-mux failed to bind \(remoteSock)")
         }
         try netServe.run()
-        // Wait for cterm-net serve to bind its endpoint (prints "cterm-net: serving ...").
         let serveReady = LockedBox(false)
         DispatchQueue.global().async {
             while true {
@@ -2476,45 +2580,6 @@ final class ControlServerTests: XCTestCase {
             }
         }
         XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 8.0) { serveReady.get() }, "cterm-net serve did not become ready")
-
-        // Authorize client on server directly (pre-swarm direct LAN path, zero SSH).
-        let clientIDRes = try Self.runCLI(
-            cliBin: URL(fileURLWithPath: netPath),
-            arguments: ["--state-dir", clientState, "id"],
-            environment: Self.cliBaseEnvironment()
-        )
-        XCTAssertEqual(clientIDRes.status, 0, clientIDRes.stderr)
-        let clientID = clientIDRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let serverIDRes = try Self.runCLI(
-            cliBin: URL(fileURLWithPath: netPath),
-            arguments: ["--state-dir", serverState, "id"],
-            environment: Self.cliBaseEnvironment()
-        )
-        XCTAssertEqual(serverIDRes.status, 0, serverIDRes.stderr)
-        let peerID = serverIDRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let authRes = try Self.runCLI(
-            cliBin: URL(fileURLWithPath: netPath),
-            arguments: ["--state-dir", serverState, "authorize", clientID, "testclient"],
-            environment: Self.cliBaseEnvironment()
-        )
-        XCTAssertEqual(authRes.status, 0, authRes.stderr)
-
-        let serveAddrsPath = (serverState as NSString).appendingPathComponent("serve-addrs")
-        XCTAssertTrue(Self.waitForFile(serveAddrsPath, timeoutSeconds: 5.0), "serve-addrs not written")
-        let peerAddrs = (try String(contentsOfFile: serveAddrsPath, encoding: .utf8))
-            .split(separator: "\n")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-
-        try MuxHostStore.save(
-            MuxHostRegistry(
-                pairedHosts: [MuxPeerHost(id: peerID, name: "realbox", addrs: peerAddrs, sshHost: nil)],
-                recentSshHosts: []
-            ),
-            stateDirectory: clientState
-        )
 
         let cliEnv = Self.cliBaseEnvironment(netStateDir: clientState, netPath: netPath)
         let runRes = try Self.runCLI(
@@ -2548,9 +2613,9 @@ final class ControlServerTests: XCTestCase {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        let enabledPath = (stateDir as NSString).appendingPathComponent("swarm.enabled")
+        let logPath = (stateDir as NSString).appendingPathComponent("swarm.log")
         let rosterPath = (stateDir as NSString).appendingPathComponent("roster.json")
-        try "1\n".write(toFile: enabledPath, atomically: true, encoding: .utf8)
+        try "stub\n".write(toFile: logPath, atomically: true, encoding: .utf8)
 
         let selfID = String(repeating: "a", count: 64)
         let alphaID = String(repeating: "b", count: 64)
@@ -2701,10 +2766,7 @@ final class ControlServerTests: XCTestCase {
         )
         defer { try? FileManager.default.removeItem(atPath: stateDir) }
 
-        let enabledPath = (stateDir as NSString).appendingPathComponent("swarm.enabled")
         let logPath = (stateDir as NSString).appendingPathComponent("swarm.log")
-        try "1\n".write(toFile: enabledPath, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: enabledPath)
         try "corrupt-swarm-log\n".write(toFile: logPath, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logPath)
 

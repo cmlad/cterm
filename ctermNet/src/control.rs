@@ -1093,13 +1093,9 @@ pub mod server {
 
         pub fn open_with_budget(dir: &Path, batch_byte_budget: usize) -> Result<Self> {
             let (tx, _) = broadcast::channel(256);
-            let enabled = read_private(&dir.join("swarm.enabled"))?.is_some();
-            let state = if enabled {
-                let bytes = read_private(&dir.join("swarm.log"))?
-                    .ok_or_else(|| anyhow!("relay swarm.enabled is set but swarm.log is missing"))?;
-                Some(swarm::verify_log(&bytes, None).context("verifying relay swarm.log")?)
-            } else {
-                None
+            let state = match read_private(&dir.join("swarm.log"))? {
+                Some(bytes) => Some(swarm::verify_log(&bytes, None).context("verifying relay swarm.log")?),
+                None => None,
             };
             Ok(Self {
                 dir: dir.to_path_buf(),
@@ -1109,25 +1105,18 @@ pub mod server {
             })
         }
 
-        pub fn is_swarm_enabled(&self) -> Result<bool> {
-            Ok(read_private(&self.dir.join("swarm.enabled"))?.is_some())
-        }
-
-        /// Reloads `swarm.log` from disk if `swarm.enabled` appeared after startup (e.g., `init_swarm`).
+        /// Reloads `swarm.log` from disk if it appeared after startup (e.g., `init_swarm`).
         pub async fn reload_if_needed(&self) -> Result<()> {
-            if !self.is_swarm_enabled()? {
+            if self.inner.read().await.state.is_some() {
                 return Ok(());
             }
-            let has_state = self.inner.read().await.state.is_some();
-            if has_state {
+            let Some(bytes) = read_private(&self.dir.join("swarm.log"))? else {
                 return Ok(());
-            }
+            };
             let mut guard = self.inner.write().await;
             if guard.state.is_some() {
                 return Ok(());
             }
-            let bytes = read_private(&self.dir.join("swarm.log"))?
-                .ok_or_else(|| anyhow!("relay swarm.enabled is set but swarm.log is missing"))?;
             let verified = swarm::verify_log(&bytes, None)?;
             guard.state = Some(verified);
             Ok(())

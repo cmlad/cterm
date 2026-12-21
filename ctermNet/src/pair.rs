@@ -207,12 +207,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Creates a new `v=2` join offer (replacing any earlier one) and returns its code.
-/// Requires swarm mode to be enabled and `serve-addrs` to be present.
+/// Requires this machine to be enrolled in a swarm (`swarm.log`) and `serve-addrs` to be present.
 pub fn offer(state: &StateDir, label: &str, ttl: Duration) -> Result<PairingCode> {
-    if !state.is_swarm_enabled()? {
-        bail!("swarm mode is not enabled on this machine");
-    }
-    let _ = load_state_swarm(state)?.ok_or_else(|| anyhow!("swarm.log is missing"))?;
+    let _ = load_state_swarm(state)?
+        .ok_or_else(|| anyhow!("this machine is not enrolled in a swarm (swarm.log is missing)"))?;
     let addrs: Vec<SocketAddr> = read_private(&state.path("serve-addrs"))?
         .map(|bytes| {
             String::from_utf8_lossy(&bytes)
@@ -715,7 +713,7 @@ pub async fn join(
     serves: bool,
     expect_id: Option<EndpointId>,
 ) -> Result<Option<VerifiedSwarm>> {
-    if state.is_swarm_enabled()? {
+    if state.path("swarm.log").exists() {
         bail!("this machine is already in a swarm");
     }
     if let Some(expected) = expect_id

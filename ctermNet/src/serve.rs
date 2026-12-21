@@ -187,19 +187,14 @@ impl Host {
             }
         });
 
-        let swarm_enabled = state.is_swarm_enabled().unwrap_or(true);
-        let initial = if swarm_enabled { load_state_swarm(&state).ok().flatten() } else { None };
+        let initial = load_state_swarm(&state).ok().flatten();
         let gate = SessionGate::new(self_id, initial);
-        let watcher = if swarm_enabled {
-            let gate_cb = gate.clone();
-            Some(spawn_lease_watcher(state.clone(), lease, None, None, move |ev| {
-                gate_cb.on_watcher_event(ev);
-            }))
-        } else {
-            None
-        };
+        let gate_cb = gate.clone();
+        let watcher = spawn_lease_watcher(state.clone(), lease, None, None, move |ev| {
+            gate_cb.on_watcher_event(ev);
+        });
 
-        Ok(Self { endpoint, state, gate, lease, _watcher: watcher })
+        Ok(Self { endpoint, state, gate, lease, _watcher: Some(watcher) })
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -249,26 +244,9 @@ async fn serve_mux(
     let remote = conn.remote_id();
     let _guard = gate.register(remote, conn.clone());
 
-    let swarm_enabled = match state.is_swarm_enabled() {
-        Ok(true) => true,
-        Ok(false) => {
-            if std::fs::symlink_metadata(state.path("swarm.log")).is_ok() {
-                eprintln!("cterm-net: refused {remote}: ambiguous mixed state (swarm.log without swarm.enabled)");
-                conn.close(CLOSE_NOT_AUTHORIZED.into(), b"ambiguous swarm state");
-                return Ok(());
-            }
-            false
-        }
-        Err(err) => {
-            eprintln!("cterm-net: refused {remote}: swarm marker unreadable: {err:#}");
-            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm state unavailable");
-            return Ok(());
-        }
-    };
-
-    let (mut send, mut recv) = if swarm_enabled {
-        // Wait for the bi-stream first so delayed opens are still gated right before mux spawn.
-        let stream = match tokio::time::timeout(Duration::from_secs(15), conn.accept_bi()).await {
+    // Wait for the bi-stream first so delayed opens are still gated right before mux spawn.
+    let (mut send, mut recv) =
+        match tokio::time::timeout(Duration::from_secs(15), conn.accept_bi()).await {
             Ok(Ok(pair)) => pair,
             Ok(Err(err)) => return Err(err).context("waiting for the mux stream"),
             Err(_) => {
@@ -277,59 +255,39 @@ async fn serve_mux(
             }
         };
 
-        // Relay-ordered admission point immediately before spawning `cterm-mux proxy`.
-        let local = match load_state_swarm(state) {
-            Ok(Some(v)) => v,
-            Ok(None) | Err(_) => {
-                eprintln!("cterm-net: refused {remote}: local swarm.log unavailable");
-                conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm state unavailable");
-                return Ok(());
-            }
-        };
-        let client = match ControlClient::from_swarm(state, &local) {
-            Ok(c) => c,
-            Err(err) => {
-                eprintln!("cterm-net: refused {remote}: control client init: {err:#}");
-                conn.close(CLOSE_NOT_AUTHORIZED.into(), b"relay control unavailable");
-                return Ok(());
-            }
-        };
-        let (verified, sent_at) = match client
-            .freshness_check(state, Some(remote), Duration::from_secs(10))
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                eprintln!("cterm-net: refused {remote}: freshness check failed: {err}");
-                conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm freshness check denied");
-                return Ok(());
-            }
-        };
-        if !gate.merge_and_admit(verified, remote, sent_at, lease.ttl) {
-            eprintln!("cterm-net: refused {remote}: not active in committed swarm");
-            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"device not authorized");
+    // Relay-ordered admission point immediately before spawning `cterm-mux proxy`.
+    let local = match load_state_swarm(state) {
+        Ok(Some(v)) => v,
+        Ok(None) | Err(_) => {
+            eprintln!("cterm-net: refused {remote}: local swarm.log unavailable");
+            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm state unavailable");
             return Ok(());
         }
-        stream
-    } else {
-        if !state.is_authorized(&remote)? {
-            eprintln!("cterm-net: refused {remote}: not in authorized_devices");
-            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"device not authorized");
-            return Ok(());
-        }
-        let stream = conn.accept_bi().await.context("waiting for the mux stream")?;
-        // Recheck immediately before spawning `cterm-mux proxy` so a legacy connection that
-        // waited across swarm cutover or revocation cannot open a terminal.
-        if state.is_swarm_enabled().unwrap_or(true)
-            || std::fs::symlink_metadata(state.path("swarm.log")).is_ok()
-            || !state.is_authorized(&remote).unwrap_or(false)
-        {
-            eprintln!("cterm-net: refused {remote}: authorization changed before mux start");
-            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"device not authorized");
-            return Ok(());
-        }
-        stream
     };
+    let client = match ControlClient::from_swarm(state, &local) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("cterm-net: refused {remote}: control client init: {err:#}");
+            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"relay control unavailable");
+            return Ok(());
+        }
+    };
+    let (verified, sent_at) = match client
+        .freshness_check(state, Some(remote), Duration::from_secs(10))
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("cterm-net: refused {remote}: freshness check failed: {err}");
+            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm freshness check denied");
+            return Ok(());
+        }
+    };
+    if !gate.merge_and_admit(verified, remote, sent_at, lease.ttl) {
+        eprintln!("cterm-net: refused {remote}: not active in committed swarm");
+        conn.close(CLOSE_NOT_AUTHORIZED.into(), b"device not authorized");
+        return Ok(());
+    }
 
     let mut child = match Command::new(mux_exe)
         .arg("proxy")

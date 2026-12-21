@@ -64,13 +64,10 @@ impl World {
         panic!("relay failed to rebind {}", self.relay_listen);
     }
 
-    /// A machine's state directory; with `on_relay`, it uses the relay and the relay lets it in (legacy).
-    fn machine(&self, name: &str, on_relay: bool) -> Arc<StateDir> {
+    /// A machine's state directory configured with this world's relay.
+    fn machine(&self, name: &str, _unused: bool) -> Arc<StateDir> {
         let state = StateDir::open(self.dir.path().join(name)).unwrap();
         state.set_relay(&self.relay_url, &self.relay_ca).unwrap();
-        if on_relay {
-            relay::allow(&self.relay_dir, &id(&state), name).unwrap();
-        }
         Arc::new(state)
     }
 
@@ -161,28 +158,6 @@ async fn approve_join(host: Arc<StateDir>, code: &PairingCode, joiner: Arc<State
     assert_eq!(wait_task.await.unwrap(), Some((id(&joiner), label.to_string())));
 }
 
-// ---------------------------------------------------------------------------
-// Legacy compatibility tests
-// ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread")]
-async fn paired_device_reaches_the_mux() {
-    let world = World::new().await;
-    let host = world.machine("host", true);
-    let laptop = world.machine("laptop", true);
-    host.authorize(&id(&laptop), "laptop").unwrap();
-    world.host(host.clone()).await;
-
-    let mut stream = dial::connect(laptop, id(&host), &[], Duration::from_secs(20)).await.unwrap();
-    stream.send.write_all(b"hello mux").await.unwrap();
-    let mut echoed = [0u8; 9];
-    tokio::time::timeout(Duration::from_secs(10), stream.recv.read_exact(&mut echoed))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(&echoed, b"hello mux");
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn relay_refuses_an_unlisted_device() {
     let world = World::new().await;
@@ -203,26 +178,6 @@ async fn relay_refuses_an_unlisted_device() {
     assert_eq!(denied.as_deref(), Some("not allowed"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn host_refuses_an_unpaired_device_before_starting_the_mux() {
-    let world = World::new().await;
-    let host = world.machine("host", true);
-    let intruder = world.machine("intruder", true);
-    let marker = world.host(host.clone()).await;
-
-    let refusal = match dial::connect(intruder, id(&host), &[], Duration::from_secs(20)).await {
-        Err(err) => err,
-        Ok(mut stream) => {
-            let _ = stream.send.write_all(b"x").await;
-            let mut buf = [0u8; 1];
-            let _ = tokio::time::timeout(Duration::from_secs(10), stream.recv.read(&mut buf)).await;
-            dial::closed_error(&stream.conn).expect("host closed the connection with a reason")
-        }
-    };
-    assert!(matches!(refusal, DialError::Denied(_)), "{refusal:?}");
-    assert!(!marker.exists(), "the mux must not start for an unpaired device");
-}
-
 // ---------------------------------------------------------------------------
 // Swarm Acceptance Tests
 // ---------------------------------------------------------------------------
@@ -240,7 +195,7 @@ async fn swarm_join_v2_and_mutual_mesh() {
     );
     approve_join(mac1.clone(), &code, mac2.clone(), "mac2", true).await;
     assert_eq!(mac2.relay().unwrap(), Some(world.relay_url.clone()));
-    assert!(mac2.is_swarm_enabled().unwrap());
+    assert!(swarm::load_state_swarm(&mac2).unwrap().is_some());
 
     // mac2 also starts serving; verify mutual mesh (mac2 -> mac1 AND mac1 -> mac2).
     world.host(mac2.clone()).await;
@@ -561,12 +516,10 @@ async fn swarm_offer_burn_cancel_recovery_and_already_enabled_reject() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn swarm_interrupted_cutover_recovery_and_post_cutover_fail_closed() {
+async fn swarm_relay_init_cleans_legacy_and_enforces_locks_and_fail_closed() {
     let mut world = World::new().await;
     let mac1 = world.machine("mac1", false);
-    let peer = world.machine("peer", true);
-    // Legacy authorization exists on mac1 — must NOT bypass swarm fail-closed post-cutover!
-    mac1.authorize(&id(&peer), "peer").unwrap();
+    let peer = world.machine("peer", false);
 
     let key1 = mac1.node_key().unwrap();
     let genesis = swarm::create_genesis(
@@ -579,19 +532,13 @@ async fn swarm_interrupted_cutover_recovery_and_post_cutover_fail_closed() {
     .unwrap();
     let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
 
-    // 1. Simulate crash on relay between writing swarm.log and writing swarm.enabled.
-    std::fs::write(world.relay_dir.join("swarm.log"), &gbytes).unwrap();
-    std::fs::set_permissions(
-        world.relay_dir.join("swarm.log"),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
-    assert!(!world.relay_dir.join("swarm.enabled").exists());
-
-    // Retrying init_swarm with exact genesis succeeds and writes missing swarm.enabled.
+    // 1. relay::init_swarm cleans up stale legacy `allowed` and `swarm.enabled` files.
+    std::fs::write(world.relay_dir.join("allowed"), b"stale\n").unwrap();
+    std::fs::write(world.relay_dir.join("swarm.enabled"), b"1\n").unwrap();
     let v = relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
     assert_eq!(v.epoch, 1);
-    assert!(world.relay_dir.join("swarm.enabled").exists());
+    assert!(!world.relay_dir.join("allowed").exists());
+    assert!(!world.relay_dir.join("swarm.enabled").exists());
 
     // 2. Different genesis is rejected (even when relay is stopped).
     world.stop_relay();
@@ -609,8 +556,8 @@ async fn swarm_interrupted_cutover_recovery_and_post_cutover_fail_closed() {
             .is_err()
     );
 
-    // 3. Install on mac1, advance relay to epoch 2, verify live re-import is rejected while relay
-    //    holds relay.lock, and offline re-import preserves epoch 2.
+    // 3. Advance relay to epoch 2, verify live re-import is rejected while relay holds relay.lock,
+    //    and offline re-import preserves epoch 2.
     world.restart_relay().await;
     swarm::install_verified_log(&mac1, &gbytes).unwrap();
     let client1 = ControlClient::from_state(&mac1).unwrap();
@@ -637,7 +584,7 @@ async fn swarm_interrupted_cutover_recovery_and_post_cutover_fail_closed() {
     // 4. Stopping relay makes strict pull fail (never succeeds on stale cache).
     assert!(client1.pull(&mac1, Duration::from_secs(1)).await.is_err());
 
-    // 5. Corrupt swarm.log post-cutover fails closed even when `authorized_devices` lists `peer`.
+    // 5. Corrupt swarm.log fails closed.
     world.restart_relay().await;
     let marker = world.host(mac1.clone()).await;
     std::fs::write(mac1.path("swarm.log"), b"corrupt!\n").unwrap();
@@ -655,12 +602,8 @@ async fn swarm_interrupted_cutover_recovery_and_post_cutover_fail_closed() {
         Duration::from_secs(10),
     )
     .await;
-    if let Ok(mut stream) = res {
-        let _ = stream.send.write_all(b"hi").await;
-        let mut buf = [0u8; 4];
-        let _ = tokio::time::timeout(Duration::from_secs(5), stream.recv.read(&mut buf)).await;
-    }
-    assert!(!marker.exists(), "corrupt swarm.log must fail closed even with legacy authorized_devices");
+    assert!(res.is_err());
+    assert!(!marker.exists(), "corrupt swarm.log must fail closed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -905,56 +848,6 @@ async fn swarm_offer_race_two_identities_second_cannot_inherit_approval() {
     assert_eq!(committed.members.len(), 2, "only host + first should be in swarm");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn swarm_mixed_state_fails_closed_and_cutover_retires_legacy_files() {
-    let world = World::new().await;
-    let host = world.machine("host", false);
-    let peer = world.machine("peer", true);
-    host.authorize(&id(&peer), "peer").unwrap();
-
-    let key = host.node_key().unwrap();
-    let genesis = swarm::create_genesis(
-        &key,
-        "host",
-        true,
-        RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
-        vec![],
-    )
-    .unwrap();
-    let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
-
-    // Ambiguous mixed state: swarm.log exists WITHOUT swarm.enabled, while legacy authorized_devices lists peer.
-    std::fs::write(host.path("swarm.log"), &gbytes).unwrap();
-    std::fs::set_permissions(host.path("swarm.log"), std::fs::Permissions::from_mode(0o600)).unwrap();
-    let marker = world.host(host.clone()).await;
-
-    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(host.path("serve-addrs"))
-        .unwrap()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    if let Ok(mut stream) = dial::connect(
-        peer,
-        id(&host),
-        &[([127, 0, 0, 1], serve_addrs[0].port()).into()],
-        Duration::from_secs(5),
-    )
-    .await
-    {
-        let _ = stream.send.write_all(b"x").await;
-        let mut b = [0u8; 1];
-        let _ = tokio::time::timeout(Duration::from_secs(2), stream.recv.read(&mut b)).await;
-    }
-    assert!(!marker.exists(), "ambiguous mixed state must fail closed even with authorized_devices");
-
-    // Durable cutover retires legacy `authorized_devices` on host and `allowed` on relay.
-    assert!(host.path("authorized_devices").exists());
-    assert!(world.relay_dir.join("allowed").exists());
-    swarm::install_verified_log(&host, &gbytes).unwrap();
-    relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
-    assert!(!host.path("authorized_devices").exists(), "install_verified_log must retire authorized_devices");
-    assert!(!world.relay_dir.join("allowed").exists(), "relay::init_swarm must retire allowed");
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn swarm_serve_enforces_self_serves_false_closes_active_and_refuses_new() {
@@ -1027,34 +920,6 @@ async fn swarm_serve_enforces_self_serves_false_closes_active_and_refuses_new() 
     ep_peer.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn swarm_outbound_dial_fails_closed_on_mixed_state() {
-    let world = World::new().await;
-    let host = world.machine("host", true);
-    let client = world.machine("client", true);
-    host.authorize(&id(&client), "client").unwrap();
-    world.host(host.clone()).await;
-
-    // Put client in ambiguous mixed state: swarm.log exists WITHOUT swarm.enabled.
-    let key = client.node_key().unwrap();
-    let genesis = swarm::create_genesis(
-        &key,
-        "client",
-        false,
-        RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
-        vec![],
-    )
-    .unwrap();
-    let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
-    std::fs::write(client.path("swarm.log"), &gbytes).unwrap();
-    std::fs::set_permissions(client.path("swarm.log"), std::fs::Permissions::from_mode(0o600)).unwrap();
-
-    let res = dial::connect(client, id(&host), &[], Duration::from_secs(5)).await;
-    assert!(
-        matches!(res, Err(DialError::Denied(_))),
-        "outbound dial must fail closed on ambiguous mixed state"
-    );
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn swarm_continuous_watch_enforces_local_disk_kick_on_heartbeat() {
@@ -1151,42 +1016,6 @@ async fn swarm_cancel_during_committing_prevents_recovery_admission() {
     assert!(!committed.is_member(&id(&joiner)), "cancelled committing offer must never admit joiner");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn swarm_legacy_connection_refused_after_cutover_before_open_bi() {
-    let world = World::new().await;
-    let host = world.machine("host", true);
-    let legacy_peer = world.machine("legacy-peer", true);
-    host.authorize(&id(&legacy_peer), "legacy").unwrap();
-    let marker = world.host(host.clone()).await;
-
-    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(host.path("serve-addrs"))
-        .unwrap()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    // Legacy peer completes QUIC handshake BEFORE swarm cutover, then waits before opening bi-stream.
-    let ep = endpoint::bind(&legacy_peer, &[], Relay::Off).await.unwrap();
-    let conn = ep
-        .connect(
-            EndpointAddr::new(id(&host)).with_ip_addr(([127, 0, 0, 1], serve_addrs[0].port()).into()),
-            MUX_ALPN,
-        )
-        .await
-        .unwrap();
-
-    // Perform swarm cutover on host (installs swarm.log + swarm.enabled and removes authorized_devices)
-    // while the legacy daemon is still running.
-    world.init_swarm(&host, "host", vec![]);
-
-    // Now legacy peer opens the bi-stream; host must recheck before spawning mux and refuse.
-    if let Ok((mut s, mut r)) = conn.open_bi().await {
-        let _ = s.write_all(b"hi").await;
-        let mut buf = [0u8; 4];
-        let _ = tokio::time::timeout(Duration::from_secs(3), r.read(&mut buf)).await;
-    }
-    assert!(!marker.exists(), "legacy connection waiting across cutover must not spawn mux");
-    ep.close().await;
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn swarm_cancel_before_commit_retry_prevents_admission() {

@@ -23,31 +23,28 @@ use iroh::EndpointId;
 const USAGE: &str = "usage: cterm-net [--state-dir DIR] <command>
   version                          print this build (compared before updating a remote copy)
   id                               print this machine's node id
-  serve [--mux PATH]               accept paired/swarm devices (runs `cterm-mux proxy` per connection)
-  dial [--addr IP:PORT]... <id>    connect stdin/stdout to a host's mux
+  serve [--mux PATH]               accept swarm members (runs `cterm-mux proxy` per connection)
+  dial [--addr IP:PORT]... <id>    connect stdin/stdout to a swarm host's mux
   offer [--label L] [--wait]       print a v=2 join code; --wait prints pending/paired events
   offer-cancel                     invalidate the active join offer on this machine
   offer-decide --secret S --id ID (--approve | --reject)
                                    approve or reject a pending join request
-  pair [--label L] [--serves] <code>
+  pair [--label L] [--serves] [--expect-id ID] <code>
                                    join a swarm via a v=2 join code; prints status JSON
-  swarm init --label L [--serves] [--member ID:LABEL:ROLE:SERVES]... [--out PATH]
+  swarm init --label L [--serves] [--out PATH]
   swarm verify [--in PATH]         verify a swarm.log (file or stdin)
-  swarm install-log [--in PATH]    verify and install swarm.log + mark swarm enabled
+  swarm install-log [--in PATH] [--expect-self ID]
+                                   verify and install swarm.log
   swarm status [--refresh] [--strict] [--timeout MS]
   swarm add-linux --id ID --label L
   swarm kick <id>
   swarm set-serves <true|false>
   swarm watch                      stream verified status JSON lines on membership changes
   use-relay <url> <ca>             set this machine's relay and its root (base64url, from `relay ca`)
-  devices                          list legacy authorized devices
-  authorize <id> [label]           authorize a legacy device
-  revoke <id>                      remove a legacy authorized device
   relay serve --ip IP [--port P] [--dir DIR]
                                    run relay on TCP/UDP port P (default 40000) + control on TCP P+1
   relay ca --ip IP [--dir DIR]     print the relay's root (base64url)
   relay init-swarm [--dir DIR] [--in PATH]
-  relay allow <id> [label] [--dir DIR] | relay revoke <id> [--dir DIR]
 exit codes: 1 error, 2 refused/revoked, 3 unreachable";
 
 struct Args {
@@ -224,21 +221,6 @@ async fn run() -> Result<ExitCode> {
                 .context("relay root")?;
             args.state()?.set_relay(&url, &ca)?;
         }
-        "devices" => {
-            for (id, label) in args.state()?.devices()? {
-                println!("{id} {label}");
-            }
-        }
-        "authorize" => {
-            let id: EndpointId = args.pos(1, "device id")?.parse().context("device id")?;
-            args.state()?.authorize(&id, args.positional.get(2).map(String::as_str).unwrap_or("device"))?;
-        }
-        "revoke" => {
-            let id: EndpointId = args.pos(1, "device id")?.parse().context("device id")?;
-            if !args.state()?.revoke(&id)? {
-                bail!("{id} is not an authorized device");
-            }
-        }
         "relay" => return relay(&args).await,
         other => bail!("unknown command {other:?}\n{USAGE}"),
     }
@@ -278,27 +260,6 @@ fn read_input_bytes(path: Option<&str>) -> Result<Vec<u8>> {
     }
 }
 
-fn parse_member_spec(spec: &str) -> Result<MemberRecord> {
-    let (id_str, rest) = spec
-        .split_once(':')
-        .ok_or_else(|| anyhow!("--member must be ID:LABEL:ROLE:SERVES, got {spec:?}"))?;
-    let (rest, serves_str) = rest
-        .rsplit_once(':')
-        .ok_or_else(|| anyhow!("--member must be ID:LABEL:ROLE:SERVES, got {spec:?}"))?;
-    let (label_str, role_str) = rest
-        .rsplit_once(':')
-        .ok_or_else(|| anyhow!("--member must be ID:LABEL:ROLE:SERVES, got {spec:?}"))?;
-    let id: EndpointId = id_str.parse().context("member ID")?;
-    let label = label_str.to_string();
-    let role = match role_str {
-        "admin" => Role::Admin,
-        "member" => Role::Member,
-        other => bail!("invalid role {other:?} (expected admin or member)"),
-    };
-    let serves: bool = serves_str.parse().context("member serves (true/false)")?;
-    Ok(MemberRecord { id, label, role, serves })
-}
-
 async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
     let state = args.state()?;
     match args.pos(1, "swarm subcommand")? {
@@ -307,9 +268,8 @@ async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
             let serves = args.has("--serves");
             let url = state.relay()?.ok_or_else(|| anyhow!("relay must be configured before swarm init"))?;
             let ca = state.relay_ca()?.ok_or_else(|| anyhow!("relay-ca.der is missing"))?;
-            let extra = args.all("member").map(parse_member_spec).collect::<Result<Vec<_>>>()?;
             let key = state.node_key()?;
-            let verified = swarm::create_genesis(&key, &label, serves, RelayInfo::from_der(url, &ca), extra)?;
+            let verified = swarm::create_genesis(&key, &label, serves, RelayInfo::from_der(url, &ca), vec![])?;
             let bytes = swarm::serialize_log(&verified.entries)?;
             if let Some(out) = args.get("out") {
                 cterm_net::state::write_private(std::path::Path::new(out), &bytes)
@@ -530,14 +490,6 @@ async fn relay(args: &Args) -> Result<ExitCode> {
                     "tip_hash": verified.tip_hash_hex(),
                 })
             );
-        }
-        "allow" => {
-            let id: EndpointId = args.pos(2, "node id")?.parse().context("node id")?;
-            relay::allow(&dir, &id, args.positional.get(3).map(String::as_str).unwrap_or("device"))?;
-        }
-        "revoke" => {
-            let id: EndpointId = args.pos(2, "node id")?.parse().context("node id")?;
-            relay::revoke(&dir, &id)?;
         }
         other => bail!("unknown relay command {other:?}\n{USAGE}"),
     }
