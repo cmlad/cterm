@@ -48,7 +48,7 @@ nonisolated enum CtermNetError: LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch self {
         case .invalidCode(let msg): msg.isEmpty ? "Invalid pairing code." : msg
-        case .denied(let msg): msg.isEmpty ? "Access denied by swarm." : msg
+        case .denied(let msg): msg.isEmpty ? "Access denied by mesh." : msg
         case .unreachable(let msg): msg.isEmpty ? "Host or relay is unreachable." : msg
         case .cancelled: "Operation cancelled."
         case .io(let msg): msg.isEmpty ? "Internal transport error." : msg

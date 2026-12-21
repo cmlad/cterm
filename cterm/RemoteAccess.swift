@@ -304,7 +304,7 @@ final class RemoteAccess {
 
     func setHostingEnabled(_ enabled: Bool) async throws {
         guard isSwarmEnabled else {
-            throw RemoteAccessError("Set up a swarm relay or join an existing swarm first.")
+            throw RemoteAccessError("Set up a mesh relay or join an existing mesh first.")
         }
         if enabled {
             do {
@@ -315,12 +315,15 @@ final class RemoteAccess {
                 throw error
             }
             UserDefaults.standard.set(true, forKey: Self.hostingKey)
+            pendingServesChange = true
             do {
                 let out = try await net(["swarm", "set-serves", "true"])
+                pendingServesChange = nil
                 if let status = try? JSONDecoder().decode(SwarmStatus.self, from: Data(out.utf8)) {
                     applySwarmStatus(status)
                 }
             } catch {
+                pendingServesChange = nil
                 UserDefaults.standard.set(false, forKey: Self.hostingKey)
                 try? await stopServe()
                 throw error
@@ -341,6 +344,24 @@ final class RemoteAccess {
                 applySwarmStatus(status)
             }
         }
+    }
+
+    /// Removes local relay and mesh configuration on this Mac and stops hosting.
+    func removeRelayAndLeaveMesh() async {
+        cancelPairing()
+        stopSwarmWatcher()
+        try? await stopServe()
+        let fm = FileManager.default
+        for file in ["swarm.log", "relay", "relay-ca.der", "serve-addrs"] {
+            try? fm.removeItem(atPath: statePath(file))
+        }
+        UserDefaults.standard.set(false, forKey: Self.hostingKey)
+        relayAdminHost = nil
+        pendingServesChange = nil
+        outstandingApprovedJoins.removeAll()
+        latestSwarmStatus = nil
+        lastSwarmError = nil
+        NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
     }
 
     func resumeHosting() {
@@ -379,7 +400,7 @@ final class RemoteAccess {
         }
         #endif
 
-        let deadline = Date().addingTimeInterval(3.0)
+        let deadline = Date().addingTimeInterval(10.0)
         while Date() < deadline {
             if let data = FileManager.default.contents(atPath: addrsPath),
                !String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -387,7 +408,7 @@ final class RemoteAccess {
             }
             try? await Task.sleep(for: .milliseconds(50))
         }
-        throw RemoteAccessError("cterm-net serve did not publish listen addresses within 3 seconds.")
+        throw RemoteAccessError("cterm-net serve did not publish listen addresses within 10 seconds.")
     }
 
     private func startServe() throws {
@@ -521,12 +542,12 @@ final class RemoteAccess {
                 }
             }
             if !admittedMsgs.isEmpty {
-                return "\(admittedMsgs.joined(separator: ", ")) was admitted to the swarm (final confirmation was lost). Kick it below if unintended."
+                return "\(admittedMsgs.joined(separator: ", ")) was admitted to the mesh (final confirmation was lost). Kick it below if unintended."
             }
             return nil
         } catch {
             let list = pending.map { "\($0.label) (\(Self.fingerprint($0.id)))" }.joined(separator: ", ")
-            return "Admission outcome for \(list) is unknown (relay unreachable). Check Swarm Members once the relay is reachable and Kick if unintended."
+            return "Admission outcome for \(list) is unknown (relay unreachable). Check Members once the relay is reachable and Kick if unintended."
         }
     }
 
@@ -593,9 +614,9 @@ final class RemoteAccess {
 
     /// Fresh relay setup: installs `cterm-net`, creates CA, starts `cterm-relay`, probes TCP 40000
     /// and 40001, creates genesis locally, installs genesis on relay over SSH, and activates swarm.
-    func setUpRelay(sshHost rawHost: String, ip rawIP: String, onStatus: @escaping (String) -> Void) async throws -> String? {
+    func setUpRelay(sshHost rawHost: String, ip rawIP: String, onStatus: @escaping @MainActor (String) -> Void) async throws -> String? {
         if isSwarmEnabled {
-            throw RemoteAccessError("This Mac is already enrolled in a swarm. Replacing the relay is not supported.")
+            throw RemoteAccessError("This Mac is already enrolled in a mesh. Remove the current relay first.")
         }
         let host = try MuxHostValidation.validateSshHost(rawHost)
         let typedIP = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -616,7 +637,7 @@ final class RemoteAccess {
         let relayReachable = await Self.tcpReachable(ip, port: Self.relayPort)
         let controlReachable = await Self.tcpReachable(ip, port: Self.relayControlPort)
 
-        onStatus("Initializing swarm genesis on \(host)…")
+        onStatus("Initializing mesh on \(host)…")
         var initArgs = ["swarm", "init", "--label", localName]
         if hostingEnabled { initArgs.append("--serves") }
         let genesis = try await net(initArgs) + "\n"
@@ -638,7 +659,7 @@ final class RemoteAccess {
         if !relayReachable { blocked.append("TCP/UDP \(Self.relayPort)") }
         if !controlReachable { blocked.append("TCP \(Self.relayControlPort)") }
         if !blocked.isEmpty {
-            return "The relay and swarm are initialized, but \(blocked.joined(separator: " and ")) on \(ip) could not be reached from here. Open TCP/UDP \(Self.relayPort) and TCP \(Self.relayControlPort) on \(host) and in any cloud firewall."
+            return "The relay and mesh are initialized, but \(blocked.joined(separator: " and ")) on \(ip) could not be reached from here. Open TCP/UDP \(Self.relayPort) and TCP \(Self.relayControlPort) on \(host) and in any cloud firewall."
         }
         return nil
     }
@@ -647,10 +668,10 @@ final class RemoteAccess {
     /// + verifies its systemd user unit with a pinned absolute `--state-dir`.
     func enableLinuxHost(
         sshHost rawHost: String,
-        onStatus: @escaping (String) -> Void
+        onStatus: @escaping @MainActor (String) -> Void
     ) async throws -> MuxPeerHost {
         guard isSwarmEnabled else {
-            throw RemoteAccessError("Set up the swarm relay or join a swarm first.")
+            throw RemoteAccessError("Set up the mesh relay or join a mesh first.")
         }
         let host = try MuxHostValidation.validateSshHost(rawHost)
         guard let relay = relayURL else { throw RemoteAccessError("Set up the relay first.") }
@@ -658,7 +679,7 @@ final class RemoteAccess {
             throw RemoteAccessError("This Mac's relay root (relay-ca.der) is missing; set up the relay again.")
         }
         let ca = Self.base64URL(caData)
-        try await installNet(on: host, onStatus: onStatus, requireMux: true)
+        try await installNet(on: host, onStatus: onStatus, installMux: true)
         onStatus("Configuring \(host)…")
 
         let remoteStateDir = try await Self.resolveRemoteStateDir(on: host)
@@ -669,7 +690,7 @@ final class RemoteAccess {
 
         await refreshSwarmStatus(refresh: true)
         let wasAlreadyMember = latestSwarmStatus?.members?.contains(where: { $0.id == hostID }) == true
-        onStatus("Admitting \(host) (\(fp)) to the swarm…")
+        onStatus("Admitting \(host) (\(fp)) to the mesh…")
         do {
             let addOut = try await net(["swarm", "add-linux", "--id", hostID, "--label", host])
             if let status = try? JSONDecoder().decode(SwarmStatus.self, from: Data(addOut.utf8)) {
@@ -678,44 +699,58 @@ final class RemoteAccess {
         } catch {
             if let fresh = try? await fetchStrictSwarmStatus(timeoutMs: 5000) {
                 if fresh.members?.contains(where: { $0.id == hostID }) == true {
-                    throw RemoteAccessError("\(host) (\(fp)) was admitted to the swarm despite a lost reply (\(error.localizedDescription)). Retry setup safely or revoke it via Kick in Swarm Members.")
+                    throw RemoteAccessError("\(host) (\(fp)) was admitted to the mesh despite a lost reply (\(error.localizedDescription)). Retry setup safely or revoke it via Kick in Members.")
                 }
                 throw error
             }
-            throw RemoteAccessError("Admission outcome for \(host) (\(fp)) is uncertain (\(error.localizedDescription)) and the relay could not be reached to confirm. Check Swarm Members once the relay is reachable and Kick it if unintended.")
+            throw RemoteAccessError("Admission outcome for \(host) (\(fp)) is uncertain (\(error.localizedDescription)) and the relay could not be reached to confirm. Check Members once the relay is reachable and Kick it if unintended.")
         }
 
         guard let logBytes = FileManager.default.contents(atPath: statePath("swarm.log")) else {
-            throw RemoteAccessError("\(host) (\(fp)) was admitted to the swarm, but local swarm.log could not be read. Check Swarm Members to Kick it if unintended.")
+            throw RemoteAccessError("\(host) (\(fp)) was admitted to the mesh, but local swarm.log could not be read. Check Members to Kick it if unintended.")
         }
         let logText = String(decoding: logBytes, as: UTF8.self)
         do {
-            onStatus("Installing swarm state and verifying cterm-net service on \(host)…")
+            onStatus("Installing mesh state and verifying cterm-net service on \(host)…")
             _ = try await Self.ssh(host, "\(netWithDir) swarm install-log --expect-self \(hostID)", stdin: logText)
             try await Self.installAndVerifyLinuxNetService(on: host, stateDir: remoteStateDir)
         } catch {
             if wasAlreadyMember {
                 throw RemoteAccessError("Failed configuring \(host) (\(fp)): \(error.localizedDescription). Retry safely; existing membership was not revoked.")
             }
-            throw RemoteAccessError("\(host) (\(fp)) was already admitted to the swarm, but remote setup failed (\(error.localizedDescription)). You can retry safely or revoke it via Kick in Swarm Members.")
+            throw RemoteAccessError("\(host) (\(fp)) was already admitted to the mesh, but remote setup failed (\(error.localizedDescription)). You can retry safely or revoke it via Kick in Members.")
         }
         return MuxPeerHost(id: hostID, name: host, addrs: [], sshHost: host)
     }
 
-    private func installNet(on host: String, onStatus: @escaping (String) -> Void, requireMux: Bool = false) async throws {
+    private func installNet(on host: String, onStatus: @escaping @MainActor (String) -> Void, installMux: Bool = false) async throws {
         onStatus("Checking \(host)…")
         let probe = try await Self.ssh(host, #"uname -s; uname -m; command -v gunzip >/dev/null 2>&1 && echo gz || echo raw; "$HOME/.local/bin/cterm-mux" version 2>/dev/null || echo none; "$HOME/.local/bin/cterm-net" version 2>/dev/null || echo none"#)
         let lines = probe.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         guard lines.count >= 5 else { throw RemoteAccessError("Unexpected reply from \(host): \(probe)") }
         guard lines[0] == "Linux" else { throw RemoteAccessError("\(host) runs \(lines[0]); this needs a Linux host.") }
-        if requireMux, lines[3] == "none" {
-            throw RemoteAccessError("cterm-mux is not installed on \(host). Connect to it once with File › Connect to Server, then try again.")
-        }
         let arch: String
         switch lines[1] {
         case "x86_64", "amd64": arch = "x86_64"
         case "aarch64", "arm64": arch = "arm64"
         default: throw RemoteAccessError("\(host) is \(lines[1]); cterm-net is built for x86_64 and arm64.")
+        }
+        let hasGunzip = lines[2] == "gz"
+        if installMux {
+            let remoteMuxVersion = lines[3]
+            let resourcesURL = Bundle.main.resourceURL
+            try await Task.detached {
+                try MuxSshBootstrap.ensureLinuxMuxInstalled(
+                    host: host,
+                    remoteArch: arch,
+                    remoteVersion: remoteMuxVersion,
+                    remoteHasGunzip: hasGunzip,
+                    resourcesURL: resourcesURL,
+                    onStatus: { msg in
+                        Task { @MainActor in onStatus(msg) }
+                    }
+                )
+            }.value
         }
         let localVersion = try await net(["version"])
         guard lines[4] != localVersion else { return }
@@ -724,7 +759,6 @@ final class RemoteAccess {
             throw RemoteAccessError("This cTerm build has no cterm-net for Linux \(arch). Run Scripts/build-net.sh and rebuild.")
         }
         onStatus("Installing cterm-net on \(host)…")
-        let hasGunzip = lines[2] == "gz"
         try await Task.detached {
             try MuxSshBootstrap.uploadBinary(host: host, localURL: binary, name: "cterm-net", remoteHasGunzip: hasGunzip)
         }.value

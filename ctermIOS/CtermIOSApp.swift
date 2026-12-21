@@ -46,7 +46,7 @@ struct CtermIOSApp: App {
         WindowGroup {
             Group {
                 if coordinator.isLoading {
-                    ProgressView("Loading swarm…")
+                    ProgressView("Loading mesh…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(TspIosPalette.canvasBg)
                 } else {
@@ -65,9 +65,9 @@ struct CtermIOSApp: App {
                         )
                     case .none:
                         ContentUnavailableView {
-                            Label("Swarm Status Unavailable", systemImage: "exclamationmark.triangle")
+                            Label("Mesh Status Unavailable", systemImage: "exclamationmark.triangle")
                         } description: {
-                            Text(coordinator.errorMessage ?? "Could not read local swarm state.")
+                            Text(coordinator.errorMessage ?? "Could not read local mesh state.")
                         } actions: {
                             Button("Retry") {
                                 Task { await coordinator.loadInitialState() }

@@ -65,7 +65,7 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
 
     private static let maxPeersScrollHeight: CGFloat = 260
 
-    private let peersHeading = NSTextField(labelWithString: "Swarm Servers")
+    private let peersHeading = NSTextField(labelWithString: "Mesh Servers")
     private let peersScrollView = NSScrollView()
     private var peersScrollHeightConstraint: NSLayoutConstraint?
     private let peersStack = NSStackView()
@@ -75,7 +75,7 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
     private let combo = NSComboBox()
     private let connectButton = NSButton(title: "Connect", target: nil, action: nil)
     private let localButton = NSButton(title: "Local", target: nil, action: nil)
-    private let joinSwarmButton = NSButton(title: "Join Swarm…", target: nil, action: nil)
+    private let joinSwarmButton = NSButton(title: "Join Mesh…", target: nil, action: nil)
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
 
     private var swarmObserver: NSObjectProtocol?
@@ -260,7 +260,7 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
         for peer in peers {
             let button = RecentHostButton(host: peer.name, shortcut: nil)
             button.title = "⇄   \(peer.name)"
-            button.toolTip = "Swarm host \(peer.name) (\(peer.id.prefix(12))…)"
+            button.toolTip = "Mesh host \(peer.name) (\(peer.id.prefix(12))…)"
             button.widthAnchor.constraint(equalToConstant: Self.panelWidth).isActive = true
             button.onPress = { [weak self] _ in
                 self?.window?.close()
@@ -275,7 +275,7 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
         peersScrollView.isHidden = peers.isEmpty
         peersScrollHeightConstraint?.constant = peers.isEmpty ? 0 : min(contentHeight, Self.maxPeersScrollHeight)
         if isJoiningSwarm {
-            peersStatusLabel.stringValue = "Joining swarm… Waiting for approval on the inviting Mac."
+            peersStatusLabel.stringValue = "Joining mesh… Waiting for approval on the inviting Mac."
             peersStatusLabel.isHidden = false
             joinSwarmButton.isHidden = false
             joinSwarmButton.isEnabled = false
@@ -284,7 +284,7 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
                 peersStatusLabel.stringValue = err
                 peersStatusLabel.isHidden = false
             } else if peers.isEmpty {
-                peersStatusLabel.stringValue = "No other hosting servers in the swarm yet."
+                peersStatusLabel.stringValue = "No other hosting servers in the mesh yet."
                 peersStatusLabel.isHidden = false
             } else {
                 peersStatusLabel.stringValue = ""

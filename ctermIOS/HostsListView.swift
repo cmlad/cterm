@@ -43,7 +43,7 @@ final class HostsRefreshController {
                     self.errorBanner = nil
                     self.onStatusUpdated(updated)
                 case .unjoined:
-                    self.errorBanner = "This device is no longer part of a swarm."
+                    self.errorBanner = "This device is no longer part of a mesh."
                 }
             } catch CtermNetError.cancelled {
                 guard let self, gen == self.generation else { return }
@@ -107,7 +107,7 @@ struct HostsListView: View {
                 ContentUnavailableView(
                     "No Serving Hosts",
                     systemImage: "server.rack",
-                    description: Text("Pull to refresh once a Mac or Linux host in your swarm is serving.")
+                    description: Text("Pull to refresh once a Mac or Linux host in your mesh is serving.")
                 )
             } else {
                 Section("Hosts") {

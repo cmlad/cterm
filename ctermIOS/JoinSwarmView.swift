@@ -70,7 +70,7 @@ struct JoinSwarmView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Join Code") {
+                Section("Join URL") {
                     TextField("cterm://pair?v=2…", text: $joinCode, axis: .vertical)
                         .font(.system(.footnote, design: .monospaced))
                         .autocorrectionDisabled()
@@ -141,7 +141,7 @@ struct JoinSwarmView: View {
                         Button {
                             startJoin()
                         } label: {
-                            Text("Join Swarm")
+                            Text("Join Mesh")
                                 .frame(maxWidth: .infinity)
                                 .fontWeight(.semibold)
                         }
@@ -149,7 +149,7 @@ struct JoinSwarmView: View {
                     }
                 }
             }
-            .navigationTitle("Join Swarm")
+            .navigationTitle("Join Mesh")
             .onAppear {
                 if controller.errorMessage == nil { controller.errorMessage = initialError }
                 loadNodeFingerprint()

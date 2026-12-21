@@ -354,7 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 )
                 ensureConnectPanelController().present()
             } catch {
-                let failure = NSAlert.forError(error, title: "Could Not Join Swarm")
+                let failure = NSAlert.forError(error, title: "Could Not Join Mesh")
                 failure.runModal()
             }
         }

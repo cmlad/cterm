@@ -87,6 +87,40 @@ nonisolated enum MuxSshBootstrap {
         }.value
     }
 
+    /// Ensures `cterm-mux` (matching `MuxProtocolVersion.daemonBuildTag`) and its systemd user
+    /// unit are installed on a Linux host over SSH.
+    static func ensureLinuxMuxInstalled(
+        host: String,
+        remoteArch: String,
+        remoteVersion: String,
+        remoteHasGunzip: Bool,
+        resourcesURL: URL?,
+        onStatus: @escaping @Sendable (String) -> Void
+    ) throws {
+        if remoteVersion != MuxProtocolVersion.daemonBuildTag {
+            let localBinaryURL = try resolveLocalBinary(
+                host: host,
+                remoteOS: "Linux",
+                remoteArch: remoteArch,
+                remoteVersion: remoteVersion,
+                resourcesURL: resourcesURL,
+                macHelperURL: nil
+            )
+            onStatus(
+                remoteVersion.isEmpty || remoteVersion == "none"
+                    ? "Installing cterm-mux on \(host) (Linux \(remoteArch))…"
+                    : "Updating cterm-mux on \(host): \(remoteVersion) → \(MuxProtocolVersion.daemonBuildTag)…"
+            )
+            try uploadBinary(host: host, localURL: localBinaryURL, name: "cterm-mux", remoteHasGunzip: remoteHasGunzip)
+        }
+        onStatus("Ensuring cterm-mux user service on \(host)…")
+        _ = try? runSshCommand(
+            host: host,
+            command: "/bin/sh -s",
+            stdinData: Data(MuxSshRemoteScripts.linuxUserServiceInstallCommand().utf8)
+        )
+    }
+
     /// Installs `localURL` as `~/.local/bin/<name>` on `host` (atomically; gzipped on the wire
     /// when the host has gunzip). `name` must be a plain file name.
     static func uploadBinary(host: String, localURL: URL, name: String, remoteHasGunzip: Bool) throws {

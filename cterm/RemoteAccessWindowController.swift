@@ -1,8 +1,8 @@
 import AppKit
-import CoreImage.CIFilterBuiltins
 
-/// File › Remote Access…: swarm relay setup, immediate join QR/URL when hosting,
-/// explicit fingerprint confirmation, live Swarm Members with Kick, and adding Linux servers.
+/// File › Remote Access…: Mesh relay setup/removal, one-click Copy Join URL with
+/// fingerprint confirmation, live Members list with Kick, hosting toggle, and
+/// direct Linux server setup over SSH.
 @MainActor
 final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private static var shared: RemoteAccessWindowController?
@@ -11,7 +11,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let controller = shared ?? RemoteAccessWindowController()
         shared = controller
         controller.isWindowOpen = true
-        controller.refresh(startOfferIfHosting: true)
+        controller.refresh(refreshRemoteStatus: true)
         controller.window?.center()
         controller.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -20,50 +20,76 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     static func contentForInspection(pairingCode: String? = nil) -> NSView {
         let controller = shared ?? RemoteAccessWindowController()
         shared = controller
-        controller.refresh(startOfferIfHosting: false)
-        if let pairingCode { controller.showCode(pairingCode) }
+        controller.refresh(refreshRemoteStatus: false)
+        if let pairingCode {
+            controller.pairingCode = pairingCode
+            controller.setStatus(controller.joinStatus, "Join URL copied. Waiting for joining device…")
+        }
         let view = controller.window!.contentView!
         view.layoutSubtreeIfNeeded()
         return view
     }
 
-    private static let width: CGFloat = 520
+    private static let width: CGFloat = 440
 
     private let access = RemoteAccess.shared
 
-    // Relay setup
+    // Mesh section — unconfigured
+    private let meshSetupNote = RemoteAccessWindowController.note(
+        "Set up a Linux relay server (TCP/UDP \(RemoteAccess.relayPort), TCP \(RemoteAccess.relayControlPort)) or join an existing mesh."
+    )
     private let relayHostField = NSTextField()
     private let relayButton = NSButton(title: "Set Up", target: nil, action: nil)
-    private var relaySetupRow: NSStackView?
-    private let relayStatus = RemoteAccessWindowController.status()
+    private var relaySetupRow: NSStackView!
+    private let joinExistingNote = NSTextField(labelWithString: "Already have a mesh?")
+    private let joinMeshButton = NSButton(title: "Join Existing…", target: nil, action: nil)
+    private var joinExistingRow: NSStackView!
+    private let meshSetupStatus = RemoteAccessWindowController.status()
 
-    // Hosting + immediate join QR/URL + Swarm Members
-    private let hostingCheckbox = NSButton(checkboxWithTitle: "Allow access to this Mac", target: nil, action: nil)
-    private let joinUrlField = NSTextField(labelWithString: "")
-    private let copyButton = NSButton(title: "Copy URL", target: nil, action: nil)
-    private let newCodeButton = NSButton(title: "New Join Code", target: nil, action: nil)
-    private let joinSwarmButton = NSButton(title: "Join Existing Swarm…", target: nil, action: nil)
-    private let qrView = NSImageView()
-    private var pairingCode: String?
-    private let macStatus = RemoteAccessWindowController.status()
-    private let membersHeading = RemoteAccessWindowController.note("Swarm Members")
+    // Mesh section — configured
+    private let relayCard = CardContainerView()
+    private let relayDot = NSView()
+    private let relayAddressLabel = NSTextField(labelWithString: "")
+    private let removeRelayButton = NSButton(title: "Remove", target: nil, action: nil)
+
+    private var joinActionRow: NSStackView!
+    private let copyJoinButton = NSButton(title: "Copy Join URL", target: nil, action: nil)
+    private let joinStatus = RemoteAccessWindowController.status()
+
+    private var membersHeaderRow: NSStackView!
+    private let membersHeading = NSTextField(labelWithString: "Members")
+    private let membersEpochLabel = NSTextField(labelWithString: "")
+    private let membersCard = CardContainerView()
     private let membersStack = NSStackView()
 
+    // Hosting toggle
+    private let hostingCheckbox = NSButton(
+        checkboxWithTitle: "Allow other members to connect to this Mac",
+        target: nil,
+        action: nil
+    )
+    private let hostingStatus = RemoteAccessWindowController.status()
+
     // Linux server setup
+    private let linuxHeading = RemoteAccessWindowController.heading("Add a Linux Server")
+    private let linuxNote = RemoteAccessWindowController.note(
+        "Installs cterm-mux and cterm-net over SSH, admits the server, and starts serving."
+    )
     private let linuxHostField = NSTextField()
     private let linuxButton = NSButton(title: "Add Server", target: nil, action: nil)
     private let linuxStatus = RemoteAccessWindowController.status()
 
+    private var pairingCode: String?
     private var pairingTask: Task<Void, Never>?
     private var offerGeneration: UInt64 = 0
     private var isWindowOpen = false
     private var lastOfferDeniedLabel: String?
-    private weak var activeButton: NSButton?
     private var swarmObserver: NSObjectProtocol?
+    private weak var activeButton: NSButton?
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: Self.width + 40, height: 520),
+            contentRect: NSRect(x: 0, y: 0, width: Self.width + 40, height: 480),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -88,71 +114,117 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     private func buildContent(in window: NSWindow) {
+        // Unconfigured relay controls
         relayHostField.placeholderString = "SSH host, e.g. devbox-cterm-relay"
         relayButton.target = self
         relayButton.action = #selector(setUpRelay)
+        relayButton.bezelStyle = .rounded
+        relayButton.keyEquivalent = ""
 
-        hostingCheckbox.target = self
-        hostingCheckbox.action = #selector(toggleHosting)
-        copyButton.target = self
-        copyButton.action = #selector(copyCode)
-        newCodeButton.target = self
-        newCodeButton.action = #selector(generateNewJoinCode)
-        joinSwarmButton.target = self
-        joinSwarmButton.action = #selector(promptJoinSwarm)
+        joinExistingNote.textColor = .secondaryLabelColor
+        joinExistingNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        joinMeshButton.target = self
+        joinMeshButton.action = #selector(promptJoinMesh)
 
-        joinUrlField.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-        joinUrlField.lineBreakMode = .byTruncatingMiddle
-        joinUrlField.isSelectable = true
-        joinUrlField.widthAnchor.constraint(equalToConstant: Self.width).isActive = true
-        joinUrlField.isHidden = true
+        relaySetupRow = Self.fieldButtonRow(relayHostField, relayButton, totalWidth: Self.width)
+        joinExistingRow = Self.spacedRow(leading: joinExistingNote, trailing: joinMeshButton, totalWidth: Self.width)
 
-        qrView.imageScaling = .scaleProportionallyUpOrDown
-        qrView.widthAnchor.constraint(equalToConstant: 240).isActive = true
-        qrView.heightAnchor.constraint(equalToConstant: 240).isActive = true
+        // Configured relay card
+        relayDot.wantsLayer = true
+        relayDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+        relayDot.layer?.cornerRadius = 4
+        relayDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            relayDot.widthAnchor.constraint(equalToConstant: 8),
+            relayDot.heightAnchor.constraint(equalToConstant: 8),
+        ])
+
+        let relayTag = NSTextField(labelWithString: "Relay")
+        relayTag.textColor = .secondaryLabelColor
+        relayTag.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        relayTag.setContentHuggingPriority(.required, for: .horizontal)
+
+        relayAddressLabel.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        relayAddressLabel.lineBreakMode = .byTruncatingMiddle
+        relayAddressLabel.isSelectable = true
+        relayAddressLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        removeRelayButton.target = self
+        removeRelayButton.action = #selector(confirmRemoveRelay)
+        removeRelayButton.controlSize = .small
+        removeRelayButton.setContentHuggingPriority(.required, for: .horizontal)
+
+        let relayCardRow = NSStackView(views: [relayDot, relayTag, relayAddressLabel, NSView(), removeRelayButton])
+        relayCardRow.orientation = .horizontal
+        relayCardRow.alignment = .centerY
+        relayCardRow.spacing = 8
+        relayCardRow.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+        relayCard.setContent(relayCardRow, width: Self.width)
+
+        // Copy Join URL row
+        copyJoinButton.target = self
+        copyJoinButton.action = #selector(copyJoinURL)
+        joinActionRow = NSStackView(views: [copyJoinButton])
+        joinActionRow.orientation = .horizontal
+        joinActionRow.alignment = .centerY
+        joinActionRow.spacing = 8
+
+        // Members header & card
+        membersHeading.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
+        membersHeading.textColor = .secondaryLabelColor
+        membersEpochLabel.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize - 1, weight: .regular)
+        membersEpochLabel.textColor = .tertiaryLabelColor
+        membersHeaderRow = Self.spacedRow(leading: membersHeading, trailing: membersEpochLabel, totalWidth: Self.width)
 
         membersStack.orientation = .vertical
         membersStack.alignment = .leading
-        membersStack.spacing = 4
+        membersStack.spacing = 0
+        membersCard.setContent(membersStack, width: Self.width)
 
+        // Hosting checkbox
+        hostingCheckbox.target = self
+        hostingCheckbox.action = #selector(toggleHosting)
+
+        // Linux server setup
         linuxHostField.placeholderString = "SSH host, e.g. devbox"
         linuxButton.target = self
         linuxButton.action = #selector(setUpLinuxServer)
+        let linuxRow = Self.fieldButtonRow(linuxHostField, linuxButton, totalWidth: Self.width)
 
-        let codeButtons = NSStackView(views: [copyButton, newCodeButton, joinSwarmButton])
-        codeButtons.spacing = 8
+        let meshSection = Self.column(spacing: 10, [
+            Self.heading("Mesh"),
+            meshSetupNote,
+            relaySetupRow,
+            joinExistingRow,
+            meshSetupStatus,
+            relayCard,
+            joinActionRow,
+            joinStatus,
+            membersHeaderRow,
+            membersCard,
+        ])
 
-        let relayRow = Self.row(relayHostField, relayButton)
-        relaySetupRow = relayRow
+        let hostingSection = Self.column(spacing: 6, [
+            hostingCheckbox,
+            hostingStatus,
+        ])
 
-        let stack = Self.column(spacing: 20, [
-            Self.column(spacing: 8, [
-                Self.heading("Swarm Relay"),
-                Self.note("A Linux server all swarm nodes reach. Needs TCP/UDP \(RemoteAccess.relayPort) and TCP \(RemoteAccess.relayControlPort) open."),
-                relayRow,
-                relayStatus,
-            ]),
-            Self.column(spacing: 8, [
-                Self.heading("This Mac & Join Code"),
-                Self.note("When hosting is on, a single-use join QR code and URL appear immediately. Joining requires explicit fingerprint confirmation on this Mac."),
-                hostingCheckbox,
-                codeButtons,
-                joinUrlField,
-                qrView,
-                macStatus,
-                membersHeading,
-                membersStack,
-            ]),
-            Self.column(spacing: 8, [
-                Self.heading("Add a Linux Server to the Swarm"),
-                Self.note("Installs cterm-net over SSH, admits the server to the swarm, and starts serving. Every Mac in the swarm sees it immediately."),
-                Self.row(linuxHostField, linuxButton),
-                linuxStatus,
-            ]),
+        let linuxSection = Self.column(spacing: 8, [
+            linuxHeading,
+            linuxNote,
+            linuxRow,
+            linuxStatus,
+        ])
+
+        let stack = Self.column(spacing: 16, [
+            meshSection,
+            Self.separator(width: Self.width),
+            hostingSection,
+            Self.separator(width: Self.width),
+            linuxSection,
         ])
         stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         window.contentView = stack
-        showCode(nil)
     }
 
     private static func column(spacing: CGFloat, _ views: [NSView]) -> NSStackView {
@@ -172,21 +244,49 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private static func note(_ text: String) -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: text)
         label.textColor = .secondaryLabelColor
+        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         label.widthAnchor.constraint(equalToConstant: width).isActive = true
         return label
     }
 
     private static func status() -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: "")
+        label.textColor = .secondaryLabelColor
+        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         label.widthAnchor.constraint(equalToConstant: width).isActive = true
         label.isHidden = true
         return label
     }
 
-    private static func row(_ field: NSView, _ button: NSView) -> NSStackView {
-        if field is NSTextField { field.widthAnchor.constraint(equalToConstant: 320).isActive = true }
+    private static func separator(width: CGFloat) -> NSBox {
+        let box = NSBox()
+        box.boxType = .separator
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.widthAnchor.constraint(equalToConstant: width).isActive = true
+        return box
+    }
+
+    private static func fieldButtonRow(_ field: NSTextField, _ button: NSButton, totalWidth: CGFloat) -> NSStackView {
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let row = NSStackView(views: [field, button])
+        row.orientation = .horizontal
+        row.alignment = .centerY
         row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.widthAnchor.constraint(equalToConstant: totalWidth).isActive = true
+        return row
+    }
+
+    private static func spacedRow(leading: NSView, trailing: NSView, totalWidth: CGFloat) -> NSStackView {
+        leading.setContentHuggingPriority(.required, for: .horizontal)
+        trailing.setContentHuggingPriority(.required, for: .horizontal)
+        let row = NSStackView(views: [leading, NSView(), trailing])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.widthAnchor.constraint(equalToConstant: totalWidth).isActive = true
         return row
     }
 
@@ -198,31 +298,60 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
 
     private func updateEnrollmentControls() {
         if relayHostField.stringValue.isEmpty { relayHostField.stringValue = access.relayAdminHost ?? "" }
-        setStatus(relayStatus, access.relayURL.map { "Relay: \($0)" } ?? "No relay configured yet.")
         let enrolled = access.isSwarmEnabled
-        hostingCheckbox.state = access.hostingEnabled ? .on : .off
+        let relayURL = access.relayURL
+        let hasRelayOrMesh = enrolled || relayURL != nil
+
+        // Unconfigured controls
+        meshSetupNote.isHidden = hasRelayOrMesh
+        relaySetupRow.isHidden = hasRelayOrMesh
+        joinExistingRow.isHidden = hasRelayOrMesh
+        relayHostField.isEnabled = !hasRelayOrMesh && activeButton !== relayButton
+        relayButton.isEnabled = !hasRelayOrMesh && activeButton !== relayButton
+        joinMeshButton.isEnabled = !hasRelayOrMesh && activeButton !== joinMeshButton
+
+        // Configured relay card
+        relayCard.isHidden = !hasRelayOrMesh
+        relayAddressLabel.stringValue = relayURL ?? "Configured"
+        removeRelayButton.isEnabled = activeButton !== removeRelayButton
+
+        // Copy Join URL row
+        joinActionRow.isHidden = !enrolled
+        let canInvite = enrolled && access.hostingEnabled
+        copyJoinButton.isEnabled = canInvite && activeButton !== copyJoinButton
+        if !enrolled {
+            joinStatus.stringValue = ""
+            joinStatus.isHidden = true
+        } else if !access.hostingEnabled {
+            joinStatus.stringValue = "Turn on “Allow other members to connect to this Mac” below to invite devices."
+            joinStatus.isHidden = false
+        } else if joinStatus.stringValue == "Turn on “Allow other members to connect to this Mac” below to invite devices." {
+            joinStatus.stringValue = ""
+            joinStatus.isHidden = true
+        }
+
+        // Hosting checkbox — never clobber user's click while toggle is in flight
+        if activeButton !== hostingCheckbox {
+            hostingCheckbox.state = access.hostingEnabled ? .on : .off
+        }
         hostingCheckbox.isEnabled = enrolled && activeButton !== hostingCheckbox
-        relaySetupRow?.isHidden = enrolled
-        relayHostField.isEnabled = !enrolled && activeButton !== relayButton
-        relayButton.isEnabled = !enrolled && activeButton !== relayButton
-        joinSwarmButton.isHidden = enrolled
-        newCodeButton.isHidden = !(enrolled && access.hostingEnabled && pairingCode == nil)
+
+        // Linux server controls
+        linuxHeading.textColor = enrolled ? .labelColor : .tertiaryLabelColor
+        linuxNote.textColor = enrolled ? .secondaryLabelColor : .tertiaryLabelColor
         linuxHostField.isEnabled = enrolled && activeButton !== linuxButton
         linuxButton.isEnabled = enrolled && activeButton !== linuxButton
     }
 
-    private func refresh(startOfferIfHosting: Bool) {
+    private func refresh(refreshRemoteStatus: Bool) {
         refreshMembersOnly()
 
-        if startOfferIfHosting && access.isSwarmEnabled {
+        if refreshRemoteStatus && access.isSwarmEnabled {
             Task {
                 await access.refreshSwarmStatus(refresh: true)
                 if let warning = await access.reconcileOutstandingApprovedJoins() {
-                    setStatus(macStatus, warning)
+                    setStatus(joinStatus, warning)
                 }
-            }
-            if access.hostingEnabled && pairingCode == nil && pairingTask == nil {
-                startLiveOffer()
             }
         }
     }
@@ -231,49 +360,81 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         updateEnrollmentControls()
         for view in membersStack.arrangedSubviews { view.removeFromSuperview() }
         guard access.isSwarmEnabled else {
-            membersHeading.isHidden = true
-            membersStack.isHidden = true
+            membersHeaderRow.isHidden = true
+            membersCard.isHidden = true
             fitWindow()
             return
         }
         if let err = access.lastSwarmError, access.latestSwarmStatus == nil {
-            setStatus(macStatus, err)
+            setStatus(joinStatus, err)
         }
         let status = access.latestSwarmStatus
         let selfID = status?.self_id
         let members = status?.members ?? []
-        for member in members {
+
+        for (index, member) in members.enumerated() {
+            if index > 0 {
+                membersStack.addArrangedSubview(Self.separator(width: Self.width))
+            }
             let isSelf = (member.id == selfID)
-            let roleTag = member.role == "admin" ? "Mac" : "Linux"
+            let roleTag: String
+            if member.role == "admin" {
+                roleTag = "Mac"
+            } else if member.serves {
+                roleTag = "Linux"
+            } else {
+                roleTag = "Device"
+            }
             let serveTag = member.serves ? "hosting" : "client"
-            let selfTag = isSelf ? " (this Mac)" : ""
-            let label = NSTextField(labelWithString: "\(member.label)\(selfTag)  •  \(roleTag), \(serveTag)  (\(RemoteAccess.fingerprint(member.id)))")
-            var views: [NSView] = [label]
+
+            let nameLabel = NSTextField(labelWithString: member.label)
+            nameLabel.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+            nameLabel.lineBreakMode = .byTruncatingTail
+
+            let titleViews: [NSView]
+            if isSelf {
+                let selfLabel = NSTextField(labelWithString: "(this Mac)")
+                selfLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+                selfLabel.textColor = .secondaryLabelColor
+                titleViews = [nameLabel, selfLabel]
+            } else {
+                titleViews = [nameLabel]
+            }
+            let titleRow = NSStackView(views: titleViews)
+            titleRow.orientation = .horizontal
+            titleRow.alignment = .firstBaseline
+            titleRow.spacing = 6
+
+            let metaLabel = NSTextField(
+                labelWithString: "\(roleTag) · \(serveTag) · \(RemoteAccess.fingerprint(member.id))"
+            )
+            metaLabel.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize - 1, weight: .regular)
+            metaLabel.textColor = .secondaryLabelColor
+
+            let leftCol = Self.column(spacing: 2, [titleRow, metaLabel])
+
+            var rowViews: [NSView] = [leftCol, NSView()]
             if !isSelf {
                 let kick = NSButton(title: "Kick", target: self, action: #selector(kickMember(_:)))
                 kick.identifier = NSUserInterfaceItemIdentifier(member.id)
                 kick.toolTip = member.label
                 kick.controlSize = .small
-                views.append(kick)
+                kick.setContentHuggingPriority(.required, for: .horizontal)
+                rowViews.append(kick)
             }
-            let row = NSStackView(views: views)
+            let row = NSStackView(views: rowViews)
+            row.orientation = .horizontal
+            row.alignment = .centerY
             row.spacing = 8
+            row.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+            row.translatesAutoresizingMaskIntoConstraints = false
+            row.widthAnchor.constraint(equalToConstant: Self.width).isActive = true
             membersStack.addArrangedSubview(row)
         }
-        membersHeading.stringValue = status.map { "Swarm Members (epoch \($0.epoch ?? 0))" } ?? "Swarm Members"
-        membersHeading.isHidden = members.isEmpty
-        membersStack.isHidden = members.isEmpty
-        fitWindow()
-    }
 
-    private func showCode(_ code: String?) {
-        pairingCode = code
-        qrView.isHidden = (code == nil)
-        copyButton.isHidden = (code == nil)
-        joinUrlField.isHidden = (code == nil)
-        joinUrlField.stringValue = code ?? ""
-        qrView.image = code.flatMap(Self.qrImage)
-        newCodeButton.isHidden = !(access.isSwarmEnabled && access.hostingEnabled && code == nil)
+        membersEpochLabel.stringValue = status.map { "epoch \($0.epoch ?? 0)" } ?? ""
+        membersHeaderRow.isHidden = members.isEmpty
+        membersCard.isHidden = members.isEmpty
         fitWindow()
     }
 
@@ -283,23 +444,17 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         window.setContentSize(content.fittingSize)
     }
 
-    private static func qrImage(_ text: String) -> NSImage? {
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(text.utf8)
-        filter.correctionLevel = "M"
-        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 5, y: 5)) else { return nil }
-        let rep = NSCIImageRep(ciImage: output)
-        let image = NSImage(size: rep.size)
-        image.addRepresentation(rep)
-        return image
-    }
-
-    private func startLiveOffer() {
+    private func startLiveOfferAndCopy() {
         guard isWindowOpen else { return }
         pairingTask?.cancel()
         offerGeneration &+= 1
         let gen = offerGeneration
         lastOfferDeniedLabel = nil
+        pairingCode = nil
+        activeButton = copyJoinButton
+        copyJoinButton.isEnabled = false
+        setStatus(joinStatus, "Generating join URL…")
+
         pairingTask = Task { [weak self] in
             guard let self, self.offerGeneration == gen, self.isWindowOpen, !Task.isCancelled else { return }
             do {
@@ -311,8 +466,12 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                             return
                         }
                         guard self.offerGeneration == gen else { return }
-                        self.showCode(code)
-                        self.setStatus(self.macStatus, "Scan or paste this URL on another Mac on the same network. Single-use, valid for 10 minutes.")
+                        self.pairingCode = code
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(code, forType: .string)
+                        if self.activeButton === self.copyJoinButton { self.activeButton = nil }
+                        self.copyJoinButton.isEnabled = self.access.isSwarmEnabled && self.access.hostingEnabled
+                        self.setStatus(self.joinStatus, "Join URL copied. Waiting for joining device… (single-use, 10 min)")
                     },
                     onPending: { [weak self] pending in
                         guard let self, self.offerGeneration == gen, self.isWindowOpen else { return }
@@ -320,21 +479,25 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                     }
                 )
                 guard self.offerGeneration == gen else { return }
-                self.showCode(nil)
+                self.pairingCode = nil
+                if self.activeButton === self.copyJoinButton { self.activeButton = nil }
+                self.copyJoinButton.isEnabled = self.access.isSwarmEnabled && self.access.hostingEnabled
                 if let joined {
                     self.access.clearOutstandingApprovedJoin(id: joined.id)
-                    self.setStatus(self.macStatus, "Admitted \(joined.label) (\(RemoteAccess.fingerprint(joined.id))) to the swarm. Click New Join Code to add another Mac.")
+                    self.setStatus(self.joinStatus, "Admitted \(joined.label) (\(RemoteAccess.fingerprint(joined.id))) to the mesh.")
                 } else if let deniedLabel = self.lastOfferDeniedLabel {
-                    self.setStatus(self.macStatus, "Denied join request from \(deniedLabel) and invalidated the join code.")
+                    self.setStatus(self.joinStatus, "Denied join request from \(deniedLabel) and invalidated the join URL.")
                 } else if let warning = await self.access.reconcileOutstandingApprovedJoins() {
-                    self.setStatus(self.macStatus, warning)
+                    self.setStatus(self.joinStatus, warning)
                 } else {
-                    self.setStatus(self.macStatus, "Join code ended or expired. Click New Join Code to create another.")
+                    self.setStatus(self.joinStatus, "Join URL expired. Click Copy Join URL to create another.")
                 }
             } catch {
                 guard self.offerGeneration == gen else { return }
-                self.showCode(nil)
-                self.setStatus(self.macStatus, error.localizedDescription)
+                self.pairingCode = nil
+                if self.activeButton === self.copyJoinButton { self.activeButton = nil }
+                self.copyJoinButton.isEnabled = self.access.isSwarmEnabled && self.access.hostingEnabled
+                self.setStatus(self.joinStatus, error.localizedDescription)
             }
             if self.offerGeneration == gen {
                 self.pairingTask = nil
@@ -346,13 +509,13 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private func confirmPendingJoin(_ pending: PendingJoin) {
         let fp = RemoteAccess.fingerprint(pending.id)
         let alert = NSAlert()
-        alert.messageText = "Allow “\(pending.label)” to Join Swarm?"
+        alert.messageText = "Allow “\(pending.label)” to Join Mesh?"
         alert.informativeText = """
         Device Fingerprint: \(fp)
         Role: Admin (Mac)
         Hosting: \(pending.serves ? "Yes" : "No")
 
-        Verify this fingerprint matches the joining Mac’s screen. Approving grants Admin authority to admit or kick members and reciprocal terminal access to all hosting swarm members. Denying immediately invalidates this join code.
+        Verify this fingerprint matches the joining device’s screen. Approving grants Admin authority to admit or kick members and reciprocal terminal access to all hosting mesh members. Denying immediately invalidates this join URL.
         """
         alert.addButton(withTitle: "Deny")
         alert.addButton(withTitle: "Allow")
@@ -367,11 +530,11 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             do {
                 try await access.decideJoinOffer(secret: pending.secret, id: pending.id, approve: approve)
                 if !approve {
-                    showCode(nil)
-                    setStatus(macStatus, "Denied join request from \(pending.label) and invalidated the join code.")
+                    pairingCode = nil
+                    setStatus(joinStatus, "Denied join request from \(pending.label) and invalidated the join URL.")
                 }
             } catch {
-                setStatus(macStatus, error.localizedDescription)
+                setStatus(joinStatus, error.localizedDescription)
             }
         }
     }
@@ -379,8 +542,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private func run(
         _ button: NSButton,
         status: NSTextField,
-        startOfferAfter: Bool = false,
-        _ work: @escaping @MainActor (@escaping (String) -> Void) async throws -> String
+        _ work: @escaping @MainActor (@escaping @MainActor (String) -> Void) async throws -> String
     ) {
         activeButton = button
         button.isEnabled = false
@@ -393,17 +555,46 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             }
             if activeButton === button { activeButton = nil }
             button.isEnabled = true
-            refresh(startOfferIfHosting: startOfferAfter && isWindowOpen)
+            refresh(refreshRemoteStatus: false)
             setStatus(status, result)
         }
     }
 
     @objc private func setUpRelay() {
         let host = relayHostField.stringValue
-        run(relayButton, status: relayStatus, startOfferAfter: true) { [access] progress in
+        run(relayButton, status: meshSetupStatus) { [access] progress in
             let warning = try await access.setUpRelay(sshHost: host, ip: "", onStatus: progress)
-            return warning ?? "Relay and swarm ready: \(access.relayURL ?? host)."
+            return warning ?? ""
         }
+    }
+
+    @objc private func confirmRemoveRelay() {
+        let alert = NSAlert()
+        alert.messageText = "Remove Relay and Leave Mesh?"
+        alert.informativeText = "This stops remote hosting on this Mac and clears its local relay and mesh configuration. Other devices in the mesh are unaffected."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        pairingTask?.cancel()
+        pairingTask = nil
+        pairingCode = nil
+        run(removeRelayButton, status: meshSetupStatus) { [access] _ in
+            await access.removeRelayAndLeaveMesh()
+            return ""
+        }
+    }
+
+    @objc private func copyJoinURL() {
+        guard access.isSwarmEnabled, access.hostingEnabled else { return }
+        if let code = pairingCode, pairingTask != nil {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(code, forType: .string)
+            setStatus(joinStatus, "Join URL copied. Waiting for joining device… (single-use, 10 min)")
+            return
+        }
+        startLiveOfferAndCopy()
     }
 
     @objc private func toggleHosting() {
@@ -411,25 +602,14 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         if !enabled {
             pairingTask?.cancel()
             pairingTask = nil
-            showCode(nil)
+            pairingCode = nil
         }
-        run(hostingCheckbox, status: macStatus, startOfferAfter: enabled) { [access] _ in
+        setStatus(hostingStatus, enabled ? "Starting remote access…" : "Stopping remote access…")
+        run(hostingCheckbox, status: hostingStatus) { [access] _ in
             try await access.setHostingEnabled(enabled)
-            guard enabled else { return "Hosting disabled. Other nodes can no longer connect to this Mac." }
-            return await Task.detached { RemoteAccess.firewallWarning() }.value
-                ?? "Hosting enabled. Join QR and URL are ready."
+            guard enabled else { return "" }
+            return await Task.detached { RemoteAccess.firewallWarning() }.value ?? ""
         }
-    }
-
-    @objc private func copyCode() {
-        guard let pairingCode else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(pairingCode, forType: .string)
-    }
-
-    @objc private func generateNewJoinCode() {
-        guard access.isSwarmEnabled, access.hostingEnabled else { return }
-        startLiveOffer()
     }
 
     private static func parseJoinPreview(_ code: String) -> (inviterID: String, inviterName: String)? {
@@ -474,11 +654,11 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let localFP = localID.isEmpty ? "(unavailable)" : RemoteAccess.fingerprint(localID)
 
         let step1 = NSAlert()
-        step1.messageText = "Join Existing Swarm"
+        step1.messageText = "Join Existing Mesh"
         step1.informativeText = """
         This Mac’s Fingerprint: \(localFP)
 
-        Open File › Remote Access… on a hosting Mac in the swarm and paste its join URL below. Compare this Mac’s fingerprint on the inviting Mac when prompted.
+        Open File › Remote Access… on a hosting Mac in the mesh, click Copy Join URL, and paste it below. Compare this Mac’s fingerprint on the inviting Mac when prompted.
         """
         step1.addButton(withTitle: "Continue")
         step1.addButton(withTitle: "Cancel")
@@ -499,17 +679,17 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let inviterFP = RemoteAccess.fingerprint(preview.inviterID)
 
         let step2 = NSAlert()
-        step2.messageText = "Confirm Swarm Invitation"
+        step2.messageText = "Confirm Mesh Invitation"
         step2.informativeText = """
         Inviter: \(preview.inviterName)
         Inviter Fingerprint: \(inviterFP)
         This Mac’s Fingerprint: \(localFP)
 
-        Joining grants this Mac Admin authority to admit or kick members and grants reciprocal terminal access to any swarm members that enable hosting.
+        Joining grants this Mac Admin authority to admit or kick members and grants reciprocal terminal access to any mesh members that enable hosting.
         """
         step2.addButton(withTitle: "Cancel")
         step2.addButton(withTitle: "Join")
-        let hostToggle = NSButton(checkboxWithTitle: "Allow other swarm members to connect to this Mac", target: nil, action: nil)
+        let hostToggle = NSButton(checkboxWithTitle: "Allow other members to connect to this Mac", target: nil, action: nil)
         hostToggle.state = .off
         hostToggle.sizeToFit()
         step2.accessoryView = hostToggle
@@ -517,17 +697,17 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         return (code, preview.inviterID, hostToggle.state == .on)
     }
 
-    @objc private func promptJoinSwarm() {
+    @objc private func promptJoinMesh() {
         Task { @MainActor in
             guard let req = await Self.promptJoinSwarmRequest() else { return }
-            run(joinSwarmButton, status: macStatus, startOfferAfter: req.serves) { [access] progress in
-                progress("Joining swarm… Waiting for approval on the inviting Mac.")
+            setStatus(meshSetupStatus, "Joining mesh… Waiting for approval on the inviting Mac.")
+            run(joinMeshButton, status: meshSetupStatus) { [access] _ in
                 let status = try await access.joinSwarm(
                     code: req.code,
                     expectedInviterID: req.expectedInviterID,
                     serves: req.serves
                 )
-                return "Joined swarm (epoch \(status.epoch ?? 0)). Open File › Connect to Server… to see all servers."
+                return "Joined mesh (epoch \(status.epoch ?? 0)). Open File › Connect to Server… to see all servers."
             }
         }
     }
@@ -536,15 +716,15 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         guard let id = sender.identifier?.rawValue else { return }
         let name = sender.toolTip ?? String(id.prefix(12))
         let alert = NSAlert()
-        alert.messageText = "Kick “\(name)” from the Swarm?"
-        alert.informativeText = "This permanently revokes \(name)’s cterm-net identity (\(RemoteAccess.fingerprint(id))) across every node in the swarm—even if it is currently offline—so no future cterm-net connections can be made to or from it. It does not undo commands previously run via shell access."
+        alert.messageText = "Kick “\(name)” from the Mesh?"
+        alert.informativeText = "This permanently revokes \(name)’s cterm-net identity (\(RemoteAccess.fingerprint(id))) across every node in the mesh—even if it is currently offline—so no future cterm-net connections can be made to or from it. It does not undo commands previously run via shell access."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Kick")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        run(sender, status: macStatus) { [access] _ in
+        run(sender, status: joinStatus) { [access] _ in
             _ = try await access.kickMember(id: id)
-            return "Kicked \(name) from the swarm."
+            return "Kicked \(name) from the mesh."
         }
     }
 
@@ -552,7 +732,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let host = linuxHostField.stringValue
         run(linuxButton, status: linuxStatus) { [access] progress in
             let peer = try await access.enableLinuxHost(sshHost: host, onStatus: progress)
-            return "\(peer.name) joined the swarm. Open File › Connect to Server… on any Mac."
+            return "\(peer.name) joined the mesh. Open File › Connect to Server… on any Mac."
         }
     }
 
@@ -561,12 +741,50 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         offerGeneration &+= 1
         pairingTask?.cancel()
         pairingTask = nil
+        pairingCode = nil
         access.cancelPairing()
-        showCode(nil)
         if !access.outstandingApprovedJoins.isEmpty {
             Task { [access] in
                 _ = await access.reconcileOutstandingApprovedJoins()
             }
         }
+    }
+}
+
+private final class CardContainerView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.borderWidth = 1
+        updateLayerColors()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateLayerColors()
+    }
+
+    private func updateLayerColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderColor = NSColor.separatorColor.cgColor
+            layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.5).cgColor
+        }
+    }
+
+    func setContent(_ content: NSView, width: CGFloat) {
+        content.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(content)
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: width),
+            content.leadingAnchor.constraint(equalTo: leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor),
+            content.topAnchor.constraint(equalTo: topAnchor),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
     }
 }

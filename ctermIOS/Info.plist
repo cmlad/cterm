@@ -25,7 +25,7 @@
 		<string>_iroh._udp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>cTerm uses your local network to join your swarm directly and connect to nearby swarm hosts with low latency.</string>
+	<string>cTerm uses your local network to join your mesh directly and connect to nearby mesh hosts with low latency.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
