@@ -58,6 +58,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private var offerGeneration: UInt64 = 0
     private var isWindowOpen = false
     private var lastOfferDeniedLabel: String?
+    private weak var activeButton: NSButton?
     private var swarmObserver: NSObjectProtocol?
 
     private init() {
@@ -195,23 +196,25 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         fitWindow()
     }
 
-    private func refresh(startOfferIfHosting: Bool) {
+    private func updateEnrollmentControls() {
         if relayHostField.stringValue.isEmpty { relayHostField.stringValue = access.relayAdminHost ?? "" }
         setStatus(relayStatus, access.relayURL.map { "Relay: \($0)" } ?? "No relay configured yet.")
         let enrolled = access.isSwarmEnabled
         hostingCheckbox.state = access.hostingEnabled ? .on : .off
-        hostingCheckbox.isEnabled = enrolled
+        hostingCheckbox.isEnabled = enrolled && activeButton !== hostingCheckbox
         relaySetupRow?.isHidden = enrolled
-        relayHostField.isEnabled = !enrolled
-        relayButton.isEnabled = !enrolled
+        relayHostField.isEnabled = !enrolled && activeButton !== relayButton
+        relayButton.isEnabled = !enrolled && activeButton !== relayButton
         joinSwarmButton.isHidden = enrolled
         newCodeButton.isHidden = !(enrolled && access.hostingEnabled && pairingCode == nil)
-        linuxHostField.isEnabled = enrolled
-        linuxButton.isEnabled = enrolled
+        linuxHostField.isEnabled = enrolled && activeButton !== linuxButton
+        linuxButton.isEnabled = enrolled && activeButton !== linuxButton
+    }
 
+    private func refresh(startOfferIfHosting: Bool) {
         refreshMembersOnly()
 
-        if startOfferIfHosting && enrolled {
+        if startOfferIfHosting && access.isSwarmEnabled {
             Task {
                 await access.refreshSwarmStatus(refresh: true)
                 if let warning = await access.reconcileOutstandingApprovedJoins() {
@@ -225,6 +228,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func refreshMembersOnly() {
+        updateEnrollmentControls()
         for view in membersStack.arrangedSubviews { view.removeFromSuperview() }
         guard access.isSwarmEnabled else {
             membersHeading.isHidden = true
@@ -378,6 +382,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         startOfferAfter: Bool = false,
         _ work: @escaping @MainActor (@escaping (String) -> Void) async throws -> String
     ) {
+        activeButton = button
         button.isEnabled = false
         Task {
             let result: String
@@ -386,6 +391,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             } catch {
                 result = error.localizedDescription
             }
+            if activeButton === button { activeButton = nil }
             button.isEnabled = true
             refresh(startOfferIfHosting: startOfferAfter && isWindowOpen)
             setStatus(status, result)
@@ -514,7 +520,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     @objc private func promptJoinSwarm() {
         Task { @MainActor in
             guard let req = await Self.promptJoinSwarmRequest() else { return }
-            run(joinSwarmButton, status: macStatus) { [access] _ in
+            run(joinSwarmButton, status: macStatus, startOfferAfter: req.serves) { [access] progress in
+                progress("Joining swarm… Waiting for approval on the inviting Mac.")
                 let status = try await access.joinSwarm(
                     code: req.code,
                     expectedInviterID: req.expectedInviterID,

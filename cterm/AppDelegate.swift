@@ -112,9 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             if noActivate {
                 NSLog("cterm(no-activate): startup error: %@", error.localizedDescription)
             } else {
-                let alert = NSAlert(error: error)
-                alert.alertStyle = .critical
-                alert.messageText = "cTerm Could Not Start"
+                let alert = NSAlert.forError(error, title: "cTerm Could Not Start", style: .critical)
                 alert.runModal()
             }
             NSApp.terminate(nil)
@@ -346,6 +344,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private func joinSwarmPrompt() {
         Task { @MainActor in
             guard let req = await RemoteAccessWindowController.promptJoinSwarmRequest() else { return }
+            connectPanelController?.setJoiningSwarm(true)
+            defer { connectPanelController?.setJoiningSwarm(false) }
             do {
                 _ = try await RemoteAccess.shared.joinSwarm(
                     code: req.code,
@@ -354,8 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 )
                 ensureConnectPanelController().present()
             } catch {
-                let failure = NSAlert(error: error)
-                failure.messageText = "Could Not Join Swarm"
+                let failure = NSAlert.forError(error, title: "Could Not Join Swarm")
                 failure.runModal()
             }
         }
@@ -409,8 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             do {
                 try await session.muxClient.restartRemoteDaemon()
             } catch {
-                let alert = NSAlert(error: error)
-                alert.messageText = "Could Not Restart the Server on \(host)"
+                let alert = NSAlert.forError(error, title: "Could Not Restart the Server on \(host)")
                 alert.runModal()
             }
         }
@@ -438,8 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     NSLog("cterm(no-activate): restart server failed: %@", error.localizedDescription)
                     return
                 }
-                let alert = NSAlert(error: error)
-                alert.messageText = "Could Not Restart the Server"
+                let alert = NSAlert.forError(error, title: "Could Not Restart the Server")
                 alert.runModal()
             }
         }
@@ -454,8 +451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 NSLog("cterm(no-activate): invalid hostname '%@': %@", rawHost, error.localizedDescription)
                 return
             }
-            let alert = NSAlert(error: error)
-            alert.messageText = "Invalid Hostname"
+            let alert = NSAlert.forError(error, title: "Invalid Hostname")
             alert.runModal()
             return
         }
@@ -906,5 +902,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let ctrlAlternate = menu.addItem(withTitle: title, action: action, keyEquivalent: equivalent)
         ctrlAlternate.keyEquivalentModifierMask = [.command, .control]
         ctrlAlternate.isAlternate = true
+    }
+}
+
+extension NSAlert {
+    /// Creates an error alert with a custom title while preserving `error.localizedDescription`
+    /// (and any `localizedRecoverySuggestion`) in `informativeText`.
+    static func forError(_ error: Error, title: String, style: NSAlert.Style = .warning) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = style
+        alert.messageText = title
+        let nsError = error as NSError
+        let parts = [error.localizedDescription, nsError.localizedRecoverySuggestion ?? ""]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        alert.informativeText = parts.joined(separator: "\n\n")
+        return alert
     }
 }

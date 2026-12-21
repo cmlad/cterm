@@ -173,8 +173,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                 NSLog("cterm(no-activate): could not create terminal: %@", error.localizedDescription)
                 return
             }
-            let alert = NSAlert(error: error)
-            alert.messageText = "Could Not Create Terminal"
+            let alert = NSAlert.forError(error, title: "Could Not Create Terminal")
             if let window = NSApp.keyWindow { alert.beginSheetModal(for: window) }
             else { alert.runModal() }
         }
@@ -1021,14 +1020,14 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             }
             return
         }
-        let alert = NSAlert(error: error)
-        alert.alertStyle = .warning
-        if let remoteHost {
-            alert.messageText = "Could Not Connect to \(remoteHost)"
+        let alert = NSAlert.forError(
+            error,
+            title: remoteHost.map { "Could Not Connect to \($0)" } ?? "Multiplexer Connection Failed"
+        )
+        if remoteHost != nil {
             alert.addButton(withTitle: "Retry")
             alert.addButton(withTitle: "Close")
         } else {
-            alert.messageText = "Multiplexer Connection Failed"
             alert.addButton(withTitle: "Retry")
             alert.addButton(withTitle: "Quit")
         }

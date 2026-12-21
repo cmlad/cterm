@@ -79,6 +79,7 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
 
     private var swarmObserver: NSObjectProtocol?
+    private var isJoiningSwarm = false
     private(set) var renderedPeerTitles: [String] = []
     private(set) var renderedSshTitles: [String] = []
 
@@ -221,6 +222,11 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
         window?.orderOut(nil)
     }
 
+    func setJoiningSwarm(_ joining: Bool) {
+        isJoiningSwarm = joining
+        reloadPeers()
+    }
+
     private func reloadSsh() {
         for view in sshStack.arrangedSubviews { view.removeFromSuperview() }
         let recent = recentHostsProvider()
@@ -268,7 +274,12 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
         peersStack.frame = NSRect(x: 0, y: 0, width: Self.panelWidth, height: contentHeight)
         peersScrollView.isHidden = peers.isEmpty
         peersScrollHeightConstraint?.constant = peers.isEmpty ? 0 : min(contentHeight, Self.maxPeersScrollHeight)
-        if access.isSwarmEnabled {
+        if isJoiningSwarm {
+            peersStatusLabel.stringValue = "Joining swarm… Waiting for approval on the inviting Mac."
+            peersStatusLabel.isHidden = false
+            joinSwarmButton.isHidden = false
+            joinSwarmButton.isEnabled = false
+        } else if access.isSwarmEnabled {
             if let err = access.lastSwarmError, peers.isEmpty {
                 peersStatusLabel.stringValue = err
                 peersStatusLabel.isHidden = false
@@ -280,10 +291,12 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
                 peersStatusLabel.isHidden = true
             }
             joinSwarmButton.isHidden = true
+            joinSwarmButton.isEnabled = true
         } else {
             peersStatusLabel.stringValue = ""
             peersStatusLabel.isHidden = true
             joinSwarmButton.isHidden = false
+            joinSwarmButton.isEnabled = true
         }
         fitWindow()
     }
