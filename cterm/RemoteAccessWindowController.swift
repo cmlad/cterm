@@ -1,6 +1,6 @@
 import AppKit
 
-/// File › Remote Access…: Mesh relay setup/removal, one-click Copy Join URL with
+/// File › Configure Mesh…: Mesh relay setup/removal, one-click Copy Join URL with
 /// fingerprint confirmation, live Members list with Kick, hosting toggle, and
 /// direct Linux server setup over SSH.
 @MainActor
@@ -96,7 +96,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "Remote Access"
+        window.title = "Configure Mesh"
         window.isReleasedWhenClosed = false
         super.init(window: window)
         window.delegate = self
@@ -181,6 +181,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         membersStack.orientation = .vertical
         membersStack.alignment = .leading
         membersStack.spacing = 0
+        membersStack.setHuggingPriority(.required, for: .vertical)
         membersCard.setContent(membersStack, width: Self.width)
 
         // Hosting checkbox
@@ -376,7 +377,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
 
         for (index, member) in members.enumerated() {
             if index > 0 {
-                membersStack.addArrangedSubview(Self.separator(width: Self.width))
+                membersStack.addArrangedSubview(HairlineDividerView(width: Self.width))
             }
             let isSelf = (member.id == selfID)
             let roleTag: String
@@ -392,12 +393,14 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             let nameLabel = NSTextField(labelWithString: member.label)
             nameLabel.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
             nameLabel.lineBreakMode = .byTruncatingTail
+            nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
             let titleViews: [NSView]
             if isSelf {
                 let selfLabel = NSTextField(labelWithString: "(this Mac)")
                 selfLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
                 selfLabel.textColor = .secondaryLabelColor
+                selfLabel.setContentHuggingPriority(.required, for: .horizontal)
                 titleViews = [nameLabel, selfLabel]
             } else {
                 titleViews = [nameLabel]
@@ -406,31 +409,49 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             titleRow.orientation = .horizontal
             titleRow.alignment = .firstBaseline
             titleRow.spacing = 6
+            titleRow.setHuggingPriority(.required, for: .vertical)
 
             let metaLabel = NSTextField(
                 labelWithString: "\(roleTag) · \(serveTag) · \(RemoteAccess.fingerprint(member.id))"
             )
             metaLabel.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize - 1, weight: .regular)
             metaLabel.textColor = .secondaryLabelColor
+            metaLabel.lineBreakMode = .byTruncatingTail
+            metaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
             let leftCol = Self.column(spacing: 2, [titleRow, metaLabel])
+            leftCol.translatesAutoresizingMaskIntoConstraints = false
+            leftCol.setHuggingPriority(.required, for: .vertical)
 
-            var rowViews: [NSView] = [leftCol, NSView()]
+            let row = NSView()
+            row.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(leftCol)
+
+            var constraints: [NSLayoutConstraint] = [
+                row.widthAnchor.constraint(equalToConstant: Self.width),
+                leftCol.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 12),
+                leftCol.topAnchor.constraint(equalTo: row.topAnchor, constant: 10),
+                leftCol.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -10),
+            ]
             if !isSelf {
                 let kick = NSButton(title: "Kick", target: self, action: #selector(kickMember(_:)))
                 kick.identifier = NSUserInterfaceItemIdentifier(member.id)
                 kick.toolTip = member.label
                 kick.controlSize = .small
+                kick.translatesAutoresizingMaskIntoConstraints = false
                 kick.setContentHuggingPriority(.required, for: .horizontal)
-                rowViews.append(kick)
+                row.addSubview(kick)
+                constraints.append(contentsOf: [
+                    kick.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -12),
+                    kick.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                    leftCol.trailingAnchor.constraint(lessThanOrEqualTo: kick.leadingAnchor, constant: -8),
+                ])
+            } else {
+                constraints.append(
+                    leftCol.trailingAnchor.constraint(lessThanOrEqualTo: row.trailingAnchor, constant: -12)
+                )
             }
-            let row = NSStackView(views: rowViews)
-            row.orientation = .horizontal
-            row.alignment = .centerY
-            row.spacing = 8
-            row.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
-            row.translatesAutoresizingMaskIntoConstraints = false
-            row.widthAnchor.constraint(equalToConstant: Self.width).isActive = true
+            NSLayoutConstraint.activate(constraints)
             membersStack.addArrangedSubview(row)
         }
 
@@ -686,7 +707,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         step1.informativeText = """
         This Mac’s Fingerprint: \(localFP)
 
-        Open File › Remote Access… on a hosting Mac in the mesh, click Copy Join URL, and paste it below. Compare this Mac’s fingerprint on the inviting Mac when prompted.
+        Open File › Configure Mesh… on a hosting Mac in the mesh, click Copy Join URL, and paste it below. Compare this Mac’s fingerprint on the inviting Mac when prompted.
         """
         step1.addButton(withTitle: "Continue")
         step1.addButton(withTitle: "Cancel")
@@ -814,5 +835,32 @@ private final class CardContainerView: NSView {
             content.topAnchor.constraint(equalTo: topAnchor),
             content.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+    }
+}
+
+private final class HairlineDividerView: NSView {
+    init(width: CGFloat) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: width),
+            heightAnchor.constraint(equalToConstant: 1),
+        ])
+        updateLayerColor()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateLayerColor()
+    }
+
+    private func updateLayerColor() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.separatorColor.cgColor
+        }
     }
 }

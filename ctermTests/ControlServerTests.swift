@@ -2642,6 +2642,107 @@ final class ControlServerTests: XCTestCase {
         XCTAssertNotEqual(try helper(["id"]), oldID)
     }
 
+    func testConfigureMeshMembersLayout() throws {
+        let daemon = try launchIsolatedCliDaemon(tag: "mesh-layout")
+        defer { daemon.stop() }
+        let dir = URL(fileURLWithPath: "/tmp/cterm-mesh-layout-\(daemon.runID)")
+        let state = dir.appendingPathComponent("node").path
+        let sock = dir.appendingPathComponent("control.sock").path
+        let fakeNet = dir.appendingPathComponent("fake-net.sh").path
+        try FileManager.default.createDirectory(
+            atPath: state,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let selfID = "988713ce95c166dd" + String(repeating: "0", count: 48)
+        let devboxID = "19141a984e933ec0" + String(repeating: "1", count: 48)
+        let phoneID = "56bf0bd99a2aac96" + String(repeating: "2", count: 48)
+        let mac2ID = "6ce22b75a88d92d0" + String(repeating: "3", count: 48)
+        try "stub\n".write(
+            toFile: (state as NSString).appendingPathComponent("swarm.log"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let statusObj: [String: Any] = [
+            "enabled": true,
+            "stale": false,
+            "swarm_id": selfID,
+            "epoch": 10,
+            "self_id": selfID,
+            "self_role": "admin",
+            "self_serves": true,
+            "members": [
+                ["id": devboxID, "label": "devbox", "role": "member", "serves": true, "addrs": [] as [String]],
+                ["id": phoneID, "label": "iPhone", "role": "admin", "serves": false, "addrs": [] as [String]],
+                ["id": mac2ID, "label": "cMBP M2", "role": "admin", "serves": true, "addrs": [] as [String]],
+                ["id": selfID, "label": "cMBP Work", "role": "admin", "serves": true, "addrs": [] as [String]],
+            ],
+            "servers": [],
+        ]
+        try JSONSerialization.data(withJSONObject: statusObj).write(
+            to: URL(fileURLWithPath: (state as NSString).appendingPathComponent("status.json")),
+            options: .atomic
+        )
+        let script = """
+        #!/bin/sh
+        STATE=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --state-dir) STATE="$2"; shift 2 ;;
+            *) break ;;
+          esac
+        done
+        if [ "$1" = "id" ]; then
+          echo "\(selfID)"
+          exit 0
+        fi
+        if [ "$1" = "swarm" ] && [ "$2" = "status" ]; then
+          cat "$STATE/status.json"
+          exit 0
+        fi
+        if [ "$1" = "swarm" ] && [ "$2" = "watch" ]; then
+          cat "$STATE/status.json"
+          printf '\\n'
+          sleep 60
+          exit 0
+        fi
+        exit 0
+        """
+        try script.write(toFile: fakeNet, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeNet)
+
+        let env = Self.cliBaseEnvironment(netStateDir: state, netPath: fakeNet)
+        let app = Process()
+        defer { if app.isRunning { app.terminate(); app.waitUntilExit() } }
+        app.executableURL = daemon.appBin
+        app.arguments = ["--mux-socket", daemon.muxSock, "--control-socket", sock, "--no-activate"]
+        app.environment = env
+        try app.run()
+        XCTAssertTrue(Self.waitForFile(sock, timeoutSeconds: 8))
+
+        let status = try Self.sendControl(socketPath: sock, command: ["cmd": "remote_access", "op": "status"])
+        XCTAssertEqual(status["ok"] as? Bool, true, "\(status)")
+        XCTAssertEqual(status["swarm_enabled"] as? Bool, true, "\(status)")
+
+        let audit = try Self.sendControl(socketPath: sock, command: ["cmd": "audit", "target": "remote_access"])
+        XCTAssertEqual(audit["ok"] as? Bool, true, "\(audit)")
+        if let issues = audit["issues"] as? [String: Any] {
+            for (kind, list) in issues {
+                XCTAssertEqual((list as? [Any])?.count ?? 0, 0, "audit \(kind): \(list)")
+            }
+        }
+
+        if let shots = env["CTERM_E2E_SHOTS_DIR"] {
+            try FileManager.default.createDirectory(atPath: shots, withIntermediateDirectories: true)
+            let capture = try Self.sendControl(socketPath: sock, command: [
+                "cmd": "screenshot", "target": "remote_access", "path": "\(shots)/mesh-members.png",
+            ])
+            XCTAssertEqual(capture["ok"] as? Bool, true, "\(capture)")
+        }
+    }
+
     /// Verifies that an open Connect to Server panel on a non-hosting Mac updates live in place
     /// when swarm peers are added and removed, while keeping SSH hosts visible.
     func testConnectToServerLiveSwarmRosterUpdate() throws {

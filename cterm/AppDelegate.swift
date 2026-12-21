@@ -786,7 +786,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         disconnectItem.target = self
         let restartItem = fileMenu.addItem(withTitle: "Restart Local Server…", action: #selector(restartServer(_:)), keyEquivalent: "")
         restartItem.target = self
-        let remoteAccessItem = fileMenu.addItem(withTitle: "Remote Access…", action: #selector(showRemoteAccess(_:)), keyEquivalent: "")
+        let remoteAccessItem = fileMenu.addItem(withTitle: "Configure Mesh…", action: #selector(showRemoteAccess(_:)), keyEquivalent: "")
         remoteAccessItem.target = self
         fileMenu.addItem(.separator())
         let closeItem = fileMenu.addItem(withTitle: "Close Pane", action: #selector(closePaneOrWindow(_:)), keyEquivalent: "w")
