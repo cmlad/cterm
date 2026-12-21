@@ -1429,6 +1429,65 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(distinctRows.count, 2, "8 glob files must wrap across multiple lines")
     }
 
+    /// Regression: a `wrap: true` row (such as `Glob` file listings) containing plain `row`
+    /// children built by `buildStack` must measure each child's natural width instead of collapsing
+    /// them to 1pt and overlapping all icons and filenames on one line.
+    func testSnapshotTspFlowWrappingPlainRows() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let files = [
+            "ship.sh", "build-net.sh", "build-linux-mux.sh", "build-ghostty.sh",
+            "cterm-ctl.sh", "cterm-e2e.sh", "generate-icon.swift",
+        ]
+        let childRows = files.enumerated().map { i, name in
+            #"{"id":"g/f\#(i)","k":"row","p":{"gap":"xs"},"c":[{"id":"g/f\#(i)/i","k":"icon","p":{"name":"file"}},{"id":"g/f\#(i)/t","k":"text","p":{"text":"\#(name)"}}]}"#
+        }.joined(separator: ",")
+        let ops = #"""
+        ["add","main","s:1",null,{"id":"main","k":"col"}],
+        ["add","a1","main",null,{"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[
+          {"id":"t.g","k":"tool","p":{"name":"glob","title":"Glob","target":"Scripts/*","frame":"inline","status":"done","took":12},"c":[
+            {"id":"t.g/files","k":"row","p":{"wrap":true,"gap":"md"},"c":[\#(childRows)]}
+          ]}
+        ]}]
+        """#
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[\#(ops)]}"#.utf8))
+
+        let view = TspSurfaceView(session: session)
+        let window = makeOffscreenWindow(width: 460, height: 260, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_glob_flow_plain_rows", view: view, window: window)
+
+        func allLabels(in root: NSView) -> [NSTextField] {
+            var out: [NSTextField] = []
+            if let tf = root as? NSTextField { out.append(tf) }
+            for sub in root.subviews { out.append(contentsOf: allLabels(in: sub)) }
+            return out
+        }
+        let labels = allLabels(in: view)
+        let rects: [NSRect] = try files.map { name in
+            let lbl = try XCTUnwrap(labels.first { $0.stringValue == name }, "missing file \(name)")
+            return lbl.convert(lbl.bounds, to: nil)
+        }
+        for i in 0..<rects.count {
+            XCTAssertGreaterThan(rects[i].width, 30, "file \(files[i]) must not collapse to 1pt")
+            for j in (i + 1)..<rects.count {
+                XCTAssertFalse(rects[i].intersects(rects[j]), "files \(files[i]) and \(files[j]) must not overlap")
+            }
+        }
+        let distinctRows = Set(rects.map { Int($0.midY.rounded()) })
+        XCTAssertGreaterThanOrEqual(distinctRows.count, 2, "7 glob files at 460pt width must wrap across multiple lines")
+
+        // Narrowing and widening again must restore natural item widths rather than locking to clamped width.
+        window.setContentSize(NSSize(width: 140, height: 260))
+        view.layoutSubtreeIfNeeded()
+        window.setContentSize(NSSize(width: 460, height: 260))
+        view.layoutSubtreeIfNeeded()
+        let restored = try XCTUnwrap(labels.first { $0.stringValue == "generate-icon.swift" })
+        let restoredWidth = restored.convert(restored.bounds, to: nil).width
+        XCTAssertEqual(restoredWidth, rects[files.count - 1].width, accuracy: 1.0, "widening must restore natural width")
+    }
+
     func testSnapshotTspThinkingAndToolsMarginsAndAlignment() throws {
         let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))

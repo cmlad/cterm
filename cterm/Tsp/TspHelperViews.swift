@@ -38,9 +38,17 @@ final class TspAlignedIconView: NSImageView {
 final class TspFlowView: NSView {
     override var isFlipped: Bool { true }
 
+    /// Priority above `fittingSizeCompression` (50) so Auto Layout's `fittingSize` probe measures
+    /// each item's natural size instead of collapsing `NSStackView`s whose clipping/compression
+    /// resistance was lowered below 50 for non-wrapping rows, while staying far below `.required`
+    /// so clamping an item wider than `availWidth` still truncates cleanly.
+    private static let flowItemMinPriority = NSLayoutConstraint.Priority(
+        rawValue: NSLayoutConstraint.Priority.fittingSizeCompression.rawValue + 10
+    )
+
     let hSpacing: CGFloat
     let vSpacing: CGFloat
-    private var items: [NSView] = []
+    private var items: [(view: NSView, naturalSize: NSSize)] = []
     private var lastLayoutWidth: CGFloat = 0
     private var computedHeight: CGFloat = 0
 
@@ -58,13 +66,35 @@ final class TspFlowView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    private static func raiseFittingPriorities(in view: NSView) {
+        if let stack = view as? NSStackView {
+            if stack.clippingResistancePriority(for: .horizontal) <= .fittingSizeCompression {
+                stack.setClippingResistancePriority(flowItemMinPriority, for: .horizontal)
+            }
+            if stack.clippingResistancePriority(for: .vertical) <= .fittingSizeCompression {
+                stack.setClippingResistancePriority(flowItemMinPriority, for: .vertical)
+            }
+        }
+        if view.contentCompressionResistancePriority(for: .horizontal) <= .fittingSizeCompression {
+            view.setContentCompressionResistancePriority(flowItemMinPriority, for: .horizontal)
+        }
+        if view.contentCompressionResistancePriority(for: .vertical) <= .fittingSizeCompression {
+            view.setContentCompressionResistancePriority(flowItemMinPriority, for: .vertical)
+        }
+        for sub in view.subviews {
+            raiseFittingPriorities(in: sub)
+        }
+    }
+
     func addItem(_ view: NSView) {
+        Self.raiseFittingPriorities(in: view)
         let fit = view.fittingSize
-        view.frame = NSRect(x: 0, y: 0, width: max(ceil(fit.width), 1), height: max(ceil(fit.height), 1))
+        let natural = NSSize(width: max(ceil(fit.width), 1), height: max(ceil(fit.height), 1))
+        view.frame = NSRect(origin: .zero, size: natural)
         view.translatesAutoresizingMaskIntoConstraints = true
         view.autoresizingMask = []
         addSubview(view)
-        items.append(view)
+        items.append((view, natural))
     }
 
     private func layoutItems(forWidth width: CGFloat, applyFrames: Bool) -> CGFloat {
@@ -87,17 +117,16 @@ final class TspFlowView: NSView {
             line.removeAll(keepingCapacity: true)
         }
 
-        for item in items {
-            let fit = item.fittingSize
-            let itemW = min(max(ceil(fit.width), 1), availWidth)
-            let itemH = max(ceil(fit.height), 1)
+        for entry in items {
+            let itemW = min(entry.naturalSize.width, availWidth)
+            let itemH = entry.naturalSize.height
             if x > 0 && x + itemW > availWidth + 0.5 {
                 flushLine()
                 y += lineHeight + vSpacing
                 x = 0
                 lineHeight = 0
             }
-            line.append((item, x, itemW, itemH))
+            line.append((entry.view, x, itemW, itemH))
             lineHeight = max(lineHeight, itemH)
             x += itemW + hSpacing
         }
