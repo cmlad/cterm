@@ -1,4 +1,8 @@
+#if canImport(AppKit)
 import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - Syntax highlighting (small native tokenizer for `code`, `diff` and md fences)
 
@@ -22,22 +26,22 @@ enum TspSyntaxLanguage: String {
 enum TspSyntaxHighlighter {
     // MARK: Palette (muted tints over cterm's monochrome base)
 
-    private static func tint(_ color: NSColor, _ amount: CGFloat) -> NSColor {
-        color.blended(withFraction: 1 - amount, of: TspPalette.fg) ?? color
+    private static func tint(_ color: TspColor, _ amount: CGFloat) -> TspColor {
+        TspPalette.blend(color, withFraction: 1 - amount, of: TspPalette.fg)
     }
 
     static let keywordColor = tint(TspPalette.number, 0.95)
     static let stringColor = tint(TspPalette.success, 0.55)
     static let numberColor = tint(TspPalette.warning, 0.7)
     static let commentColor = TspPalette.dim
-    static let typeColor = tint(NSColor(srgbRed: 0.45, green: 0.76, blue: 0.80, alpha: 1), 0.7)
+    static let typeColor = tint(TspPalette.srgb(0.45, 0.76, 0.80, 1), 0.7)
     static let functionColor = tint(TspPalette.link, 0.75)
     static let punctuationColor = TspPalette.muted
     static let propertyColor = TspPalette.path
     static let tagColor = tint(TspPalette.error, 0.55)
     static let macroColor = tint(TspPalette.skill, 0.6)
 
-    static func color(for kind: TspSyntaxKind) -> NSColor {
+    static func color(for kind: TspSyntaxKind) -> TspColor {
         switch kind {
         case .keyword: return keywordColor
         case .string: return stringColor

@@ -4044,5 +4044,86 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertEqual(view.debugInspectionState["main_item_count"] as? Int, 1, "status toast duplicating the compaction line is dropped")
     }
 
+    /// End-to-end mirror <-> authoritative round-trip for mobile composer typing "Do you work",
+    /// receiving omp's echo, bumping subtreeVersion, and submitting CR.
+    func testMirrorComposerEditEchoAndSubmitRoundTrip() {
+        var hostPtyWrites: [Data] = []
+        let authoritative = TspSession(role: .authoritative) { data in
+            hostPtyWrites.append(data)
+        }
+        var clientPtyWrites: [Data] = []
+        let mirror = TspSession(role: .mirror) { data in
+            clientPtyWrites.append(data)
+        }
+        mirror.onMirrorInteraction = { surfaceID, incarnation, payload in
+            authoritative.forwardClientInteraction(surfaceID: surfaceID, incarnation: incarnation, payload: payload)
+        }
+
+        // Authoritative receives omp hello + open + initial composer dock frame.
+        authoritative.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        authoritative.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session","listen":true}"#.utf8))
+        authoritative.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col"}],
+          ["add","ed_wrap","dock",null,{"id":"ed_wrap","k":"col","p":{"role":"omp.editor"},"c":[
+            {"id":"ctx","k":"meter","p":{"role":"omp.composer.context","value":0.02,"label":"2%","total":"1M","title":"Context 2% used\n18K of 1M tokens\nAuto-compact at 69%"}},
+            {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+              {"id":"ed","k":"editor","p":{"text":"","cursor":0,"placeholder":"What are we cooking?"}}
+            ]},
+            {"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+              {"id":"m","k":"row","p":{"role":"omp.composer.model"},"c":[{"id":"mn","k":"text","p":{"text":"Gemini 4 Neon"}}]},
+              {"id":"ef","k":"row","p":{"role":"omp.composer.effort"},"c":[{"id":"et","k":"text","p":{"text":"medium"}}]},
+              {"id":"sn","k":"kbd","p":{"role":"omp.composer.send","keys":["enter"]}}
+            ]}
+          ]}]
+        ]}
+        """#.utf8))
+
+        // Restore canonical state onto the iOS mirror client.
+        for update in authoritative.canonicalRestoreUpdates() {
+            mirror.handleAppliedPayload(update)
+        }
+        XCTAssertTrue(mirror.supportsNativeEdit)
+        let beforeVersion = mirror.activeSurface?.document.node("ed_wrap")?.subtreeVersion ?? 0
+
+        // Mirror sends ev:edit for "Do you work".
+        hostPtyWrites.removeAll()
+        mirror.sendEdit(surfaceId: "s:1", nodeId: "ed", from: 0, to: 0, text: "Do you work", cursor: 11, len: 0)
+        XCTAssertEqual(hostPtyWrites.count, 1)
+        let forwarded = String(data: hostPtyWrites[0], encoding: .utf8) ?? ""
+        XCTAssertTrue(forwarded.contains(#""ev":"edit""#))
+        XCTAssertTrue(forwarded.contains(#""text":"Do you work""#))
+
+        // Authoritative receives omp's echo frame and forwards it to the mirror.
+        var appliedUpdates: [TspAppliedUpdate] = []
+        authoritative.onAppliedUpdate = { appliedUpdates.append($0) }
+        authoritative.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["set","ed",{"text":"Do you work","cursor":11}]]}"#.utf8))
+        XCTAssertEqual(appliedUpdates.count, 1)
+        mirror.handleAppliedPayload(appliedUpdates[0])
+
+        let afterVersion = mirror.activeSurface?.document.node("ed_wrap")?.subtreeVersion ?? 0
+        XCTAssertGreaterThan(afterVersion, beforeVersion)
+        XCTAssertEqual(mirror.activeSurface?.document.node("ed")?.props["text"]?.stringValue, "Do you work")
+
+        // Mirror submits CR.
+        mirror.sendRawPty(Data([0x0D]))
+        XCTAssertEqual(clientPtyWrites, [Data([0x0D])])
+    }
+
+    func testSharedTspPaletteFontsIconsAndSyntaxHighlighter() {
+        // Bundled Geist & Nerd Font fallback resolve cleanly.
+        let body = TspPalette.unscaledBodyFont(size: 15, weight: .regular)
+        XCTAssertGreaterThan(body.pointSize, 14)
+        for icon in ["branch", "pr", "tool.bash", "skill", "lightbulb", "context.compaction", "sparkles", "gear"] {
+            XCTAssertNotNil(TspPalette.symbolName(forIcon: icon))
+        }
+        for scalar: UInt32 in [0xF0EB, 0xF03E, 0xF15C, 0xF008, 0xF023, 0xF126] {
+            XCTAssertNotNil(TspPalette.nerdSymbolNames[scalar])
+        }
+        let spans = TspSyntaxHighlighter.spans(for: "let x = 42 // comment", language: .swift)
+        XCTAssertFalse(spans.isEmpty)
+    }
+
 }
 

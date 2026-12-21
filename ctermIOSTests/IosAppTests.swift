@@ -1293,6 +1293,132 @@ final class IosAppTests: XCTestCase {
             XCTFail("Expected .joined after retry")
         }
     }
+
+    @MainActor
+    func testComposerTypingDoYouWorkAndSubmittingWithLiveTextViewAndEcho() {
+        var sentRawPty: [Data] = []
+        var sentInteractions: [String] = []
+        let session = TspSession(role: .mirror) { data in
+            sentRawPty.append(data)
+        }
+        session.onMirrorInteraction = { _, _, payload in
+            if let s = String(data: payload, encoding: .utf8) {
+                sentInteractions.append(s)
+            }
+        }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8),
+            surfaceID: nil, incarnation: nil, producerSequence: nil, updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session","listen":true}"#.utf8),
+            surfaceID: "s:1", incarnation: 1, producerSequence: nil, updateSequence: 2, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"s:1","s":1,"ops":[
+              ["add","dock","s:1",null,{"id":"dock","k":"col"}],
+              ["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"","cursor":0,"placeholder":"What are we cooking?"}}]
+            ]}
+            """#.utf8),
+            surfaceID: "s:1", incarnation: 1, producerSequence: 1, updateSequence: 3, transient: false
+        ))
+
+        let tv = UITextView()
+        let coordinator = TspIosComposerCoordinator(surfaceID: "s:1", nodeID: "ed", session: session)
+        coordinator.textView = tv
+
+        // Simulate user typing "Do you work" (including uncommitted text in UITextView before tapping Send).
+        tv.text = "Do you work"
+        tv.selectedRange = NSRange(location: 11, length: 0)
+        coordinator.submit()
+
+        // Must have emitted ev:edit for "Do you work" and held CR until echoed.
+        XCTAssertEqual(sentInteractions.count, 1)
+        XCTAssertTrue(sentInteractions[0].contains(#""ev":"edit""#))
+        XCTAssertTrue(sentInteractions[0].contains(#""text":"Do you work""#))
+        XCTAssertTrue(sentRawPty.isEmpty, "CR must wait until omp echoes the draft")
+
+        // Producer echoes "Do you work" via TSP frame: subtreeVersion MUST bump on dock and ed.
+        let beforeDockVersion = session.activeSurface?.document.dockNode?.subtreeVersion ?? 0
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"f;{"sf":"s:1","s":2,"ops":[["set","ed",{"text":"Do you work","cursor":11}]]}"#.utf8),
+            surfaceID: "s:1", incarnation: 1, producerSequence: 2, updateSequence: 4, transient: false
+        ))
+        let afterDockVersion = session.activeSurface?.document.dockNode?.subtreeVersion ?? 0
+        XCTAssertGreaterThan(afterDockVersion, beforeDockVersion, "dock subtreeVersion must increment so SwiftUI updates TspIosComposerView")
+
+        let echoed = session.activeSurface?.document.node("ed")?.props["text"]?.stringValue ?? ""
+        coordinator.applyProgramText(echoed, cursor: 11)
+        XCTAssertEqual(sentRawPty, [Data([0x0D])], "CR must fire immediately once omp echoes the draft")
+    }
+
+    @MainActor
+    func testComposerFallbackWhenNativeEditUnsupported() {
+        var sentRawPty: [Data] = []
+        let session = TspSession(role: .mirror) { data in
+            sentRawPty.append(data)
+        }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"q;{"q":"hello","v":[1],"app":"other","features":[]}"#.utf8),
+            surfaceID: nil, incarnation: nil, producerSequence: nil, updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s:1","mode":"inline","title":"other","listen":true}"#.utf8),
+            surfaceID: "s:1", incarnation: 1, producerSequence: nil, updateSequence: 2, transient: false
+        ))
+
+        let tv = UITextView()
+        let coordinator = TspIosComposerCoordinator(surfaceID: "s:1", nodeID: "ed", session: session)
+        coordinator.textView = tv
+        tv.text = "Do you work"
+        tv.selectedRange = NSRange(location: 11, length: 0)
+        coordinator.submit()
+
+        XCTAssertEqual(sentRawPty, [Data("Do you work".utf8), Data([0x0D])])
+    }
+
+    @MainActor
+    func testSharedPaletteIconsNerdSymbolsAndSyntaxHighlighting() {
+        // Shared SF Symbol icon mappings used by omp.
+        for icon in ["branch", "pr", "tool.bash", "skill", "lightbulb", "context.compaction", "sparkles", "gear", "read", "write"] {
+            XCTAssertNotNil(TspPalette.symbolName(forIcon: icon), "Missing SF Symbol for omp icon \(icon)")
+        }
+        // Nerd Font PUA codepoints mapped to SF Symbols (no tofu boxes).
+        for scalar: UInt32 in [0xF0EB, 0xF03E, 0xF15C, 0xF008, 0xF023, 0xF126] {
+            XCTAssertNotNil(TspPalette.nerdSymbolNames[scalar], "Missing SF Symbol for PUA scalar \(String(scalar, radix: 16))")
+        }
+        // Shared syntax highlighter works on iOS.
+        let highlighted = TspIosPalette.highlightedCode("let x = 42 // hello", lang: "swift")
+        XCTAssertEqual(String(highlighted.characters), "let x = 42 // hello")
+    }
+
+    @MainActor
+    func testLayoutRegionsFilterSpacersAndEditorGap() throws {
+        let session = TspSession(role: .mirror) { _ in }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session","listen":true}"#.utf8),
+            surfaceID: "s:1", incarnation: 1, producerSequence: nil, updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"s:1","s":1,"ops":[
+              ["add","main","s:1",null,{"id":"main","k":"col"}],
+              ["add","dock","s:1",null,{"id":"dock","k":"col"}],
+              ["add","sp1","main",null,{"id":"sp1","k":"spacer"}],
+              ["add","w","main",null,{"id":"w","k":"card","p":{"role":"omp.welcome"}}],
+              ["add","gap","dock",null,{"id":"gap","k":"col","p":{"role":"omp.editor-gap"}}],
+              ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"}}]
+            ]}
+            """#.utf8),
+            surfaceID: "s:1", incarnation: 1, producerSequence: 1, updateSequence: 2, transient: false
+        ))
+
+        let doc = try XCTUnwrap(session.activeSurface?.document)
+        let layout = TspIosSurfaceView.layoutRegions(in: doc)
+        XCTAssertEqual(layout.scrollIDs, ["w"])
+        XCTAssertEqual(layout.dockIDs, ["ed"])
+    }
 }
 
 // MARK: - Test Helpers

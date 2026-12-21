@@ -3,12 +3,30 @@ import UIKit
 
 struct TspIosNodeView: View {
     let nodeID: String
+    let subtreeVersion: UInt64
     let document: TspDocument
     let surfaceID: String
     let session: TspSession
     let isBusy: Bool
 
+    init(
+        nodeID: String,
+        subtreeVersion: UInt64 = 0,
+        document: TspDocument,
+        surfaceID: String,
+        session: TspSession,
+        isBusy: Bool
+    ) {
+        self.nodeID = nodeID
+        self.subtreeVersion = subtreeVersion
+        self.document = document
+        self.surfaceID = surfaceID
+        self.session = session
+        self.isBusy = isBusy
+    }
+
     var body: some View {
+        let _ = subtreeVersion
         if let node = document.node(nodeID), !node.isHidden {
             render(node)
         }
@@ -16,57 +34,96 @@ struct TspIosNodeView: View {
 
     @ViewBuilder
     private func render(_ node: TspNode) -> some View {
+        if node.role == "omp.editor-gap" {
+            EmptyView()
+        } else if node.role == "omp.welcome" {
+            TspIosWelcomeView(node: node, document: document)
+        } else if node.role?.hasPrefix("omp.notice.") == true {
+            TspIosNoticeView(node: node, document: document)
+        } else if node.role == "omp.editor" || node.role?.hasPrefix("omp.editor.") == true {
+            TspIosComposerCardView(
+                node: node,
+                subtreeVersion: node.subtreeVersion,
+                document: document,
+                surfaceID: surfaceID,
+                session: session,
+                isBusy: isBusy
+            )
+        } else if node.role == "omp.composer.context" {
+            TspIosContextMeterView(node: node, compact: true)
+        } else {
+            renderByKind(node)
+        }
+    }
+
+    @ViewBuilder
+    private func renderByKind(_ node: TspNode) -> some View {
         switch node.kind {
-        case "col", "section", "scroll":
-            VStack(alignment: .leading, spacing: 6) {
-                if let title = node.props["title"]?.textValue, !title.isEmpty {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(TspIosPalette.muted)
+        case "col", "scroll":
+            let spacing = Self.gapPoints(node.props["gap"]?.stringValue)
+            VStack(alignment: .leading, spacing: spacing) {
+                if let title = node.props["title"]?.textValue, !title.isEmpty, node.role != "omp.assistant" {
+                    TspIosPalette.richText(title, font: TspIosPalette.bodyFont(size: 13, weight: .semibold), color: TspIosPalette.muted)
                 }
                 renderChildren(node)
             }
 
+        case "section":
+            TspIosSectionView(
+                node: node,
+                subtreeVersion: node.subtreeVersion,
+                document: document,
+                surfaceID: surfaceID,
+                session: session,
+                isBusy: isBusy
+            )
+
         case "row":
+            let spacing = Self.gapPoints(node.props["gap"]?.stringValue)
+            let isJustifyEnd = node.props["justify"]?.stringValue == "end"
             if let clickAction = node.props["actions"]?["click"]?.stringValue, !clickAction.isEmpty {
-                HStack(alignment: .center, spacing: 6) {
-                    renderChildren(node)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(TspIosPalette.cardBg)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .contentShape(Rectangle())
-                .onTapGesture {
+                Button {
                     TspIosInteractions.triggerButton(node: node, surfaceID: surfaceID, session: session)
+                } label: {
+                    HStack(alignment: .center, spacing: spacing) {
+                        if isJustifyEnd { Spacer(minLength: 0) }
+                        renderChildren(node)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(TspIosPalette.pillBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
+                .buttonStyle(.plain)
             } else {
-                HStack(alignment: .center, spacing: 8) {
+                HStack(alignment: .center, spacing: spacing) {
+                    if isJustifyEnd { Spacer(minLength: 0) }
                     renderChildren(node)
                 }
             }
 
         case "card":
-            let isUser = node.role == "user" || node.props["tone"]?.stringValue == "user"
+            let isUser = node.role == "omp.user" || node.role == "user" || node.props["tone"]?.stringValue == "user"
+            let tone = isUser ? "user" : node.props["tone"]?.stringValue
             VStack(alignment: .leading, spacing: 6) {
-                if let title = node.props["title"]?.textValue, !title.isEmpty {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(TspIosPalette.fg)
+                if let headSpans = node.props["head"]?.arrayValue, !headSpans.isEmpty {
+                    TspIosPalette.styledSpansText(headSpans, baseSize: 13, baseColor: TspIosPalette.muted, defaultWeight: .medium)
+                } else if let head = node.props["head"]?.stringValue, !head.isEmpty {
+                    TspIosPalette.richText(head, font: TspIosPalette.bodyFont(size: 13, weight: .semibold), color: TspIosPalette.muted)
                 }
                 renderChildren(node)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
-            .background(isUser ? TspIosPalette.userCardBg : TspIosPalette.cardBg)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .padding(isUser ? 12 : 10)
+            .background(TspIosPalette.cardBackground(forTone: tone))
+            .clipShape(RoundedRectangle(cornerRadius: isUser ? 14 : 10, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(TspIosPalette.border, lineWidth: 1)
+                RoundedRectangle(cornerRadius: isUser ? 14 : 10, style: .continuous)
+                    .stroke(TspIosPalette.cardBorder(forTone: tone), lineWidth: 1)
             )
 
         case "rule":
-            Divider().background(TspIosPalette.border)
+            Divider().overlay(TspIosPalette.borderMuted)
 
         case "spacer":
             Spacer(minLength: 4)
@@ -75,14 +132,7 @@ struct TspIosNodeView: View {
             EmptyView()
 
         case "text":
-            let text = node.props["text"]?.textValue ?? ""
-            let tone = node.props["tone"]?.stringValue
-            let isBold = node.props["bold"]?.boolValue == true
-            let isMono = node.props["mono"]?.boolValue == true
-            Text(text)
-                .font(isMono ? .system(size: 13, design: .monospaced) : .system(size: 15, weight: isBold ? .semibold : .regular))
-                .foregroundStyle(TspIosPalette.color(forTone: tone))
-                .textSelection(.enabled)
+            TspIosTextView(node: node)
 
         case "md":
             let raw = node.props["text"]?.textValue ?? ""
@@ -92,33 +142,93 @@ struct TspIosNodeView: View {
             TspIosCodeBlockView(node: node, session: session)
 
         case "tool":
-            TspIosToolCardView(node: node, document: document, surfaceID: surfaceID, session: session, isBusy: isBusy)
+            TspIosToolCardView(
+                node: node,
+                subtreeVersion: node.subtreeVersion,
+                document: document,
+                surfaceID: surfaceID,
+                session: session,
+                isBusy: isBusy
+            )
 
         case "checklist":
             TspIosChecklistView(node: node)
 
         case "agent":
-            TspIosAgentCardView(node: node, document: document, surfaceID: surfaceID, session: session, isBusy: isBusy)
+            TspIosAgentCardView(
+                node: node,
+                subtreeVersion: node.subtreeVersion,
+                document: document,
+                surfaceID: surfaceID,
+                session: session,
+                isBusy: isBusy
+            )
 
-        case "spinner", "shimmer", "elapsed", "progress", "status", "seg":
-            TspIosStatusView(node: node, document: document, surfaceID: surfaceID, session: session, isBusy: isBusy)
+        case "icon":
+            TspIosIconView(node: node)
+
+        case "kbd":
+            TspIosKbdView(node: node)
+
+        case "effort":
+            TspIosEffortGlyphView(node: node)
+
+        case "rate":
+            Text(Self.formattedRate(node))
+                .font(TspIosPalette.digitFont(size: 12, weight: .regular))
+                .foregroundStyle(TspIosPalette.muted)
+                .lineLimit(1)
+
+        case "meter", "progress":
+            TspIosMeterView(node: node)
+
+        case "spinner", "shimmer", "elapsed":
+            TspIosActivityAtomView(node: node)
+
+        case "status":
+            HStack(alignment: .center, spacing: 8) {
+                renderChildren(node)
+            }
+
+        case "seg":
+            TspIosSegView(node: node)
+
+        case "kv":
+            TspIosKVView(node: node)
+
+        case "stats":
+            TspIosStatsView(node: node)
+
+        case "rows":
+            TspIosRowsView(node: node)
+
+        case "table":
+            TspIosTableView(node: node)
+
+        case "json":
+            TspIosJsonView(node: node)
 
         case "badge":
             let label = node.props["text"]?.textValue ?? node.props["label"]?.textValue ?? ""
             let tone = node.props["tone"]?.stringValue
-            Text(label)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(TspIosPalette.color(forTone: tone))
-                .padding(.horizontal, 7)
+            let color = TspIosPalette.color(forTone: tone)
+            TspIosPalette.richText(label, font: TspIosPalette.bodyFont(size: 12, weight: .medium), color: color)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(TspIosPalette.color(forTone: tone).opacity(0.16))
+                .background(color.opacity(0.14))
                 .clipShape(Capsule())
 
         case "image":
             TspIosImageView(node: node, session: session)
 
         case "list":
-            TspIosListView(node: node, document: document, surfaceID: surfaceID, session: session)
+            TspIosListView(
+                node: node,
+                subtreeVersion: node.subtreeVersion,
+                document: document,
+                surfaceID: surfaceID,
+                session: session
+            )
 
         case "item":
             TspIosItemView(node: node, document: document, surfaceID: surfaceID, session: session)
@@ -136,15 +246,21 @@ struct TspIosNodeView: View {
                         let label = item["label"]?.textValue ?? item["text"]?.textValue ?? "Action"
                         let action = item["action"]?.stringValue ?? item["id"]?.stringValue ?? label
                         let tone = item["tone"]?.stringValue
-                        Button(label) {
+                        let color = TspIosPalette.color(forTone: tone)
+                        Button {
                             session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: action, item: item)
+                        } label: {
+                            TspIosPalette.richText(label, font: TspIosPalette.bodyFont(size: 14, weight: .medium), color: color)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(TspIosPalette.pillBg)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(TspIosPalette.border, lineWidth: 1)
+                                )
                         }
-                        .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(TspIosPalette.color(forTone: tone).opacity(0.2))
-                        .foregroundStyle(TspIosPalette.color(forTone: tone))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .buttonStyle(.plain)
                     }
                 }
                 renderChildren(node)
@@ -160,51 +276,45 @@ struct TspIosNodeView: View {
             VStack(alignment: .leading, spacing: 8) {
                 if let title = node.props["title"]?.textValue, !title.isEmpty {
                     HStack {
-                        Text(title)
-                            .font(.headline)
-                            .foregroundStyle(TspIosPalette.fg)
+                        TspIosPalette.richText(title, font: TspIosPalette.bodyFont(size: 16, weight: .semibold), color: TspIosPalette.fg)
                         Spacer()
                         Button {
                             session.sendRawPty(Data([0x1B]))
                         } label: {
                             Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 18))
                                 .foregroundStyle(TspIosPalette.muted)
                         }
+                        .buttonStyle(.plain)
                     }
                 }
                 renderChildren(node)
             }
             .padding(14)
             .background(TspIosPalette.overlayBg)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 14)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .stroke(TspIosPalette.border, lineWidth: 1)
             )
-            .shadow(radius: 16)
+            .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
 
         case "toast":
             let text = node.props["text"]?.textValue ?? node.props["message"]?.textValue ?? ""
             let tone = node.props["tone"]?.stringValue
-            Text(text)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(TspIosPalette.fg)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(TspIosPalette.overlayBg)
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(TspIosPalette.color(forTone: tone).opacity(0.6), lineWidth: 1))
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("copied") {
+                TspIosPalette.richText(text, font: TspIosPalette.bodyFont(size: 13, weight: .medium), color: TspIosPalette.fg)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(TspIosPalette.overlayBg)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(TspIosPalette.color(forTone: tone).opacity(0.55), lineWidth: 1))
+            }
 
         default:
-            TspIosFallbackNodeView(node: node, document: document, surfaceID: surfaceID, session: session, isBusy: isBusy)
-        }
-    }
-
-    @ViewBuilder
-    private func renderChildren(_ node: TspNode) -> some View {
-        ForEach(node.children, id: \.self) { childID in
-            TspIosNodeView(
-                nodeID: childID,
+            TspIosFallbackNodeView(
+                node: node,
+                subtreeVersion: node.subtreeVersion,
                 document: document,
                 surfaceID: surfaceID,
                 session: session,
@@ -212,28 +322,508 @@ struct TspIosNodeView: View {
             )
         }
     }
+
+    @ViewBuilder
+    private func renderChildren(_ node: TspNode) -> some View {
+        ForEach(node.children, id: \.self) { childID in
+            if let child = document.node(childID), !child.isHidden {
+                TspIosNodeView(
+                    nodeID: childID,
+                    subtreeVersion: child.subtreeVersion,
+                    document: document,
+                    surfaceID: surfaceID,
+                    session: session,
+                    isBusy: isBusy
+                )
+            }
+        }
+    }
+
+    static func gapPoints(_ raw: String?) -> CGFloat {
+        switch raw {
+        case "none": return 0
+        case "xs": return 4
+        case "sm": return 6
+        case "md": return 10
+        case "lg": return 14
+        default: return 6
+        }
+    }
+
+    static func plainText(of node: TspNode) -> String {
+        if let spans = node.props["spans"]?.arrayValue, !spans.isEmpty {
+            return spans.compactMap { $0["t"]?.stringValue }.joined()
+        }
+        return node.props["text"]?.stringValue ?? ""
+    }
+
+    static func findDescendant(in doc: TspDocument, root: TspNode, matching: (TspNode) -> Bool) -> TspNode? {
+        if matching(root) { return root }
+        for cid in root.children {
+            guard let child = doc.node(cid), !child.isHidden else { continue }
+            if let found = findDescendant(in: doc, root: child, matching: matching) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    static func formattedRate(_ node: TspNode) -> String {
+        if let label = node.props["label"]?.textValue, !label.isEmpty { return label }
+        if let text = node.props["text"]?.textValue, !text.isEmpty { return text }
+        if let value = node.props["value"]?.numberValue {
+            let unit = node.props["unit"]?.stringValue ?? "tok/s"
+            return value >= 100 ? "\(Int(value.rounded())) \(unit)" : String(format: "%.1f %@", value, unit)
+        }
+        return ""
+    }
 }
 
-// MARK: - Specialized Node Views
+// MARK: - Unified Mobile omp Welcome & Notice Views
+
+/// Flat, understated welcome header matching macOS `buildWelcome`: `omp <version>` on line 1,
+/// inline-markdown tip below, zero giant bordered card or empty SVG box.
+private struct TspIosWelcomeView: View {
+    let node: TspNode
+    let document: TspDocument
+
+    var body: some View {
+        let wordmark = TspIosNodeView.findDescendant(in: document, root: node) { $0.role == "omp.welcome.wordmark" }
+            .map(TspIosNodeView.plainText) ?? "omp"
+        let version = TspIosNodeView.findDescendant(in: document, root: node) { $0.role == "omp.welcome.version" }
+            .map(TspIosNodeView.plainText) ?? ""
+        let tip = TspIosNodeView.findDescendant(in: document, root: node) { $0.role == "omp.welcome.tip-text" }
+            .map(TspIosNodeView.plainText) ?? ""
+        let header = version.isEmpty ? wordmark : "\(wordmark) \(version)"
+
+        VStack(alignment: .leading, spacing: 5) {
+            Text(header)
+                .font(TspIosPalette.bodyFont(size: 13, weight: .medium))
+                .foregroundStyle(TspIosPalette.muted)
+            if !tip.isEmpty {
+                TspIosPalette.inlineMarkdownText(tip, size: 13.5, color: TspIosPalette.dim, weight: .regular)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 6)
+    }
+}
+
+private struct TspIosNoticeView: View {
+    let node: TspNode
+    let document: TspDocument
+
+    var body: some View {
+        let children = node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
+        let iconNode = children.first { $0.kind == "icon" }
+        let textNode = children.first { $0.kind == "text" || $0.kind == "md" }
+
+        HStack(alignment: .top, spacing: 8) {
+            if let iconNode {
+                TspIosIconView(node: iconNode, size: 13)
+                    .padding(.top, 2)
+            }
+            if let textNode {
+                TspIosTextView(node: textNode, defaultSize: 13, defaultColor: TspIosPalette.muted)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+    }
+}
+
+// MARK: - Unified Mobile omp Composer Card
+
+/// Single cohesive floating composer card for `omp.editor` / `omp.editor.*`:
+/// - 2pt context hairline along the top edge (like `tern` phone)
+/// - Optional mode badges & attachment chips
+/// - Growing multiline UITextView
+/// - Clean single bottom toolbar row inside the card: [Model] [Effort] [Rate] … [Context%] [Cost] [Stop] [Send]
+/// Suppresses duplicate `omp.composer.send` (`Send ↵`) and desktop `kbd` hints (`⇧⇥`).
+private struct TspIosComposerCardView: View {
+    let node: TspNode
+    let subtreeVersion: UInt64
+    let document: TspDocument
+    let surfaceID: String
+    let session: TspSession
+    let isBusy: Bool
+
+    @State private var coordinator: TspIosComposerCoordinator?
+    @State private var hasLocalText = false
+
+    var body: some View {
+        let _ = subtreeVersion
+        let directChildren = node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
+        let contextNode = directChildren.first { $0.role == "omp.composer.context" }
+        let lineNode = directChildren.first { $0.role == "omp.composer.line" }
+        let barNode = directChildren.first { $0.role == "omp.composer.bar" }
+        let extraTopNodes = directChildren.filter { child in
+            child.role != "omp.composer.context"
+                && child.role != "omp.composer.line"
+                && child.role != "omp.composer.bar"
+                && child.role != "omp.editor-gap"
+                && child.kind != "spacer"
+        }
+
+        let lineChildren = (lineNode?.children ?? []).compactMap { document.node($0) }.filter { !$0.isHidden }
+        let modeNodes = lineChildren.filter {
+            let r = $0.role ?? ""
+            return r == "omp.composer.mode" || r.hasPrefix("omp.composer.mode-")
+        }
+        let editorNode = lineChildren.first { $0.kind == "editor" || $0.kind == "input" }
+            ?? TspIosNodeView.findDescendant(in: document, root: node) { $0.kind == "editor" || $0.kind == "input" }
+
+        let programText = editorNode?.props["text"]?.stringValue ?? editorNode?.props["value"]?.stringValue ?? ""
+        let canSend = !programText.isEmpty || hasLocalText
+
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(extraTopNodes, id: \.id) { extra in
+                TspIosNodeView(
+                    nodeID: extra.id,
+                    subtreeVersion: extra.subtreeVersion,
+                    document: document,
+                    surfaceID: surfaceID,
+                    session: session,
+                    isBusy: isBusy
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                if let contextNode {
+                    TspIosContextHairlineView(node: contextNode)
+                }
+
+                if !modeNodes.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(modeNodes, id: \.id) { modeNode in
+                            TspIosNodeView(
+                                nodeID: modeNode.id,
+                                subtreeVersion: modeNode.subtreeVersion,
+                                document: document,
+                                surfaceID: surfaceID,
+                                session: session,
+                                isBusy: isBusy
+                            )
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                }
+
+                if let editorNode {
+                    TspIosComposerView(
+                        surfaceID: surfaceID,
+                        node: editorNode,
+                        session: session,
+                        isBusy: isBusy,
+                        embedded: true,
+                        onCoordinatorReady: { coord in
+                            coordinator = coord
+                        },
+                        onHasTextChanged: { present in
+                            hasLocalText = present
+                        }
+                    )
+                    .padding(.horizontal, 6)
+                    .padding(.top, 4)
+                    .padding(.bottom, 2)
+                }
+
+                composerToolbar(
+                    barNode: barNode,
+                    contextNode: contextNode,
+                    canSend: canSend
+                )
+                .padding(.horizontal, 10)
+                .padding(.top, 4)
+                .padding(.bottom, 8)
+            }
+            .background(TspIosPalette.editorBg)
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(
+                        node.role == "omp.editor.btw" ? TspIosPalette.link.opacity(0.6) : TspIosPalette.border,
+                        lineWidth: 1
+                    )
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func composerToolbar(
+        barNode: TspNode?,
+        contextNode: TspNode?,
+        canSend: Bool
+    ) -> some View {
+        let barChildren = (barNode?.children ?? []).compactMap { document.node($0) }.filter { child in
+            !child.isHidden && child.role != "omp.composer.send"
+        }
+        let modelNode = barChildren.first { $0.role == "omp.composer.model" }
+        let effortNode = barChildren.first { $0.role == "omp.composer.effort" }
+        let rateNode = barChildren.first { $0.role == "omp.composer.rate" }
+        let usageNode = barChildren.first { $0.role == "omp.composer.usage" }
+
+        HStack(alignment: .center, spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .center, spacing: 6) {
+                    if let modelNode {
+                        TspIosComposerModelChip(
+                            node: modelNode,
+                            document: document,
+                            surfaceID: surfaceID,
+                            session: session
+                        )
+                    }
+                    if let effortNode {
+                        TspIosComposerEffortChip(
+                            node: effortNode,
+                            document: document,
+                            surfaceID: surfaceID,
+                            session: session
+                        )
+                    }
+                    if let rateNode {
+                        let rateText = TspIosNodeView.formattedRate(rateNode)
+                        if !rateText.isEmpty {
+                            Text(rateText)
+                                .font(TspIosPalette.digitFont(size: 12, weight: .regular))
+                                .foregroundStyle(TspIosPalette.muted)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(alignment: .center, spacing: 8) {
+                if let contextNode, let label = contextNode.props["label"]?.textValue, !label.isEmpty {
+                    let val = contextNode.props["value"]?.numberValue ?? 0
+                    let color: Color = val > 0.85 ? TspIosPalette.error : (val > 0.65 ? TspIosPalette.warning : TspIosPalette.muted)
+                    Text(label)
+                        .font(TspIosPalette.digitFont(size: 12, weight: .regular))
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                }
+
+                if let usageNode {
+                    let usageText = TspIosNodeView.plainText(of: usageNode).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !usageText.isEmpty {
+                        Text(usageText)
+                            .font(TspIosPalette.digitFont(size: 12, weight: .regular))
+                            .foregroundStyle(TspIosPalette.muted)
+                            .lineLimit(1)
+                    }
+                }
+
+                if isBusy {
+                    Button {
+                        coordinator?.interrupt()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 30, height: 30)
+                            .background(TspIosPalette.error)
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Interrupt")
+                }
+
+                Button {
+                    coordinator?.submit()
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(canSend ? Color.black : TspIosPalette.muted)
+                        .frame(width: 30, height: 30)
+                        .background(canSend ? TspIosPalette.fg : TspIosPalette.pillBg)
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Send")
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+}
+
+private struct TspIosComposerModelChip: View {
+    let node: TspNode
+    let document: TspDocument
+    let surfaceID: String
+    let session: TspSession
+
+    var body: some View {
+        let children = node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
+        let name = children
+            .filter { $0.kind == "text" }
+            .map(TspIosNodeView.plainText)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let effortChild = children.first { $0.kind == "effort" }
+        let label = name.isEmpty ? "Model" : name
+
+        Button {
+            TspIosInteractions.triggerButton(node: node, surfaceID: surfaceID, session: session)
+        } label: {
+            HStack(spacing: 5) {
+                if let effortChild {
+                    TspIosEffortGlyphView(node: effortChild)
+                } else {
+                    Image(systemName: "sparkle")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(TspIosPalette.muted)
+                }
+                Text(label)
+                    .font(TspIosPalette.bodyFont(size: 12.5, weight: .medium))
+                    .foregroundStyle(TspIosPalette.fg)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(TspIosPalette.pillBg)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct TspIosComposerEffortChip: View {
+    let node: TspNode
+    let document: TspDocument
+    let surfaceID: String
+    let session: TspSession
+
+    var body: some View {
+        let children = node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
+        let effortNode = children.first { $0.kind == "effort" }
+        let textLabel = children
+            .first { $0.kind == "text" }
+            .map(TspIosNodeView.plainText)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let levelText = (textLabel?.isEmpty == false ? textLabel : nil)
+            ?? effortNode?.props["level"]?.stringValue
+            ?? "auto"
+
+        Button {
+            TspIosInteractions.triggerButton(node: node, surfaceID: surfaceID, session: session)
+        } label: {
+            HStack(spacing: 4) {
+                if let effortNode {
+                    TspIosEffortGlyphView(node: effortNode)
+                }
+                Text(levelText)
+                    .font(TspIosPalette.bodyFont(size: 12.5, weight: .regular))
+                    .foregroundStyle(TspIosPalette.accent)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(TspIosPalette.pillBg)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct TspIosContextHairlineView: View {
+    let node: TspNode
+
+    var body: some View {
+        let value = max(0, min(1, node.props["value"]?.numberValue ?? 0))
+        let fill: Color = value > 0.85 ? TspIosPalette.error : (value > 0.65 ? TspIosPalette.warning : TspIosPalette.fg.opacity(0.38))
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.08))
+                if value > 0 {
+                    Capsule()
+                        .fill(fill)
+                        .frame(width: max(4, geo.size.width * value))
+                }
+            }
+        }
+        .frame(height: 2)
+        .padding(.horizontal, 18)
+        .padding(.top, 2)
+    }
+}
+
+private struct TspIosContextMeterView: View {
+    let node: TspNode
+    let compact: Bool
+
+    var body: some View {
+        let value = max(0, min(1, node.props["value"]?.numberValue ?? 0))
+        let label = node.props["label"]?.textValue ?? ""
+        let total = node.props["total"]?.textValue
+        let summary = total.map { label.isEmpty ? $0 : "\(label) / \($0)" } ?? label
+        let fill: Color = value > 0.85 ? TspIosPalette.error : (value > 0.65 ? TspIosPalette.warning : TspIosPalette.footerFg)
+
+        HStack(spacing: 8) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.09))
+                    if value > 0 {
+                        Capsule()
+                            .fill(fill)
+                            .frame(width: max(3, geo.size.width * value))
+                    }
+                }
+            }
+            .frame(height: 3)
+
+            if !summary.isEmpty {
+                Text(summary)
+                    .font(TspIosPalette.digitFont(size: compact ? 11.5 : 12.5, weight: .regular))
+                    .foregroundStyle(fill)
+                    .lineLimit(1)
+            }
+        }
+    }
+}
+
+// MARK: - Core Text, Markdown & Code Node Views
+
+private struct TspIosTextView: View {
+    let node: TspNode
+    var defaultSize: CGFloat = 15
+    var defaultColor: Color? = nil
+
+    var body: some View {
+        let tone = node.props["tone"]?.stringValue
+        let color = defaultColor ?? TspIosPalette.color(forTone: tone)
+        let isBold = node.props["bold"]?.boolValue == true
+        let isMono = node.props["mono"]?.boolValue == true
+        let weight: UIFont.Weight = isBold ? .semibold : .regular
+
+        if let spans = node.props["spans"]?.arrayValue, !spans.isEmpty {
+            TspIosPalette.styledSpansText(spans, baseSize: defaultSize, baseColor: color, defaultWeight: weight)
+                .textSelection(.enabled)
+        } else {
+            let text = node.props["text"]?.textValue ?? ""
+            let font = isMono
+                ? TspIosPalette.monoFont(size: max(12, defaultSize - 2), weight: weight)
+                : TspIosPalette.bodyFont(size: defaultSize, weight: weight)
+            TspIosPalette.richText(text, font: font, color: color)
+                .textSelection(.enabled)
+        }
+    }
+}
 
 private struct TspIosMarkdownView: View {
     let text: String
 
     var body: some View {
-        if let attributed = try? AttributedString(
-            markdown: text,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            Text(attributed)
-                .font(.system(size: 15))
-                .foregroundStyle(TspIosPalette.fg)
-                .textSelection(.enabled)
-        } else {
-            Text(text)
-                .font(.system(size: 15))
-                .foregroundStyle(TspIosPalette.fg)
-                .textSelection(.enabled)
-        }
+        TspIosPalette.inlineMarkdownText(text, size: 15, color: TspIosPalette.fg, weight: .regular)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
     }
 }
 
@@ -247,7 +837,11 @@ private struct TspIosCodeBlockView: View {
     }
 
     private var language: String? {
-        node.props["lang"]?.stringValue ?? node.props["language"]?.stringValue
+        node.props["lang"]?.stringValue ?? node.props["language"]?.stringValue ?? (node.kind == "diff" ? "diff" : (node.kind == "shell" ? "bash" : nil))
+    }
+
+    private var path: String? {
+        node.props["path"]?.stringValue
     }
 
     private var previewLines: Int? {
@@ -255,11 +849,13 @@ private struct TspIosCodeBlockView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(language ?? node.kind)
-                    .font(.caption2.monospaced())
+                Text(path ?? language ?? node.kind)
+                    .font(TspIosPalette.monoFont(size: 11.5, weight: .regular))
                     .foregroundStyle(TspIosPalette.muted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 Spacer()
                 Button {
                     UIPasteboard.general.string = codeText
@@ -267,9 +863,12 @@ private struct TspIosCodeBlockView: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
                 } label: {
                     Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.caption2)
-                        .foregroundStyle(TspIosPalette.muted)
+                        .font(TspIosPalette.bodyFont(size: 11.5, weight: .medium))
+                        .foregroundStyle(copied ? TspIosPalette.success : TspIosPalette.muted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
                 }
+                .buttonStyle(.plain)
             }
 
             let allLines = codeText.split(separator: "\n", omittingEmptySubsequences: false)
@@ -282,30 +881,107 @@ private struct TspIosCodeBlockView: View {
             }()
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(shownText)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(TspIosPalette.fg)
+                Text(TspIosPalette.highlightedCode(shownText, lang: language, path: path, fontSize: 12.5))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if let limit = previewLines, limit > 0, allLines.count > limit {
-                Button(isExpanded ? "Show less" : "Show all \(allLines.count) lines") {
+                Button {
                     session.togglePreviewExpanded(nodeId: node.id, lines: limit)
+                } label: {
+                    Text(isExpanded ? "Show less" : "Show all \(allLines.count) lines")
+                        .font(TspIosPalette.bodyFont(size: 12.5, weight: .medium))
+                        .foregroundStyle(TspIosPalette.link)
+                        .padding(.vertical, 4)
                 }
-                .font(.caption)
-                .foregroundStyle(TspIosPalette.accent)
+                .buttonStyle(.plain)
             }
         }
-        .padding(8)
+        .padding(10)
         .background(TspIosPalette.codeBg)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(TspIosPalette.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(TspIosPalette.borderMuted, lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - Section, Tool, Checklist, Agent Views
+
+private struct TspIosSectionView: View {
+    let node: TspNode
+    let subtreeVersion: UInt64
+    let document: TspDocument
+    let surfaceID: String
+    let session: TspSession
+    let isBusy: Bool
+
+    private var isCollapsible: Bool {
+        node.props["collapsed"] != nil || node.props["foldKey"] != nil
+    }
+
+    private var isCollapsed: Bool {
+        let defaultCollapsed = node.props["collapsed"]?.boolValue ?? false
+        return session.effectiveCollapsed(node: node, defaultValue: defaultCollapsed)
+    }
+
+    private var title: String {
+        node.props["title"]?.textValue ?? node.props["head"]?.textValue ?? ""
+    }
+
+    var body: some View {
+        let _ = subtreeVersion
+        VStack(alignment: .leading, spacing: 6) {
+            if isCollapsible {
+                Button {
+                    session.toggleFold(
+                        surfaceId: surfaceID,
+                        nodeId: node.id,
+                        key: node.props["foldKey"]?.stringValue ?? node.props["key"]?.stringValue,
+                        currentlyCollapsed: isCollapsed
+                    )
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(TspIosPalette.muted)
+                        if !title.isEmpty {
+                            TspIosPalette.richText(title, font: TspIosPalette.bodyFont(size: 13.5, weight: .medium), color: TspIosPalette.muted)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                    }
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else if !title.isEmpty {
+                TspIosPalette.richText(title, font: TspIosPalette.bodyFont(size: 13.5, weight: .semibold), color: TspIosPalette.muted)
+            }
+
+            if !isCollapsible || !isCollapsed {
+                ForEach(node.children, id: \.self) { childID in
+                    if let child = document.node(childID), !child.isHidden {
+                        TspIosNodeView(
+                            nodeID: childID,
+                            subtreeVersion: child.subtreeVersion,
+                            document: document,
+                            surfaceID: surfaceID,
+                            session: session,
+                            isBusy: isBusy
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
 private struct TspIosToolCardView: View {
     let node: TspNode
+    let subtreeVersion: UInt64
     let document: TspDocument
     let surfaceID: String
     let session: TspSession
@@ -325,7 +1001,7 @@ private struct TspIosToolCardView: View {
     }
 
     private var summary: String? {
-        node.props["summary"]?.textValue ?? node.props["subtitle"]?.textValue
+        node.props["summary"]?.textValue ?? node.props["subtitle"]?.textValue ?? node.props["args"]?.textValue
     }
 
     private var statusTone: String? {
@@ -333,6 +1009,7 @@ private struct TspIosToolCardView: View {
     }
 
     var body: some View {
+        let _ = subtreeVersion
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 session.toggleFold(
@@ -342,41 +1019,61 @@ private struct TspIosToolCardView: View {
                     currentlyCollapsed: isCollapsed
                 )
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 7) {
                     Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(TspIosPalette.muted)
-                    Text(title)
-                        .font(.subheadline.weight(.semibold).monospaced())
-                        .foregroundStyle(TspIosPalette.color(forTone: statusTone))
-                        .lineLimit(1)
-                    if let summary, !summary.isEmpty {
-                        Text(summary)
-                            .font(.caption)
-                            .foregroundStyle(TspIosPalette.muted)
-                            .lineLimit(1)
+                    if let iconName = node.props["icon"]?.stringValue,
+                       let sym = TspPalette.symbolName(forIcon: iconName) {
+                        Image(systemName: sym)
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(TspIosPalette.iconTint(forIcon: iconName, tone: statusTone))
                     }
-                    Spacer()
+                    TspIosPalette.richText(
+                        title,
+                        font: TspIosPalette.monoFont(size: 13, weight: .medium),
+                        color: TspIosPalette.color(forTone: statusTone)
+                    )
+                    .lineLimit(1)
+                    if let summary, !summary.isEmpty {
+                        TspIosPalette.richText(
+                            summary,
+                            font: TspIosPalette.bodyFont(size: 12.5, weight: .regular),
+                            color: TspIosPalette.muted
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 0)
                 }
+                .frame(minHeight: 34)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if !isCollapsed {
                 ForEach(node.children, id: \.self) { childID in
-                    TspIosNodeView(
-                        nodeID: childID,
-                        document: document,
-                        surfaceID: surfaceID,
-                        session: session,
-                        isBusy: isBusy
-                    )
+                    if let child = document.node(childID), !child.isHidden {
+                        TspIosNodeView(
+                            nodeID: childID,
+                            subtreeVersion: child.subtreeVersion,
+                            document: document,
+                            surfaceID: surfaceID,
+                            session: session,
+                            isBusy: isBusy
+                        )
+                    }
                 }
             }
         }
-        .padding(9)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .background(TspIosPalette.cardBg)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(TspIosPalette.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(TspIosPalette.borderMuted, lineWidth: 1)
+        )
     }
 }
 
@@ -384,11 +1081,9 @@ private struct TspIosChecklistView: View {
     let node: TspNode
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             if let title = node.props["title"]?.textValue, !title.isEmpty {
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(TspIosPalette.muted)
+                TspIosPalette.richText(title, font: TspIosPalette.bodyFont(size: 12.5, weight: .semibold), color: TspIosPalette.muted)
             }
             if let items = node.props["items"]?.arrayValue {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
@@ -396,11 +1091,13 @@ private struct TspIosChecklistView: View {
                     let label = item["label"]?.textValue ?? item["text"]?.textValue ?? ""
                     HStack(spacing: 6) {
                         Image(systemName: done ? "checkmark.circle.fill" : "circle")
-                            .font(.caption)
+                            .font(.system(size: 12))
                             .foregroundStyle(done ? TspIosPalette.success : TspIosPalette.muted)
-                        Text(label)
-                            .font(.footnote)
-                            .foregroundStyle(done ? TspIosPalette.muted : TspIosPalette.fg)
+                        TspIosPalette.richText(
+                            label,
+                            font: TspIosPalette.bodyFont(size: 13.5, weight: .regular),
+                            color: done ? TspIosPalette.muted : TspIosPalette.fg
+                        )
                     }
                 }
             }
@@ -410,73 +1107,295 @@ private struct TspIosChecklistView: View {
 
 private struct TspIosAgentCardView: View {
     let node: TspNode
+    let subtreeVersion: UInt64
     let document: TspDocument
     let surfaceID: String
     let session: TspSession
     let isBusy: Bool
 
     var body: some View {
+        let _ = subtreeVersion
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(node.props["name"]?.textValue ?? node.props["title"]?.textValue ?? "Agent")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(TspIosPalette.accent)
+                TspIosPalette.richText(
+                    node.props["name"]?.textValue ?? node.props["title"]?.textValue ?? "Agent",
+                    font: TspIosPalette.bodyFont(size: 14, weight: .semibold),
+                    color: TspIosPalette.fg
+                )
                 Spacer()
                 if let state = node.props["state"]?.textValue ?? node.props["status"]?.textValue {
                     Text(state)
-                        .font(.caption)
+                        .font(TspIosPalette.bodyFont(size: 12, weight: .regular))
                         .foregroundStyle(TspIosPalette.muted)
                 }
             }
             ForEach(node.children, id: \.self) { childID in
-                TspIosNodeView(
-                    nodeID: childID,
-                    document: document,
-                    surfaceID: surfaceID,
-                    session: session,
-                    isBusy: isBusy
-                )
+                if let child = document.node(childID), !child.isHidden {
+                    TspIosNodeView(
+                        nodeID: childID,
+                        subtreeVersion: child.subtreeVersion,
+                        document: document,
+                        surfaceID: surfaceID,
+                        session: session,
+                        isBusy: isBusy
+                    )
+                }
             }
         }
-        .padding(9)
+        .padding(10)
         .background(TspIosPalette.cardBg)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(TspIosPalette.accent.opacity(0.35), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(TspIosPalette.borderAccent, lineWidth: 1)
+        )
     }
 }
 
-private struct TspIosStatusView: View {
+// MARK: - Atom & Data Node Views (Icon, Kbd, Effort, Meter, Seg, KV, Stats, Rows, Table, JSON)
+
+private struct TspIosIconView: View {
     let node: TspNode
-    let document: TspDocument
-    let surfaceID: String
-    let session: TspSession
-    let isBusy: Bool
+    var size: CGFloat = 12
 
     var body: some View {
-        HStack(spacing: 6) {
+        let name = node.props["name"]?.stringValue ?? ""
+        let tone = node.props["tone"]?.stringValue
+        if let sym = TspPalette.symbolName(forIcon: name) {
+            Image(systemName: sym)
+                .font(.system(size: size, weight: .regular))
+                .foregroundStyle(TspIosPalette.iconTint(forIcon: name, tone: tone))
+        }
+    }
+}
+
+private struct TspIosKbdView: View {
+    let node: TspNode
+
+    var body: some View {
+        let keys = node.props["keys"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        let text = keys.isEmpty ? (node.props["text"]?.textValue ?? "") : keys.joined(separator: " ")
+        if !text.isEmpty {
+            Text(text)
+                .font(TspIosPalette.monoFont(size: 11, weight: .regular))
+                .foregroundStyle(TspIosPalette.muted)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(TspIosPalette.pillBg)
+                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+        }
+    }
+}
+
+private struct TspIosEffortGlyphView: View {
+    let node: TspNode
+
+    var body: some View {
+        let level = (node.props["level"]?.stringValue ?? "").lowercased()
+        let tint: Color = {
+            switch level {
+            case "off", "none": return TspIosPalette.dim
+            case "minimal", "low": return TspIosPalette.info
+            case "medium": return TspIosPalette.accent
+            case "high": return TspIosPalette.warning
+            case "xhigh", "max": return TspIosPalette.error
+            default: return TspIosPalette.accent
+            }
+        }()
+        Circle()
+            .fill(tint)
+            .frame(width: 6, height: 6)
+    }
+}
+
+private struct TspIosMeterView: View {
+    let node: TspNode
+
+    var body: some View {
+        TspIosContextMeterView(node: node, compact: false)
+    }
+}
+
+private struct TspIosActivityAtomView: View {
+    let node: TspNode
+
+    var body: some View {
+        HStack(spacing: 5) {
             if node.kind == "spinner" || node.kind == "shimmer" {
                 ProgressView()
                     .controlSize(.mini)
+                    .tint(TspIosPalette.muted)
             }
             if let text = node.props["text"]?.textValue ?? node.props["label"]?.textValue, !text.isEmpty {
-                Text(text)
-                    .font(.caption)
-                    .foregroundStyle(TspIosPalette.color(forTone: node.props["tone"]?.stringValue ?? "muted"))
-            }
-            if node.kind == "progress", let value = node.props["value"]?.numberValue {
-                ProgressView(value: max(0, min(1, value)))
-                    .frame(maxWidth: 120)
-            }
-            ForEach(node.children, id: \.self) { childID in
-                TspIosNodeView(
-                    nodeID: childID,
-                    document: document,
-                    surfaceID: surfaceID,
-                    session: session,
-                    isBusy: isBusy
+                TspIosPalette.richText(
+                    text,
+                    font: node.kind == "elapsed" ? TspIosPalette.digitFont(size: 12) : TspIosPalette.bodyFont(size: 12.5),
+                    color: TspIosPalette.color(forTone: node.props["tone"]?.stringValue ?? "muted")
                 )
+                .lineLimit(1)
             }
         }
+    }
+}
+
+private struct TspIosSegView: View {
+    let node: TspNode
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let iconName = node.props["icon"]?.stringValue,
+               let sym = TspPalette.symbolName(forIcon: iconName) {
+                Image(systemName: sym)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(TspIosPalette.iconTint(forIcon: iconName, tone: node.props["tone"]?.stringValue))
+            }
+            if let spans = node.props["spans"]?.arrayValue, !spans.isEmpty {
+                TspIosPalette.styledSpansText(spans, baseSize: 12.5, baseColor: TspIosPalette.footerFg)
+                    .lineLimit(1)
+            } else if let text = node.props["text"]?.textValue ?? node.props["label"]?.textValue, !text.isEmpty {
+                TspIosPalette.richText(
+                    text,
+                    font: TspIosPalette.bodyFont(size: 12.5, weight: .regular),
+                    color: TspIosPalette.color(forTone: node.props["tone"]?.stringValue ?? "muted")
+                )
+                .lineLimit(1)
+            }
+        }
+    }
+}
+
+private struct TspIosKVView: View {
+    let node: TspNode
+
+    var body: some View {
+        let pairs = node.props["items"]?.arrayValue ?? node.props["pairs"]?.arrayValue ?? []
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(pairs.enumerated()), id: \.offset) { _, pair in
+                let key = pair["k"]?.textValue ?? pair["key"]?.textValue ?? pair["label"]?.textValue ?? ""
+                let val = pair["v"]?.textValue ?? pair["value"]?.textValue ?? ""
+                HStack(alignment: .top, spacing: 8) {
+                    Text(key)
+                        .font(TspIosPalette.bodyFont(size: 12.5, weight: .medium))
+                        .foregroundStyle(TspIosPalette.muted)
+                    Spacer(minLength: 8)
+                    TspIosPalette.richText(val, font: TspIosPalette.monoFont(size: 12.5), color: TspIosPalette.fg)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+        }
+    }
+}
+
+private struct TspIosStatsView: View {
+    let node: TspNode
+
+    var body: some View {
+        let items = node.props["items"]?.arrayValue ?? []
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 12) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    let val = item["value"]?.textValue ?? item["v"]?.textValue ?? ""
+                    let lbl = item["label"]?.textValue ?? item["k"]?.textValue ?? ""
+                    let tone = item["tone"]?.stringValue
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(val)
+                            .font(TspIosPalette.digitFont(size: 15, weight: .semibold))
+                            .foregroundStyle(TspIosPalette.color(forTone: tone))
+                        if !lbl.isEmpty {
+                            Text(lbl)
+                                .font(TspIosPalette.bodyFont(size: 11.5))
+                                .foregroundStyle(TspIosPalette.muted)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(TspIosPalette.cardBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(TspIosPalette.borderMuted, lineWidth: 1))
+                }
+            }
+        }
+    }
+}
+
+private struct TspIosRowsView: View {
+    let node: TspNode
+
+    var body: some View {
+        let rows = node.props["rows"]?.arrayValue ?? node.props["items"]?.arrayValue ?? []
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                if let spans = row.arrayValue {
+                    TspIosPalette.styledSpansText(spans, baseSize: 13, baseColor: TspIosPalette.fg)
+                } else if let text = row.textValue {
+                    TspIosPalette.richText(text, font: TspIosPalette.monoFont(size: 12.5), color: TspIosPalette.fg)
+                }
+            }
+        }
+    }
+}
+
+private struct TspIosTableView: View {
+    let node: TspNode
+
+    var body: some View {
+        let cols = node.props["cols"]?.arrayValue ?? node.props["headers"]?.arrayValue ?? []
+        let rows = node.props["rows"]?.arrayValue ?? []
+        ScrollView(.horizontal, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                if !cols.isEmpty {
+                    HStack(spacing: 12) {
+                        ForEach(Array(cols.enumerated()), id: \.offset) { _, col in
+                            let label = col["label"]?.textValue ?? col["title"]?.textValue ?? col.textValue ?? ""
+                            Text(label)
+                                .font(TspIosPalette.bodyFont(size: 12, weight: .semibold))
+                                .foregroundStyle(TspIosPalette.muted)
+                                .frame(minWidth: 72, alignment: .leading)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(TspIosPalette.tableHeaderBg)
+                }
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    let cells = row.arrayValue ?? []
+                    Divider().overlay(TspIosPalette.borderMuted)
+                    HStack(spacing: 12) {
+                        ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
+                            TspIosPalette.richText(cell.textValue ?? "", font: TspIosPalette.bodyFont(size: 13), color: TspIosPalette.fg)
+                                .frame(minWidth: 72, alignment: .leading)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                }
+            }
+        }
+        .background(TspIosPalette.cardBg)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(TspIosPalette.borderMuted, lineWidth: 1))
+    }
+}
+
+private struct TspIosJsonView: View {
+    let node: TspNode
+
+    var body: some View {
+        let raw: String = {
+            if let s = node.props["text"]?.stringValue { return s }
+            if let val = node.props["value"], let data = try? val.toJSONData(), let s = String(data: data, encoding: .utf8) {
+                return s
+            }
+            return ""
+        }()
+        ScrollView(.horizontal, showsIndicators: true) {
+            Text(TspIosPalette.highlightedCode(raw, lang: "json", fontSize: 12))
+                .textSelection(.enabled)
+        }
+        .padding(8)
+        .background(TspIosPalette.codeBg)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(TspIosPalette.borderMuted, lineWidth: 1))
     }
 }
 
@@ -492,13 +1411,16 @@ private struct TspIosImageView: View {
                 .resizable()
                 .scaledToFit()
                 .frame(maxHeight: 280)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
     }
 }
 
+// MARK: - Interactive List, Item, Tabs, Button, Picker, Fallback Views
+
 private struct TspIosListView: View {
     let node: TspNode
+    let subtreeVersion: UInt64
     let document: TspDocument
     let surfaceID: String
     let session: TspSession
@@ -508,6 +1430,7 @@ private struct TspIosListView: View {
     }
 
     var body: some View {
+        let _ = subtreeVersion
         VStack(alignment: .leading, spacing: 4) {
             if let items = node.props["items"]?.arrayValue {
                 ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
@@ -521,37 +1444,36 @@ private struct TspIosListView: View {
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(label)
-                                    .font(.subheadline)
-                                    .foregroundStyle(TspIosPalette.fg)
+                                TspIosPalette.richText(label, font: TspIosPalette.bodyFont(size: 14.5), color: TspIosPalette.fg)
                                 if let subtitle, !subtitle.isEmpty {
-                                    Text(subtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(TspIosPalette.muted)
+                                    TspIosPalette.richText(subtitle, font: TspIosPalette.bodyFont(size: 12), color: TspIosPalette.muted)
                                 }
                             }
                             Spacer()
                             if isSelected {
                                 Image(systemName: "checkmark")
-                                    .foregroundStyle(TspIosPalette.accent)
+                                    .foregroundStyle(TspIosPalette.fg)
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(isSelected ? TspIosPalette.accent.opacity(0.18) : TspIosPalette.cardBg)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(isSelected ? TspIosPalette.selectedBg : TspIosPalette.cardBg)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
             }
             ForEach(node.children, id: \.self) { childID in
-                TspIosNodeView(
-                    nodeID: childID,
-                    document: document,
-                    surfaceID: surfaceID,
-                    session: session,
-                    isBusy: false
-                )
+                if let child = document.node(childID), !child.isHidden {
+                    TspIosNodeView(
+                        nodeID: childID,
+                        subtreeVersion: child.subtreeVersion,
+                        document: document,
+                        surfaceID: surfaceID,
+                        session: session,
+                        isBusy: false
+                    )
+                }
             }
         }
     }
@@ -666,39 +1588,35 @@ private struct TspIosItemView: View {
             Image(systemName: isCheck
                 ? (isChosen ? "checkmark.square.fill" : "square")
                 : (isChosen ? "largecircle.fill.circle" : "circle"))
-                .font(.subheadline)
-                .foregroundStyle(isChosen ? TspIosPalette.accent : TspIosPalette.muted)
+                .font(.system(size: 15))
+                .foregroundStyle(isChosen ? TspIosPalette.fg : TspIosPalette.muted)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(label)
-                        .font(.subheadline)
-                        .foregroundStyle(TspIosPalette.fg)
+                    TspIosPalette.richText(label, font: TspIosPalette.bodyFont(size: 14.5), color: TspIosPalette.fg)
                     if let tag, !tag.isEmpty {
                         Text(tag)
-                            .font(.caption2.weight(.medium))
+                            .font(TspIosPalette.bodyFont(size: 11, weight: .medium))
                             .foregroundStyle(TspIosPalette.accent)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(TspIosPalette.accent.opacity(0.16))
+                            .background(TspIosPalette.pillBg)
                             .clipShape(Capsule())
                     }
                 }
                 if let detail, !detail.isEmpty {
-                    Text(detail)
-                        .font(.caption)
-                        .foregroundStyle(TspIosPalette.muted)
+                    TspIosPalette.richText(detail, font: TspIosPalette.bodyFont(size: 12), color: TspIosPalette.muted)
                 }
             }
             Spacer()
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(isHighlighted ? TspIosPalette.accent.opacity(0.18) : TspIosPalette.cardBg)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(isHighlighted ? TspIosPalette.selectedBg : TspIosPalette.cardBg)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(isHighlighted ? TspIosPalette.accent.opacity(0.5) : TspIosPalette.border, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(isHighlighted ? TspIosPalette.borderAccent : TspIosPalette.borderMuted, lineWidth: 1)
         )
         .opacity(isDisabled ? 0.45 : 1)
         .contentShape(Rectangle())
@@ -725,16 +1643,21 @@ private struct TspIosTabsView: View {
                     let itemID = item["id"] ?? item["value"] ?? .number(Double(idx))
                     let isActive = itemID.stringValue == activeID
                     let label = item["label"]?.textValue ?? item["title"]?.textValue ?? item["text"]?.textValue ?? "Tab \(idx + 1)"
-                    Button(label) {
+                    Button {
                         TspIosInteractions.selectTab(itemID: itemID, node: node, surfaceID: surfaceID, session: session)
+                    } label: {
+                        TspIosPalette.richText(
+                            label,
+                            font: TspIosPalette.bodyFont(size: 13, weight: isActive ? .semibold : .regular),
+                            color: isActive ? TspIosPalette.fg : TspIosPalette.muted
+                        )
+                        .lineLimit(1)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(isActive ? TspIosPalette.selectedBg : TspIosPalette.cardBg)
+                        .clipShape(Capsule())
                     }
-                    .font(.caption.weight(isActive ? .semibold : .regular))
-                    .lineLimit(1)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(isActive ? TspIosPalette.accent.opacity(0.22) : TspIosPalette.cardBg)
-                    .foregroundStyle(isActive ? TspIosPalette.accent : TspIosPalette.fg)
-                    .clipShape(Capsule())
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -749,15 +1672,21 @@ private struct TspIosButtonView: View {
     var body: some View {
         let label = node.props["label"]?.textValue ?? node.props["text"]?.textValue ?? "Button"
         let tone = node.props["tone"]?.stringValue
-        Button(label) {
+        let color = TspIosPalette.color(forTone: tone)
+        Button {
             TspIosInteractions.triggerButton(node: node, surfaceID: surfaceID, session: session)
+        } label: {
+            TspIosPalette.richText(label, font: TspIosPalette.bodyFont(size: 14, weight: .medium), color: color)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(TspIosPalette.pillBg)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(TspIosPalette.border, lineWidth: 1)
+                )
         }
-        .font(.subheadline.weight(.medium))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(TspIosPalette.color(forTone: tone).opacity(0.22))
-        .foregroundStyle(TspIosPalette.color(forTone: tone))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .buttonStyle(.plain)
     }
 }
 
@@ -804,15 +1733,20 @@ private struct TspIosPickerView: View {
         VStack(alignment: .leading, spacing: isInlineAutocomplete ? 6 : 10) {
             if !isInlineAutocomplete {
                 HStack {
-                    Text(node.props["title"]?.textValue ?? "Select")
-                        .font(.headline)
-                        .foregroundStyle(TspIosPalette.fg)
+                    TspIosPalette.richText(
+                        node.props["title"]?.textValue ?? "Select",
+                        font: TspIosPalette.bodyFont(size: 16, weight: .semibold),
+                        color: TspIosPalette.fg
+                    )
                     Spacer()
-                    Button("Close") {
+                    Button {
                         TspIosInteractions.pickerClose(node: node, surfaceID: surfaceID, session: session)
+                    } label: {
+                        Text("Close")
+                            .font(TspIosPalette.bodyFont(size: 14, weight: .medium))
+                            .foregroundStyle(TspIosPalette.muted)
                     }
-                    .font(.subheadline)
-                    .foregroundStyle(TspIosPalette.muted)
+                    .buttonStyle(.plain)
                 }
             }
 
@@ -820,27 +1754,36 @@ private struct TspIosPickerView: View {
                let confirmText = confirmObj["text"]?.stringValue, !confirmText.isEmpty {
                 HStack(spacing: 10) {
                     Text(confirmText)
-                        .font(.footnote)
+                        .font(TspIosPalette.bodyFont(size: 13))
                         .foregroundStyle(TspIosPalette.fg)
                     Spacer()
-                    Button(confirmObj["label"]?.stringValue ?? "Confirm") {
+                    Button {
                         TspIosInteractions.pickerConfirm(node: node, surfaceID: surfaceID, session: session)
+                    } label: {
+                        Text(confirmObj["label"]?.stringValue ?? "Confirm")
+                            .font(TspIosPalette.bodyFont(size: 13, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(TspIosPalette.error.opacity(0.22))
+                            .foregroundStyle(TspIosPalette.error)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .font(.footnote.weight(.semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(TspIosPalette.error.opacity(0.25))
-                    .foregroundStyle(TspIosPalette.error)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .buttonStyle(.plain)
                 }
                 .padding(8)
                 .background(TspIosPalette.cardBg)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             if !isInlineAutocomplete {
                 TextField("Filter…", text: $query)
-                    .textFieldStyle(.roundedBorder)
+                    .font(TspIosPalette.bodyFont(size: 14))
+                    .foregroundStyle(TspIosPalette.fg)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(TspIosPalette.cardBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(TspIosPalette.border, lineWidth: 1))
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
             }
@@ -858,25 +1801,21 @@ private struct TspIosPickerView: View {
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(label)
-                                        .font(.subheadline)
-                                        .foregroundStyle(TspIosPalette.fg)
+                                    TspIosPalette.richText(label, font: TspIosPalette.bodyFont(size: 14.5), color: TspIosPalette.fg)
                                     if let subtitle, !subtitle.isEmpty {
-                                        Text(subtitle)
-                                            .font(.caption)
-                                            .foregroundStyle(TspIosPalette.muted)
+                                        TspIosPalette.richText(subtitle, font: TspIosPalette.bodyFont(size: 12), color: TspIosPalette.muted)
                                     }
                                 }
                                 Spacer()
                                 if isSelected {
                                     Image(systemName: "checkmark")
-                                        .foregroundStyle(TspIosPalette.accent)
+                                        .foregroundStyle(TspIosPalette.fg)
                                 }
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(isSelected ? TspIosPalette.accent.opacity(0.2) : TspIosPalette.cardBg)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(isSelected ? TspIosPalette.selectedBg : TspIosPalette.cardBg)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
@@ -885,26 +1824,29 @@ private struct TspIosPickerView: View {
             .frame(maxHeight: isInlineAutocomplete ? 180 : 320)
 
             if let actionDefs = node.props["actions"]?.arrayValue, !actionDefs.isEmpty {
-                Divider().background(TspIosPalette.border)
+                Divider().overlay(TspIosPalette.borderMuted)
                 HStack(spacing: 8) {
                     ForEach(Array(actionDefs.enumerated()), id: \.offset) { _, act in
                         if let actID = act["id"]?.stringValue,
                            let label = act["label"]?.stringValue {
                             let isPrimary = act["primary"]?.boolValue == true
-                            Button(label) {
+                            Button {
                                 TspIosInteractions.pickerFooterAction(
                                     actID: actID,
                                     node: node,
                                     surfaceID: surfaceID,
                                     session: session
                                 )
+                            } label: {
+                                Text(label)
+                                    .font(TspIosPalette.bodyFont(size: 13, weight: isPrimary ? .semibold : .regular))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(isPrimary ? TspIosPalette.selectedBg : TspIosPalette.cardBg)
+                                    .foregroundStyle(TspIosPalette.fg)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             }
-                            .font(.footnote.weight(isPrimary ? .semibold : .regular))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(isPrimary ? TspIosPalette.accent.opacity(0.22) : TspIosPalette.cardBg)
-                            .foregroundStyle(isPrimary ? TspIosPalette.accent : TspIosPalette.fg)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -912,37 +1854,42 @@ private struct TspIosPickerView: View {
         }
         .padding(14)
         .background(TspIosPalette.overlayBg)
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(TspIosPalette.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(TspIosPalette.border, lineWidth: 1))
     }
 }
 
-/// Interactive fallback for unspecialized TSP node kinds so required `omp` interactions are never stranded.
+/// Interactive fallback for unspecialized TSP node kinds.
+/// Never renders `props["title"]` (which in TSP is a desktop hover tooltip) as visible button text.
 private struct TspIosFallbackNodeView: View {
     let node: TspNode
+    let subtreeVersion: UInt64
     let document: TspDocument
     let surfaceID: String
     let session: TspSession
     let isBusy: Bool
 
     var body: some View {
+        let _ = subtreeVersion
         VStack(alignment: .leading, spacing: 6) {
-            let summary = node.props["title"]?.textValue
-                ?? node.props["label"]?.textValue
+            let summary = node.props["label"]?.textValue
                 ?? node.props["summary"]?.textValue
                 ?? node.props["text"]?.textValue
             if let summary, !summary.isEmpty {
                 let clickAction = node.props["actions"]?["click"]?.stringValue ?? node.props["action"]?.stringValue
                 if let action = clickAction, !action.isEmpty {
-                    Button(summary) {
+                    Button {
                         session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: action)
+                    } label: {
+                        TspIosPalette.richText(summary, font: TspIosPalette.bodyFont(size: 14, weight: .medium), color: TspIosPalette.fg)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(TspIosPalette.pillBg)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(TspIosPalette.accent)
+                    .buttonStyle(.plain)
                 } else {
-                    Text(summary)
-                        .font(.subheadline)
-                        .foregroundStyle(TspIosPalette.fg)
+                    TspIosPalette.richText(summary, font: TspIosPalette.bodyFont(size: 14), color: TspIosPalette.fg)
                 }
             }
 
@@ -951,14 +1898,19 @@ private struct TspIosFallbackNodeView: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                     let itemID = item["id"] ?? item["value"] ?? .number(Double(idx))
                     let label = item["label"]?.textValue ?? item["title"]?.textValue ?? item["text"]?.textValue ?? item.textValue ?? "Item \(idx + 1)"
-                    Button(label) {
+                    Button {
                         session.sendSelect(surfaceId: surfaceID, nodeId: node.id, item: itemID)
                         if !selectOnly {
                             session.sendActivate(surfaceId: surfaceID, nodeId: node.id, item: itemID)
                         }
+                    } label: {
+                        TspIosPalette.richText(label, font: TspIosPalette.bodyFont(size: 14), color: TspIosPalette.fg)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(TspIosPalette.pillBg)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    .font(.subheadline)
-                    .foregroundStyle(TspIosPalette.accent)
+                    .buttonStyle(.plain)
                 }
             }
 
@@ -967,13 +1919,16 @@ private struct TspIosFallbackNodeView: View {
             }
 
             ForEach(node.children, id: \.self) { childID in
-                TspIosNodeView(
-                    nodeID: childID,
-                    document: document,
-                    surfaceID: surfaceID,
-                    session: session,
-                    isBusy: isBusy
-                )
+                if let child = document.node(childID), !child.isHidden {
+                    TspIosNodeView(
+                        nodeID: childID,
+                        subtreeVersion: child.subtreeVersion,
+                        document: document,
+                        surfaceID: surfaceID,
+                        session: session,
+                        isBusy: isBusy
+                    )
+                }
             }
         }
     }

@@ -31,10 +31,11 @@ struct TspIosSurfaceView: View {
                     ScrollViewReader { proxy in
                         ZStack(alignment: .bottomTrailing) {
                             ScrollView(.vertical) {
-                                LazyVStack(alignment: .leading, spacing: 10) {
+                                LazyVStack(alignment: .leading, spacing: 12) {
                                     ForEach(layout.scrollIDs, id: \.self) { childID in
                                         TspIosNodeView(
                                             nodeID: childID,
+                                            subtreeVersion: doc.node(childID)?.subtreeVersion ?? tspRevision,
                                             document: doc,
                                             surfaceID: surface.id,
                                             session: pane.tspSession,
@@ -111,6 +112,7 @@ struct TspIosSurfaceView: View {
                                         .clipShape(Capsule())
                                         .overlay(Capsule().stroke(TspIosPalette.border, lineWidth: 1))
                                 }
+                                .buttonStyle(.plain)
                                 .padding(12)
                             }
                         }
@@ -121,6 +123,7 @@ struct TspIosSurfaceView: View {
                             ForEach(layout.inlineOverlayIDs, id: \.self) { childID in
                                 TspIosNodeView(
                                     nodeID: childID,
+                                    subtreeVersion: doc.node(childID)?.subtreeVersion ?? tspRevision,
                                     document: doc,
                                     surfaceID: surface.id,
                                     session: pane.tspSession,
@@ -128,16 +131,16 @@ struct TspIosSurfaceView: View {
                                 )
                             }
                         }
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 12)
                         .padding(.bottom, 6)
                     }
 
                     if !layout.dockIDs.isEmpty {
-                        Divider().background(TspIosPalette.border)
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 6) {
                             ForEach(layout.dockIDs, id: \.self) { childID in
                                 TspIosNodeView(
                                     nodeID: childID,
+                                    subtreeVersion: doc.node(childID)?.subtreeVersion ?? tspRevision,
                                     document: doc,
                                     surfaceID: surface.id,
                                     session: pane.tspSession,
@@ -145,6 +148,9 @@ struct TspIosSurfaceView: View {
                                 )
                             }
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.top, 4)
+                        .padding(.bottom, 8)
                         .background(TspIosPalette.canvasBg)
                         .disabled(pane.isExited)
                         .opacity(pane.isExited ? 0.5 : 1.0)
@@ -152,7 +158,7 @@ struct TspIosSurfaceView: View {
                 }
 
                 if !layout.overlayIDs.isEmpty {
-                    Color.black.opacity(0.45)
+                    Color.black.opacity(0.55)
                         .ignoresSafeArea()
                         .onTapGesture {
                             pane.tspSession.sendRawPty(Data([0x1B]))
@@ -161,6 +167,7 @@ struct TspIosSurfaceView: View {
                         ForEach(layout.overlayIDs, id: \.self) { childID in
                             TspIosNodeView(
                                 nodeID: childID,
+                                subtreeVersion: doc.node(childID)?.subtreeVersion ?? tspRevision,
                                 document: doc,
                                 surfaceID: surface.id,
                                 session: pane.tspSession,
@@ -177,6 +184,7 @@ struct TspIosSurfaceView: View {
                         ForEach(layout.toastIDs, id: \.self) { childID in
                             TspIosNodeView(
                                 nodeID: childID,
+                                subtreeVersion: doc.node(childID)?.subtreeVersion ?? tspRevision,
                                 document: doc,
                                 surfaceID: surface.id,
                                 session: pane.tspSession,
@@ -321,10 +329,16 @@ struct TspIosSurfaceView: View {
         let hasRegions = doc.mainNode != nil || doc.dockNode != nil || doc.layerNode != nil
         if hasRegions {
             if let main = doc.mainNode, !main.isHidden {
-                layout.scrollIDs = main.children.filter { doc.node($0)?.isHidden != true }
+                layout.scrollIDs = main.children.filter { id in
+                    guard let n = doc.node(id), !n.isHidden else { return false }
+                    return n.kind != "spacer" && n.role != "omp.editor-gap"
+                }
             }
             if let dock = doc.dockNode, !dock.isHidden {
-                layout.dockIDs = dock.children.filter { doc.node($0)?.isHidden != true }
+                layout.dockIDs = dock.children.filter { id in
+                    guard let n = doc.node(id), !n.isHidden else { return false }
+                    return n.kind != "spacer" && n.role != "omp.editor-gap"
+                }
             }
             if let layer = doc.layerNode, !layer.isHidden {
                 for childID in layer.children {

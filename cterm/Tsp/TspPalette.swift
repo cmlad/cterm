@@ -1,51 +1,94 @@
+#if canImport(AppKit)
 import AppKit
+typealias TspColor = NSColor
+typealias TspFont = NSFont
+typealias TspFontWeight = NSFont.Weight
+typealias TspFontDescriptor = NSFontDescriptor
+#elseif canImport(UIKit)
+import CoreText
+import UIKit
+typealias TspColor = UIColor
+typealias TspFont = UIFont
+typealias TspFontWeight = UIFont.Weight
+typealias TspFontDescriptor = UIFontDescriptor
+#endif
 
 // MARK: - Theme & Semantic Token Palette
 
 enum TspPalette {
-    static let canvasBg = NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 1)
-    static let cardBg = NSColor(srgbRed: 0.07, green: 0.07, blue: 0.07, alpha: 1)
-    static let userCardBg = NSColor(srgbRed: 0.125, green: 0.125, blue: 0.13, alpha: 1)
-    static let codeBg = NSColor(srgbRed: 0.042, green: 0.042, blue: 0.045, alpha: 1)
-    static let tableHeaderBg = NSColor(srgbRed: 0.065, green: 0.065, blue: 0.07, alpha: 1)
-    static let editorBg = NSColor(srgbRed: 0.125, green: 0.125, blue: 0.13, alpha: 1)
-    static let overlayBg = NSColor(srgbRed: 0.09, green: 0.09, blue: 0.09, alpha: 1)
-    static let selectedBg = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.12)
-    static let editorSelectionBg = NSColor(srgbRed: 0.28, green: 0.30, blue: 0.34, alpha: 1)
-    static let errorBg = NSColor(srgbRed: 0.14, green: 0.06, blue: 0.065, alpha: 1)
-    static let pillBg = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.06)
+    static func srgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1) -> TspColor {
+        #if canImport(AppKit)
+        return NSColor(srgbRed: r, green: g, blue: b, alpha: a)
+        #else
+        return UIColor(red: r, green: g, blue: b, alpha: a)
+        #endif
+    }
 
-    static let border = NSColor(srgbRed: 0.17, green: 0.17, blue: 0.17, alpha: 1)
-    static let borderMuted = NSColor(srgbRed: 0.125, green: 0.125, blue: 0.125, alpha: 1)
-    static let borderAccent = NSColor(srgbRed: 0.27, green: 0.27, blue: 0.27, alpha: 1)
+    static func blend(_ color: TspColor, withFraction fraction: CGFloat, of other: TspColor) -> TspColor {
+        #if canImport(AppKit)
+        return color.blended(withFraction: fraction, of: other) ?? color
+        #else
+        var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+        var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+        guard color.getRed(&r1, green: &g1, blue: &b1, alpha: &a1),
+              other.getRed(&r2, green: &g2, blue: &b2, alpha: &a2) else { return color }
+        let t = max(0, min(1, fraction))
+        return UIColor(
+            red: r1 + (r2 - r1) * t,
+            green: g1 + (g2 - g1) * t,
+            blue: b1 + (b2 - b1) * t,
+            alpha: a1 + (a2 - a1) * t
+        )
+        #endif
+    }
 
-    static let fg = NSColor(srgbRed: 0.88, green: 0.88, blue: 0.88, alpha: 1)
-    static let muted = NSColor(srgbRed: 0.56, green: 0.57, blue: 0.59, alpha: 1)
-    static let footerFg = NSColor(srgbRed: 0.68, green: 0.70, blue: 0.74, alpha: 1)
-    static let dim = NSColor(srgbRed: 0.40, green: 0.41, blue: 0.43, alpha: 1)
-    static let accent = NSColor(srgbRed: 0.72, green: 0.75, blue: 0.79, alpha: 1)
-    static let link = NSColor(srgbRed: 0.54, green: 0.70, blue: 0.88, alpha: 1)
+    static let canvasBg = srgb(0.0, 0.0, 0.0, 1)
+    static let cardBg = srgb(0.07, 0.07, 0.07, 1)
+    static let userCardBg = srgb(0.125, 0.125, 0.13, 1)
+    static let codeBg = srgb(0.042, 0.042, 0.045, 1)
+    static let tableHeaderBg = srgb(0.065, 0.065, 0.07, 1)
+    static let editorBg = srgb(0.125, 0.125, 0.13, 1)
+    static let overlayBg = srgb(0.09, 0.09, 0.09, 1)
+    static let selectedBg = srgb(1, 1, 1, 0.12)
+    static let editorSelectionBg = srgb(0.28, 0.30, 0.34, 1)
+    static let errorBg = srgb(0.14, 0.06, 0.065, 1)
+    static let pillBg = srgb(1, 1, 1, 0.06)
+
+    static let border = srgb(0.17, 0.17, 0.17, 1)
+    static let borderMuted = srgb(0.125, 0.125, 0.125, 1)
+    static let borderAccent = srgb(0.27, 0.27, 0.27, 1)
+
+    static let fg = srgb(0.88, 0.88, 0.88, 1)
+    static let muted = srgb(0.56, 0.57, 0.59, 1)
+    static let footerFg = srgb(0.68, 0.70, 0.74, 1)
+    static let dim = srgb(0.40, 0.41, 0.43, 1)
+    static let accent = srgb(0.72, 0.75, 0.79, 1)
+    static let link = srgb(0.54, 0.70, 0.88, 1)
     /// Markdown hyperlinks: the vivid system link blue.
+    #if canImport(AppKit)
     static let hyperlink = NSColor.linkColor
-    static let success = NSColor(srgbRed: 0.36, green: 0.80, blue: 0.56, alpha: 1)
+    #else
+    static let hyperlink = UIColor.link
+    #endif
+    static let success = srgb(0.36, 0.80, 0.56, 1)
     /// Softened green for inline code spans (between sage and `success`); path-like code keeps `success`.
-    static let code = NSColor(srgbRed: 0.50, green: 0.76, blue: 0.60, alpha: 1)
-    static let warning = NSColor(srgbRed: 0.84, green: 0.65, blue: 0.36, alpha: 1)
-    static let error = NSColor(srgbRed: 0.88, green: 0.38, blue: 0.40, alpha: 1)
-    static let info = NSColor(srgbRed: 0.62, green: 0.65, blue: 0.70, alpha: 1)
-    static let pending = NSColor(srgbRed: 0.78, green: 0.64, blue: 0.34, alpha: 1)
-    static let path = NSColor(srgbRed: 0.68, green: 0.74, blue: 0.80, alpha: 1)
-    static let number = NSColor(srgbRed: 0.74, green: 0.68, blue: 0.84, alpha: 1)
+    static let code = srgb(0.50, 0.76, 0.60, 1)
+    static let warning = srgb(0.84, 0.65, 0.36, 1)
+    static let error = srgb(0.88, 0.38, 0.40, 1)
+    static let info = srgb(0.62, 0.65, 0.70, 1)
+    static let pending = srgb(0.78, 0.64, 0.34, 1)
+    static let path = srgb(0.68, 0.74, 0.80, 1)
+    static let number = srgb(0.74, 0.68, 0.84, 1)
     /// Distinct vibrant lavender-violet for skill tokens (`customMessageLabel`) and lightbulb icons.
-    static let skill = NSColor(srgbRed: 0.80, green: 0.56, blue: 0.96, alpha: 1)
+    static let skill = srgb(0.80, 0.56, 0.96, 1)
     /// Subtle very-light-orange underline for spellcheck typos in the composer editor.
-    static let typoUnderline = NSColor(srgbRed: 0.92, green: 0.68, blue: 0.42, alpha: 0.55)
+    static let typoUnderline = srgb(0.92, 0.68, 0.42, 0.55)
     /// Short-bar (dotted) underline pattern for spellcheck typos.
     static let typoUnderlineStyle = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue
-    static let quoteBg = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.035)
-    static let quoteBar = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.22)
+    static let quoteBg = srgb(1, 1, 1, 0.035)
+    static let quoteBar = srgb(1, 1, 1, 0.22)
 
-    static func color(forTone tone: String?) -> NSColor {
+    static func color(forTone tone: String?) -> TspColor {
         switch tone {
         case "accent": return accent
         case "info": return info
@@ -59,7 +102,7 @@ enum TspPalette {
         }
     }
 
-    static func cardBackground(forTone tone: String?) -> NSColor {
+    static func cardBackground(forTone tone: String?) -> TspColor {
         switch tone {
         case "user": return userCardBg
         case "error": return errorBg
@@ -67,7 +110,7 @@ enum TspPalette {
         }
     }
 
-    static func cardBorder(forTone tone: String?) -> NSColor {
+    static func cardBorder(forTone tone: String?) -> TspColor {
         switch tone {
         case "accent", "user": return borderAccent
         case "error": return error.withAlphaComponent(0.45)
@@ -77,7 +120,7 @@ enum TspPalette {
         }
     }
     /// Map semantic & `omp` theme tokens (§8.3) to foreground color + font traits.
-    static func tokenColor(_ token: String) -> NSColor? {
+    static func tokenColor(_ token: String) -> TspColor? {
         switch token {
         case "customMessageLabel":
             return skill
@@ -132,7 +175,7 @@ enum TspPalette {
 
     /// Proportional UI font (`Geist-Light` / SF Pro `.light`),
     /// with airy light weight by default while honoring explicit medium/semibold/bold weights.
-    static func bodyFont(sans: Bool = true, size: CGFloat = 13, weight: NSFont.Weight = .light) -> NSFont {
+    static func bodyFont(sans: Bool = true, size: CGFloat = 13, weight: TspFontWeight = .light) -> TspFont {
         unscaledBodyFont(size: size + sizeBump, weight: weight)
     }
 
@@ -140,7 +183,7 @@ enum TspPalette {
 
     /// Registers fonts bundled in `Resources/Fonts/` for the current process so `cTerm.app` and
     /// `ctermTests` always have Geist and Symbols Nerd Font Mono even on clean Macs.
-    private nonisolated(unsafe) static let bundledFontsRegistered: Void = {
+    private nonisolated static let bundledFontsRegistered: Void = {
         let bundles = [Bundle(for: BundleToken.self), Bundle.main]
         for bundle in bundles {
             guard let dir = bundle.url(forResource: "Fonts", withExtension: nil),
@@ -157,8 +200,31 @@ enum TspPalette {
         }
     }()
 
+    /// Nerd Font PUA codepoints `omp` puts in text (attachments, status marks, rewind/branch heads,
+    /// key caps) mapped to SF Symbols; the system fonts lack them and would draw tofu.
+    static let nerdSymbolNames: [UInt32: String] = [
+        0xF0EB: "lightbulb", // skill
+        0xF03E: "photo", // image attachment
+        0xF15C: "doc.text", // file / paste attachment
+        0xF008: "film", // video attachment
+        0xF023: "lock", // secret
+        0xF00C: "checkmark",
+        0xF00D: "xmark",
+        0xF110: "circle.dotted", // spinner
+        0xF0E2: "arrow.uturn.backward", // rewind
+        0xF126: "arrow.triangle.branch", // rewind branch
+        0xF0311: "return", // ⏎
+        0xF0312: "arrow.right.to.line", // tab
+        0xF0634: "command",
+        0xF0635: "option",
+        0xF0636: "shift",
+        0xF0E7E: "delete.left", // backspace
+        0xF1050: "space",
+        0xF12B7: "escape",
+    ]
+
     /// `bodyFont` at exactly `size`, ignoring `sizeBump` (the composer editor, built outside dock renders).
-    static func unscaledBodyFont(size: CGFloat, weight: NSFont.Weight = .light) -> NSFont {
+    static func unscaledBodyFont(size: CGFloat, weight: TspFontWeight = .light) -> TspFont {
         _ = bundledFontsRegistered
         let preferredNames: [String]
         if weight >= .bold {
@@ -173,38 +239,43 @@ enum TspPalette {
             preferredNames = ["Geist-Light", "Geist-Regular"]
         }
         for name in preferredNames {
-            if let font = NSFont(name: name, size: size) {
+            if let font = TspFont(name: name, size: size) {
                 return withNerdFallback(font)
             }
         }
-        return withNerdFallback(NSFont.systemFont(ofSize: size, weight: weight))
+        return withNerdFallback(TspFont.systemFont(ofSize: size, weight: weight))
     }
 
     /// The Nerd Font fallback, preferring any system-resolved Nerd Font (including the bundled
     /// `SymbolsNerdFontMono-Regular.ttf`) via CoreText's Plane-15 probe (`U+F0001`).
-    private nonisolated(unsafe) static let nerdFallbackDescriptor: NSFontDescriptor? = {
+    private nonisolated(unsafe) static let nerdFallbackDescriptor: TspFontDescriptor? = {
         _ = bundledFontsRegistered
-        let probe = CTFontCreateForString(NSFont.systemFont(ofSize: 13) as CTFont, "\u{F0001}" as CFString, CFRange(location: 0, length: 2))
+        let probe = CTFontCreateForString(TspFont.systemFont(ofSize: 13) as CTFont, "\u{F0001}" as CFString, CFRange(location: 0, length: 2))
         let name = CTFontCopyPostScriptName(probe) as String
         if name != "LastResort" {
-            return NSFontDescriptor(name: name, size: 0)
+            return TspFontDescriptor(name: name, size: 0)
         }
-        if NSFont(name: "SymbolsNFM", size: 13) != nil {
-            return NSFontDescriptor(name: "SymbolsNFM", size: 0)
+        if TspFont(name: "SymbolsNFM", size: 13) != nil {
+            return TspFontDescriptor(name: "SymbolsNFM", size: 0)
         }
         return nil
     }()
 
-    private nonisolated(unsafe) static let nerdFallbackFonts = NSCache<NSFontDescriptor, NSFont>()
+    private nonisolated(unsafe) static let nerdFallbackFonts = NSCache<TspFontDescriptor, TspFont>()
 
     /// `font` cascading to the installed Nerd Font. CoreText's automatic fallback never searches user
     /// fonts for BMP private-use icons (`U+E000`–`U+F8FF`, e.g. omp's `U+F418` branch glyph) and draws a
     /// tofu box; an explicit cascade list does.
-    static func withNerdFallback(_ font: NSFont) -> NSFont {
+    static func withNerdFallback(_ font: TspFont) -> TspFont {
         guard let nerd = nerdFallbackDescriptor else { return font }
         let key = font.fontDescriptor
         if let cached = nerdFallbackFonts.object(forKey: key) { return cached }
+        #if canImport(AppKit)
         let cascaded = NSFont(descriptor: font.fontDescriptor.addingAttributes([.cascadeList: [nerd]]), size: font.pointSize) ?? font
+        #else
+        let cascadedDesc = font.fontDescriptor.addingAttributes([.cascadeList: [nerd]])
+        let cascaded = UIFont(descriptor: cascadedDesc, size: font.pointSize)
+        #endif
         nerdFallbackFonts.setObject(cascaded, forKey: key)
         return cascaded
     }
@@ -333,7 +404,7 @@ enum TspPalette {
         }
     }
 
-    static func iconTint(forIcon name: String, tone: String? = nil, isSelected: Bool = false) -> NSColor {
+    static func iconTint(forIcon name: String, tone: String? = nil, isSelected: Bool = false) -> TspColor {
         if let tone, !tone.isEmpty {
             return color(forTone: tone)
         }
@@ -344,22 +415,22 @@ enum TspPalette {
         }
     }
 
-    static func headingFont(sans: Bool = true, size: CGFloat = 14) -> NSFont {
+    static func headingFont(sans: Bool = true, size: CGFloat = 14) -> TspFont {
         _ = bundledFontsRegistered
         let size = size + sizeBump
-        if let geist = NSFont(name: "Geist-SemiBold", size: size) ?? NSFont(name: "Geist-Bold", size: size) {
+        if let geist = TspFont(name: "Geist-SemiBold", size: size) ?? TspFont(name: "Geist-Bold", size: size) {
             return withNerdFallback(geist)
         }
-        return withNerdFallback(NSFont.systemFont(ofSize: size, weight: .semibold))
+        return withNerdFallback(TspFont.systemFont(ofSize: size, weight: .semibold))
     }
 
-    static func monoFont(size: CGFloat = 12, weight: NSFont.Weight = .light) -> NSFont {
-        withNerdFallback(NSFont.monospacedSystemFont(ofSize: size + sizeBump, weight: weight))
+    static func monoFont(size: CGFloat = 12, weight: TspFontWeight = .light) -> TspFont {
+        withNerdFallback(TspFont.monospacedSystemFont(ofSize: size + sizeBump, weight: weight))
     }
 
     /// System font with monospaced digits, for counters and clocks.
-    static func digitFont(size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
-        NSFont.monospacedDigitSystemFont(ofSize: size + sizeBump, weight: weight)
+    static func digitFont(size: CGFloat, weight: TspFontWeight = .regular) -> TspFont {
+        TspFont.monospacedDigitSystemFont(ofSize: size + sizeBump, weight: weight)
     }
 
     static func bodyParagraphStyle(lineSpacing: CGFloat = 4.5) -> NSParagraphStyle {

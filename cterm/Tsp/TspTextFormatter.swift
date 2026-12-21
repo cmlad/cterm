@@ -85,26 +85,7 @@ enum TspTextFormatter {
 
     /// Nerd Font PUA codepoints `omp` puts in text (attachments, status marks, rewind/branch heads,
     /// key caps) mapped to SF Symbols; the system fonts lack them and would draw tofu.
-    static let nerdSymbolNames: [UInt32: String] = [
-        0xF0EB: "lightbulb", // skill
-        0xF03E: "photo", // image attachment
-        0xF15C: "doc.text", // file / paste attachment
-        0xF008: "film", // video attachment
-        0xF023: "lock", // secret
-        0xF00C: "checkmark",
-        0xF00D: "xmark",
-        0xF110: "circle.dotted", // spinner
-        0xF0E2: "arrow.uturn.backward", // rewind
-        0xF126: "arrow.triangle.branch", // rewind branch
-        0xF0311: "return", // ⏎
-        0xF0312: "arrow.right.to.line", // tab
-        0xF0634: "command",
-        0xF0635: "option",
-        0xF0636: "shift",
-        0xF0E7E: "delete.left", // backspace
-        0xF1050: "space",
-        0xF12B7: "escape",
-    ]
+    static let nerdSymbolNames: [UInt32: String] = TspPalette.nerdSymbolNames
 
     /// Attachment glyphs whose following ` #12` reference token takes the icon tint.
     private static let attachmentGlyphs: Set<UInt32> = [0xF03E, 0xF15C, 0xF008, 0xF023]

@@ -17,6 +17,7 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
     private var isSyncingFromProgram = false
     var isInsertingLiteralNewline = false
     var onLocalTextPresenceChanged: ((Bool) -> Void)?
+    var onContentHeightChanged: ((CGFloat) -> Void)?
     private var currentLocalText: String = ""
     private var currentLocalCursor: Int = 0
 
@@ -73,6 +74,7 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
                     textView.text = programText
                     textView.selectedRange = NSRange(location: currentLocalCursor, length: 0)
                     isSyncingFromProgram = false
+                    notifyContentHeight(for: textView)
                 }
                 onLocalTextPresenceChanged?(!programText.isEmpty)
             } else {
@@ -85,6 +87,10 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         currentLocalText = newText
         currentLocalCursor = max(0, min(cursor, (newText as NSString).length))
         onLocalTextPresenceChanged?(!newText.isEmpty)
+        guard let session else { return }
+        if !session.supportsNativeEdit {
+            return
+        }
         if !pendingLocalExpectedTexts.isEmpty {
             hasUnsentLocalEdit = true
             return
@@ -93,6 +99,29 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
     }
 
     func submit() {
+        // Commit any active iOS autocorrect / IME marked text before checking draft sync,
+        // otherwise tapping Send right after typing a word can leave currentLocalText stale.
+        if let tv = textView {
+            if tv.markedTextRange != nil {
+                tv.unmarkText()
+            }
+            let liveText = tv.text ?? ""
+            let liveCursor = tv.selectedRange.location
+            if liveText != currentLocalText {
+                handleLocalChange(newText: liveText, cursor: liveCursor)
+            }
+        }
+
+        guard let session else { return }
+        if !session.supportsNativeEdit {
+            let unsent = currentLocalText
+            if !unsent.isEmpty {
+                session.sendRawPty(Data(unsent.utf8))
+            }
+            performSubmit()
+            return
+        }
+
         if pendingLocalExpectedTexts.isEmpty && !hasUnsentLocalEdit && lastSyncedProgramText == currentLocalText {
             performSubmit()
         } else {
@@ -220,10 +249,19 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         performSubmit()
     }
 
+    func notifyContentHeight(for textView: UITextView) {
+        let width = textView.bounds.width
+        guard width > 0 else { return }
+        let fitting = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let clamped = min(132, max(38, ceil(fitting)))
+        onContentHeightChanged?(clamped)
+    }
+
     // MARK: - UITextViewDelegate
 
     func textViewDidChange(_ textView: UITextView) {
         guard !isSyncingFromProgram else { return }
+        notifyContentHeight(for: textView)
         // Do not emit intermediate IME composition edits.
         if textView.markedTextRange != nil { return }
         let text = textView.text ?? ""
@@ -244,90 +282,138 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
     }
 }
 
+/// Standalone composer view (for non-`omp.editor` standalone `editor`/`input` nodes).
 struct TspIosComposerView: View {
     let surfaceID: String
-    let node: TspNode
+    let nodeID: String
+    let nodeVersion: UInt64
+    let programText: String
+    let placeholder: String
+    let programCursor: Int?
     let session: TspSession
     let isBusy: Bool
+    let embedded: Bool
+    let onCoordinatorReady: ((TspIosComposerCoordinator) -> Void)?
+    let onHasTextChanged: ((Bool) -> Void)?
 
     @State private var coordinator: TspIosComposerCoordinator?
     @State private var hasLocalText = false
+    @State private var editorHeight: CGFloat = 38
 
-    private var programText: String {
-        node.props["text"]?.stringValue ?? node.props["value"]?.stringValue ?? ""
+    init(
+        surfaceID: String,
+        node: TspNode,
+        session: TspSession,
+        isBusy: Bool,
+        embedded: Bool = false,
+        onCoordinatorReady: ((TspIosComposerCoordinator) -> Void)? = nil,
+        onHasTextChanged: ((Bool) -> Void)? = nil
+    ) {
+        self.surfaceID = surfaceID
+        self.nodeID = node.id
+        self.nodeVersion = node.version
+        self.programText = node.props["text"]?.stringValue ?? node.props["value"]?.stringValue ?? ""
+        self.placeholder = node.props["placeholder"]?.textValue ?? "Message omp…"
+        self.programCursor = node.props["cursor"]?.intValue
+        self.session = session
+        self.isBusy = isBusy
+        self.embedded = embedded
+        self.onCoordinatorReady = onCoordinatorReady
+        self.onHasTextChanged = onHasTextChanged
     }
 
-    private var placeholder: String {
-        node.props["placeholder"]?.textValue ?? "Message omp…"
-    }
-
-    private var programCursor: Int? {
-        node.props["cursor"]?.intValue
+    private var canSend: Bool {
+        !programText.isEmpty || hasLocalText
     }
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            ZStack(alignment: .topLeading) {
-                if programText.isEmpty && !hasLocalText {
-                    Text(placeholder)
-                        .font(.system(size: 15))
-                        .foregroundStyle(TspIosPalette.muted)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 9)
-                        .allowsHitTesting(false)
-                }
-                ComposerTextViewRepresentable(
-                    surfaceID: surfaceID,
-                    nodeID: node.id,
-                    programText: programText,
-                    programCursor: programCursor,
-                    session: session,
-                    coordinatorBinding: $coordinator,
-                    hasLocalText: $hasLocalText
-                )
-                .id("\(surfaceID):\(node.id)")
-                .frame(minHeight: 38, maxHeight: 120)
-            }
-            .background(TspIosPalette.editorBg)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(TspIosPalette.border, lineWidth: 1)
-            )
+        let _ = nodeVersion
+        if embedded {
+            editorField
+        } else {
+            HStack(alignment: .bottom, spacing: 8) {
+                editorField
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+                    .background(TspIosPalette.editorBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(TspIosPalette.border, lineWidth: 1)
+                    )
 
-            if isBusy {
+                if isBusy {
+                    Button {
+                        coordinator?.interrupt()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(TspIosPalette.error)
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Interrupt")
+                }
+
                 Button {
-                    coordinator?.interrupt()
+                    coordinator?.submit()
                 } label: {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 28))
-                        .foregroundStyle(TspIosPalette.error)
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(canSend ? Color.black : TspIosPalette.muted)
+                        .frame(width: 34, height: 34)
+                        .background(canSend ? TspIosPalette.fg : TspIosPalette.pillBg)
+                        .clipShape(Circle())
                 }
-                .accessibilityLabel("Interrupt")
+                .buttonStyle(.plain)
+                .accessibilityLabel("Send")
             }
-
-            Button {
-                coordinator?.submit()
-            } label: {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(TspIosPalette.accent)
-            }
-            .accessibilityLabel("Send")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+    }
+
+    private var editorField: some View {
+        ZStack(alignment: .topLeading) {
+            if programText.isEmpty && !hasLocalText {
+                Text(placeholder)
+                    .font(TspIosPalette.bodyFont(size: 15, weight: .regular))
+                    .foregroundStyle(TspIosPalette.muted)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+                    .allowsHitTesting(false)
+            }
+            ComposerTextViewRepresentable(
+                surfaceID: surfaceID,
+                nodeID: nodeID,
+                nodeVersion: nodeVersion,
+                programText: programText,
+                programCursor: programCursor,
+                session: session,
+                coordinatorBinding: $coordinator,
+                hasLocalText: $hasLocalText,
+                editorHeight: $editorHeight,
+                onCoordinatorReady: onCoordinatorReady,
+                onHasTextChanged: onHasTextChanged
+            )
+            .id("\(surfaceID):\(nodeID)")
+            .frame(height: editorHeight)
+        }
     }
 }
 
 private struct ComposerTextViewRepresentable: UIViewRepresentable {
     let surfaceID: String
     let nodeID: String
+    let nodeVersion: UInt64
     let programText: String
     let programCursor: Int?
     let session: TspSession
     @Binding var coordinatorBinding: TspIosComposerCoordinator?
     @Binding var hasLocalText: Bool
+    @Binding var editorHeight: CGFloat
+    let onCoordinatorReady: ((TspIosComposerCoordinator) -> Void)?
+    let onHasTextChanged: ((Bool) -> Void)?
 
     func makeCoordinator() -> TspIosComposerCoordinator {
         TspIosComposerCoordinator(surfaceID: surfaceID, nodeID: nodeID, session: session)
@@ -335,11 +421,12 @@ private struct ComposerTextViewRepresentable: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UITextView {
         let tv = ComposerUITextView()
-        tv.font = UIFont.systemFont(ofSize: 15)
-        tv.textColor = UIColor(TspIosPalette.fg)
+        tv.font = TspPalette.unscaledBodyFont(size: 15, weight: .regular)
+        tv.textColor = TspPalette.fg
+        tv.tintColor = TspPalette.fg
         tv.backgroundColor = .clear
         tv.isScrollEnabled = true
-        tv.textContainerInset = UIEdgeInsets(top: 8, left: 6, bottom: 8, right: 6)
+        tv.textContainerInset = UIEdgeInsets(top: 9, left: 6, bottom: 8, right: 6)
         tv.keyboardAppearance = .dark
         tv.returnKeyType = .send
         tv.delegate = context.coordinator
@@ -351,23 +438,40 @@ private struct ComposerTextViewRepresentable: UIViewRepresentable {
             coord.isInsertingLiteralNewline = false
         }
         let hasLocalTextBinding = _hasLocalText
+        let editorHeightBinding = _editorHeight
+        let externalHasText = onHasTextChanged
         context.coordinator.onLocalTextPresenceChanged = { present in
             DispatchQueue.main.async {
                 if hasLocalTextBinding.wrappedValue != present {
                     hasLocalTextBinding.wrappedValue = present
                 }
+                externalHasText?(present)
+            }
+        }
+        context.coordinator.onContentHeightChanged = { height in
+            DispatchQueue.main.async {
+                if abs(editorHeightBinding.wrappedValue - height) > 0.5 {
+                    editorHeightBinding.wrappedValue = height
+                }
             }
         }
         context.coordinator.textView = tv
         context.coordinator.applyProgramText(programText, cursor: programCursor)
+        let coord = context.coordinator
+        let readyCallback = onCoordinatorReady
         DispatchQueue.main.async {
-            coordinatorBinding = context.coordinator
-            hasLocalText = !programText.isEmpty
+            coordinatorBinding = coord
+            readyCallback?(coord)
+            let present = !programText.isEmpty
+            hasLocalText = present
+            externalHasText?(present)
+            coord.notifyContentHeight(for: tv)
         }
         return tv
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
+        let _ = nodeVersion
         context.coordinator.applyProgramText(programText, cursor: programCursor)
     }
 }
@@ -390,5 +494,22 @@ private final class ComposerUITextView: UITextView {
             }
         }
         super.pressesBegan(presses, with: event)
+    }
+
+    override var keyCommands: [UIKeyCommand]? {
+        [
+            UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(handleEnterKey)),
+            UIKeyCommand(input: "\r", modifierFlags: [.shift], action: #selector(handleShiftEnterKey)),
+        ]
+    }
+
+    @objc private func handleEnterKey() {
+        guard markedTextRange == nil else { return }
+        onSubmit?()
+    }
+
+    @objc private func handleShiftEnterKey() {
+        guard markedTextRange == nil else { return }
+        onInsertNewline?()
     }
 }
