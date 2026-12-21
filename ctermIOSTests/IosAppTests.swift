@@ -1419,6 +1419,107 @@ final class IosAppTests: XCTestCase {
         XCTAssertEqual(layout.scrollIDs, ["w"])
         XCTAssertEqual(layout.dockIDs, ["ed"])
     }
+
+    func testControlListExchangeReportsPhaseSpecificTimeoutsAndDialError() async throws {
+        let host = MuxPeerHost(id: "host-1", name: "mac-studio", addrs: [])
+
+        // 1. Timeout before serverHello -> handshake timeout
+        do {
+            let harness = try SocketPairHarness()
+            do {
+                _ = try await MuxControlBrowser.runControlListExchange(
+                    host: host,
+                    fd: harness.clientFD,
+                    timeoutSeconds: 0.1
+                )
+                XCTFail("Expected handshake timeout")
+            } catch {
+                XCTAssertTrue(
+                    error.localizedDescription.contains("Timed out waiting for host mux handshake."),
+                    "Unexpected error: \(error.localizedDescription)"
+                )
+            }
+        }
+
+        // 2. Timeout with pending dial error -> surfaces dial error
+        do {
+            let harness = try SocketPairHarness()
+            do {
+                _ = try await MuxControlBrowser.runControlListExchange(
+                    host: host,
+                    fd: harness.clientFD,
+                    timeoutSeconds: 0.1,
+                    takeDialError: { (denied: false, message: "host-1: no answer within 20s") }
+                )
+                XCTFail("Expected dial error")
+            } catch {
+                XCTAssertTrue(
+                    error.localizedDescription.contains("host-1: no answer within 20s"),
+                    "Unexpected error: \(error.localizedDescription)"
+                )
+            }
+        }
+
+        // 3. Timeout after controlOk (awaiting controlListResult) -> tab list timeout
+        do {
+            let harness = try SocketPairHarness()
+            let serverTask = Task {
+                _ = try await harness.readControl() // clientHello
+                try harness.sendControl(.serverHello(
+                    major: MuxProtocolVersion.major,
+                    instance: UUID(),
+                    build: "test",
+                    capabilities: [MuxCapability.control]
+                ))
+                guard case .controlAttach(let attachID) = try await harness.readControl() else {
+                    XCTFail("Expected controlAttach")
+                    return
+                }
+                try harness.sendControl(.controlOk(requestID: attachID))
+                _ = try await harness.readControl() // controlList (intentionally unanswered)
+            }
+            defer { serverTask.cancel() }
+            do {
+                _ = try await MuxControlBrowser.runControlListExchange(
+                    host: host,
+                    fd: harness.clientFD,
+                    timeoutSeconds: 0.25
+                )
+                XCTFail("Expected tab list timeout")
+            } catch {
+                XCTAssertTrue(
+                    error.localizedDescription.contains("Timed out waiting for tab list."),
+                    "Unexpected error: \(error.localizedDescription)"
+                )
+            }
+        }
+
+        // 4. attachRejected surfaces server rejection message
+        do {
+            let harness = try SocketPairHarness()
+            let serverTask = Task {
+                _ = try await harness.readControl() // clientHello
+                try harness.sendControl(.attachRejected(MuxErrorPayload(
+                    code: "version",
+                    message: "unsupported mux protocol"
+                )))
+            }
+            defer { serverTask.cancel() }
+            do {
+                _ = try await MuxControlBrowser.runControlListExchange(
+                    host: host,
+                    fd: harness.clientFD,
+                    timeoutSeconds: 1.0
+                )
+                XCTFail("Expected attachRejected error")
+            } catch {
+                XCTAssertTrue(
+                    error.localizedDescription.contains("unsupported mux protocol"),
+                    "Unexpected error: \(error.localizedDescription)"
+                )
+            }
+        }
+    }
 }
 
 // MARK: - Test Helpers

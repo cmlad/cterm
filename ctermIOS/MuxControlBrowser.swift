@@ -12,16 +12,41 @@ nonisolated struct HostTabSummary: Identifiable, Equatable, Hashable, Sendable {
 nonisolated enum MuxControlBrowser {
     static func listWorkspace(
         host: MuxPeerHost,
-        timeout: Duration = .seconds(15),
+        timeout: Duration = .seconds(30),
         stateDir: URL? = nil
     ) async throws -> [HostTabSummary] {
-        let timeoutMs = UInt64(max(1_000, timeout.components.seconds * 1_000))
-        let dial = try CtermNetBridge.dialMux(host: host, timeoutMs: timeoutMs, stateDir: stateDir)
-        let exchange = ControlListExchange(
+        let components = timeout.components
+        let rawMs = max(
+            Int64(1_000),
+            components.seconds * 1_000 + components.attoseconds / 1_000_000_000_000_000
+        )
+        let totalMs = UInt64(rawMs)
+        // Give cterm-net strictly less time than the outer exchange timer so unreachable hosts
+        // surface their actual dial/relay error rather than being cut off by the mux timer.
+        let dialTimeoutMs = max(UInt64(1_000), totalMs > 10_000 ? totalMs - 10_000 : (totalMs * 2) / 3)
+        let dial = try CtermNetBridge.dialMux(host: host, timeoutMs: dialTimeoutMs, stateDir: stateDir)
+        return try await runControlListExchange(
             host: host,
             fd: dial.socketFD,
-            handleID: dial.handleID,
-            timeoutSeconds: Double(timeoutMs) / 1_000.0
+            timeoutSeconds: Double(totalMs) / 1_000.0,
+            cancelHandle: { CtermNetBridge.cancel(dial.handleID) },
+            takeDialError: { CtermNetBridge.takeDialError(dial.handleID) }
+        )
+    }
+
+    static func runControlListExchange(
+        host: MuxPeerHost,
+        fd: Int32,
+        timeoutSeconds: Double,
+        cancelHandle: @escaping @Sendable () -> Void = {},
+        takeDialError: @escaping @Sendable () -> (denied: Bool, message: String)? = { nil }
+    ) async throws -> [HostTabSummary] {
+        let exchange = ControlListExchange(
+            host: host,
+            fd: fd,
+            timeoutSeconds: timeoutSeconds,
+            cancelHandle: cancelHandle,
+            takeDialError: takeDialError
         )
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -80,8 +105,9 @@ private nonisolated final class ControlListExchange: @unchecked Sendable {
 
     private let host: MuxPeerHost
     private var fd: Int32
-    private let handleID: UInt64
     private let timeoutSeconds: Double
+    private let cancelHandle: @Sendable () -> Void
+    private let takeDialError: @Sendable () -> (denied: Bool, message: String)?
     private let queue = DispatchQueue(label: "com.cmlad.cterm.ios.control.browser")
 
     private var readSource: DispatchSourceRead?
@@ -92,11 +118,18 @@ private nonisolated final class ControlListExchange: @unchecked Sendable {
     private var phase: Phase = .awaitingHello
     private var continuation: CheckedContinuation<[HostTabSummary], Error>?
 
-    init(host: MuxPeerHost, fd: Int32, handleID: UInt64, timeoutSeconds: Double) {
+    init(
+        host: MuxPeerHost,
+        fd: Int32,
+        timeoutSeconds: Double,
+        cancelHandle: @escaping @Sendable () -> Void,
+        takeDialError: @escaping @Sendable () -> (denied: Bool, message: String)?
+    ) {
         self.host = host
         self.fd = fd
-        self.handleID = handleID
         self.timeoutSeconds = timeoutSeconds
+        self.cancelHandle = cancelHandle
+        self.takeDialError = takeDialError
     }
 
     func start(continuation: CheckedContinuation<[HostTabSummary], Error>) {
@@ -115,9 +148,27 @@ private nonisolated final class ControlListExchange: @unchecked Sendable {
             timer.schedule(deadline: .now() + self.timeoutSeconds)
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
+                if let dialErr = self.takeDialError(), !dialErr.message.isEmpty {
+                    self.finish(with: .failure(MuxPeerError.dialFailed(
+                        host: self.host.name,
+                        detail: dialErr.message
+                    )))
+                    return
+                }
+                let detail: String
+                switch self.phase {
+                case .awaitingHello:
+                    detail = "Timed out waiting for host mux handshake."
+                case .awaitingAttach:
+                    detail = "Timed out attaching control session."
+                case .awaitingList:
+                    detail = "Timed out waiting for tab list."
+                case .finished:
+                    return
+                }
                 self.finish(with: .failure(MuxPeerError.dialFailed(
                     host: self.host.name,
-                    detail: "Timed out waiting for tab list."
+                    detail: detail
                 )))
             }
             self.timer = timer
@@ -231,13 +282,16 @@ private nonisolated final class ControlListExchange: @unchecked Sendable {
         case (.awaitingList(let expected), .controlError(let requestID, let error)) where requestID == expected:
             finish(with: .failure(MuxPeerError.dialFailed(host: host.name, detail: error.message)))
 
+        case (_, .attachRejected(let error)), (_, .error(let error)):
+            finish(with: .failure(MuxPeerError.dialFailed(host: host.name, detail: error.message)))
+
         default:
             break
         }
     }
 
     private func failFromTransport(errno code: Int32) {
-        if let dialErr = CtermNetBridge.takeDialError(handleID) {
+        if let dialErr = takeDialError() {
             finish(with: .failure(MuxPeerError.dialFailed(host: host.name, detail: dialErr.message)))
             return
         }
@@ -258,7 +312,7 @@ private nonisolated final class ControlListExchange: @unchecked Sendable {
             close(fd)
             fd = -1
         }
-        CtermNetBridge.cancel(handleID)
+        cancelHandle()
         let cont = continuation
         continuation = nil
         cont?.resume(with: result)
