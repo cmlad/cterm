@@ -63,14 +63,34 @@ impl PairingCode {
         if url.scheme() != "cterm" || url.host_str() != Some("pair") {
             bail!("not a pairing code");
         }
-        let (mut id, mut name, mut secret, mut addrs) = (None, String::new(), None, Vec::new());
+        let (mut id, mut name, mut secret, mut addrs) = (None, None, None, Vec::new());
         let mut version = None;
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
-                "v" => version = Some(value.into_owned()),
-                "id" => id = Some(value.parse::<EndpointId>().context("bad host id")?),
-                "name" => name = value.into_owned(),
-                "s" => secret = Some(value.into_owned()),
+                "v" => {
+                    if version.is_some() {
+                        bail!("duplicate v parameter in pairing code");
+                    }
+                    version = Some(value.into_owned());
+                }
+                "id" => {
+                    if id.is_some() {
+                        bail!("duplicate id parameter in pairing code");
+                    }
+                    id = Some(value.parse::<EndpointId>().context("bad host id")?);
+                }
+                "name" => {
+                    if name.is_some() {
+                        bail!("duplicate name parameter in pairing code");
+                    }
+                    name = Some(value.into_owned());
+                }
+                "s" => {
+                    if secret.is_some() {
+                        bail!("duplicate s parameter in pairing code");
+                    }
+                    secret = Some(value.into_owned());
+                }
                 "addr" => addrs.push(value.parse().context("bad address")?),
                 _ => {}
             }
@@ -80,7 +100,7 @@ impl PairingCode {
         }
         Ok(Self {
             id: id.ok_or_else(|| anyhow!("pairing code has no host id"))?,
-            name,
+            name: name.unwrap_or_default(),
             secret: secret.ok_or_else(|| anyhow!("pairing code has no secret"))?,
             addrs,
         })
@@ -599,6 +619,20 @@ async fn recover_or_commit(
         })?;
         return Ok(still_ours.then_some(verified.epoch));
     }
+    // Recheck under pairing.lock before submitting a new admission so a cancellation that occurred
+    // while querying the relay cannot be overridden by a recovery commit.
+    let still_committing = state.with_lock(PAIRING_LOCK, || {
+        Ok(matches!(
+            PairingFile::read(state)?,
+            Some(offer)
+                if constant_time_eq(offer.secret.as_bytes(), my_secret.as_bytes())
+                    && offer.expires > now()
+                    && matches!(offer.state, OfferState::Committing { remote: r, .. } if r == remote)
+        ))
+    })?;
+    if !still_committing {
+        return Ok(None);
+    }
     commit_and_mark(state, my_secret, remote, label, serves).await
 }
 
@@ -662,9 +696,15 @@ pub async fn join(
     code: &PairingCode,
     label: &str,
     serves: bool,
+    expect_id: Option<EndpointId>,
 ) -> Result<Option<VerifiedSwarm>> {
     if state.is_swarm_enabled()? {
         bail!("this machine is already in a swarm");
+    }
+    if let Some(expected) = expect_id
+        && code.id != expected
+    {
+        bail!("pairing code host id {} does not match expected inviter {}", code.id, expected);
     }
     if code.addrs.is_empty() {
         bail!("the pairing code has no address to reach the host at");
@@ -726,10 +766,19 @@ pub async fn join(
         endpoint.close().await;
         bail!("returned swarm.log was not signed by the inviting host");
     }
-    if !verified.is_member(&self_id) {
+    let Some(me) = verified.members.get(&self_id) else {
         conn.close(1u32.into(), b"self not in swarm");
         endpoint.close().await;
         bail!("this device is not an active member of the returned swarm.log");
+    };
+    if me.role != Role::Admin || me.serves != serves {
+        conn.close(1u32.into(), b"admission attributes mismatch");
+        endpoint.close().await;
+        bail!(
+            "inviter returned mismatched admission attributes (expected role=admin serves={serves}, got role={:?} serves={})",
+            me.role,
+            me.serves
+        );
     }
     let installed = install_verified_log(&state, &log_bytes)?;
     let _ = send.write_all(b"ack\n").await;
@@ -756,5 +805,12 @@ mod tests {
         assert!(encoded.contains("v=2"));
         assert_eq!(PairingCode::decode(&encoded).unwrap(), code);
         assert!(PairingCode::decode("cterm://pair?v=1&id=abc&s=00").is_err());
+
+        // Duplicate id, v, s, or name parameters must be rejected.
+        let id2 = iroh::SecretKey::generate().public();
+        assert!(PairingCode::decode(&format!("{encoded}&id={id2}")).is_err());
+        assert!(PairingCode::decode(&format!("{encoded}&v=2")).is_err());
+        assert!(PairingCode::decode(&format!("{encoded}&s=1122")).is_err());
+        assert!(PairingCode::decode(&format!("{encoded}&name=other")).is_err());
     }
 }

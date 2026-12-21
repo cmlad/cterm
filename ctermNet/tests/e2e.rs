@@ -156,7 +156,7 @@ async fn approve_join(host: Arc<StateDir>, code: &PairingCode, joiner: Arc<State
         .await
         .unwrap()
     });
-    let joined = pair::join(joiner.clone(), code, label, serves).await.unwrap();
+    let joined = pair::join(joiner.clone(), code, label, serves, Some(code.id)).await.unwrap();
     assert!(joined.is_some(), "expected approved join to succeed");
     assert_eq!(wait_task.await.unwrap(), Some((id(&joiner), label.to_string())));
 }
@@ -264,11 +264,15 @@ async fn swarm_join_v2_and_mutual_mesh() {
 
     // Reusing the same v=2 code fails because the offer was consumed.
     let other = Arc::new(StateDir::open(world.dir.path().join("other")).unwrap());
-    assert!(pair::join(other.clone(), &code, "other", false).await.unwrap().is_none());
+    assert!(pair::join(other.clone(), &code, "other", false, None).await.unwrap().is_none());
+
+    // Mismatched --expect-id fails immediately before dialing.
+    let wrong_expected = iroh::SecretKey::generate().public();
+    assert!(pair::join(other.clone(), &code, "other", false, Some(wrong_expected)).await.is_err());
 
     // Expired offer fails.
     let expired = loopback_code(pair::offer(&mac1, "mac1", Duration::ZERO).unwrap());
-    assert!(pair::join(other, &expired, "other", false).await.unwrap().is_none());
+    assert!(pair::join(other, &expired, "other", false, None).await.unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -490,14 +494,14 @@ async fn swarm_offer_burn_cancel_recovery_and_already_enabled_reject() {
         .await
         .unwrap()
     });
-    assert!(pair::join(rejectee.clone(), &code1, "rejectee", false).await.unwrap().is_none());
+    assert!(pair::join(rejectee.clone(), &code1, "rejectee", false, None).await.unwrap().is_none());
     assert!(w1.await.unwrap().is_none());
     assert!(!mac1.path("pairing.json").exists(), "rejected offer must burn pairing.json");
 
     // 2. offer-cancel invalidates server-side offer immediately.
     let code2 = loopback_code(pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap());
     pair::cancel_offer(&mac1).unwrap();
-    assert!(pair::join(rejectee.clone(), &code2, "rejectee", false).await.unwrap().is_none());
+    assert!(pair::join(rejectee.clone(), &code2, "rejectee", false, None).await.unwrap().is_none());
 
     // 3. Ambiguous relay commit error path: stop relay right when joiner is approved so the real
     //    `commit_and_mark` path hits a transport error. Verify `pairing.json` is preserved in
@@ -521,7 +525,7 @@ async fn swarm_offer_burn_cancel_recovery_and_already_enabled_reject() {
         .unwrap()
     });
     // First attempt gets denied because relay transport failed during commit.
-    assert!(pair::join(joiner.clone(), &code3, "joiner", false).await.unwrap().is_none());
+    assert!(pair::join(joiner.clone(), &code3, "joiner", false, None).await.unwrap().is_none());
     assert!(
         mac1.path("pairing.json").exists(),
         "ambiguous commit transport error must preserve pairing.json in committing state"
@@ -547,13 +551,13 @@ async fn swarm_offer_burn_cancel_recovery_and_already_enabled_reject() {
     assert_eq!(committed.epoch, 2);
 
     // Joiner retries with same EndpointId -> recovers without prompt or duplicate epoch!
-    let recovered = pair::join(joiner.clone(), &code3, "joiner", false).await.unwrap().unwrap();
+    let recovered = pair::join(joiner.clone(), &code3, "joiner", false, Some(code3.id)).await.unwrap().unwrap();
     assert_eq!(recovered.epoch, 2, "must not mint a duplicate epoch on recovery");
     assert_eq!(approve_task.await.unwrap(), Some((id(&joiner), "joiner".to_string())));
 
     // 4. Joining onto an already-swarm-enabled node is rejected immediately.
     let code4 = loopback_code(pair::offer(&mac1, "mac1", pair::OFFER_TTL).unwrap());
-    assert!(pair::join(joiner.clone(), &code4, "joiner", false).await.is_err());
+    assert!(pair::join(joiner.clone(), &code4, "joiner", false, None).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -878,10 +882,10 @@ async fn swarm_offer_race_two_identities_second_cannot_inherit_approval() {
 
     let code_a = code.clone();
     let code_b = code.clone();
-    let j1 = tokio::spawn(async move { pair::join(first.clone(), &code_a, "first", false).await });
+    let j1 = tokio::spawn(async move { pair::join(first.clone(), &code_a, "first", false, None).await });
     // Slight delay so `first` claims Pending, then `second` races with the exact same secret.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let j2 = tokio::spawn(async move { pair::join(second.clone(), &code_b, "second", false).await });
+    let j2 = tokio::spawn(async move { pair::join(second.clone(), &code_b, "second", false, None).await });
 
     let r1 = j1.await.unwrap().unwrap();
     let r2 = j2.await.unwrap().unwrap();
@@ -1014,4 +1018,128 @@ async fn swarm_serve_enforces_self_serves_false_closes_active_and_refuses_new() 
         assert!(res.is_ok() && !matches!(res.unwrap(), Ok(Some(n)) if n > 0), "new stream must not succeed");
     }
     ep_peer.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_outbound_dial_fails_closed_on_mixed_state() {
+    let world = World::new().await;
+    let host = world.machine("host", true);
+    let client = world.machine("client", true);
+    host.authorize(&id(&client), "client").unwrap();
+    world.host(host.clone()).await;
+
+    // Put client in ambiguous mixed state: swarm.log exists WITHOUT swarm.enabled.
+    let key = client.node_key().unwrap();
+    let genesis = swarm::create_genesis(
+        &key,
+        "client",
+        false,
+        RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
+        vec![],
+    )
+    .unwrap();
+    let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
+    std::fs::write(client.path("swarm.log"), &gbytes).unwrap();
+    std::fs::set_permissions(client.path("swarm.log"), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let res = dial::connect(client, id(&host), &[], Duration::from_secs(5)).await;
+    assert!(
+        matches!(res, Err(DialError::Denied(_))),
+        "outbound dial must fail closed on ambiguous mixed state"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_continuous_watch_enforces_local_disk_kick_on_heartbeat() {
+    // Even if `/watch` stays continuously connected and does not receive a push (e.g. lagging/
+    // withholding relay), a locally persisted kick on disk is enforced on the very next heartbeat.
+    let world = World::new().await;
+    let host = world.machine("host", false);
+    let peer = world.machine("peer", false);
+    let host_key = host.node_key().unwrap();
+
+    let genesis = swarm::create_genesis(
+        &host_key,
+        "host",
+        true,
+        RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
+        vec![MemberRecord {
+            id: id(&peer),
+            label: "peer".into(),
+            role: Role::Admin,
+            serves: false,
+        }],
+    )
+    .unwrap();
+    let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
+    swarm::install_verified_log(&host, &gbytes).unwrap();
+    swarm::install_verified_log(&peer, &gbytes).unwrap();
+    relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
+
+    let lease = LeaseConfig {
+        ttl: Duration::from_secs(30),
+        heartbeat: Duration::from_millis(200),
+    };
+    world.host_with_lease(host.clone(), lease).await;
+
+    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(host.path("serve-addrs"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    let ep_peer = endpoint::bind(&peer, &[], Relay::Off).await.unwrap();
+    let conn = ep_peer
+        .connect(
+            EndpointAddr::new(id(&host)).with_ip_addr(([127, 0, 0, 1], serve_addrs[0].port()).into()),
+            MUX_ALPN,
+        )
+        .await
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"hi").await.unwrap();
+    let mut b = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut b))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&b, b"hi");
+
+    // Persist kick ONLY to host's local disk (simulating a withholding relay that never pushed epoch 2).
+    let kick_entry = swarm::propose_kick(&genesis, &host_key, id(&peer)).unwrap().unwrap();
+    let kicked = swarm::verify_next_entry(&genesis, &kick_entry).unwrap();
+    swarm::save_state_swarm_monotonic(&host, &kicked).unwrap();
+
+    // Within ~1 heartbeat (200ms), host's continuously connected watcher must detect the local disk
+    // kick and close the active raw peer connection!
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), conn.closed()).await.is_ok(),
+        "continuous watch must enforce locally persisted kick on heartbeat"
+    );
+    ep_peer.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_cancel_during_committing_prevents_recovery_admission() {
+    let world = World::new().await;
+    let host = world.machine("host", false);
+    world.init_swarm(&host, "host", vec![]);
+    world.host(host.clone()).await;
+
+    let joiner = Arc::new(StateDir::open(world.dir.path().join("joiner")).unwrap());
+    let code = loopback_code(pair::offer(&host, "host", pair::OFFER_TTL).unwrap());
+    // Put offer in `committing` without committing on relay, then cancel it.
+    let committing_json = serde_json::json!({
+        "secret": code.secret,
+        "expires": u64::MAX / 2,
+        "label": "host",
+        "failures": 0,
+        "state": { "kind": "committing", "remote": id(&joiner).to_string(), "label": "joiner", "serves": false }
+    });
+    std::fs::write(host.path("pairing.json"), serde_json::to_vec(&committing_json).unwrap()).unwrap();
+    std::fs::set_permissions(host.path("pairing.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    pair::cancel_offer(&host).unwrap();
+
+    assert!(pair::join(joiner.clone(), &code, "joiner", false, Some(code.id)).await.unwrap().is_none());
+    let committed = swarm::load_state_swarm(&host).unwrap().unwrap();
+    assert!(!committed.is_member(&id(&joiner)), "cancelled committing offer must never admit joiner");
 }

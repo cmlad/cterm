@@ -347,7 +347,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         Task { @MainActor in
             guard let req = await RemoteAccessWindowController.promptJoinSwarmRequest() else { return }
             do {
-                _ = try await RemoteAccess.shared.joinSwarm(code: req.code, serves: req.serves)
+                _ = try await RemoteAccess.shared.joinSwarm(
+                    code: req.code,
+                    expectedInviterID: req.expectedInviterID,
+                    serves: req.serves
+                )
                 ensureConnectPanelController().present()
             } catch {
                 let failure = NSAlert(error: error)

@@ -72,7 +72,6 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private var offerGeneration: UInt64 = 0
     private var isWindowOpen = false
     private var lastOfferDeniedLabel: String?
-    private var lastApprovedPending: PendingJoin?
     private var swarmObserver: NSObjectProtocol?
 
     private init() {
@@ -377,7 +376,6 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         offerGeneration &+= 1
         let gen = offerGeneration
         lastOfferDeniedLabel = nil
-        lastApprovedPending = nil
         pairingTask = Task { [weak self] in
             guard let self, self.offerGeneration == gen, self.isWindowOpen, !Task.isCancelled else { return }
             do {
@@ -400,18 +398,28 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 guard self.offerGeneration == gen else { return }
                 self.showCode(nil)
                 if let joined {
+                    self.access.clearOutstandingApprovedJoin()
                     self.setStatus(self.macStatus, "Admitted \(joined.label) (\(RemoteAccess.fingerprint(joined.id))) to the swarm. Click New Join Code to add another Mac.")
                 } else if let deniedLabel = self.lastOfferDeniedLabel {
                     self.setStatus(self.macStatus, "Denied join request from \(deniedLabel) and invalidated the join code.")
-                } else if let approved = self.lastApprovedPending {
-                    await self.access.refreshSwarmStatus(refresh: true)
-                    if self.access.latestSwarmStatus?.members?.contains(where: { $0.id == approved.id }) == true {
+                } else if let approved = self.access.outstandingApprovedJoin {
+                    // Query a strict fresh relay status so stale cache never hides a live admission.
+                    do {
+                        let fresh = try await self.access.fetchStrictSwarmStatus(timeoutMs: 5000)
+                        self.access.clearOutstandingApprovedJoin()
+                        if fresh.members?.contains(where: { $0.id == approved.id }) == true {
+                            self.setStatus(
+                                self.macStatus,
+                                "\(approved.label) (\(RemoteAccess.fingerprint(approved.id))) was admitted to the swarm (final confirmation was lost). Kick it below if unintended."
+                            )
+                        } else {
+                            self.setStatus(self.macStatus, "Join code ended or expired without admitting \(approved.label).")
+                        }
+                    } catch {
                         self.setStatus(
                             self.macStatus,
-                            "\(approved.label) (\(RemoteAccess.fingerprint(approved.id))) was admitted to the swarm (final confirmation was lost). Kick it below if unintended."
+                            "Admission outcome for \(approved.label) (\(RemoteAccess.fingerprint(approved.id))) is unknown (relay unreachable). Check Swarm Members once the relay is reachable and Kick it if unintended."
                         )
-                    } else {
-                        self.setStatus(self.macStatus, "Join code ended or expired. Click New Join Code to create another.")
                     }
                 } else {
                     self.setStatus(self.macStatus, "Join code ended or expired. Click New Join Code to create another.")
@@ -445,7 +453,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let response = alert.runModal()
         let approve = (response == .alertSecondButtonReturn)
         if approve {
-            lastApprovedPending = pending
+            access.recordApprovedJoin(pending)
         } else {
             lastOfferDeniedLabel = pending.label
         }
@@ -519,7 +527,45 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     /// Single shared two-step join prompt used by File › Remote Access… and File › Connect to Server….
     /// Shows this Mac's own fingerprint, verifies the inviter's fingerprint from the v=2 URL,
     /// defaults to Cancel, and requires an explicit unchecked-by-default opt-in to host.
-    static func promptJoinSwarmRequest() async -> (code: String, serves: Bool)? {
+    /// Strictly parses a v=2 join URL, rejecting duplicate `v`, `id`, `name`, or `s` parameters.
+    private static func parseJoinPreview(_ code: String) -> (inviterID: String, inviterName: String)? {
+        guard let comps = URLComponents(string: code),
+              comps.scheme == "cterm",
+              comps.host == "pair",
+              let items = comps.queryItems else {
+            return nil
+        }
+        var version: String?
+        var inviterID: String?
+        var inviterName: String?
+        var secret: String?
+        for item in items {
+            switch item.name {
+            case "v":
+                if version != nil { return nil }
+                version = item.value
+            case "id":
+                if inviterID != nil { return nil }
+                inviterID = item.value
+            case "name":
+                if inviterName != nil { return nil }
+                inviterName = item.value
+            case "s":
+                if secret != nil { return nil }
+                secret = item.value
+            default:
+                break
+            }
+        }
+        guard version == "2",
+              let id = inviterID, id.count == 64, id.allSatisfy(\.isHexDigit),
+              let sec = secret, !sec.isEmpty else {
+            return nil
+        }
+        return (id, (inviterName?.isEmpty == false ? inviterName! : "Hosting Mac"))
+    }
+
+    static func promptJoinSwarmRequest() async -> (code: String, expectedInviterID: String, serves: Bool)? {
         let localID = (try? await RemoteAccess.shared.nodeID()) ?? ""
         let localFP = localID.isEmpty ? "(unavailable)" : RemoteAccess.fingerprint(localID)
 
@@ -539,26 +585,19 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         guard step1.runModal() == .alertFirstButtonReturn else { return nil }
 
         let code = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let comps = URLComponents(string: code),
-              comps.scheme == "cterm",
-              comps.host == "pair",
-              let items = comps.queryItems,
-              items.first(where: { $0.name == "v" })?.value == "2",
-              let inviterID = items.first(where: { $0.name == "id" })?.value,
-              inviterID.count == 64 else {
+        guard let preview = parseJoinPreview(code) else {
             let invalid = NSAlert()
             invalid.messageText = "Invalid Join URL"
-            invalid.informativeText = "Expected a v=2 cterm://pair?… join URL from a hosting Mac."
+            invalid.informativeText = "Expected a valid v=2 cterm://pair?… join URL without duplicate parameters."
             invalid.runModal()
             return nil
         }
-        let inviterName = items.first(where: { $0.name == "name" })?.value ?? "Hosting Mac"
-        let inviterFP = RemoteAccess.fingerprint(inviterID)
+        let inviterFP = RemoteAccess.fingerprint(preview.inviterID)
 
         let step2 = NSAlert()
         step2.messageText = "Confirm Swarm Invitation"
         step2.informativeText = """
-        Inviter: \(inviterName)
+        Inviter: \(preview.inviterName)
         Inviter Fingerprint: \(inviterFP)
         This Mac’s Fingerprint: \(localFP)
 
@@ -572,14 +611,18 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         hostToggle.sizeToFit()
         step2.accessoryView = hostToggle
         guard step2.runModal() == .alertSecondButtonReturn else { return nil }
-        return (code, hostToggle.state == .on)
+        return (code, preview.inviterID, hostToggle.state == .on)
     }
 
     @objc private func promptJoinSwarm() {
         Task { @MainActor in
             guard let req = await Self.promptJoinSwarmRequest() else { return }
             run(joinSwarmButton, status: macStatus) { [access] _ in
-                let status = try await access.joinSwarm(code: req.code, serves: req.serves)
+                let status = try await access.joinSwarm(
+                    code: req.code,
+                    expectedInviterID: req.expectedInviterID,
+                    serves: req.serves
+                )
                 return "Joined swarm (epoch \(status.epoch ?? 0)). Open File › Connect to Server… to see all servers."
             }
         }
@@ -616,37 +659,59 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         case .migrationInProgress:
             runMigrationWithHostIDConfirmation(button: migrationPrimaryButton, relayHost: nil, linuxHosts: nil)
         case .provisioningMac:
-            let alert = NSAlert()
-            alert.messageText = "Migrate to Swarm?"
-            alert.informativeText = """
-            This is a brief maintenance cutover:
-            • Running cterm-mux terminal sessions survive untouched; active cterm-net connections briefly reconnect.
-            • TCP \(RemoteAccess.relayControlPort) must be reachable on the relay alongside TCP/UDP \(RemoteAccess.relayPort).
-            • Unmigrated secondary Macs will lose access at cutover until they complete a one-time join using the QR/URL shown here.
-            """
-            alert.addButton(withTitle: "Migrate")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            let knownHosts = access.linuxServers.compactMap(\.sshHost)
+            guard confirmMigrationInventory(relayHost: access.relayAdminHost ?? "(from saved config)", selectedLinuxHosts: knownHosts, knownLinuxHosts: knownHosts) else {
+                return
+            }
             runMigrationWithHostIDConfirmation(button: migrationPrimaryButton, relayHost: nil, linuxHosts: nil)
         case .swarmActive, .fresh:
             break
         }
     }
 
+    private func confirmMigrationInventory(
+        relayHost: String,
+        selectedLinuxHosts: [String],
+        knownLinuxHosts: [String]
+    ) -> Bool {
+        let selectedSet = Set(selectedLinuxHosts)
+        let omitted = knownLinuxHosts.filter { !selectedSet.contains($0) }
+        let linuxSummary = selectedLinuxHosts.isEmpty
+            ? "None (warning: any existing Linux servers will remain on legacy authorized_devices)"
+            : selectedLinuxHosts.joined(separator: ", ")
+        let omittedWarning = omitted.isEmpty
+            ? ""
+            : "\n• Omitted known Linux servers (will remain on legacy authorized_devices): \(omitted.joined(separator: ", "))"
+
+        let alert = NSAlert()
+        alert.messageText = "Review Migration Inventory"
+        alert.informativeText = """
+        Relay SSH host: \(relayHost)
+        Linux servers to migrate: \(linuxSummary)\(omittedWarning)
+
+        • Running cterm-mux terminal sessions survive untouched; active cterm-net connections briefly reconnect.
+        • TCP \(RemoteAccess.relayControlPort) must be reachable on the relay alongside TCP/UDP \(RemoteAccess.relayPort).
+        • Unmigrated secondary Macs will lose access at cutover until they complete a one-time join using the QR/URL shown here.
+        """
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Migrate")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     private func runMigrationWithHostIDConfirmation(
         button: NSButton,
         relayHost: String?,
         linuxHosts: [String]?,
-        confirmed: Set<String> = []
+        confirmed: Set<ConfirmedHostIDChange> = []
     ) {
         run(button, status: migrationStatus, startOfferAfter: true) { [access] progress in
-            var confirmedIDs = confirmed
+            var confirmedChanges = confirmed
             while true {
                 do {
                     let status = try await access.migrateToSwarm(
                         relayHost: relayHost,
                         linuxSshHosts: linuxHosts,
-                        confirmedChangedIDs: confirmedIDs,
+                        confirmedChanges: confirmedChanges,
                         onStatus: progress
                     )
                     return "Migration complete (epoch \(status.epoch ?? 1)). Secondary Macs can now join using the QR/URL below."
@@ -665,7 +730,11 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                     guard confirm.runModal() == .alertSecondButtonReturn else {
                         throw RemoteAccessError("Migration cancelled because \(changed.sshHost)’s identity changed.")
                     }
-                    confirmedIDs.insert(changed.sshHost)
+                    confirmedChanges.insert(ConfirmedHostIDChange(
+                        sshHost: changed.sshHost,
+                        previousID: changed.oldID,
+                        replacementID: changed.newID
+                    ))
                 }
             }
         }
@@ -682,6 +751,10 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        let knownHosts = access.linuxServers.compactMap(\.sshHost)
+        guard confirmMigrationInventory(relayHost: relayHost, selectedLinuxHosts: linuxHosts, knownLinuxHosts: knownHosts) else {
+            return
+        }
         runMigrationWithHostIDConfirmation(button: secondaryRunMigrateButton, relayHost: relayHost, linuxHosts: linuxHosts)
     }
 

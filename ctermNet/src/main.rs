@@ -204,8 +204,12 @@ async fn run() -> Result<ExitCode> {
             let code = PairingCode::decode(args.pos(1, "pairing code")?)?;
             let label = args.get("label").map(str::to_string).unwrap_or_else(hostname);
             let serves = args.has("--serves");
+            let expect_id = args
+                .get("expect-id")
+                .map(|s| s.parse::<EndpointId>().context("--expect-id"))
+                .transpose()?;
             let state = args.state()?;
-            let Some(verified) = pair::join(state.clone(), &code, &label, serves).await? else {
+            let Some(verified) = pair::join(state.clone(), &code, &label, serves, expect_id).await? else {
                 eprintln!("cterm-net: the host refused the join code (denied, used, expired or wrong)");
                 return Ok(ExitCode::from(2));
             };

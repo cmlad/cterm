@@ -76,15 +76,12 @@ pub async fn connect_with_lease_config(
     timeout: Duration,
     lease: LeaseConfig,
 ) -> Result<MuxStream, DialError> {
-    let swarm_enabled = state
-        .is_swarm_enabled()
+    // Unified swarm state check: fails closed on corrupt/missing swarm.log OR ambiguous mixed state.
+    let local_swarm = load_state_swarm(&state)
         .map_err(|err| DialError::Denied(format!("swarm state unavailable: {err:#}")))?;
 
     // Fast pre-dial local check so an already-known kick fails immediately without dialing.
-    let control_client = if swarm_enabled {
-        let local = load_state_swarm(&state)
-            .map_err(|err| DialError::Denied(format!("swarm.log unavailable: {err:#}")))?
-            .ok_or_else(|| DialError::Denied("swarm mode enabled without swarm.log".into()))?;
+    let control_client = if let Some(local) = local_swarm {
         let self_id = state
             .node_key()
             .map_err(|err| DialError::Denied(format!("node key unavailable: {err:#}")))?

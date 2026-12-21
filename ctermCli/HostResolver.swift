@@ -39,8 +39,10 @@ nonisolated enum PeerRosterResult: Sendable {
 
 nonisolated enum HostResolver {
     private static func isSwarmEnabled(stateDirectory: String) -> Bool {
+        let fm = FileManager.default
         let marker = (stateDirectory as NSString).appendingPathComponent("swarm.enabled")
-        return FileManager.default.fileExists(atPath: marker)
+        let log = (stateDirectory as NSString).appendingPathComponent("swarm.log")
+        return fm.fileExists(atPath: marker) || fm.fileExists(atPath: log)
     }
 
     private struct SwarmStatusProjection: Decodable {

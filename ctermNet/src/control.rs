@@ -951,8 +951,43 @@ pub fn spawn_lease_watcher(
                                 if let Some((expected, sent_at)) = pending_ping.take()
                                     && expected == nonce
                                 {
+                                    // Check local disk before renewing lease so a locally committed
+                                    // kick is enforced immediately even on a continuously open watch.
+                                    match load_state_swarm(&state) {
+                                        Ok(Some(disk)) => {
+                                            if disk.epoch > current.epoch {
+                                                current = disk;
+                                                last_published_epoch =
+                                                    last_published_epoch.max(current.epoch);
+                                                on_event(LeaseEvent::Updated(current.clone()));
+                                                if !current.is_member(&self_id) {
+                                                    on_event(LeaseEvent::Revoked(
+                                                        RevokeReason::SelfRevoked,
+                                                    ));
+                                                    break true;
+                                                }
+                                                if let Some(peer) = watched_peer
+                                                    && !current.is_member(&peer)
+                                                {
+                                                    on_event(LeaseEvent::Revoked(
+                                                        RevokeReason::PeerRevoked(peer),
+                                                    ));
+                                                    break true;
+                                                }
+                                            }
+                                        }
+                                        Ok(None) | Err(_) => {
+                                            on_event(LeaseEvent::Revoked(
+                                                RevokeReason::LeaseExpired(
+                                                    "local swarm state unavailable during heartbeat"
+                                                        .into(),
+                                                ),
+                                            ));
+                                            break true;
+                                        }
+                                    }
                                     if epoch != current.epoch || tip_hash != current.tip_hash_hex() {
-                                        // Out of sync; reconnect cleanly from local epoch.
+                                        // Out of sync or relay lagging behind local disk; do not renew lease.
                                         break false;
                                     }
                                     lease_expires = sent_at + lease.ttl;
