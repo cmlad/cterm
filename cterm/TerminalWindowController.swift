@@ -636,24 +636,40 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         return surface
     }
 
-    private func structuralProposal() -> (MuxWorkspaceManifest, Int)? {
+    private func structuralProposal(forTabID tabID: MuxTabID? = nil) -> (MuxWorkspaceManifest, Int)? {
         var workspace = session.authoritativeWorkspaceManifest
-        guard let index = workspace.windows.firstIndex(where: { $0.id == muxWindowID }),
-              let current = manifest() else { return nil }
-        workspace.windows[index] = current
+        let index: Int?
+        if let tabID {
+            index = workspace.windows.firstIndex(where: { $0.tabs.contains { $0.id == tabID } })
+        } else {
+            index = workspace.windows.firstIndex(where: { $0.id == muxWindowID })
+                ?? (session.isSingleWindow ? workspace.windows.indices.first : nil)
+        }
+        guard let index else { return nil }
+        if !session.isSingleWindow || workspace.windows.count <= 1 {
+            guard let current = manifest() else { return nil }
+            workspace.windows[index] = current
+        }
         return (workspace, index)
     }
 
     convenience init(
         runtime: GhosttyRuntime,
         session: MuxWorkspaceSession,
-        manifest: MuxWindowManifest
+        manifest: MuxWindowManifest,
+        reusableSurfaces: [MuxPaneID: GhosttySurfaceView] = [:]
     ) throws {
         var surfaces: [MuxPaneID: GhosttySurfaceView] = [:]
         for paneID in manifest.tabs.flatMap({ $0.root.paneIDs }) {
-            surfaces[paneID] = try GhosttySurfaceView(
-                runtime: runtime, muxClient: session.muxClient, paneID: paneID
-            )
+            if let existing = reusableSurfaces[paneID] {
+                existing.removeFromSuperview()
+                existing.tspOverlayView?.removeFromSuperview()
+                surfaces[paneID] = existing
+            } else {
+                surfaces[paneID] = try GhosttySurfaceView(
+                    runtime: runtime, muxClient: session.muxClient, paneID: paneID
+                )
+            }
         }
         let tabs = manifest.tabs.map { Self.buildTab(from: $0, surfaces: surfaces) }
         guard let first = tabs.first else { throw GhosttySurfaceView.SurfaceError.allocationFailed }
@@ -734,7 +750,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let tabID = tabs[index].id
         session.proposeStructuralChange(proposal: { [weak self] in
             guard let self,
-                  var (workspace, windowIndex) = self.structuralProposal(),
+                  var (workspace, windowIndex) = self.structuralProposal(forTabID: tabID),
                   let tabIdx = workspace.windows[windowIndex].tabs.firstIndex(where: { $0.id == tabID }) else { return nil }
             workspace.windows[windowIndex].tabs.remove(at: tabIdx)
             if workspace.windows[windowIndex].tabs.isEmpty {
@@ -906,7 +922,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_SPLIT, paneID: paneID)
             session.proposeStructuralChange(proposal: { [weak self] in
                 guard let self,
-                      var (workspace, windowIndex) = self.structuralProposal(),
+                      var (workspace, windowIndex) = self.structuralProposal(forTabID: targetTabID),
                       let tabIndex = workspace.windows[windowIndex].tabs.firstIndex(where: { $0.id == targetTabID }),
                       workspace.windows[windowIndex].tabs[tabIndex].root.paneIDs.contains(focusedPaneID)
                 else { return nil }
@@ -1033,7 +1049,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             session.proposeStructuralChange(
                 launchSources: [paneID: sourcePaneID],
                 proposal: { [weak self] in
-                guard var (workspace, windowIndex) = self?.structuralProposal(),
+                guard var (workspace, windowIndex) = self?.structuralProposal(forTabID: targetTabID),
                       let manifestTabIndex = workspace.windows[windowIndex].tabs.firstIndex(
                         where: { $0.id == targetTabID }
                       ),
@@ -1271,7 +1287,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let paneID = surface.paneID
         session.proposeStructuralChange(proposal: { [weak self] in
             guard let self,
-                  var (workspace, windowIndex) = self.structuralProposal(),
+                  var (workspace, windowIndex) = self.structuralProposal(forTabID: tabID),
                   let workspaceTabIndex = workspace.windows[windowIndex].tabs.firstIndex(where: { $0.id == tabID }),
                   workspace.windows[windowIndex].tabs[workspaceTabIndex].root.paneIDs.contains(paneID)
             else { return nil }
@@ -1313,7 +1329,28 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         window?.close()
     }
 
-    func applyWorkspaceSync(_ manifest: MuxWindowManifest, requestFocus: Bool = false) throws {
+    /// Removes tabs whose panes are moving to another window so `shutdown()` on this closing
+    /// window does not destroy live mirrors that another window is adopting.
+    func detachSurfacesForMove(keeping paneIDs: Set<MuxPaneID>) {
+        for tab in tabs {
+            unmountPaneRoot(tab.paneTree.rootViewController)
+            if lastActiveTab === tab { lastActiveTab = nil }
+            for surface in tab.paneTree.leaves where paneIDs.contains(surface.paneID) {
+                surface.removeFromSuperview()
+                surface.tspOverlayView?.removeFromSuperview()
+                surface.owner = nil
+            }
+        }
+        tabs.removeAll { tab in
+            tab.paneTree.leaves.contains { paneIDs.contains($0.paneID) }
+        }
+    }
+
+    func applyWorkspaceSync(
+        _ manifest: MuxWindowManifest,
+        requestFocus: Bool = false,
+        workspaceSurfaces: inout [MuxPaneID: GhosttySurfaceView]
+    ) throws {
         var surfacesByID: [MuxPaneID: GhosttySurfaceView] = [:]
         var existingTabsByID: [MuxTabID: TerminalTab] = [:]
         for tab in tabs {
@@ -1331,25 +1368,26 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         do {
             for tabManifest in manifest.tabs {
                 for paneID in tabManifest.root.paneIDs where surfacesByID[paneID] == nil {
-                    let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_SPLIT, paneID: paneID)
-                    newlyCreated.append(surface)
-                    surfacesByID[paneID] = surface
+                    if let moved = workspaceSurfaces[paneID] {
+                        moved.removeFromSuperview()
+                        moved.tspOverlayView?.removeFromSuperview()
+                        moved.owner = self
+                        surfacesByID[paneID] = moved
+                    } else {
+                        let surface = try makeSurface(context: GHOSTTY_SURFACE_CONTEXT_SPLIT, paneID: paneID)
+                        newlyCreated.append(surface)
+                        surfacesByID[paneID] = surface
+                        workspaceSurfaces[paneID] = surface
+                    }
                 }
             }
         } catch {
             for surface in newlyCreated {
+                workspaceSurfaces.removeValue(forKey: surface.paneID)
                 surface.owner = nil
                 surface.shutdown()
             }
             throw error
-        }
-
-        let neededPaneIDs = Set(manifest.tabs.flatMap { $0.root.paneIDs })
-        for (paneID, surface) in surfacesByID where !neededPaneIDs.contains(paneID) {
-            surface.cancelPendingClipboardRequest()
-            session.withdrawNotification(surfaceID: surface.id)
-            surface.owner = nil
-            surface.shutdown()
         }
 
         let manifestTabIDs = Set(manifest.tabs.map(\.id))
@@ -1365,14 +1403,26 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                existingTab.paneTree.muxNode(paneID: { $0.paneID })?.hasSameTopology(as: tabManifest.root) == true {
                 existingTab.customTitle = tabManifest.customTitle
                 existingTab.paneTree.applySplitFractionsIfChanged(from: tabManifest.root)
-                let focused = surfacesByID[tabManifest.focusedPaneID] ?? existingTab.paneTree.leaves.first
+                let focused: GhosttySurfaceView?
+                if !requestFocus,
+                   let currentFocused = existingTab.focusedSurface,
+                   existingTab.paneTree.leaves.contains(where: { $0 === currentFocused }) {
+                    focused = currentFocused
+                } else {
+                    focused = surfacesByID[tabManifest.focusedPaneID] ?? existingTab.paneTree.leaves.first
+                }
                 existingTab.focusedSurface = focused
                 if let focused {
                     existingTab.autoTitle = focused.displayTitle
                 }
-                let targetZoomed = tabManifest.zoomedPaneID.flatMap { surfacesByID[$0] }
-                if existingTab.paneTree.zoomedLeaf !== targetZoomed {
-                    existingTab.paneTree.setZoomed(targetZoomed)
+                if requestFocus {
+                    let targetZoomed = tabManifest.zoomedPaneID.flatMap { surfacesByID[$0] }
+                    if existingTab.paneTree.zoomedLeaf !== targetZoomed {
+                        existingTab.paneTree.setZoomed(targetZoomed)
+                    }
+                } else if let currentZoomed = existingTab.paneTree.zoomedLeaf,
+                          !existingTab.paneTree.leaves.contains(where: { $0 === currentZoomed }) {
+                    existingTab.paneTree.setZoomed(nil)
                 }
                 nextTabs.append(existingTab)
             } else {
@@ -1395,7 +1445,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             window?.close()
             return
         }
-        selectedTabIndex = max(0, tabs.firstIndex { $0.id == manifest.selectedTabID } ?? 0)
+        if !requestFocus,
+           let previousSelectedTab,
+           let preservedIndex = tabs.firstIndex(where: { $0.id == previousSelectedTab.id }) {
+            selectedTabIndex = preservedIndex
+        } else {
+            selectedTabIndex = max(0, tabs.firstIndex { $0.id == manifest.selectedTabID } ?? 0)
+        }
         let nextSelectedTab = tabs[selectedTabIndex]
         let nextSelectedRoot = nextSelectedTab.paneTree.rootViewController
 

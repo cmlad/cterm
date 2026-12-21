@@ -21,6 +21,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     /// launching omp; resolves footer PR links when the repo is not on this Mac (ssh panes).
     private(set) var gitRemoteURL: String?
     private var pendingInitialInput: Data?
+    private var lastDesiredPaneSize: MuxPaneSize?
 
     private(set) var terminalTitle = ""
     /// Title from the TSP surface open; shown only while the program has set no OSC title, so a
@@ -1056,8 +1057,19 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     func forwardExternalResize(_ size: MuxPaneSize) {
+        lastDesiredPaneSize = size
         guard !hasExited else { return }
         muxClient.send(.paneResize(paneID: paneID, size: size))
+    }
+
+    /// Republishes this mirror's visibility, focus, and locally measured desired size on a fresh
+    /// connection or reconnect (when `canReuseMirrors` skips AppKit re-layout).
+    func republishConnectionState() {
+        muxClient.visibility(paneID, visible: !occluded)
+        muxClient.focus(paneID, focused: focused)
+        if !hasExited, let size = lastDesiredPaneSize {
+            muxClient.resize(paneID, size: size)
+        }
     }
 
     func beginBootstrap(generation: UInt64) {
@@ -1081,8 +1093,10 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         runtime.drainPendingActionsBeforeExternalEnqueue()
         guard bootstrapGeneration == generation else { return true }
         guard let surface else { return true }
+        let cellW = UInt32(lastDesiredPaneSize?.cellWidthPixels ?? size.cellWidthPixels)
+        let cellH = UInt32(lastDesiredPaneSize?.cellHeightPixels ?? size.cellHeightPixels)
         return ghostty_surface_external_resize(
-            surface, size.rows, size.columns, UInt32(size.cellWidthPixels), UInt32(size.cellHeightPixels)
+            surface, size.rows, size.columns, cellW, cellH
         )
     }
 
@@ -1130,8 +1144,10 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     func applyAuthoritativeResize(_ size: MuxPaneSize) -> Bool {
         runtime.drainPendingActionsBeforeExternalEnqueue()
         guard let surface else { return true }
+        let cellW = UInt32(lastDesiredPaneSize?.cellWidthPixels ?? size.cellWidthPixels)
+        let cellH = UInt32(lastDesiredPaneSize?.cellHeightPixels ?? size.cellHeightPixels)
         return ghostty_surface_external_resize(
-            surface, size.rows, size.columns, UInt32(size.cellWidthPixels), UInt32(size.cellHeightPixels)
+            surface, size.rows, size.columns, cellW, cellH
         )
     }
 

@@ -36,8 +36,7 @@ extension MuxServer {
     }
 
     func viewerSupportsWorkspaceSync() -> Bool {
-        guard let gui = client else { return true }
-        return gui.supportsWorkspaceSync
+        guiClients.values.allSatisfy { !$0.attached || $0.closed || $0.supportsWorkspaceSync }
     }
 
     func commitControlManifest(
@@ -72,7 +71,7 @@ extension MuxServer {
                 _ = retirePanes(retiring)
             }
             send(.controlOk(requestID: requestID), to: candidate)
-            if let gui = client, gui.attached {
+            for gui in Array(guiClients.values) where gui.attached && !gui.closed {
                 send(
                     .workspaceSync(
                         manifest: manifest,
@@ -189,7 +188,7 @@ extension MuxServer {
                     manifest = manifest.removing(paneIDs: toRetire)
                     manifestRevision &+= 1
                     _ = retirePanes(toRetire)
-                    if let gui = client, gui.attached {
+                    for gui in Array(guiClients.values) where gui.attached && !gui.closed {
                         if gui.supportsWorkspaceSync {
                             send(.workspaceSync(manifest: manifest, revision: manifestRevision), to: gui)
                         } else {
@@ -402,7 +401,7 @@ extension MuxServer {
             tabID: tabID,
             paneID: pane.id
         ), to: candidate)
-        if let gui = client, gui.attached {
+        for gui in Array(guiClients.values) where gui.attached && !gui.closed {
             send(
                 .workspaceSync(
                     manifest: manifest,

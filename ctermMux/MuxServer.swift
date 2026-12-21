@@ -95,6 +95,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
         var fd: Int32
         var role: ClientRole = .handshake
         var supportsWorkspaceSync = false
+        var supportsMultiClient = false
+        var supportsClipboard = false
         var decoder = MuxFrameDecoder()
         var readSource: DispatchSourceRead?
         var writeSource: DispatchSourceWrite?
@@ -123,6 +125,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
         var activeSpool: CheckpointSpool?
         var subscribedPanes = Set<MuxPaneID>()
         var ephemeralPanes = Set<MuxPaneID>()
+        var focusedPanes = Set<MuxPaneID>()
+        var visiblePanes = Set<MuxPaneID>()
+        var desiredPaneSizes: [MuxPaneID: MuxPaneSize] = [:]
 
         func discardQueuedState() {
             outbound.removeAll(keepingCapacity: true)
@@ -156,12 +161,15 @@ nonisolated final class MuxServer: @unchecked Sendable {
     private var lockFD: Int32 = -1
     private var listenerFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
-    var client: Client?
-    private var activeToken: UUID?
+    var guiClients: [ObjectIdentifier: Client] = [:]
+    private var activeLegacyToken: UUID?
+    private var acceptedMultiClientTokens = Set<UUID>()
     var manifest = MuxWorkspaceManifest.empty
     var manifestRevision: UInt64 = 0
     var panes: [MuxPaneID: MuxPane] = [:]
-    private var generations: [MuxPaneID: UInt64] = [:]
+    private var nextBootstrapGeneration: UInt64 = 0
+    private var paneFocusedState: [MuxPaneID: Bool] = [:]
+    private var paneVisibleState: [MuxPaneID: Bool] = [:]
     private var hasAttached = false
     private var startupTimer: DispatchSourceTimer?
     private var handshakingClients: [Int32: Client] = [:]
@@ -177,9 +185,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
     private var closingClients: [ObjectIdentifier: Client] = [:]
     private var metadataTimer: DispatchSourceTimer?
     private var idleTimer: DispatchSourceTimer?
-    private var clipboardOwners: [UUID: MuxPaneID] = [:]
-    /// Geometry a mirror requested before its pane exists; mirrors lay out before the commit lands.
-    private var requestedPaneSizes: [MuxPaneID: MuxPaneSize] = [:]
+    private var clipboardOwners: [UUID: (paneID: MuxPaneID, clientKey: ObjectIdentifier)] = [:]
     private let stopped = DispatchSemaphore(value: 0)
     static let maxPendingControlMutations = 64
 
@@ -198,7 +204,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
     func stop(terminatePanes: Bool = false) {
         queue.async { [self] in
             if terminatePanes { panes.values.forEach { $0.terminate() } }
-            closeClient(client)
+            for candidate in Array(guiClients.values) { closeClient(candidate) }
             for candidate in Array(controlClients.values) { closeClient(candidate) }
             for candidate in Array(handshakingClients.values) { closeClient(candidate) }
             acceptSource?.cancel(); acceptSource = nil
@@ -364,7 +370,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
     private func handle(_ frame: MuxFrame, from candidate: Client) throws {
         if frame.tag == MuxFrameTag.paneInput.rawValue {
             guard candidate.attached,
-                  client === candidate || candidate.role == .control else { return }
+                  (candidate.role == .gui && guiClients[ObjectIdentifier(candidate)] === candidate)
+                      || candidate.role == .control else { return }
             let (paneID, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
             switch panes[paneID]?.input(bytes) ?? .closed {
             case .accepted:
@@ -403,12 +410,19 @@ nonisolated final class MuxServer: @unchecked Sendable {
             }
             candidate.greeted = true
             candidate.supportsWorkspaceSync = capabilities?.contains(MuxCapability.workspaceSync) == true
+            candidate.supportsMultiClient = capabilities?.contains(MuxCapability.multiClient) == true
+            candidate.supportsClipboard = capabilities?.contains(MuxCapability.clipboard) == true
             send(
                 .serverHello(
                     major: MuxProtocolVersion.major,
                     instance: instance,
                     build: MuxProtocolVersion.daemonBuildTag,
-                    capabilities: [MuxCapability.control, MuxCapability.workspaceSync]
+                    capabilities: [
+                        MuxCapability.control,
+                        MuxCapability.workspaceSync,
+                        MuxCapability.multiClient,
+                        MuxCapability.clipboard,
+                    ]
                 ),
                 to: candidate
             )
@@ -435,24 +449,34 @@ nonisolated final class MuxServer: @unchecked Sendable {
             handleControlMessage(message, from: candidate)
             return
         }
-        guard candidate.attached, client === candidate else { return }
+        guard candidate.attached,
+              candidate.role == .gui,
+              guiClients[ObjectIdentifier(candidate)] === candidate else { return }
         switch message {
         case .detach(let finalManifest, let baseRevision):
-            if (baseRevision == nil || baseRevision == manifestRevision), validLayout(finalManifest) {
+            if !candidate.supportsMultiClient,
+               guiClients.count == 1,
+               (baseRevision == nil || baseRevision == manifestRevision),
+               validLayout(finalManifest) {
                 manifest = finalManifest
+            }
+            if let token = candidate.token {
+                acceptedMultiClientTokens.remove(token)
             }
             closeClient(candidate)
         case .layoutUpdate(let next, let baseRevision):
-            // Intentionally drop stale non-structural layout updates that raced with a concurrent
-            // control mutation; the in-flight `.workspaceSync` converges the viewer back to the
-            // server's authoritative manifest instead of resurrecting pre-mutation state.
-            guard baseRevision == nil || baseRevision == manifestRevision, validLayout(next) else { return }
+            // In multi-client mode, shared layout edits travel through acknowledged
+            // `structuralCommit`; `layoutUpdate` persists local state only when a single
+            // viewer is attached.
+            guard guiClients.count == 1,
+                  inFlightTransaction == nil,
+                  baseRevision == nil || baseRevision == manifestRevision,
+                  validLayout(next) else { return }
             manifest = next
         case .structuralCommit(let commit):
             applyStructuralCommit(commit, client: candidate)
         case .paneBootstrapReady(let paneID, let generation):
-            guard generations[paneID] == generation,
-                  candidate.activeSpool?.paneID == paneID,
+            guard candidate.activeSpool?.paneID == paneID,
                   candidate.activeSpool?.generation == generation else { return }
             candidate.pendingPanes.remove(paneID)
             candidate.capturingPanes.remove(paneID)
@@ -461,27 +485,135 @@ nonisolated final class MuxServer: @unchecked Sendable {
             startNextBootstrap(for: candidate)
             finishAttachIfReady(candidate)
         case .paneResize(let paneID, let size):
-            if let pane = panes[paneID] {
-                pane.resize(size)
-            } else {
-                requestedPaneSizes[paneID] = size
-            }
-            sendPaneMessage(.paneResizeApplied(paneID: paneID, size: size), paneID: paneID, to: candidate)
-        case .paneFocus(let paneID, let focused): panes[paneID]?.setFocus(focused)
+            handlePaneResize(paneID: paneID, size: size, from: candidate)
+        case .paneFocus(let paneID, let focused):
+            handlePaneFocus(paneID: paneID, focused: focused, from: candidate)
         case .paneClear(let paneID, let kind):
             panes[paneID]?.clear(kind)
-            sendPaneMessage(.paneClearApplied(paneID: paneID, kind: kind), paneID: paneID, to: candidate)
+            for gui in Array(guiClients.values) where gui.attached && !gui.closed {
+                sendPaneMessage(.paneClearApplied(paneID: paneID, kind: kind), paneID: paneID, to: gui)
+            }
         case .tspInteraction(let interaction): panes[interaction.paneID]?.handleTspInteraction(interaction)
         case .tspRendered(let rendered): panes[rendered.paneID]?.tspRendered(rendered)
-        case .paneVisibility(let paneID, let visible): panes[paneID]?.setVisibility(visible)
+        case .paneVisibility(let paneID, let visible):
+            handlePaneVisibility(paneID: paneID, visible: visible, from: candidate)
         case .clipboardChunk(let chunk):
-            guard let paneID = clipboardOwners[chunk.requestID] else { return }
-            panes[paneID]?.appendClipboardResponse(chunk)
+            guard let owner = clipboardOwners[chunk.requestID],
+                  owner.clientKey == ObjectIdentifier(candidate) else { return }
+            panes[owner.paneID]?.appendClipboardResponse(chunk)
         case .clipboardResponse(let response):
-            guard let paneID = clipboardOwners.removeValue(forKey: response.requestID) else { return }
-            panes[paneID]?.completeClipboard(requestID: response.requestID, response: response)
+            guard let owner = clipboardOwners[response.requestID],
+                  owner.clientKey == ObjectIdentifier(candidate) else { return }
+            clipboardOwners.removeValue(forKey: response.requestID)
+            panes[owner.paneID]?.completeClipboard(requestID: response.requestID, response: response)
         default: break
         }
+    }
+
+    private func handlePaneResize(paneID: MuxPaneID, size: MuxPaneSize, from candidate: Client) {
+        candidate.desiredPaneSizes[paneID] = size
+        guard let pane = panes[paneID] else {
+            sendPaneMessage(.paneResizeApplied(paneID: paneID, size: size), paneID: paneID, to: candidate)
+            return
+        }
+        // Legacy single-client viewers (and tests) may send paneResize without paneVisibility.
+        if !candidate.supportsMultiClient, guiClients.count == 1, candidate.visiblePanes.isEmpty {
+            pane.resize(size)
+            sendPaneMessage(.paneResizeApplied(paneID: paneID, size: size), paneID: paneID, to: candidate)
+            return
+        }
+        if !recomputePaneSize(for: paneID, broadcast: true) {
+            sendPaneMessage(.paneResizeApplied(paneID: paneID, size: pane.size), paneID: paneID, to: candidate)
+        }
+    }
+
+    private func handlePaneFocus(paneID: MuxPaneID, focused: Bool, from candidate: Client) {
+        if focused {
+            candidate.focusedPanes.insert(paneID)
+        } else {
+            candidate.focusedPanes.remove(paneID)
+        }
+        syncAggregatedFocus(for: paneID)
+    }
+
+    private func handlePaneVisibility(paneID: MuxPaneID, visible: Bool, from candidate: Client) {
+        if visible {
+            candidate.visiblePanes.insert(paneID)
+        } else {
+            candidate.visiblePanes.remove(paneID)
+        }
+        syncAggregatedVisibility(for: paneID)
+        _ = recomputePaneSize(for: paneID, broadcast: true)
+    }
+
+    private func syncAggregatedFocus(for paneID: MuxPaneID) {
+        guard let pane = panes[paneID] else {
+            paneFocusedState.removeValue(forKey: paneID)
+            return
+        }
+        let anyFocused = guiClients.values.contains { $0.attached && !$0.closed && $0.focusedPanes.contains(paneID) }
+        if paneFocusedState[paneID] != anyFocused {
+            paneFocusedState[paneID] = anyFocused
+            pane.setFocus(anyFocused)
+        }
+    }
+
+    private func syncAggregatedVisibility(for paneID: MuxPaneID) {
+        guard let pane = panes[paneID] else {
+            paneVisibleState.removeValue(forKey: paneID)
+            return
+        }
+        let anyVisible = guiClients.values.contains { $0.attached && !$0.closed && $0.visiblePanes.contains(paneID) }
+        if paneVisibleState[paneID] != anyVisible {
+            paneVisibleState[paneID] = anyVisible
+            pane.setVisibility(anyVisible)
+        }
+    }
+
+    /// Recomputes smallest-visible `(rows, columns)` across attached GUI clients displaying `paneID`.
+    /// Returns `true` if `pane.resize` was applied and broadcast to all attached GUI clients.
+    @discardableResult
+    private func recomputePaneSize(for paneID: MuxPaneID, broadcast: Bool) -> Bool {
+        guard let pane = panes[paneID] else { return false }
+        let visibleSizes: [MuxPaneSize] = guiClients.values.compactMap { gui in
+            guard gui.attached, !gui.closed, gui.visiblePanes.contains(paneID) else { return nil }
+            return gui.desiredPaneSizes[paneID]
+        }
+        guard !visibleSizes.isEmpty else { return false }
+        let minRows = visibleSizes.map(\.rows).min()!
+        let minCols = visibleSizes.map(\.columns).min()!
+        let reference = visibleSizes.first(where: { $0.columns == minCols }) ?? visibleSizes[0]
+        let effective = MuxPaneSize(
+            rows: minRows,
+            columns: minCols,
+            cellWidthPixels: reference.cellWidthPixels,
+            cellHeightPixels: reference.cellHeightPixels,
+            cellWidthPoints: reference.cellWidthPoints,
+            cellHeightPoints: reference.cellHeightPoints
+        )
+        let dimensionsChanged = pane.size.rows != effective.rows || pane.size.columns != effective.columns
+        let metricsChangedWhenSolo = visibleSizes.count == 1 && pane.size != effective
+        guard dimensionsChanged || metricsChangedWhenSolo else { return false }
+        pane.resize(effective)
+        if broadcast {
+            for gui in Array(guiClients.values) where gui.attached && !gui.closed {
+                sendPaneMessage(.paneResizeApplied(paneID: paneID, size: effective), paneID: paneID, to: gui)
+            }
+        }
+        return true
+    }
+
+    private func pruneOrphanedQuickOmpWindows() {
+        let quickWindowPaneIDs = Set(
+            manifest.windows
+                .filter { $0.isQuickOmp == true }
+                .flatMap(\.tabs)
+                .flatMap { $0.root.paneIDs }
+        )
+        guard !quickWindowPaneIDs.isEmpty else { return }
+        manifest = manifest.removing(paneIDs: quickWindowPaneIDs)
+        manifestRevision &+= 1
+        _ = retirePanes(quickWindowPaneIDs)
     }
 
     private func authorize(_ candidate: Client, kind: MuxAttachKind, token: UUID) {
@@ -495,42 +627,82 @@ nonisolated final class MuxServer: @unchecked Sendable {
             )
             return
         }
-        if kind == .resume, token != activeToken {
-            sendThenClose(
-                .attachRejected(MuxErrorPayload(
-                    code: "displaced",
-                    message: "attachment is no longer current"
-                )),
-                to: candidate
-            )
-            return
-        }
-        if kind == .newOrReplace {
-            activeToken = token
-        }
-        if let previous = client, previous !== candidate {
-            if kind == .newOrReplace {
-                sendThenClose(.displaced, to: previous, discardQueued: true)
+
+        let liveLegacyClients = guiClients.values.filter { !$0.supportsMultiClient }
+        if !candidate.supportsMultiClient {
+            if kind == .resume {
+                guard token == activeLegacyToken else {
+                    sendThenClose(
+                        .attachRejected(MuxErrorPayload(
+                            code: "displaced",
+                            message: "attachment is no longer current"
+                        )),
+                        to: candidate
+                    )
+                    return
+                }
+                for previous in Array(guiClients.values) where previous !== candidate {
+                    closeClient(previous)
+                }
             } else {
-                closeClient(previous)
+                activeLegacyToken = token
+                acceptedMultiClientTokens.removeAll()
+                for previous in Array(guiClients.values) where previous !== candidate {
+                    sendThenClose(.displaced, to: previous, discardQueued: true)
+                }
+            }
+        } else if !liveLegacyClients.isEmpty {
+            if kind == .resume {
+                sendThenClose(
+                    .attachRejected(MuxErrorPayload(
+                        code: "displaced",
+                        message: "attachment is no longer current"
+                    )),
+                    to: candidate
+                )
+                return
+            }
+            activeLegacyToken = nil
+            acceptedMultiClientTokens.insert(token)
+            for previous in Array(guiClients.values) where previous !== candidate {
+                sendThenClose(.displaced, to: previous, discardQueued: true)
+            }
+        } else {
+            if kind == .resume {
+                guard acceptedMultiClientTokens.contains(token) else {
+                    sendThenClose(
+                        .attachRejected(MuxErrorPayload(
+                            code: "displaced",
+                            message: "attachment is no longer current"
+                        )),
+                        to: candidate
+                    )
+                    return
+                }
+                for existing in Array(guiClients.values) where existing.token == token && existing !== candidate {
+                    closeClient(existing)
+                }
+            } else {
+                activeLegacyToken = nil
+                acceptedMultiClientTokens.insert(token)
+                for existing in Array(guiClients.values) where existing.token == token && existing !== candidate {
+                    closeClient(existing)
+                }
+                if guiClients.isEmpty {
+                    pruneOrphanedQuickOmpWindows()
+                }
             }
         }
-        guard token == activeToken else {
-            sendThenClose(
-                .attachRejected(MuxErrorPayload(code: "token", message: "invalid attachment token")),
-                to: candidate
-            )
-            return
-        }
+
         handshakingClients.removeValue(forKey: candidate.fd)
         candidate.handshakeTimer?.cancel()
         candidate.handshakeTimer = nil
         idleTimer?.cancel()
         idleTimer = nil
-        client = candidate
         candidate.role = .gui
         candidate.token = token
         candidate.attached = true
+        guiClients[ObjectIdentifier(candidate)] = candidate
         hasAttached = true
         startupTimer?.cancel(); startupTimer = nil
         candidate.attachReadySent = false
@@ -588,8 +760,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
             return
         }
         pane.refreshProcessMetadata()
-        let generation = (generations[id] ?? 0) &+ 1
-        generations[id] = generation
+        nextBootstrapGeneration &+= 1
+        let generation = nextBootstrapGeneration
         send(.paneBootstrapBegin(paneID: id, generation: generation), to: candidate)
         send(.paneReset(paneID: id, generation: generation), to: candidate)
         send(.paneBootstrapGrid(paneID: id, generation: generation, size: pane.size), to: candidate)
@@ -652,22 +824,25 @@ nonisolated final class MuxServer: @unchecked Sendable {
 
 
     private func restartBootstrapAfterContinuation(for paneID: MuxPaneID) {
-        guard let client, client.attached, panes[paneID] != nil else { return }
-        if client.activeSpool?.paneID == paneID {
-            client.activeSpool?.closeFile()
-            client.activeSpool = nil
+        guard panes[paneID] != nil else { return }
+        for gui in Array(guiClients.values) where gui.attached && !gui.closed {
+            if gui.activeSpool?.paneID == paneID {
+                gui.activeSpool?.closeFile()
+                gui.activeSpool = nil
+            }
+            gui.bootstrapQueue.removeAll { $0 == paneID }
+            gui.bootstrapQueue.insert(paneID, at: 0)
+            gui.pendingPanes.insert(paneID)
+            gui.capturingPanes.remove(paneID)
+            gui.bootstrapEvents.removeValue(forKey: paneID)
+            gui.bootstrapEventBytes.removeValue(forKey: paneID)
+            startNextBootstrap(for: gui)
         }
-        client.bootstrapQueue.removeAll { $0 == paneID }
-        client.bootstrapQueue.insert(paneID, at: 0)
-        client.pendingPanes.insert(paneID)
-        client.capturingPanes.remove(paneID)
-        client.bootstrapEvents.removeValue(forKey: paneID)
-        client.bootstrapEventBytes.removeValue(forKey: paneID)
-        startNextBootstrap(for: client)
     }
 
     func runWorkspaceTransaction(
         commit: MuxStructuralCommit,
+        originatingClient: Client? = nil,
         capturePrePublish: Bool = false,
         retainAfterExit: Bool = false,
         completion: @escaping @Sendable (Result<[MuxPane], Error>) -> Void
@@ -678,10 +853,11 @@ nonisolated final class MuxServer: @unchecked Sendable {
             oldManifest: manifest,
             existingPaneIDs: Set(panes.keys),
             commit: commit,
-            launch: { [weak self] launch, launchCompletion in
+            launch: { [weak self, weak originatingClient] launch, launchCompletion in
                 guard let self else { return }
                 var launch = launch
-                if let size = self.requestedPaneSizes.removeValue(forKey: launch.paneID) {
+                if let size = originatingClient?.desiredPaneSizes[launch.paneID]
+                    ?? self.guiClients.values.compactMap({ $0.desiredPaneSizes[launch.paneID] }).first {
                     launch.initialSize = size
                 }
                 let inherited = launch.workingDirectory == nil
@@ -709,9 +885,6 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 self.withControlDrainDeferred {
                     switch result {
                     case .failure(let error):
-                        for launch in commit.launches {
-                            self.requestedPaneSizes.removeValue(forKey: launch.paneID)
-                        }
                         completion(.failure(error))
                     case .success(let staged):
                         let stagedPanes = staged.compactMap { $0.value as? MuxPane }
@@ -759,7 +932,11 @@ nonisolated final class MuxServer: @unchecked Sendable {
             ), to: candidate)
             return
         }
-        runWorkspaceTransaction(commit: commit, capturePrePublish: false) { [weak self, candidate] result in
+        runWorkspaceTransaction(
+            commit: commit,
+            originatingClient: candidate,
+            capturePrePublish: false
+        ) { [weak self, candidate] result in
             guard let self else { return }
             switch result {
             case .failure(let error):
@@ -777,24 +954,37 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 }
                 self.manifest = commit.manifest
                 self.manifestRevision &+= 1
-                let retiredActiveBootstrap = self.retirePanes(Set(commit.destroy), deferBootstrapAdvance: true)
-                if self.client === candidate, !candidate.closed {
+                let retiredClients = self.retirePanes(Set(commit.destroy), deferBootstrapAdvance: true)
+                let created = stagedPanes.map(\.id)
+                let originatorKey = ObjectIdentifier(candidate)
+                if self.guiClients[originatorKey] === candidate, !candidate.closed {
                     self.send(.structuralResult(
                         id: commit.id,
                         manifest: self.manifest,
                         error: nil,
                         revision: self.manifestRevision
                     ), to: candidate)
-                    let created = stagedPanes.map(\.id)
-                    candidate.pendingPanes.formUnion(created)
-                    candidate.bootstrapQueue.append(contentsOf: created)
-                    self.startNextBootstrap(for: candidate)
-                    if retiredActiveBootstrap {
-                        self.finishAttachIfReady(candidate)
+                }
+                for gui in Array(self.guiClients.values) where gui.attached && !gui.closed {
+                    if gui !== candidate {
+                        if gui.supportsWorkspaceSync {
+                            self.send(
+                                .workspaceSync(manifest: self.manifest, revision: self.manifestRevision),
+                                to: gui
+                            )
+                        } else {
+                            self.closeClient(gui)
+                            continue
+                        }
                     }
-                } else if let active = self.client {
-                    // Reconnect a replacement client so it receives the commit atomically.
-                    self.closeClient(active)
+                    if !created.isEmpty {
+                        gui.pendingPanes.formUnion(created)
+                        gui.bootstrapQueue.append(contentsOf: created)
+                    }
+                    self.startNextBootstrap(for: gui)
+                    if retiredClients.contains(ObjectIdentifier(gui)) {
+                        self.finishAttachIfReady(gui)
+                    }
                 }
                 for pane in stagedPanes {
                     pane.publish()
@@ -831,17 +1021,25 @@ nonisolated final class MuxServer: @unchecked Sendable {
     }
 
     @discardableResult
-    func retirePanes(_ ids: Set<MuxPaneID>, deferBootstrapAdvance: Bool = false) -> Bool {
-        guard !ids.isEmpty else { return false }
+    func retirePanes(_ ids: Set<MuxPaneID>, deferBootstrapAdvance: Bool = false) -> Set<ObjectIdentifier> {
+        guard !ids.isEmpty else { return [] }
         return withControlDrainDeferred {
-            var retiredActiveBootstrap = false
+            var retiredClients = Set<ObjectIdentifier>()
             var notifications: [(Client, MuxPaneID, Int32?)] = []
             // Remove all retiring panes from authoritative maps first so any subscriber
             // backpressure disconnect triggered during notification never observes a split state.
             for id in ids {
-                if let gui = client {
-                    retiredActiveBootstrap = retireBootstrap(for: id, from: gui) || retiredActiveBootstrap
+                for (key, gui) in guiClients {
+                    if retireBootstrap(for: id, from: gui) {
+                        retiredClients.insert(key)
+                    }
+                    gui.focusedPanes.remove(id)
+                    gui.visiblePanes.remove(id)
+                    gui.desiredPaneSizes.removeValue(forKey: id)
                 }
+                paneFocusedState.removeValue(forKey: id)
+                paneVisibleState.removeValue(forKey: id)
+                clipboardOwners = clipboardOwners.filter { $0.value.paneID != id }
                 let exitStatus = panes[id]?.exitedStatus
                 if let subscribers = paneSubscribers.removeValue(forKey: id) {
                     for subKey in subscribers {
@@ -857,27 +1055,47 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 }
                 pendingEphemeralRetirements.remove(id)
                 panes.removeValue(forKey: id)?.terminate()
-                generations.removeValue(forKey: id)
             }
             for (sub, id, exitStatus) in notifications where !sub.closed {
                 send(.controlPaneClosed(paneID: id, status: exitStatus), to: sub)
             }
-            if !deferBootstrapAdvance, retiredActiveBootstrap, let gui = client, !gui.closed {
-                startNextBootstrap(for: gui)
-                finishAttachIfReady(gui)
+            if !deferBootstrapAdvance {
+                for key in retiredClients {
+                    guard let gui = guiClients[key], !gui.closed else { continue }
+                    startNextBootstrap(for: gui)
+                    finishAttachIfReady(gui)
+                }
             }
-            return retiredActiveBootstrap
+            return retiredClients
         }
+    }
+
+    private func selectClipboardClient(for paneID: MuxPaneID) -> Client? {
+        let eligible = guiClients.values.filter {
+            $0.attached && !$0.closed && ($0.supportsClipboard || !$0.supportsMultiClient)
+        }
+        guard !eligible.isEmpty else { return nil }
+        if let focused = eligible.first(where: { $0.focusedPanes.contains(paneID) }) {
+            return focused
+        }
+        if let visible = eligible.first(where: { $0.visiblePanes.contains(paneID) }) {
+            return visible
+        }
+        // Solo legacy viewer may not report focus/visibility explicitly.
+        if eligible.count == 1, !eligible[0].supportsMultiClient {
+            return eligible[0]
+        }
+        return nil
     }
 
     func installCallbacks(for pane: MuxPane) {
         panes[pane.id] = pane
-        if let size = requestedPaneSizes.removeValue(forKey: pane.id) {
-            pane.resize(size)
-        }
+        _ = recomputePaneSize(for: pane.id, broadcast: false)
         pane.onDisplay = { [weak self] id, bytes in
-            guard let self, let client = self.client, client.attached else { return }
-            self.sendPaneDisplay(bytes, paneID: id, to: client)
+            guard let self else { return }
+            for gui in Array(self.guiClients.values) where gui.attached && !gui.closed {
+                self.sendPaneDisplay(bytes, paneID: id, to: gui)
+            }
         }
         pane.onPtyOutput = { [weak self] id, bytes in
             guard let self, !bytes.isEmpty, let subscribers = self.paneSubscribers[id] else { return }
@@ -905,8 +1123,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
             }
         }
         pane.onTspApplied = { [weak self] update in
-            guard let self, let client = self.client, client.attached else { return }
-            self.sendPaneTsp(update, to: client)
+            guard let self else { return }
+            for gui in Array(self.guiClients.values) where gui.attached && !gui.closed {
+                self.sendPaneTsp(update, to: gui)
+            }
         }
         pane.onRetainedCapacityRequest = { [weak self, weak pane] bytes, protection in
             guard let self, let pane else { return false }
@@ -919,14 +1139,27 @@ nonisolated final class MuxServer: @unchecked Sendable {
         }
         pane.onClipboardRequest = { [weak self, weak pane] request, payloads in
             guard let self, let pane else { return }
-            guard let client = self.client, client.attached else {
+            guard let target = self.selectClipboardClient(for: request.paneID) else {
                 // Completion can release libghostty-vt deferred state. Never
                 // do that from inside the parser callback that created it.
-                self.queue.async { [weak pane] in pane?.denyClipboardRequests() }
+                let requestID = request.id
+                self.queue.async { [weak pane] in
+                    pane?.completeClipboard(requestID: requestID, response: .init(
+                        requestID: requestID, result: .denied, contents: [],
+                        available: [], remember: false
+                    ))
+                }
                 return
             }
-            self.clipboardOwners[request.id] = request.paneID
-            self.send(.clipboardRequest(request), to: client)
+            var outgoing = request
+            if self.guiClients.count > 1, outgoing.kind == .read {
+                // In multi-viewer mode, an OSC 52 read cannot be reliably attributed
+                // to the selected device; always require fresh approval on it.
+                outgoing.granted = false
+                outgoing.canRemember = false
+            }
+            self.clipboardOwners[request.id] = (paneID: request.paneID, clientKey: ObjectIdentifier(target))
+            self.send(.clipboardRequest(outgoing), to: target)
             for (index, payload) in payloads.enumerated() {
                 var offset = 0
                 repeat {
@@ -934,24 +1167,26 @@ nonisolated final class MuxServer: @unchecked Sendable {
                     self.send(.clipboardChunk(.init(
                         requestID: request.id, contentIndex: index, offset: offset,
                         final: end == payload.count, data: payload.subdata(in: offset..<end)
-                    )), to: client)
+                    )), to: target)
                     offset = end
                 } while offset < payload.count
             }
         }
         pane.onNotification = { [weak self] paneID, title, body in
-            guard let self, let client = self.client, client.attached,
-                  !client.pendingPanes.contains(paneID) else { return }
-            self.send(.desktopNotification(
-                paneID: paneID, title: title, body: body
-            ), to: client)
+            guard let self else { return }
+            for gui in Array(self.guiClients.values)
+                where gui.attached && !gui.closed && !gui.pendingPanes.contains(paneID) {
+                self.send(.desktopNotification(
+                    paneID: paneID, title: title, body: body
+                ), to: gui)
+            }
         }
         pane.onExit = { [weak self, weak pane] id, status in
             guard let self else { return }
             let keepOpenFlag: Bool? = pane?.shouldRetainInViewerOnExit == true ? true : nil
             let exitMessage = MuxMessage.paneExit(paneID: id, status: status, keepOpen: keepOpenFlag)
-            if let client = self.client, client.attached {
-                self.sendPaneMessage(exitMessage, paneID: id, to: client)
+            for gui in Array(self.guiClients.values) where gui.attached && !gui.closed {
+                self.sendPaneMessage(exitMessage, paneID: id, to: gui)
             }
             if let subscribers = self.paneSubscribers[id],
                let frame = try? MuxFrameEncoder.control(exitMessage) {
@@ -1111,16 +1346,19 @@ nonisolated final class MuxServer: @unchecked Sendable {
     }
 
     private func pollMetadata() {
-        guard client?.attached == true else { return }
+        let attachedClients = guiClients.values.filter { $0.attached && !$0.closed }
+        guard !attachedClients.isEmpty else { return }
         for pane in panes.values {
             let old = pane.metadata
             pane.refreshProcessMetadata()
-            if pane.metadata != old, let client, client.attached {
-                sendPaneMessage(
-                    .paneProcessMetadata(paneID: pane.id, metadata: pane.metadata),
-                    paneID: pane.id,
-                    to: client
-                )
+            if pane.metadata != old {
+                for gui in attachedClients where !gui.closed {
+                    sendPaneMessage(
+                        .paneProcessMetadata(paneID: pane.id, metadata: pane.metadata),
+                        paneID: pane.id,
+                        to: gui
+                    )
+                }
             }
         }
     }
@@ -1342,15 +1580,38 @@ nonisolated final class MuxServer: @unchecked Sendable {
             close(candidate.fd)
             candidate.fd = -1
         }
-        if client === candidate {
-            panes.values.forEach {
-                $0.denyClipboardRequests()
-                $0.setFocus(false)
-                $0.setVisibility(false)
+        if candidate.role == .gui {
+            let key = ObjectIdentifier(candidate)
+            guiClients.removeValue(forKey: key)
+            let ownedClipboard = clipboardOwners.filter { $0.value.clientKey == key }
+            for (requestID, owner) in ownedClipboard {
+                clipboardOwners.removeValue(forKey: requestID)
+                panes[owner.paneID]?.completeClipboard(requestID: requestID, response: .init(
+                    requestID: requestID, result: .denied, contents: [],
+                    available: [], remember: false
+                ))
             }
-            clipboardOwners.removeAll(keepingCapacity: false)
-            requestedPaneSizes.removeAll(keepingCapacity: false)
-            client = nil
+            let affectedFocus = candidate.focusedPanes
+            let affectedVisibility = candidate.visiblePanes
+            candidate.focusedPanes.removeAll()
+            candidate.visiblePanes.removeAll()
+            candidate.desiredPaneSizes.removeAll()
+            for paneID in affectedFocus {
+                syncAggregatedFocus(for: paneID)
+            }
+            for paneID in affectedVisibility {
+                syncAggregatedVisibility(for: paneID)
+                _ = recomputePaneSize(for: paneID, broadcast: true)
+            }
+            if guiClients.isEmpty {
+                panes.values.forEach {
+                    $0.denyClipboardRequests()
+                    $0.setFocus(false)
+                    $0.setVisibility(false)
+                }
+                paneFocusedState.removeAll()
+                paneVisibleState.removeAll()
+            }
             scheduleIdleExitIfNeeded()
         } else if candidate.role == .control {
             let key = ObjectIdentifier(candidate)
@@ -1374,11 +1635,11 @@ nonisolated final class MuxServer: @unchecked Sendable {
 
     func scheduleIdleExitIfNeeded() {
         idleTimer?.cancel(); idleTimer = nil
-        guard hasAttached, client == nil, controlClients.isEmpty, panes.isEmpty else { return }
+        guard hasAttached, guiClients.isEmpty, controlClients.isEmpty, panes.isEmpty else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 5)
         timer.setEventHandler { [weak self] in
-            guard let self, self.client == nil, self.controlClients.isEmpty, self.panes.isEmpty else { return }
+            guard let self, self.guiClients.isEmpty, self.controlClients.isEmpty, self.panes.isEmpty else { return }
             self.stop()
         }
         timer.resume(); idleTimer = timer

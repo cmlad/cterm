@@ -24,6 +24,8 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         var reject: () -> Void
     }
     private var pendingStructuralCommit: PendingStructuralCommit?
+    private var pendingCommitRetry: PendingStructuralCommit?
+    private var commitRetryWorkItem: DispatchWorkItem?
     private var latestWorkspaceProjection: MuxWorkspaceManifest?
     private var workspaceProjectionScheduled = false
     private var exitedPaneIDs = Set<MuxPaneID>()
@@ -60,6 +62,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         !terminationDetachPending
             && !isDetaching
             && pendingStructuralCommit == nil
+            && pendingCommitRetry == nil
             && !isRebuildingWorkspace
             && muxClient.canSendOperations
     }
@@ -110,7 +113,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         return "[\(remoteHost)] \(title)"
     }
 
-    var hasPendingStructuralCommit: Bool { pendingStructuralCommit != nil }
+    var hasPendingStructuralCommit: Bool { pendingStructuralCommit != nil || pendingCommitRetry != nil }
 
     private func presentWindow(_ controller: TerminalWindowController, makeKey: Bool = true) {
         if appDelegate.noActivate {
@@ -245,8 +248,11 @@ final class MuxWorkspaceSession: MuxClientDelegate {
     func detachAndClose() {
         guard !isDetaching else { return }
         isDetaching = true
+        cancelPendingCommitRetry()
         invalidateMuxClipboardRequests()
-        let finalManifest = workspaceManifest()
+        let finalManifest = (isSingleWindow || muxClient.serverSupportsMultiClient)
+            ? muxClient.manifest
+            : workspaceManifest()
         var finished = false
         let finalize = { [weak self] in
             guard !finished, let self else { return }
@@ -292,7 +298,10 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             self.terminationDetachCompletion = nil
             callback?()
         }
-        muxClient.detach(finalManifest: workspaceManifest()) { finish() }
+        let finalManifest = (isSingleWindow || muxClient.serverSupportsMultiClient)
+            ? muxClient.manifest
+            : workspaceManifest()
+        muxClient.detach(finalManifest: finalManifest) { finish() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { finish() }
     }
 
@@ -472,17 +481,140 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         }
     }
 
+    private static func mergingSplitFractions(
+        from local: MuxPaneNode,
+        into authoritative: MuxPaneNode
+    ) -> MuxPaneNode {
+        switch (local, authoritative) {
+        case (.pane, .pane):
+            return authoritative
+        case (.split(let localAxis, let localFraction, let localFirst, let localSecond),
+              .split(let authAxis, _, let authFirst, let authSecond))
+            where localAxis == authAxis
+                && localFirst.hasSameTopology(as: authFirst)
+                && localSecond.hasSameTopology(as: authSecond):
+            return .split(
+                axis: authAxis,
+                firstFraction: localFraction,
+                first: mergingSplitFractions(from: localFirst, into: authFirst),
+                second: mergingSplitFractions(from: localSecond, into: authSecond)
+            )
+        default:
+            return authoritative
+        }
+    }
+
+    /// Projects shared layout edits (tab `customTitle`, split `firstFraction`, and within-window
+    /// tab order for multi-window sessions) onto `authoritative` without flattening `isSingleWindow`
+    /// manifests or overwriting client-local navigation fields. Returns `nil` if no shared field changed.
+    private func mergedSharedLayout(
+        from local: MuxWorkspaceManifest,
+        into authoritative: MuxWorkspaceManifest
+    ) -> MuxWorkspaceManifest? {
+        var localTabsByID: [MuxTabID: MuxTabManifest] = [:]
+        var localTabOrderByWindowID: [MuxWindowID: [MuxTabID]] = [:]
+        for window in local.windows {
+            localTabOrderByWindowID[window.id] = window.tabs.map(\.id)
+            for tab in window.tabs {
+                localTabsByID[tab.id] = tab
+            }
+        }
+        var next = authoritative
+        var changed = false
+        for windowIndex in next.windows.indices {
+            var window = next.windows[windowIndex]
+            for tabIndex in window.tabs.indices {
+                var tab = window.tabs[tabIndex]
+                guard let localTab = localTabsByID[tab.id] else { continue }
+                if tab.customTitle != localTab.customTitle {
+                    tab.customTitle = localTab.customTitle
+                    changed = true
+                }
+                let mergedRoot = Self.mergingSplitFractions(from: localTab.root, into: tab.root)
+                if mergedRoot != tab.root {
+                    tab.root = mergedRoot
+                    changed = true
+                }
+                window.tabs[tabIndex] = tab
+            }
+            if !isSingleWindow,
+               let desiredOrder = localTabOrderByWindowID[window.id],
+               desiredOrder.count == window.tabs.count,
+               Set(desiredOrder) == Set(window.tabs.map(\.id)) {
+                let currentOrder = window.tabs.map(\.id)
+                if desiredOrder != currentOrder {
+                    let byID = Dictionary(uniqueKeysWithValues: window.tabs.map { ($0.id, $0) })
+                    window.tabs = desiredOrder.compactMap { byID[$0] }
+                    changed = true
+                }
+            }
+            next.windows[windowIndex] = window
+        }
+        return changed ? next : nil
+    }
+
     private func flushWorkspaceProjection() {
-        guard !isDetaching, pendingStructuralCommit == nil,
+        guard !isDetaching, pendingStructuralCommit == nil, pendingCommitRetry == nil,
               let proposed = latestWorkspaceProjection else { return }
         latestWorkspaceProjection = nil
         let current = muxClient.manifest
         let oldPanes = Set(current.paneIDs)
         let newPanes = Set(proposed.paneIDs)
-        guard oldPanes != newPanes else {
-            muxClient.updateLayout(proposed)
+        guard oldPanes == newPanes else { return }
+        if muxClient.serverSupportsMultiClient {
+            if mergedSharedLayout(from: proposed, into: current) != nil {
+                proposeStructuralChange(proposal: { [weak self] in
+                    guard let self else { return nil }
+                    let latestLocal = self.workspaceManifest()
+                    return self.mergedSharedLayout(from: latestLocal, into: self.muxClient.manifest)
+                }, apply: { _ in })
+            } else if !isSingleWindow {
+                // Local-only persistence (window frame, selected tab) when sole viewer.
+                muxClient.updateLayout(proposed)
+            }
             return
         }
+        if !isSingleWindow || current.windows.count <= 1 {
+            muxClient.updateLayout(proposed)
+        }
+    }
+
+    private func cancelPendingCommitRetry() {
+        commitRetryWorkItem?.cancel()
+        commitRetryWorkItem = nil
+        pendingCommitRetry?.reject()
+        pendingCommitRetry = nil
+    }
+
+    private func scheduleCommitBusyRetry(_ pending: PendingStructuralCommit) {
+        commitRetryWorkItem?.cancel()
+        pendingCommitRetry = pending
+        let work = DispatchWorkItem { [weak self] in
+            self?.firePendingCommitRetry()
+        }
+        commitRetryWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80), execute: work)
+    }
+
+    private func firePendingCommitRetry() {
+        commitRetryWorkItem?.cancel()
+        commitRetryWorkItem = nil
+        guard let pending = pendingCommitRetry else { return }
+        pendingCommitRetry = nil
+        guard !isDetaching, pendingStructuralCommit == nil,
+              let retried = pending.recompute() else {
+            pending.reject()
+            beginTerminationDetachIfPossible()
+            return
+        }
+        submitStructuralChange(
+            proposed: retried,
+            launchSources: pending.launchSources,
+            recompute: pending.recompute,
+            retriesRemaining: pending.retriesRemaining - 1,
+            apply: pending.apply,
+            reject: pending.reject
+        )
     }
 
     func proposeStructuralChange(
@@ -491,7 +623,8 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         apply: @escaping (MuxWorkspaceManifest) -> Void,
         reject: @escaping () -> Void = {}
     ) {
-        guard !isDetaching, pendingStructuralCommit == nil, let initial = proposal() else {
+        guard !isDetaching, pendingStructuralCommit == nil, pendingCommitRetry == nil,
+              let initial = proposal() else {
             reject()
             return
         }
@@ -499,7 +632,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             proposed: initial,
             launchSources: launchSources,
             recompute: proposal,
-            retriesRemaining: 2,
+            retriesRemaining: 3,
             apply: apply,
             reject: reject
         )
@@ -665,19 +798,11 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         invalidateMuxClipboardRequests()
         muxAttachmentID = UUID()
         windowControllers.values.flatMap(\.allSurfaces).forEach { $0.cancelPendingClipboardRequest() }
+        cancelPendingCommitRetry()
         pendingStructuralCommit?.reject()
         pendingStructuralCommit = nil
         let displayManifest = normalizedManifestForDisplay(manifest)
         let local = workspaceManifest()
-        // A fresh attach (app launch) never restores quick omp windows. They still get hidden
-        // mirrors (bootstrap needs one per pane); the exited-pane cleanup ends them once ready.
-        let prunesQuickOmp = local.windows.isEmpty && !hasCompletedAttach
-        if prunesQuickOmp {
-            exitedPaneIDs.formUnion(
-                manifest.windows.filter { $0.isQuickOmp == true }
-                    .flatMap(\.tabs).flatMap { $0.root.paneIDs }
-            )
-        }
         let canReuseMirrors = !client.replacedServerInstance
             && !local.windows.isEmpty
             && local.windows == displayManifest.windows
@@ -686,11 +811,9 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         } else {
             rebuildWorkspace(displayManifest)
         }
-        let keepsWindow = displayManifest.windows.contains { !prunesQuickOmp || $0.isQuickOmp != true }
+        let keepsWindow = displayManifest.windows.contains { $0.isQuickOmp != true }
         if !keepsWindow {
             createTerminalWindow(context: GHOSTTY_SURFACE_CONTEXT_WINDOW)
-        } else if isSingleWindow, manifest.windows.count > 1 {
-            muxClient.updateLayout(displayManifest)
         }
     }
 
@@ -728,6 +851,11 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         if let preferred {
             presentWindow(preferred, makeKey: true)
             preferred.focusInitialSurface()
+        }
+        for controller in windowControllers.values {
+            for surface in controller.allSurfaces {
+                surface.republishConnectionState()
+            }
         }
         scheduleExitedPaneCleanup()
     }
@@ -767,6 +895,11 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                     apply: pending.apply,
                     reject: pending.reject
                 )
+                return true
+            } else if error?.code == "commitBusy",
+                      pending.retriesRemaining > 0,
+                      !isDetaching {
+                scheduleCommitBusyRetry(pending)
                 return true
             } else {
                 pending.reject()
@@ -865,9 +998,20 @@ final class MuxWorkspaceSession: MuxClientDelegate {
 
         let displayManifest = normalizedManifestForDisplay(syncedManifest)
         let targetWindowIDs = Set(displayManifest.windows.map(\.id))
+        let neededPaneIDs = Set(displayManifest.paneIDs)
+
+        // Collect all live surfaces at workspace scope before closing removed windows or
+        // reconciling surviving windows so cross-window tab moves preserve live mirrors.
+        var workspaceSurfacesByID: [MuxPaneID: GhosttySurfaceView] = [:]
+        for controller in windowControllers.values {
+            for surface in controller.allSurfaces {
+                workspaceSurfacesByID[surface.paneID] = surface
+            }
+        }
 
         for (key, controller) in Array(windowControllers) where !targetWindowIDs.contains(controller.muxWindowID) {
             windowControllers.removeValue(forKey: key)
+            controller.detachSurfacesForMove(keeping: neededPaneIDs)
             controller.shutdown()
             controller.close()
         }
@@ -877,13 +1021,21 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             for windowManifest in displayManifest.windows {
                 if let existing = windowControllers.values.first(where: { $0.muxWindowID == windowManifest.id }) {
                     let focusThisWindow = requestFocus && windowManifest.id == nextActiveWindowID
-                    try existing.applyWorkspaceSync(windowManifest, requestFocus: focusThisWindow)
+                    try existing.applyWorkspaceSync(
+                        windowManifest,
+                        requestFocus: focusThisWindow,
+                        workspaceSurfaces: &workspaceSurfacesByID
+                    )
                 } else {
                     let controller = try TerminalWindowController(
                         runtime: runtime,
                         session: self,
-                        manifest: windowManifest
+                        manifest: windowManifest,
+                        reusableSurfaces: workspaceSurfacesByID
                     )
+                    for surface in controller.allSurfaces {
+                        workspaceSurfacesByID[surface.paneID] = surface
+                    }
                     windowControllers[ObjectIdentifier(controller)] = controller
                     if muxAttachReady && !controller.isQuickOmp {
                         presentWindow(controller, makeKey: false)
@@ -895,6 +1047,13 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             return
         }
 
+        for (paneID, surface) in workspaceSurfacesByID where !neededPaneIDs.contains(paneID) {
+            surface.cancelPendingClipboardRequest()
+            withdrawNotification(surfaceID: surface.id)
+            surface.owner = nil
+            surface.shutdown()
+        }
+
         if requestFocus,
            muxAttachReady,
            let nextActiveWindowID,
@@ -904,6 +1063,11 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             presentWindow(controller, makeKey: true)
         }
         appDelegate.updateDockBadge()
+        if pendingCommitRetry != nil {
+            DispatchQueue.main.async { [weak self] in
+                self?.firePendingCommitRetry()
+            }
+        }
     }
 
     private func finishClipboardRequestIfComplete(_ id: UUID) {

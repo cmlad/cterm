@@ -1805,4 +1805,326 @@ final class MuxTests: XCTestCase {
             return false
         }, "Final workspace manifest must include queuedB and exclude retired panes and ephA")
     }
+
+    private func openMultiClientGui(
+        socketPath: String,
+        token: UUID = UUID(),
+        kind: MuxAttachKind = .newOrReplace,
+        clipboard: Bool = true
+    ) throws -> (fd: Int32, decoder: TestMuxReceiver, manifest: MuxWorkspaceManifest, revision: UInt64) {
+        let fd = try connectUnixSocket(path: socketPath, timeout: 2)
+        var decoder = TestMuxReceiver()
+        var caps = [MuxCapability.workspaceSync, MuxCapability.multiClient]
+        if clipboard { caps.append(MuxCapability.clipboard) }
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major, capabilities: caps)), fd: fd)
+        let hello = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(hello.contains {
+            if case .serverHello(_, _, _, let serverCaps) = $0 {
+                return serverCaps?.contains(MuxCapability.multiClient) == true
+            }
+            return false
+        })
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: kind, token: token)), fd: fd)
+        var attachedManifest = MuxWorkspaceManifest.empty
+        var attachedRevision: UInt64 = 0
+        _ = try receiveMessages(fd: fd, decoder: &decoder) { msg in
+            if case .attachManifest(let m, let rev) = msg {
+                attachedManifest = m
+                attachedRevision = rev ?? 0
+                return true
+            }
+            return false
+        }
+        return (fd, decoder, attachedManifest, attachedRevision)
+    }
+
+    func testMultiClientCoAttachSyncAndSharedInput() throws {
+        let (process, socketPath, dir) = try launchIsolatedDaemon()
+        defer {
+            process.terminate()
+            process.waitUntilExit()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // Attach Viewer A and create a pane running `cat`.
+        var (fdA, decA, _, revA) = try openMultiClientGui(socketPath: socketPath, clipboard: true)
+        defer { close(fdA) }
+        let paneA = MuxPaneID()
+        let commitA = UUID()
+        let manifestA = manifest(panes: [paneA])
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: commitA,
+            manifest: manifestA,
+            launches: [.init(paneID: paneA, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/cat"])],
+            destroy: [],
+            baseRevision: revA
+        ))), fd: fdA)
+        var genA: UInt64 = 0
+        _ = try receiveMessages(fd: fdA, decoder: &decA) { msg in
+            if case .paneBootstrapEnd(let id, let g) = msg, id == paneA {
+                genA = g
+                return true
+            }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: paneA, generation: genA)), fd: fdA)
+        _ = try receiveMessages(fd: fdA, decoder: &decA) {
+            if case .attachReady = $0 { return true }
+            return false
+        }
+
+        // Attach Viewer B simultaneously — must NOT displace Viewer A.
+        var (fdB, decB, manifestB, _) = try openMultiClientGui(socketPath: socketPath, clipboard: false)
+        defer { close(fdB) }
+        XCTAssertEqual(manifestB.paneIDs, [paneA])
+        var genB: UInt64 = 0
+        _ = try receiveMessages(fd: fdB, decoder: &decB) { msg in
+            if case .paneBootstrapEnd(let id, let g) = msg, id == paneA {
+                genB = g
+                return true
+            }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: paneA, generation: genB)), fd: fdB)
+        _ = try receiveMessages(fd: fdB, decoder: &decB) {
+            if case .attachReady = $0 { return true }
+            return false
+        }
+
+        // Viewer B sends input; BOTH Viewer A and Viewer B must receive live display output.
+        let marker = "MULTI_CLIENT_ECHO_42"
+        try sendAll(try MuxFrameEncoder.paneBytes(tag: .paneInput, paneID: paneA, bytes: Data("\(marker)\n".utf8)), fd: fdB)
+
+        func waitForDisplay(_ fd: Int32, _ dec: inout TestMuxReceiver, containing text: String) throws -> Bool {
+            var accumulated = Data()
+            var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline {
+                let count = recv(fd, &buffer, buffer.count, 0)
+                if count > 0 {
+                    let frames = try dec.decoder.append(Data(buffer.prefix(count)))
+                    for frame in frames {
+                        if frame.tag == MuxFrameTag.paneDisplayLive.rawValue {
+                            let (id, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
+                            if id == paneA {
+                                accumulated.append(bytes)
+                                if String(decoding: accumulated, as: UTF8.self).contains(text) {
+                                    return true
+                                }
+                            }
+                        } else if frame.tag == MuxFrameTag.control.rawValue {
+                            let msg = try MuxFrameEncoder.decodeControl(frame.payload)
+                            if case .displaced = msg {
+                                XCTFail("Viewer must not be displaced in multi-client mode")
+                                return false
+                            }
+                        }
+                    }
+                } else if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                    continue
+                } else {
+                    break
+                }
+            }
+            return false
+        }
+
+        XCTAssertTrue(try waitForDisplay(fdA, &decA, containing: marker), "Viewer A must see Viewer B's live output")
+        XCTAssertTrue(try waitForDisplay(fdB, &decB, containing: marker), "Viewer B must see its own live output")
+
+        // Viewer A creates a second pane; Viewer B must receive workspaceSync and bootstrap it.
+        let pane2 = MuxPaneID()
+        let commit2 = UUID()
+        let manifest2 = manifest(panes: [paneA, pane2])
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: commit2,
+            manifest: manifest2,
+            launches: [.init(paneID: pane2, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"])],
+            destroy: []
+        ))), fd: fdA)
+        let syncOnB = try receiveMessages(fd: fdB, decoder: &decB) { msg in
+            if case .paneBootstrapEnd(let id, _) = msg, id == pane2 { return true }
+            return false
+        }
+        XCTAssertTrue(syncOnB.contains {
+            if case .workspaceSync(let m, _, _) = $0 { return m.paneIDs == [paneA, pane2] }
+            return false
+        }, "Viewer B must receive workspaceSync for Viewer A's structural commit")
+    }
+
+    func testMultiClientSmallestVisibleResize() throws {
+        let (process, socketPath, dir) = try launchIsolatedDaemon()
+        defer {
+            process.terminate()
+            process.waitUntilExit()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        var (fdMac, decMac, _, rev) = try openMultiClientGui(socketPath: socketPath, clipboard: true)
+        defer { close(fdMac) }
+        let paneID = MuxPaneID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: UUID(),
+            manifest: manifest(panes: [paneID]),
+            launches: [.init(paneID: paneID, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"])],
+            destroy: [],
+            baseRevision: rev
+        ))), fd: fdMac)
+        var genMac: UInt64 = 0
+        _ = try receiveMessages(fd: fdMac, decoder: &decMac) { msg in
+            if case .paneBootstrapEnd(let id, let g) = msg, id == paneID { genMac = g; return true }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: paneID, generation: genMac)), fd: fdMac)
+        _ = try receiveMessages(fd: fdMac, decoder: &decMac) {
+            if case .attachReady = $0 { return true }
+            return false
+        }
+
+        let macSize = MuxPaneSize(
+            rows: 45, columns: 140, cellWidthPixels: 16, cellHeightPixels: 32,
+            cellWidthPoints: 8, cellHeightPoints: 16
+        )
+        try sendAll(try MuxFrameEncoder.control(.paneVisibility(paneID: paneID, visible: true)), fd: fdMac)
+        try sendAll(try MuxFrameEncoder.control(.paneResize(paneID: paneID, size: macSize)), fd: fdMac)
+        let macApplied = try receiveMessages(fd: fdMac, decoder: &decMac) { msg in
+            if case .paneResizeApplied(let id, let sz) = msg {
+                return id == paneID && sz.rows == 45 && sz.columns == 140
+            }
+            return false
+        }
+        XCTAssertFalse(macApplied.isEmpty)
+
+        // iOS joins and views the same pane at 28x48 -> both must receive 28x48.
+        var (fdIos, decIos, _, _) = try openMultiClientGui(socketPath: socketPath, clipboard: false)
+        var iosClosed = false
+        defer { if !iosClosed { close(fdIos) } }
+        var genIos: UInt64 = 0
+        _ = try receiveMessages(fd: fdIos, decoder: &decIos) { msg in
+            if case .paneBootstrapEnd(let id, let g) = msg, id == paneID { genIos = g; return true }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: paneID, generation: genIos)), fd: fdIos)
+        _ = try receiveMessages(fd: fdIos, decoder: &decIos) {
+            if case .attachReady = $0 { return true }
+            return false
+        }
+
+        let iosSize = MuxPaneSize(
+            rows: 28, columns: 48, cellWidthPixels: 24, cellHeightPixels: 48,
+            cellWidthPoints: 8, cellHeightPoints: 16
+        )
+        try sendAll(try MuxFrameEncoder.control(.paneVisibility(paneID: paneID, visible: true)), fd: fdIos)
+        try sendAll(try MuxFrameEncoder.control(.paneResize(paneID: paneID, size: iosSize)), fd: fdIos)
+
+        let shrunkOnMac = try receiveMessages(fd: fdMac, decoder: &decMac) { msg in
+            if case .paneResizeApplied(let id, let sz) = msg {
+                return id == paneID && sz.rows == 28 && sz.columns == 48
+            }
+            return false
+        }
+        XCTAssertFalse(shrunkOnMac.isEmpty, "Mac must receive smallest-visible 28x48 when iOS views pane")
+
+        // iOS hides the pane -> Mac snaps back to 45x140.
+        try sendAll(try MuxFrameEncoder.control(.paneVisibility(paneID: paneID, visible: false)), fd: fdIos)
+        let restoredOnMac = try receiveMessages(fd: fdMac, decoder: &decMac) { msg in
+            if case .paneResizeApplied(let id, let sz) = msg {
+                return id == paneID && sz.rows == 45 && sz.columns == 140
+            }
+            return false
+        }
+        XCTAssertFalse(restoredOnMac.isEmpty, "Mac must restore to 45x140 when iOS hides pane")
+
+        // iOS re-shows then disconnects -> Mac shrinks then snaps back on disconnect.
+        try sendAll(try MuxFrameEncoder.control(.paneVisibility(paneID: paneID, visible: true)), fd: fdIos)
+        _ = try receiveMessages(fd: fdMac, decoder: &decMac) { msg in
+            if case .paneResizeApplied(let id, let sz) = msg {
+                return id == paneID && sz.rows == 28 && sz.columns == 48
+            }
+            return false
+        }
+        close(fdIos)
+        iosClosed = true
+        let restoredAfterDisconnect = try receiveMessages(fd: fdMac, decoder: &decMac) { msg in
+            if case .paneResizeApplied(let id, let sz) = msg {
+                return id == paneID && sz.rows == 45 && sz.columns == 140
+            }
+            return false
+        }
+        XCTAssertFalse(restoredAfterDisconnect.isEmpty, "Mac must restore to 45x140 when iOS disconnects")
+    }
+
+    func testMultiClientResumeAfterSocketLossAndLegacyDisplacement() throws {
+        let (process, socketPath, dir) = try launchIsolatedDaemon()
+        defer {
+            process.terminate()
+            process.waitUntilExit()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let tokenA = UUID()
+        let tokenB = UUID()
+        let (fdA, decAVal, _, _) = try openMultiClientGui(socketPath: socketPath, token: tokenA)
+        var decA = decAVal
+        defer { close(fdA) }
+        let (fdB, _, _, _) = try openMultiClientGui(socketPath: socketPath, token: tokenB, clipboard: false)
+
+        // Simulate iOS backgrounding: close socket B without sending .detach.
+        close(fdB)
+
+        // Resume with tokenB must succeed without displacing Viewer A.
+        let (fdBResumed, _, _, _) = try openMultiClientGui(
+            socketPath: socketPath,
+            token: tokenB,
+            kind: .resume,
+            clipboard: false
+        )
+        close(fdBResumed)
+
+        // Now a legacy (non-multiClient) client attaches -> must displace live Viewer A
+        // and invalidate backgrounded tokenB's resume.
+        let legacyFD = try connectUnixSocket(path: socketPath, timeout: 2)
+        defer { close(legacyFD) }
+        var legacyDec = TestMuxReceiver()
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)), fd: legacyFD)
+        _ = try receiveMessages(fd: legacyFD, decoder: &legacyDec) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: legacyFD)
+        _ = try receiveMessages(fd: legacyFD, decoder: &legacyDec) {
+            if case .attachManifest = $0 { return true }
+            return false
+        }
+
+        let displacedA = try receiveMessages(fd: fdA, decoder: &decA) {
+            if case .displaced = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(displacedA.contains { if case .displaced = $0 { return true }; return false })
+
+        // Backgrounded client B attempting .resume with pre-takeover tokenB must be rejected with displaced.
+        let staleFD = try connectUnixSocket(path: socketPath, timeout: 2)
+        defer { close(staleFD) }
+        var staleDec = TestMuxReceiver()
+        try sendAll(try MuxFrameEncoder.control(
+            .clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync, MuxCapability.multiClient])
+        ), fd: staleFD)
+        _ = try receiveMessages(fd: staleFD, decoder: &staleDec) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .resume, token: tokenB)), fd: staleFD)
+        let rejected = try receiveMessages(fd: staleFD, decoder: &staleDec) {
+            if case .attachRejected(let err) = $0 { return err.code == "displaced" }
+            return false
+        }
+        XCTAssertTrue(rejected.contains {
+            if case .attachRejected(let err) = $0 { return err.code == "displaced" }
+            return false
+        }, "Stale multi-client resume after legacy takeover must be rejected with displaced")
+    }
 }

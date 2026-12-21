@@ -18,6 +18,8 @@ nonisolated enum MuxProtocolVersion {
 nonisolated enum MuxCapability {
     static let control = "control"
     static let workspaceSync = "workspaceSync"
+    static let multiClient = "multiClient"
+    static let clipboard = "clipboard"
 }
 
 nonisolated enum MuxLimits {

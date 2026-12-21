@@ -105,7 +105,7 @@ final class IosWorkspaceSession {
         if previousID == nextID { return }
 
         if let previousID, let previousPane = panes[previousID] {
-            if isReady {
+            if client.canSendOperations {
                 client.focus(previousID, focused: false)
                 client.visibility(previousID, visible: false)
             }
@@ -115,12 +115,8 @@ final class IosWorkspaceSession {
         activePaneID = nextID
         if let nextPane = panes[nextID] {
             nextPane.tspSession.setVisible(true)
-            if isReady {
-                client.focus(nextID, focused: true)
-                client.visibility(nextID, visible: true)
-                if let size = lastMeasuredSize {
-                    client.resize(nextID, size: size)
-                }
+            if client.canSendOperations {
+                publishActivePaneState(nextID)
             }
         }
     }
@@ -137,8 +133,22 @@ final class IosWorkspaceSession {
     func requestResize(paneID: MuxPaneID, size: MuxPaneSize) {
         guard size.columns > 0, size.rows > 0 else { return }
         lastMeasuredSize = size
-        guard isReady, paneID == activePaneID else { return }
+        guard client.canSendOperations, paneID == activePaneID else { return }
+        client.visibility(paneID, visible: true)
+        client.focus(paneID, focused: true)
         client.resize(paneID, size: size)
+    }
+
+    private func publishActivePaneState(_ activeID: MuxPaneID) {
+        for paneID in panes.keys where paneID != activeID {
+            client.focus(paneID, focused: false)
+            client.visibility(paneID, visible: false)
+        }
+        client.focus(activeID, focused: true)
+        client.visibility(activeID, visible: true)
+        if let size = lastMeasuredSize {
+            client.resize(activeID, size: size)
+        }
     }
 
     // MARK: - Workspace Convergence
@@ -175,17 +185,13 @@ final class IosWorkspaceSession {
         }
 
         // If the server replaced/removed the active pane while attached, sync focus/visibility/resize.
-        if isReady, previousActiveID != nextActiveID {
+        if client.canSendOperations, previousActiveID != nextActiveID {
             if let previousActiveID, panes[previousActiveID] != nil {
                 client.focus(previousActiveID, focused: false)
                 client.visibility(previousActiveID, visible: false)
             }
             if let nextActiveID {
-                client.focus(nextActiveID, focused: true)
-                client.visibility(nextActiveID, visible: true)
-                if let size = lastMeasuredSize {
-                    client.resize(nextActiveID, size: size)
-                }
+                publishActivePaneState(nextActiveID)
             }
         }
     }
@@ -245,20 +251,15 @@ extension IosWorkspaceSession: MuxClientDelegate {
         isDisplaced = false
         errorMessage = nil
         reconcileWorkspace(manifest)
+        if let activePaneID {
+            publishActivePaneState(activePaneID)
+        }
     }
 
     func muxClientReady(_ client: MuxClient) {
         isReady = true
         if let activePaneID {
-            for paneID in panes.keys where paneID != activePaneID {
-                client.focus(paneID, focused: false)
-                client.visibility(paneID, visible: false)
-            }
-            client.focus(activePaneID, focused: true)
-            client.visibility(activePaneID, visible: true)
-            if let size = lastMeasuredSize {
-                client.resize(activePaneID, size: size)
-            }
+            publishActivePaneState(activePaneID)
         }
     }
 

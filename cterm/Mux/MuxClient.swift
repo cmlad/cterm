@@ -77,6 +77,7 @@ final class MuxClient {
     private var instance: UUID?
     /// Build tag of the daemon actually serving this client; `nil` for daemons that predate reporting it.
     private(set) var serverBuild: String?
+    private(set) var serverSupportsMultiClient = false
     private(set) var replacedServerInstance = false
     private var token = UUID()
     private var fd: Int32 = -1
@@ -432,7 +433,19 @@ final class MuxClient {
         readSource = read
         read.setEventHandler { [weak self] in self?.readReady(generation: generation) }
         read.resume()
-        send(.clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync]))
+        #if os(macOS)
+        let capabilities = [
+            MuxCapability.workspaceSync,
+            MuxCapability.multiClient,
+            MuxCapability.clipboard,
+        ]
+        #else
+        let capabilities = [
+            MuxCapability.workspaceSync,
+            MuxCapability.multiClient,
+        ]
+        #endif
+        send(.clientHello(major: MuxProtocolVersion.major, capabilities: capabilities))
     }
 
     #if os(macOS)
@@ -590,7 +603,7 @@ final class MuxClient {
 
     private func handle(_ message: MuxMessage) -> Bool {
         switch message {
-        case .serverHello(let major, let serverInstance, let build, _):
+        case .serverHello(let major, let serverInstance, let build, let capabilities):
             guard major == MuxProtocolVersion.major else {
                 fail(MuxProtocolError.malformedMessage(
                     "The running cterm-mux speaks protocol \(major); this cTerm needs \(MuxProtocolVersion.major). Its sessions keep running; restart that server yourself once they are done."
@@ -598,6 +611,7 @@ final class MuxClient {
                 return true
             }
             serverBuild = build
+            serverSupportsMultiClient = capabilities?.contains(MuxCapability.multiClient) == true
             let allowTakeover = allowTakeoverOnNextAttach
             allowTakeoverOnNextAttach = false
             let sameInstance = instance == serverInstance
