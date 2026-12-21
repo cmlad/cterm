@@ -12,9 +12,11 @@ set -euo pipefail
 #   .build/net/cterm-net-linux-arm64
 #   .build/net/<binary>.source   (hash of the sources it was built from)
 #
-# Usage: Scripts/build-net.sh [macos] [x86_64] [arm64]   (default: all three)
+# Usage: Scripts/build-net.sh [--fast] [macos] [x86_64] [arm64] [ios]
+#                                                        (default: macos x86_64 arm64;
+#                                                         with --fast: native macos only, LTO off)
 #        Scripts/build-net.sh --source-hash              (print the hash of the current sources)
-# Needs: rustup (missing targets are added), zig for the Linux targets.
+# Needs: rustup (missing targets are added; auto-detects .build/rust), zig for the Linux targets.
 
 root_dir="$(cd "$(dirname "$0")/.." && pwd)"
 crate_dir="$root_dir/ctermNet"
@@ -33,22 +35,73 @@ if [[ "${1:-}" == "--source-hash" ]]; then
   exit 0
 fi
 
-builds=("macos" "x86_64" "arm64")
-if [[ $# -gt 0 ]]; then
-  builds=("$@")
+fast=0
+builds=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --fast) fast=1; shift ;;
+    *) builds+=("$1"); shift ;;
+  esac
+done
+if [[ ${#builds[@]} -eq 0 ]]; then
+  if [[ "$fast" == 1 ]]; then
+    builds=("macos")
+  else
+    builds=("macos" "x86_64" "arm64")
+  fi
 fi
 
+host_rust_arch="$(uname -m)"
+[[ "$host_rust_arch" == arm64 ]] && host_rust_arch="aarch64"
+macos_native_target="${host_rust_arch}-apple-darwin"
+
 targets=()
+linux_builds=()
+has_macos=0
+has_ios=0
 needs_zig=0
 for build in "${builds[@]}"; do
   case "$build" in
-    macos) targets+=("aarch64-apple-darwin" "x86_64-apple-darwin") ;;
-    ios) targets+=("aarch64-apple-ios" "aarch64-apple-ios-sim") ;;
-    x86_64) targets+=("x86_64-unknown-linux-musl"); needs_zig=1 ;;
-    arm64) targets+=("aarch64-unknown-linux-musl"); needs_zig=1 ;;
+    macos)
+      has_macos=1
+      if [[ "$fast" == 1 ]]; then
+        targets+=("$macos_native_target")
+      else
+        targets+=("aarch64-apple-darwin" "x86_64-apple-darwin")
+      fi
+      ;;
+    ios)
+      has_ios=1
+      targets+=("aarch64-apple-ios" "aarch64-apple-ios-sim")
+      ;;
+    x86_64)
+      linux_builds+=("x86_64")
+      targets+=("x86_64-unknown-linux-musl")
+      needs_zig=1
+      ;;
+    arm64)
+      linux_builds+=("arm64")
+      targets+=("aarch64-unknown-linux-musl")
+      needs_zig=1
+      ;;
     *) echo "Unknown build '$build' (expected macos, ios, x86_64, arm64)" >&2; exit 1 ;;
   esac
 done
+
+if ! command -v rustup >/dev/null 2>&1; then
+  rust_dir="$root_dir/.build/rust"
+  if [[ ! -x "$rust_dir/cargo/bin/rustup" ]]; then
+    common="$(git -C "$root_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+    if [[ -n "$common" && -x "$(dirname "$common")/.build/rust/cargo/bin/rustup" ]]; then
+      rust_dir="$(dirname "$common")/.build/rust"
+    fi
+  fi
+  if [[ -x "$rust_dir/cargo/bin/rustup" ]]; then
+    export RUSTUP_HOME="$rust_dir/rustup"
+    export CARGO_HOME="$rust_dir/cargo"
+    export PATH="$rust_dir/cargo/bin:$PATH"
+  fi
+fi
 
 if ! command -v rustup >/dev/null 2>&1; then
   echo "Missing rustup; install it from https://rustup.rs" >&2
@@ -69,62 +122,86 @@ hash="$(source_hash)"
 export CTERM_NET_BUILD="${hash:0:12}"
 mkdir -p "$out_dir"
 
+source_stamp="$hash"
+cargo_profile="release"
+if [[ "$fast" == 1 ]]; then
+  cargo_profile="release-fast"
+  source_stamp="fast:$hash"
+fi
+
 cargo_build() {
-  (cd "$crate_dir" && cargo build --release --locked "$@")
+  (cd "$crate_dir" && cargo build --profile "$cargo_profile" --locked "$@")
 }
 
-for build in "${builds[@]}"; do
-  if [[ "$build" == macos ]]; then
-    echo "==> cterm-net for macOS"
-    for target in aarch64-apple-darwin x86_64-apple-darwin; do
-      MACOSX_DEPLOYMENT_TARGET=13.0 cargo_build --bin cterm-net --no-default-features --target "$target"
-    done
-    name="cterm-net-macos"
-    lipo -create -output "$out_dir/$name" \
-      "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/cterm-net" \
-      "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/cterm-net"
-  elif [[ "$build" == ios ]]; then
-    echo "==> cterm-net for iOS (CtermNet.xcframework)"
-    for target in aarch64-apple-ios aarch64-apple-ios-sim; do
-      IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo_build --no-default-features --features ios-ffi --lib --target "$target"
-    done
-    xcfw="$out_dir/CtermNet.xcframework"
-    rm -rf "$xcfw"
-    xcodebuild -create-xcframework \
-      -library "$CARGO_TARGET_DIR/aarch64-apple-ios/release/libcterm_net.a" \
-      -headers "$crate_dir/include" \
-      -library "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/release/libcterm_net.a" \
-      -headers "$crate_dir/include" \
-      -output "$xcfw"
-    echo "$hash" >"$xcfw.source"
-    continue
+if [[ "$has_macos" == 1 ]]; then
+  name="cterm-net-macos"
+  if [[ "$fast" == 1 ]]; then
+    echo "==> cterm-net for macOS ($macos_native_target, fast)"
+    MACOSX_DEPLOYMENT_TARGET=13.0 cargo_build --bin cterm-net --no-default-features --target "$macos_native_target"
+    cp -f "$CARGO_TARGET_DIR/$macos_native_target/$cargo_profile/cterm-net" "$out_dir/$name"
   else
-    rust_arch="$build"
-    [[ "$build" == arm64 ]] && rust_arch="aarch64"
-    target="${rust_arch}-unknown-linux-musl"
-    env_target="$(tr '[:lower:]-' '[:upper:]_' <<<"$target")"
-    echo "==> cterm-net for Linux $build"
-    # zig cc rejects rustc's --target=<rust triple>; the wrapper drops it and passes zig's own.
-    wrapper="$out_dir/zig/cc-$rust_arch"
-    mkdir -p "$out_dir/zig"
-    cat >"$wrapper" <<EOF
+    echo "==> cterm-net for macOS (arm64 + x86_64)"
+    MACOSX_DEPLOYMENT_TARGET=13.0 cargo_build --bin cterm-net --no-default-features \
+      --target aarch64-apple-darwin --target x86_64-apple-darwin
+    lipo -create -output "$out_dir/$name" \
+      "$CARGO_TARGET_DIR/aarch64-apple-darwin/$cargo_profile/cterm-net" \
+      "$CARGO_TARGET_DIR/x86_64-apple-darwin/$cargo_profile/cterm-net"
+  fi
+  chmod 755 "$out_dir/$name"
+  echo "$source_stamp" >"$out_dir/$name.source"
+fi
+
+if [[ "$has_ios" == 1 ]]; then
+  echo "==> cterm-net for iOS (CtermNet.xcframework)"
+  IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo_build --no-default-features --features ios-ffi --lib \
+    --target aarch64-apple-ios --target aarch64-apple-ios-sim
+  xcfw="$out_dir/CtermNet.xcframework"
+  rm -rf "$xcfw"
+  xcodebuild -create-xcframework \
+    -library "$CARGO_TARGET_DIR/aarch64-apple-ios/$cargo_profile/libcterm_net.a" \
+    -headers "$crate_dir/include" \
+    -library "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/$cargo_profile/libcterm_net.a" \
+    -headers "$crate_dir/include" \
+    -output "$xcfw"
+  echo "$source_stamp" >"$xcfw.source"
+fi
+
+if [[ ${#linux_builds[@]} -gt 0 ]]; then
+  echo "==> cterm-net for Linux (${linux_builds[*]})"
+  mkdir -p "$out_dir/zig"
+  printf '#!/bin/sh\nexec zig ar "$@"\n' >"$out_dir/zig/ar"
+  chmod 755 "$out_dir/zig/ar"
+  linux_target_flags=()
+  (
+    for build in "${linux_builds[@]}"; do
+      rust_arch="$build"
+      [[ "$build" == arm64 ]] && rust_arch="aarch64"
+      target="${rust_arch}-unknown-linux-musl"
+      env_target="$(tr '[:lower:]-' '[:upper:]_' <<<"$target")"
+      # zig cc rejects rustc's --target=<rust triple>; the wrapper drops it and passes zig's own.
+      wrapper="$out_dir/zig/cc-$rust_arch"
+      cat >"$wrapper" <<EOF
 #!/usr/bin/env bash
 args=()
 for arg in "\$@"; do [[ "\$arg" == --target=* ]] || args+=("\$arg"); done
 exec zig cc -target ${rust_arch}-linux-musl "\${args[@]}"
 EOF
-    printf '#!/bin/sh\nexec zig ar "$@"\n' >"$out_dir/zig/ar"
-    chmod 755 "$wrapper" "$out_dir/zig/ar"
-    (
+      chmod 755 "$wrapper"
       export "CC_${target//-/_}=$wrapper" "AR_${target//-/_}=$out_dir/zig/ar" \
         "CARGO_TARGET_${env_target}_LINKER=rust-lld"
-      cargo_build --bin cterm-net --target "$target"
-    )
+      linux_target_flags+=(--target "$target")
+    done
+    cargo_build --bin cterm-net "${linux_target_flags[@]}"
+  )
+  for build in "${linux_builds[@]}"; do
+    rust_arch="$build"
+    [[ "$build" == arm64 ]] && rust_arch="aarch64"
+    target="${rust_arch}-unknown-linux-musl"
     name="cterm-net-linux-$build"
-    cp -f "$CARGO_TARGET_DIR/$target/release/cterm-net" "$out_dir/$name"
-  fi
-  chmod 755 "$out_dir/$name"
-  echo "$hash" >"$out_dir/$name.source"
-done
+    cp -f "$CARGO_TARGET_DIR/$target/$cargo_profile/cterm-net" "$out_dir/$name"
+    chmod 755 "$out_dir/$name"
+    echo "$source_stamp" >"$out_dir/$name.source"
+  done
+fi
 
 echo "==> Done. Built cterm-net in $out_dir"

@@ -2,9 +2,11 @@
 set -euo pipefail
 
 # Commit, rebase, push, Release build, and install into /Applications.
-# Usage: Scripts/ship.sh [-m <commit message>]
-#   -m  stage every change (`git add -A`) and commit it with this message first.
-#       Without -m the working tree must already be clean.
+# Usage: Scripts/ship.sh [--fast] [-m <commit message>]
+#   -m      stage every change (`git add -A`) and commit it with this message first.
+#           Without -m the working tree must already be clean.
+#   --fast  local-only fast install: native macOS cterm-net (LTO off), incremental Swift,
+#           skip Linux cterm-mux/cterm-net rebuilds, separate DerivedData-release-fast.
 # Rebases onto origin/<branch> when it exists; on a feature branch also onto origin/main
 # (feature branches are then force-pushed with lease). Never quits or relaunches the running cTerm.
 # Rebuilds GhosttyKit/GhosttyVt (Scripts/build-ghostty.sh) when that script or
@@ -21,12 +23,18 @@ APP="$DERIVED/Build/Products/Release/cTerm.app"
 INSTALL="/Applications/cTerm.app"
 
 message=""
+fast=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -m) message="${2:?commit message required}"; shift 2 ;;
+    --fast) fast=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+if [ "$fast" = 1 ]; then
+  DERIVED="$ROOT/.build/DerivedData-release-fast"
+  APP="$DERIVED/Build/Products/Release/cTerm.app"
+fi
 
 branch="$(git branch --show-current)"
 [ -n "$branch" ] || { echo "Detached HEAD; check out a branch first" >&2; exit 1; }
@@ -69,7 +77,10 @@ for arch in x86_64 arm64; do
   fi
 done
 mux_skipped=0
-if [ "$mux_stale" = 1 ] && ! command -v docker >/dev/null 2>&1; then
+if [ "$fast" = 1 ] && [ "$mux_stale" = 1 ]; then
+  echo "==> Fast mode; skipping Linux cterm-mux rebuild"
+  mux_skipped=1
+elif [ "$mux_stale" = 1 ] && ! command -v docker >/dev/null 2>&1; then
   echo "==> Docker is unavailable; continuing without bundled Linux cterm-mux"
   mux_skipped=1
   DERIVED="$DERIVED-no-linux-mux"
@@ -93,17 +104,29 @@ elif [ "$mux_stale" = 1 ]; then
 fi
 
 net_hash="$(Scripts/build-net.sh --source-hash)"
-for name in macos linux-x86_64 linux-arm64; do
-  if [ "$(cat "$ROOT/.build/net/cterm-net-$name.source" 2>/dev/null)" != "$net_hash" ]; then
-    echo "==> Building cterm-net"
-    Scripts/build-net.sh >"$ROOT/.build/ship-net.log" 2>&1 || {
+if [ "$fast" = 1 ]; then
+  macos_stamp="$(cat "$ROOT/.build/net/cterm-net-macos.source" 2>/dev/null || true)"
+  if [ "$macos_stamp" != "$net_hash" ] && [ "$macos_stamp" != "fast:$net_hash" ]; then
+    echo "==> Building cterm-net (fast, native macOS)"
+    Scripts/build-net.sh --fast macos >"$ROOT/.build/ship-net.log" 2>&1 || {
       tail -20 "$ROOT/.build/ship-net.log" >&2
       echo "cterm-net build failed; full log: $ROOT/.build/ship-net.log" >&2
       exit 1
     }
-    break
   fi
-done
+else
+  for name in macos linux-x86_64 linux-arm64; do
+    if [ "$(cat "$ROOT/.build/net/cterm-net-$name.source" 2>/dev/null)" != "$net_hash" ]; then
+      echo "==> Building cterm-net"
+      Scripts/build-net.sh >"$ROOT/.build/ship-net.log" 2>&1 || {
+        tail -20 "$ROOT/.build/ship-net.log" >&2
+        echo "cterm-net build failed; full log: $ROOT/.build/ship-net.log" >&2
+        exit 1
+      }
+      break
+    fi
+  done
+fi
 
 echo "==> Pushing $branch"
 if [ "$branch" = main ]; then
@@ -114,8 +137,13 @@ fi
 
 echo "==> Building Release"
 log="$ROOT/.build/ship-build.log"
+xcode_extra=()
+if [ "$fast" = 1 ]; then
+  xcode_extra+=(SWIFT_COMPILATION_MODE=incremental ONLY_ACTIVE_ARCH=YES)
+fi
 xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Release \
-  -derivedDataPath "$DERIVED" CTERM_SKIP_LINUX_MUX="$mux_skipped" build >"$log" 2>&1 || {
+  -derivedDataPath "$DERIVED" CTERM_SKIP_LINUX_MUX="$mux_skipped" \
+  "${xcode_extra[@]}" build >"$log" 2>&1 || {
   grep -E "error:" "$log" | tail -20 >&2
   echo "Build failed; full log: $log" >&2
   exit 1
