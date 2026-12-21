@@ -93,6 +93,15 @@ final class TspEditorTextView: NSTextView {
     var onSendOverlayArrow: ((_ isUp: Bool) -> Void)?
     var onEdit: ((_ sf: String, _ id: String, _ from: Int, _ to: Int, _ text: String, _ cursor: Int, _ len: Int) -> Void)?
     var onUndo: ((_ sf: String, _ id: String) -> Void)?
+    var onHold: ((_ sf: String, _ id: String, _ key: String, _ on: Bool) -> Void)?
+    var holdKeys: [String] = [] {
+        didSet {
+            if let held = activeHold, !holdKeys.contains(held.keyName) {
+                releaseActiveHold()
+            }
+        }
+    }
+    var holdDurationSeconds: TimeInterval = 0.3
     var onForwardKey: ((NSEvent) -> Void)?
     var onSendRawPty: ((Data) -> Void)?
     var onForwardTerminalAction: ((TspTerminalMenuAction) -> Void)?
@@ -131,7 +140,38 @@ final class TspEditorTextView: NSTextView {
     private var hasAppliedDecorAttributes = false
     private(set) var activeDecor: [TspEditorDecor] = []
     private(set) var ghostText: String = ""
+    private struct ActiveHold {
+        let keyCode: UInt16
+        let surfaceId: String
+        let nodeId: String
+        let keyName: String
+        var timer: DispatchWorkItem?
+    }
+    private var activeHold: ActiveHold?
 
+    @objc private func handleWindowOrAppResign(_ notification: Notification) {
+        releaseActiveHold()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSApplication.didResignActiveNotification, object: nil)
+        releaseActiveHold()
+        guard let window else { return }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowOrAppResign(_:)),
+            name: NSWindow.didResignKeyNotification,
+            object: window
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowOrAppResign(_:)),
+            name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+    }
 
     override func resetCursorRects() {
         guard TabHostView.isViewInActiveTab(self) else {
@@ -149,11 +189,33 @@ final class TspEditorTextView: NSTextView {
         return accepted
     }
 
+    override func resignFirstResponder() -> Bool {
+        releaseActiveHold()
+        return super.resignFirstResponder()
+    }
+
+    func releaseActiveHold() {
+        guard let held = activeHold else { return }
+        activeHold = nil
+        if let timer = held.timer {
+            timer.cancel()
+        } else {
+            let sf = held.surfaceId
+            let id = held.nodeId
+            let key = held.keyName
+            whenEditsAcknowledged { [weak self] in
+                self?.onHold?(sf, id, key, false)
+            }
+        }
+    }
+
     func resetForNewSurface() {
+        releaseActiveHold()
         isSyncingFromProgram = true
         defer { isSyncingFromProgram = false }
         activeSurfaceId = nil
         activeNodeId = nil
+        holdKeys = []
         lastSyncedNodeId = nil
         lastSyncedProgramText = ""
         lastSyncedProgramCursor = 0
@@ -181,10 +243,15 @@ final class TspEditorTextView: NSTextView {
         text: String,
         cursorUtf16: Int,
         decor: [TspEditorDecor] = [],
-        ghost: String = ""
+        ghost: String = "",
+        holdKeys: [String] = []
     ) {
+        if activeSurfaceId != surfaceId || activeNodeId != nodeId {
+            releaseActiveHold()
+        }
         activeSurfaceId = surfaceId
         activeNodeId = nodeId
+        self.holdKeys = holdKeys
         let clampedCursor = max(0, min((text as NSString).length, cursorUtf16))
 
         defer { resumeIfAcknowledged() }
@@ -1076,7 +1143,111 @@ final class TspEditorTextView: NSTextView {
         super.doCommand(by: selector)
     }
 
+    static func matchingHoldKey(for event: NSEvent, in holdKeys: [String]) -> String? {
+        guard !holdKeys.isEmpty else { return nil }
+        let eventMods = event.modifierFlags.intersection([.shift, .control, .option, .command])
+        let eventChar = event.charactersIgnoringModifiers?.lowercased()
+        let code = event.keyCode
+        for raw in holdKeys {
+            let parts = raw.split(separator: "+", omittingEmptySubsequences: false).map {
+                $0.trimmingCharacters(in: .whitespaces).lowercased()
+            }
+            guard let keyPart = parts.last, !keyPart.isEmpty else { continue }
+            var reqMods: NSEvent.ModifierFlags = []
+            var validMods = true
+            for mod in parts.dropLast() {
+                switch mod {
+                case "shift": reqMods.insert(.shift)
+                case "ctrl", "control": reqMods.insert(.control)
+                case "alt", "opt", "option": reqMods.insert(.option)
+                case "cmd", "command", "super", "meta": reqMods.insert(.command)
+                default: validMods = false
+                }
+            }
+            guard validMods, eventMods == reqMods else { continue }
+            let keyMatches: Bool
+            switch keyPart {
+            case "space": keyMatches = (code == 0x31 || eventChar == " ")
+            case "enter", "return": keyMatches = (code == 0x24 || code == 0x4C)
+            case "tab": keyMatches = (code == 0x30)
+            case "esc", "escape": keyMatches = (code == 0x35)
+            case "backspace": keyMatches = (code == 0x33)
+            case "delete", "del": keyMatches = (code == 0x75)
+            case "up", "arrowup": keyMatches = (code == 0x7E)
+            case "down", "arrowdown": keyMatches = (code == 0x7D)
+            case "left", "arrowleft": keyMatches = (code == 0x7B)
+            case "right", "arrowright": keyMatches = (code == 0x7C)
+            case "home": keyMatches = (code == 0x73)
+            case "end": keyMatches = (code == 0x77)
+            case "pageup": keyMatches = (code == 0x74)
+            case "pagedown": keyMatches = (code == 0x79)
+            case "f1": keyMatches = (code == 0x7A)
+            case "f2": keyMatches = (code == 0x78)
+            case "f3": keyMatches = (code == 0x63)
+            case "f4": keyMatches = (code == 0x76)
+            case "f5": keyMatches = (code == 0x60)
+            case "f6": keyMatches = (code == 0x61)
+            case "f7": keyMatches = (code == 0x62)
+            case "f8": keyMatches = (code == 0x64)
+            case "f9": keyMatches = (code == 0x65)
+            case "f10": keyMatches = (code == 0x6D)
+            case "f11": keyMatches = (code == 0x67)
+            case "f12": keyMatches = (code == 0x6F)
+            case "f13": keyMatches = (code == 0x69)
+            case "f14": keyMatches = (code == 0x6B)
+            case "f15": keyMatches = (code == 0x71)
+            case "f16": keyMatches = (code == 0x6A)
+            case "f17": keyMatches = (code == 0x40)
+            case "f18": keyMatches = (code == 0x4F)
+            case "f19": keyMatches = (code == 0x50)
+            case "f20": keyMatches = (code == 0x5A)
+            default: keyMatches = (eventChar == keyPart)
+            }
+            if keyMatches {
+                return raw
+            }
+        }
+        return nil
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if let held = activeHold, event.keyCode == held.keyCode {
+            releaseActiveHold()
+        }
+        super.keyUp(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
+        if let held = activeHold {
+            if event.keyCode == held.keyCode {
+                // Swallow auto-repeats of a held key (both before and after the hold threshold).
+                return
+            }
+            releaseActiveHold()
+        } else if !event.isARepeat,
+                  let sf = activeSurfaceId,
+                  let id = activeNodeId,
+                  let matchedName = Self.matchingHoldKey(for: event, in: holdKeys) {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, var current = self.activeHold, current.timer != nil else { return }
+                current.timer = nil
+                self.activeHold = current
+                let holdSf = current.surfaceId
+                let holdId = current.nodeId
+                let holdKey = current.keyName
+                self.whenEditsAcknowledged { [weak self] in
+                    self?.onHold?(holdSf, holdId, holdKey, true)
+                }
+            }
+            activeHold = ActiveHold(
+                keyCode: event.keyCode,
+                surfaceId: sf,
+                nodeId: id,
+                keyName: matchedName,
+                timer: work
+            )
+            DispatchQueue.main.asyncAfter(deadline: .now() + holdDurationSeconds, execute: work)
+        }
         let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
         // Home (0x73) / End (0x77) with Shift or Cmd+Shift: anchored line/document selection.
         if event.keyCode == 0x73 || event.keyCode == 0x77 {

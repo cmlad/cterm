@@ -3259,6 +3259,7 @@ extension TspSurfaceView {
         let hasVimMode = node.props["mode"]?.stringValue != nil
         let decor = TspEditorDecor.parse(node.props["decor"])
         let ghost = node.props["ghost"]?.textValue ?? ""
+        let holdKeys = node.props["hold"]?.arrayValue?.compactMap(\.stringValue) ?? []
 
         let isDockComposer = doc.isDescendant(node.id, of: "dock")
         let modalOverlayActive = session.hasModalLayerOverlay
@@ -3292,7 +3293,8 @@ extension TspSurfaceView {
                 text: text,
                 cursorUtf16: cursorUtf16,
                 decor: decor,
-                ghost: ghost
+                ghost: ghost,
+                holdKeys: holdKeys
             )
             updateNativeEditorHeightAndPlaceholder()
             if effectiveNativeFocus {

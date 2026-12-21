@@ -41,6 +41,7 @@ nonisolated enum TspCapabilities {
         "pace",
         "jobs",
         "inline",
+        "hold",
     ]
 
     nonisolated static func makeHelloReplyPayload(
@@ -1044,6 +1045,16 @@ final class TspSession {
         onUserInteraction?()
         emitEvent(sf: surfaceId, ev: "undo", fields: ["id": .string(nodeId)])
 
+    }
+
+    func sendHold(surfaceId: String, nodeId: String, key: String, on: Bool) {
+        guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        onUserInteraction?()
+        emitEvent(sf: surfaceId, ev: "hold", fields: [
+            "id": .string(nodeId),
+            "key": .string(key),
+            "on": .bool(on),
+        ])
     }
     func forwardClientInteraction(
         surfaceID: String,

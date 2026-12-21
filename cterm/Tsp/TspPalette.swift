@@ -361,6 +361,7 @@ enum TspPalette {
         case "tools", "hammer": return "wrench.and.screwdriver"
         case "wrench": return "wrench.adjustable"
         case "package", "cart", "box", "plugins": return "shippingbox"
+        case "mic": return "mic"
         case "voice": return "waveform"
         case "pause": return "pause"
         case "play": return "play"

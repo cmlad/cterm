@@ -4164,5 +4164,126 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertFalse(spans.isEmpty)
     }
 
+    func testHelloAdvertisesHoldAndSessionEmitsHoldEvent() {
+        XCTAssertTrue(TspCapabilities.supportedFeatures.contains("hold"))
+        XCTAssertEqual(TspPalette.symbolName(forIcon: "mic"), "mic")
+
+        var writes: [Data] = []
+        let session = TspSession(writePty: { writes.append($0) })
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"features":["hold"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","listen":true}"#.utf8))
+        let helloReply = writes.compactMap { String(data: $0, encoding: .utf8) }.first ?? ""
+        XCTAssertTrue(helloReply.contains(#""hold""#))
+        writes.removeAll()
+
+        session.sendHold(surfaceId: "s:1", nodeId: "ed", key: "space", on: true)
+        session.sendHold(surfaceId: "s:1", nodeId: "ed", key: "space", on: false)
+        XCTAssertEqual(writes.count, 2)
+        guard writes.count == 2 else { return }
+        let onPayload = String(data: writes[0], encoding: .utf8) ?? ""
+        let offPayload = String(data: writes[1], encoding: .utf8) ?? ""
+        XCTAssertTrue(onPayload.contains(#""ev":"hold""#))
+        XCTAssertTrue(onPayload.contains(#""id":"ed""#))
+        XCTAssertTrue(onPayload.contains(#""key":"space""#))
+        XCTAssertTrue(onPayload.contains(#""on":true"#))
+        XCTAssertTrue(offPayload.contains(#""on":false"#))
+    }
+
+    @MainActor
+    func testEditorHoldTapHoldRepeatAndRelease() {
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 420, height: 120),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let tv = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 80))
+        tv.isEditable = true
+        window.contentView?.addSubview(tv)
+        _ = window.makeFirstResponder(tv)
+        tv.holdDurationSeconds = 0.03
+        tv.syncFromProgram(surfaceId: "s:1", nodeId: "ed", text: "", cursorUtf16: 0, holdKeys: ["space", "shift+space", "f13"])
+
+        var holdEvents: [(String, Bool)] = []
+        tv.onEdit = { [weak tv] sf, id, from, to, text, cursor, _ in
+            guard let tv else { return }
+            let echoed = (tv.string as NSString).replacingCharacters(in: NSRange(location: from, length: to - from), with: text)
+            DispatchQueue.main.async {
+                tv.syncFromProgram(surfaceId: sf, nodeId: id, text: echoed, cursorUtf16: cursor, holdKeys: tv.holdKeys)
+            }
+        }
+        tv.onHold = { _, _, key, on in
+            holdEvents.append((key, on))
+        }
+
+        func makeKey(_ type: NSEvent.EventType, chars: String, keyCode: UInt16, mods: NSEvent.ModifierFlags = [], repeat isRepeat: Bool = false) -> NSEvent {
+            NSEvent.keyEvent(
+                with: type,
+                location: .zero,
+                modifierFlags: mods,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: 0,
+                context: nil,
+                characters: chars,
+                charactersIgnoringModifiers: chars,
+                isARepeat: isRepeat,
+                keyCode: keyCode
+            )!
+        }
+
+        // 1. Chord matching helper checks.
+        XCTAssertEqual(TspEditorTextView.matchingHoldKey(for: makeKey(.keyDown, chars: " ", keyCode: 0x31), in: tv.holdKeys), "space")
+        XCTAssertEqual(TspEditorTextView.matchingHoldKey(for: makeKey(.keyDown, chars: " ", keyCode: 0x31, mods: .shift), in: tv.holdKeys), "shift+space")
+        XCTAssertEqual(TspEditorTextView.matchingHoldKey(for: makeKey(.keyDown, chars: "", keyCode: 0x69), in: tv.holdKeys), "f13")
+        XCTAssertNil(TspEditorTextView.matchingHoldKey(for: makeKey(.keyDown, chars: "a", keyCode: 0x00), in: tv.holdKeys))
+
+        // 2. Quick tap: types one space, emits no hold event.
+        tv.keyDown(with: makeKey(.keyDown, chars: " ", keyCode: 0x31))
+        tv.keyUp(with: makeKey(.keyUp, chars: " ", keyCode: 0x31))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+        XCTAssertEqual(tv.string, " ")
+        XCTAssertTrue(holdEvents.isEmpty)
+
+        // 3. Hold past threshold: initial space types, auto-repeats swallowed, emits on:true then on:false on keyUp.
+        tv.syncFromProgram(surfaceId: "s:1", nodeId: "ed", text: "", cursorUtf16: 0, holdKeys: ["space"])
+        tv.keyDown(with: makeKey(.keyDown, chars: " ", keyCode: 0x31))
+        tv.keyDown(with: makeKey(.keyDown, chars: " ", keyCode: 0x31, repeat: true))
+        tv.keyDown(with: makeKey(.keyDown, chars: " ", keyCode: 0x31, repeat: true))
+        XCTAssertEqual(tv.string, " ", "Auto-repeats of a held key must be swallowed")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+        XCTAssertEqual(holdEvents.count, 1)
+        if holdEvents.count == 1 {
+            XCTAssertEqual(holdEvents[0].0, "space")
+            XCTAssertEqual(holdEvents[0].1, true)
+        }
+        tv.keyUp(with: makeKey(.keyUp, chars: " ", keyCode: 0x31))
+        XCTAssertEqual(holdEvents.count, 2)
+        if holdEvents.count == 2 {
+            XCTAssertEqual(holdEvents[1].0, "space")
+            XCTAssertEqual(holdEvents[1].1, false)
+        }
+
+        // 4. Another key pressed while held releases the hold before typing the new key.
+        holdEvents.removeAll()
+        tv.syncFromProgram(surfaceId: "s:1", nodeId: "ed", text: "", cursorUtf16: 0, holdKeys: ["space"])
+        tv.keyDown(with: makeKey(.keyDown, chars: " ", keyCode: 0x31))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+        XCTAssertEqual(holdEvents.count, 1)
+        tv.keyDown(with: makeKey(.keyDown, chars: "a", keyCode: 0x00))
+        XCTAssertEqual(holdEvents.count, 2)
+        if holdEvents.count == 2 { XCTAssertEqual(holdEvents[1].1, false) }
+        XCTAssertTrue(tv.string.hasSuffix("a"))
+
+        // 5. Losing focus / resetting surface releases an active hold.
+        holdEvents.removeAll()
+        tv.syncFromProgram(surfaceId: "s:1", nodeId: "ed", text: "", cursorUtf16: 0, holdKeys: ["space"])
+        tv.keyDown(with: makeKey(.keyDown, chars: " ", keyCode: 0x31))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+        XCTAssertEqual(holdEvents.count, 1)
+        _ = window.makeFirstResponder(nil)
+        XCTAssertEqual(holdEvents.count, 2)
+        if holdEvents.count == 2 { XCTAssertEqual(holdEvents[1].1, false) }
+    }
+
 }
 

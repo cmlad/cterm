@@ -383,6 +383,7 @@ final class TspSurfaceView: NSView {
         isViewOccluded = occluded
         // Drop targets follow occlusion (see `GhosttySurfaceView.setOccluded`).
         if occluded {
+            nativeEditorView.releaseActiveHold()
             unregisterDraggedTypes()
             nativeEditorView.unregisterDraggedTypes()
             stopClockTimer()
@@ -656,6 +657,9 @@ final class TspSurfaceView: NSView {
         }
         nativeEditorView.onUndo = { [weak self] sf, id in
             self?.session.sendUndo(surfaceId: sf, nodeId: id)
+        }
+        nativeEditorView.onHold = { [weak self] sf, id, key, on in
+            self?.session.sendHold(surfaceId: sf, nodeId: id, key: key, on: on)
         }
         nativeEditorView.onForwardKey = { [weak self] event in
             self?.onForwardKeyToTerminal?(event)
@@ -1278,6 +1282,7 @@ final class TspSurfaceView: NSView {
         let cursorUtf16 = max(0, min(text.utf16.count, editorNode.props["cursor"]?.intValue ?? text.utf16.count))
         let decor = TspEditorDecor.parse(editorNode.props["decor"])
         let ghost = editorNode.props["ghost"]?.textValue ?? ""
+        let holdKeys = editorNode.props["hold"]?.arrayValue?.compactMap(\.stringValue) ?? []
         if nativeEditorPlaceholder.stringValue != placeholder {
             nativeEditorPlaceholder.stringValue = placeholder
         }
@@ -1288,7 +1293,8 @@ final class TspSurfaceView: NSView {
             text: text,
             cursorUtf16: cursorUtf16,
             decor: decor,
-            ghost: ghost
+            ghost: ghost,
+            holdKeys: holdKeys
         )
         let heightChanged = updateNativeEditorHeightAndPlaceholder()
         return (true, heightChanged)
