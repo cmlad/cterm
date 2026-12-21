@@ -481,7 +481,11 @@ final class RemoteAccess {
         cancelPairing()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: MuxPeerTransport.executablePath())
-        process.arguments = ["--state-dir", MuxPeerTransport.stateDirectory, "offer", "--wait", "--label", localName]
+        var args = ["--state-dir", MuxPeerTransport.stateDirectory, "offer", "--wait", "--label", localName]
+        if !hostingEnabled {
+            args.append("--standalone")
+        }
+        process.arguments = args
         let out = Pipe()
         let err = Pipe()
         process.standardOutput = out

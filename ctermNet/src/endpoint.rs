@@ -25,16 +25,31 @@ pub enum Relay {
 
 /// Binds this machine's endpoint, accepting `alpns`.
 pub async fn bind(state: &StateDir, alpns: &[&[u8]], relay: Relay) -> Result<Endpoint> {
-    let mut builder = Endpoint::builder(presets::Minimal)
-        .secret_key(state.node_key()?)
-        .alpns(alpns.iter().map(|a| a.to_vec()).collect())
-        .address_lookup(MdnsAddressLookup::builder());
-    if relay == Relay::Configured
+    let custom_relay = if relay == Relay::Configured
         && let Some(url) = state.relay()?
     {
         let ca = state
             .relay_ca()?
             .ok_or_else(|| anyhow::anyhow!("relay is set but relay-ca.der is missing"))?;
+        Some((url, ca))
+    } else {
+        None
+    };
+    bind_with_relay(state, alpns, custom_relay).await
+}
+
+/// Binds this machine's endpoint with an optional explicit `(relay_url, ca_der)` pair
+/// (used when joining a mesh remotely before local relay files are installed).
+pub async fn bind_with_relay(
+    state: &StateDir,
+    alpns: &[&[u8]],
+    custom_relay: Option<(iroh::RelayUrl, Vec<u8>)>,
+) -> Result<Endpoint> {
+    let mut builder = Endpoint::builder(presets::Minimal)
+        .secret_key(state.node_key()?)
+        .alpns(alpns.iter().map(|a| a.to_vec()).collect())
+        .address_lookup(MdnsAddressLookup::builder());
+    if let Some((url, ca)) = custom_relay {
         // The relay serves QUIC address discovery on the UDP port matching its HTTPS port.
         let quic_port = url.port_or_known_default().unwrap_or(443);
         let mut config = RelayConfig::from(url);

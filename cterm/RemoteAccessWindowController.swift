@@ -39,12 +39,14 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         "Set up a Linux relay server (TCP/UDP \(RemoteAccess.relayPort), TCP \(RemoteAccess.relayControlPort)) or join an existing mesh."
     )
     private let relayHostField = NSTextField()
-    private let relayButton = NSButton(title: "Set Up", target: nil, action: nil)
+    private let relayButton = NSButton(title: "Initialize Mesh Relay", target: nil, action: nil)
     private var relaySetupRow: NSStackView!
     private let joinExistingNote = NSTextField(labelWithString: "Already have a mesh?")
-    private let joinMeshButton = NSButton(title: "Join Existing…", target: nil, action: nil)
+    private let joinMeshButton = NSButton(title: "Join Existing Mesh…", target: nil, action: nil)
     private var joinExistingRow: NSStackView!
     private let meshSetupStatus = RemoteAccessWindowController.status()
+
+    private let refreshButton = NSButton(title: "Refresh", target: nil, action: nil)
 
     // Mesh section — configured
     private let relayCard = CardContainerView()
@@ -191,8 +193,13 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         linuxButton.action = #selector(setUpLinuxServer)
         let linuxRow = Self.fieldButtonRow(linuxHostField, linuxButton, totalWidth: Self.width)
 
+        refreshButton.target = self
+        refreshButton.action = #selector(refreshClicked)
+        refreshButton.controlSize = .small
+        let meshHeaderRow = Self.spacedRow(leading: Self.heading("Mesh"), trailing: refreshButton, totalWidth: Self.width)
+
         let meshSection = Self.column(spacing: 10, [
-            Self.heading("Mesh"),
+            meshHeaderRow,
             meshSetupNote,
             relaySetupRow,
             joinExistingRow,
@@ -315,17 +322,11 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         relayAddressLabel.stringValue = relayURL ?? "Configured"
         removeRelayButton.isEnabled = activeButton !== removeRelayButton
 
-        // Copy Join URL row
+        // Copy Join URL row — available to any enrolled admin Mac (viewer or hosting)
         joinActionRow.isHidden = !enrolled
-        let canInvite = enrolled && access.hostingEnabled
-        copyJoinButton.isEnabled = canInvite && activeButton !== copyJoinButton
+        copyJoinButton.isEnabled = enrolled && activeButton !== copyJoinButton
+        refreshButton.isEnabled = activeButton !== refreshButton
         if !enrolled {
-            joinStatus.stringValue = ""
-            joinStatus.isHidden = true
-        } else if !access.hostingEnabled {
-            joinStatus.stringValue = "Turn on “Allow other members to connect to this Mac” below to invite devices."
-            joinStatus.isHidden = false
-        } else if joinStatus.stringValue == "Turn on “Allow other members to connect to this Mac” below to invite devices." {
             joinStatus.stringValue = ""
             joinStatus.isHidden = true
         }
@@ -470,7 +471,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(code, forType: .string)
                         if self.activeButton === self.copyJoinButton { self.activeButton = nil }
-                        self.copyJoinButton.isEnabled = self.access.isSwarmEnabled && self.access.hostingEnabled
+                        self.copyJoinButton.isEnabled = self.access.isSwarmEnabled
                         self.setStatus(self.joinStatus, "Join URL copied. Waiting for joining device… (single-use, 10 min)")
                     },
                     onPending: { [weak self] pending in
@@ -481,7 +482,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 guard self.offerGeneration == gen else { return }
                 self.pairingCode = nil
                 if self.activeButton === self.copyJoinButton { self.activeButton = nil }
-                self.copyJoinButton.isEnabled = self.access.isSwarmEnabled && self.access.hostingEnabled
+                self.copyJoinButton.isEnabled = self.access.isSwarmEnabled
                 if let joined {
                     self.access.clearOutstandingApprovedJoin(id: joined.id)
                     self.setStatus(self.joinStatus, "Admitted \(joined.label) (\(RemoteAccess.fingerprint(joined.id))) to the mesh.")
@@ -496,7 +497,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 guard self.offerGeneration == gen else { return }
                 self.pairingCode = nil
                 if self.activeButton === self.copyJoinButton { self.activeButton = nil }
-                self.copyJoinButton.isEnabled = self.access.isSwarmEnabled && self.access.hostingEnabled
+                self.copyJoinButton.isEnabled = self.access.isSwarmEnabled
                 self.setStatus(self.joinStatus, error.localizedDescription)
             }
             if self.offerGeneration == gen {
@@ -586,8 +587,23 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    @objc private func refreshClicked() {
+        run(refreshButton, status: hostingStatus) { [access] _ in
+            if access.isSwarmEnabled {
+                await access.refreshSwarmStatus(refresh: true)
+                if let warning = await access.reconcileOutstandingApprovedJoins() {
+                    self.setStatus(self.joinStatus, warning)
+                }
+            }
+            if access.hostingEnabled {
+                return await Task.detached { RemoteAccess.firewallWarning() }.value ?? ""
+            }
+            return ""
+        }
+    }
+
     @objc private func copyJoinURL() {
-        guard access.isSwarmEnabled, access.hostingEnabled else { return }
+        guard access.isSwarmEnabled else { return }
         if let code = pairingCode, pairingTask != nil {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(code, forType: .string)

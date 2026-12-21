@@ -1,7 +1,7 @@
 //! `cterm-net`: cterm's remote-access helper. cterm runs it the way it runs `ssh`.
 
 use std::{
-    io::Read,
+    io::{Read, Write},
     net::SocketAddr,
     path::PathBuf,
     process::ExitCode,
@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use iroh::Watcher;
 use cterm_net::{
     control::{ControlClient, ControlError, LeaseConfig, LeaseEvent, RevokeReason, spawn_lease_watcher},
     dial::{self, DialError},
@@ -149,16 +150,62 @@ async fn run() -> Result<ExitCode> {
             });
         }
         "offer" => {
-            let state = args.state()?;
+            let state = Arc::new(args.state()?);
             let label = match args.get("label") {
                 Some(label) => label.to_string(),
                 None => hostname(),
             };
-            let code = pair::offer(&state, &label, OFFER_TTL)?;
+            let wait = args.has("--wait");
+            let standalone = args.has("--standalone");
+            let mut ephemeral: Option<(iroh::Endpoint, tokio::task::JoinHandle<()>)> = None;
+            let code = if wait && (standalone || !state.path("serve-addrs").exists()) {
+                let endpoint = cterm_net::endpoint::bind(
+                    &state,
+                    &[cterm_net::endpoint::PAIR_ALPN],
+                    cterm_net::endpoint::Relay::Configured,
+                )
+                .await?;
+                let mut watcher = endpoint.watch_addr();
+                let addrs: Vec<SocketAddr> = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let current: Vec<SocketAddr> = watcher.get().ip_addrs().copied().take(8).collect();
+                        if !current.is_empty() {
+                            return current;
+                        }
+                        if watcher.updated().await.is_err() {
+                            return Vec::new();
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_default();
+                let code = pair::offer_with_addrs(&state, &label, OFFER_TTL, addrs)?;
+                let accept_endpoint = endpoint.clone();
+                let accept_state = state.clone();
+                let accept_task = tokio::spawn(async move {
+                    while let Some(incoming) = accept_endpoint.accept().await {
+                        let st = accept_state.clone();
+                        tokio::spawn(async move {
+                            let Ok(accepting) = incoming.accept() else { return };
+                            let Ok(conn) = accepting.await else { return };
+                            if conn.alpn() == cterm_net::endpoint::PAIR_ALPN {
+                                if let Err(err) = pair::accept(&st, conn).await {
+                                    eprintln!("cterm-net: pair accept: {err:#}");
+                                }
+                            }
+                        });
+                    }
+                });
+                ephemeral = Some((endpoint, accept_task));
+                code
+            } else {
+                pair::offer(&state, &label, OFFER_TTL)?
+            };
             println!("{}", code.encode());
-            if args.has("--wait") {
+            let _ = std::io::stdout().flush();
+            if wait {
                 let wait_secret = code.secret.clone();
-                match pair::wait_offer(&state, &wait_secret, |id, label, serves| {
+                let outcome = pair::wait_offer(&state, &wait_secret, |id, label, serves| {
                     let ev = serde_json::json!({
                         "event": "pending",
                         "secret": wait_secret,
@@ -167,12 +214,21 @@ async fn run() -> Result<ExitCode> {
                         "serves": serves,
                     });
                     println!("{ev}");
+                    let _ = std::io::stdout().flush();
                 })
-                .await?
-                {
-                    Some((id, label)) => println!("paired {id} {label}"),
+                .await;
+                if let Some((endpoint, accept_task)) = ephemeral {
+                    accept_task.abort();
+                    endpoint.close().await;
+                }
+                match outcome? {
+                    Some((id, label)) => {
+                        println!("paired {id} {label}");
+                        let _ = std::io::stdout().flush();
+                    }
                     None => {
                         println!("expired");
+                        let _ = std::io::stdout().flush();
                         return Ok(ExitCode::from(2));
                     }
                 }
@@ -403,6 +459,7 @@ async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
                 bail!("swarm mode is not enabled");
             };
             println!("{}", swarm::status_json(&state, &initial, false)?);
+            let _ = std::io::stdout().flush();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LeaseEvent>();
             let _handle = spawn_lease_watcher(
                 state.clone(),
@@ -419,12 +476,14 @@ async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
                     LeaseEvent::Updated(v) => {
                         emit_on_recovery = false;
                         println!("{}", swarm::status_json(&state, &v, false)?);
+                        let _ = std::io::stdout().flush();
                     }
                     LeaseEvent::LeaseValid => {
                         if emit_on_recovery {
                             emit_on_recovery = false;
                             if let Some(v) = swarm::load_state_swarm(&state)? {
                                 println!("{}", swarm::status_json(&state, &v, false)?);
+                                let _ = std::io::stdout().flush();
                             }
                         }
                     }

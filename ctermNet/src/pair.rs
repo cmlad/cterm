@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::{
     control::{ControlClient, ControlError},
-    endpoint::{self, PAIR_ALPN, Relay},
+    endpoint::{self, PAIR_ALPN},
     state::{StateDir, read_private, sanitize_label, write_private},
     swarm::{
         self, MAX_ENTRY_BYTES, MemberRecord, Role, SignedEntry, VerifiedSwarm,
@@ -43,6 +43,8 @@ pub struct PairingCode {
     pub name: String,
     pub secret: String,
     pub addrs: Vec<SocketAddr>,
+    pub relay: Option<String>,
+    pub relay_ca: Option<Vec<u8>>,
 }
 
 impl PairingCode {
@@ -55,6 +57,10 @@ impl PairingCode {
         for addr in &self.addrs {
             query.append_pair("addr", &addr.to_string());
         }
+        if let (Some(relay), Some(ca)) = (&self.relay, &self.relay_ca) {
+            query.append_pair("r", relay);
+            query.append_pair("ca", &data_encoding::BASE64URL_NOPAD.encode(ca));
+        }
         format!("cterm://pair?{}", query.finish())
     }
 
@@ -64,6 +70,7 @@ impl PairingCode {
             bail!("not a pairing code");
         }
         let (mut id, mut name, mut secret, mut addrs) = (None, None, None, Vec::new());
+        let (mut relay, mut relay_ca) = (None, None);
         let mut version = None;
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
@@ -92,6 +99,21 @@ impl PairingCode {
                     secret = Some(value.into_owned());
                 }
                 "addr" => addrs.push(value.parse().context("bad address")?),
+                "r" => {
+                    if relay.is_some() {
+                        bail!("duplicate r parameter in pairing code");
+                    }
+                    relay = Some(value.into_owned());
+                }
+                "ca" => {
+                    if relay_ca.is_some() {
+                        bail!("duplicate ca parameter in pairing code");
+                    }
+                    let der = data_encoding::BASE64URL_NOPAD
+                        .decode(value.as_bytes())
+                        .context("bad relay ca in pairing code")?;
+                    relay_ca = Some(der);
+                }
                 _ => {}
             }
         }
@@ -103,6 +125,8 @@ impl PairingCode {
             name: name.unwrap_or_default(),
             secret: secret.ok_or_else(|| anyhow!("pairing code has no secret"))?,
             addrs,
+            relay,
+            relay_ca,
         })
     }
 }
@@ -209,8 +233,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Creates a new `v=2` join offer (replacing any earlier one) and returns its code.
 /// Requires this machine to be enrolled in a swarm (`swarm.log`) and `serve-addrs` to be present.
 pub fn offer(state: &StateDir, label: &str, ttl: Duration) -> Result<PairingCode> {
-    let _ = load_state_swarm(state)?
-        .ok_or_else(|| anyhow!("this machine is not enrolled in a swarm (swarm.log is missing)"))?;
     let addrs: Vec<SocketAddr> = read_private(&state.path("serve-addrs"))?
         .map(|bytes| {
             String::from_utf8_lossy(&bytes)
@@ -222,6 +244,24 @@ pub fn offer(state: &StateDir, label: &str, ttl: Duration) -> Result<PairingCode
         .unwrap_or_default();
     if addrs.is_empty() {
         bail!("remote access is not running on this machine (no serve-addrs)");
+    }
+    offer_with_addrs(state, label, ttl, addrs)
+}
+
+/// Creates a new `v=2` join offer using explicit direct addresses (e.g. from a temporary
+/// pairing-only endpoint when this device is not hosting terminals).
+pub fn offer_with_addrs(
+    state: &StateDir,
+    label: &str,
+    ttl: Duration,
+    addrs: Vec<SocketAddr>,
+) -> Result<PairingCode> {
+    let _ = load_state_swarm(state)?
+        .ok_or_else(|| anyhow!("this machine is not enrolled in a swarm (swarm.log is missing)"))?;
+    let relay = state.relay()?.map(|u| u.to_string());
+    let relay_ca = state.relay_ca()?;
+    if addrs.is_empty() && (relay.is_none() || relay_ca.is_none()) {
+        bail!("no listen addresses or relay available for join offer");
     }
     let mut secret = [0u8; 16];
     getrandom::fill(&mut secret).map_err(|err| anyhow!("random secret: {err}"))?;
@@ -235,7 +275,7 @@ pub fn offer(state: &StateDir, label: &str, ttl: Duration) -> Result<PairingCode
         state: OfferState::Open,
     };
     state.with_lock(PAIRING_LOCK, || file.write(state))?;
-    Ok(PairingCode { id: state.node_key()?.public(), name: label, secret, addrs })
+    Ok(PairingCode { id: state.node_key()?.public(), name: label, secret, addrs, relay, relay_ca })
 }
 
 /// Explicitly deletes `pairing.json` under `pairing.lock` so `serve` immediately rejects future attempts.
@@ -370,7 +410,7 @@ async fn send_reply(send: &mut iroh::endpoint::SendStream, reply: &JoinReply) ->
 }
 
 /// Host side of a `v=2` swarm join exchange.
-pub(crate) async fn accept(state: &StateDir, conn: Connection) -> Result<()> {
+pub async fn accept(state: &StateDir, conn: Connection) -> Result<()> {
     let remote = conn.remote_id();
     let (mut send, recv) = tokio::time::timeout(IO_TIMEOUT, conn.accept_bi())
         .await
@@ -721,16 +761,28 @@ pub async fn join(
     {
         bail!("pairing code host id {} does not match expected inviter {}", code.id, expected);
     }
-    if code.addrs.is_empty() {
-        bail!("the pairing code has no address to reach the host at");
+    let custom_relay = match (&code.relay, &code.relay_ca) {
+        (Some(raw_url), Some(ca)) => {
+            let parsed: iroh::RelayUrl = raw_url.parse().context("bad relay url in pairing code")?;
+            Some((parsed, ca.clone()))
+        }
+        _ => None,
+    };
+    if code.addrs.is_empty() && custom_relay.is_none() {
+        bail!("the pairing code has no address or relay to reach the host at");
     }
     let self_id = state.node_key()?.public();
-    let endpoint = endpoint::bind(&state, &[], Relay::Off).await?;
-    let addr = EndpointAddr::new(code.id)
-        .with_addrs(code.addrs.iter().map(|a| iroh::TransportAddr::Ip(*a)));
-    let conn = tokio::time::timeout(Duration::from_secs(10), endpoint.connect(addr, PAIR_ALPN))
+    let relay_addr = custom_relay.as_ref().map(|(url, _)| url.clone());
+    let endpoint = endpoint::bind_with_relay(&state, &[], custom_relay).await?;
+    let mut transport_addrs: Vec<iroh::TransportAddr> =
+        code.addrs.iter().map(|a| iroh::TransportAddr::Ip(*a)).collect();
+    if let Some(url) = relay_addr {
+        transport_addrs.push(iroh::TransportAddr::Relay(url));
+    }
+    let addr = EndpointAddr::new(code.id).with_addrs(transport_addrs);
+    let conn = tokio::time::timeout(Duration::from_secs(15), endpoint.connect(addr, PAIR_ALPN))
         .await
-        .map_err(|_| anyhow!("the host did not answer at {:?}; pair on the same network", code.addrs))??;
+        .map_err(|_| anyhow!("the host did not answer (direct or via relay)"))??;
     if conn.remote_id() != code.id {
         conn.close(1u32.into(), b"peer id mismatch");
         endpoint.close().await;
@@ -815,17 +867,23 @@ mod tests {
             name: "home mac & co".into(),
             secret: "00ff".into(),
             addrs: vec!["192.168.1.5:41641".parse().unwrap(), "[fe80::1]:9".parse().unwrap()],
+            relay: Some("https://203.0.113.10:40000/".into()),
+            relay_ca: Some(vec![0x30, 0x82, 0x01, 0x0a]),
         };
         let encoded = code.encode();
         assert!(encoded.contains("v=2"));
+        assert!(encoded.contains("&r="));
+        assert!(encoded.contains("&ca="));
         assert_eq!(PairingCode::decode(&encoded).unwrap(), code);
         assert!(PairingCode::decode("cterm://pair?v=1&id=abc&s=00").is_err());
 
-        // Duplicate id, v, s, or name parameters must be rejected.
+        // Duplicate id, v, s, name, r, or ca parameters must be rejected.
         let id2 = iroh::SecretKey::generate().public();
         assert!(PairingCode::decode(&format!("{encoded}&id={id2}")).is_err());
         assert!(PairingCode::decode(&format!("{encoded}&v=2")).is_err());
         assert!(PairingCode::decode(&format!("{encoded}&s=1122")).is_err());
         assert!(PairingCode::decode(&format!("{encoded}&name=other")).is_err());
+        assert!(PairingCode::decode(&format!("{encoded}&r=https://1.2.3.4:40000")).is_err());
+        assert!(PairingCode::decode(&format!("{encoded}&ca=AA")).is_err());
     }
 }
