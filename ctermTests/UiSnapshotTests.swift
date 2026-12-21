@@ -1565,6 +1565,58 @@ final class UiSnapshotTests: XCTestCase {
         try mountRoot()
         try renderAndAudit(name: "panetree_chrome_zoomed", view: host, window: window)
     }
+
+    func testSnapshotEditorGhostTextWithSkillAndImage() throws {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        stack.wantsLayer = true
+        stack.layer?.backgroundColor = NSColor.black.cgColor
+
+        let cases: [(text: String, decor: [TspEditorDecor], ghost: String)] = [
+            (
+                "\u{F0EB} feature i need to be able to have multiple clients a",
+                [TspEditorDecor(from: 0, to: 9, styleTokens: ["customMessageLabel"], isAtom: true, richAtomType: "skill")],
+                "nd"
+            ),
+            (
+                "\u{F03E} #1 describe this screenshot a",
+                [],
+                "nd fix the alignment"
+            ),
+            (
+                "plain text without inline icons a",
+                [],
+                "nd more"
+            ),
+        ]
+
+        for c in cases {
+            let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 540, height: 38))
+            editor.translatesAutoresizingMaskIntoConstraints = false
+            editor.drawsBackground = true
+            editor.backgroundColor = TspPalette.cardBg
+            editor.textContainerInset = NSSize(width: 8, height: 8)
+            editor.syncFromProgram(
+                surfaceId: "s:ghost",
+                nodeId: "input",
+                text: c.text,
+                cursorUtf16: (c.text as NSString).length,
+                decor: c.decor,
+                ghost: c.ghost
+            )
+            NSLayoutConstraint.activate([
+                editor.widthAnchor.constraint(equalToConstant: 540),
+                editor.heightAnchor.constraint(equalToConstant: 38),
+            ])
+            stack.addArrangedSubview(editor)
+        }
+
+        let window = makeOffscreenWindow(width: 564, height: 162, contentView: stack)
+        try renderAndAudit(name: "editor-ghost-baseline", view: stack, window: window)
+    }
 }
 
 /// Clicks selectable labels the way a user does and measures whether any text moves.

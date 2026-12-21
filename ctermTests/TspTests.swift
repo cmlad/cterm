@@ -1678,6 +1678,45 @@ final class TspTests: XCTestCase {
     }
 
     @MainActor
+    func testPredictiveGhostTextBaselineAlignsWithSkillAndImageTokens() throws {
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 80))
+        editor.textContainerInset = NSSize(width: 8, height: 8)
+        let ghostFont = TspPalette.unscaledBodyFont(size: 14)
+
+        let cases: [(label: String, text: String, decor: [TspEditorDecor])] = [
+            ("plain", "clients a", []),
+            (
+                "skill",
+                "\u{F0EB} feature i need multiple clients a",
+                [TspEditorDecor(from: 0, to: 9, styleTokens: ["customMessageLabel"], isAtom: true, richAtomType: "skill")]
+            ),
+            (
+                "image",
+                "\u{F03E} #1 describe this screenshot a",
+                []
+            ),
+        ]
+
+        for c in cases {
+            let len = (c.text as NSString).length
+            editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: c.text, cursorUtf16: len, decor: c.decor, ghost: "nd")
+            let lm = try XCTUnwrap(editor.layoutManager)
+            let drawRect = try XCTUnwrap(editor.ghostTextDrawRect(), "Missing ghost drawRect for \(c.label)")
+            let prevGlyph = lm.glyphIndexForCharacter(at: len - 1)
+            let lineRect = lm.lineFragmentRect(forGlyphAt: prevGlyph, effectiveRange: nil)
+            let expectedBaseline = editor.textContainerOrigin.y + lineRect.minY + lm.location(forGlyphAt: prevGlyph).y
+            let actualGhostBaseline = drawRect.minY + lm.defaultBaselineOffset(for: ghostFont)
+            XCTAssertEqual(
+                actualGhostBaseline,
+                expectedBaseline,
+                accuracy: 0.01,
+                "Ghost text baseline must match text baseline for \(c.label) (lineRect.minY=\(lineRect.minY), drawRect.minY=\(drawRect.minY))"
+            )
+        }
+    }
+
+
+    @MainActor
     func testBareExitCommandRewritesToSlashExitOnEnter() throws {
         let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
         editor.allowBareExitCommand = true

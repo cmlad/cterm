@@ -454,53 +454,73 @@ final class TspEditorTextView: NSTextView {
         }
 
         // Draw inline ghost predictive text at the caret when at end of line/buffer.
-        if !ghostText.isEmpty, !hasMarkedText(), isCaretAtEndOfLine {
-            let caret = selectedRange().location
+        if let drawRect = ghostTextDrawRect() {
             let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
             let ghostAttrs: [NSAttributedString.Key: Any] = [
                 .font: TspPalette.unscaledBodyFont(size: 14),
                 .foregroundColor: TspPalette.dim,
                 .paragraphStyle: para,
             ]
-            var drawX = origin.x
-            var drawY = origin.y
-            var lineH: CGFloat = 22
-            if ns.length > 0 && caret > 0 {
-                if ns.character(at: caret - 1) == 0x0A {
-                    let extra = lm.extraLineFragmentRect
-                    if extra.height > 0 {
-                        drawX = origin.x + extra.minX
-                        drawY = origin.y + extra.minY
-                        lineH = extra.height
-                    } else {
-                        let prevGlyph = lm.glyphIndexForCharacter(at: caret - 1)
+            let singleLineGhost = ghostText.replacingOccurrences(of: "\n", with: " ↵ ")
+            (singleLineGhost as NSString).draw(
+                with: drawRect,
+                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                attributes: ghostAttrs
+            )
+        }
+    }
+
+    func ghostTextDrawRect() -> NSRect? {
+        guard !ghostText.isEmpty, !hasMarkedText(), isCaretAtEndOfLine,
+              let lm = layoutManager, let tc = textContainer else {
+            return nil
+        }
+        let ns = string as NSString
+        let origin = textContainerOrigin
+        let caret = selectedRange().location
+        let ghostFont = TspPalette.unscaledBodyFont(size: 14)
+        let singleLineH = max(20, ceil(lm.defaultLineHeight(for: ghostFont)))
+        var drawX = origin.x
+        var drawY = origin.y
+        var lineH = singleLineH
+        if ns.length > 0 && caret > 0 && caret <= ns.length {
+            lm.ensureLayout(forCharacterRange: NSRange(location: 0, length: caret))
+            if ns.character(at: caret - 1) == 0x0A {
+                let extra = lm.extraLineFragmentRect
+                if extra.height > 0 {
+                    drawX = origin.x + extra.minX
+                    drawY = origin.y + extra.minY
+                    lineH = max(singleLineH, extra.height)
+                } else {
+                    let prevGlyph = lm.glyphIndexForCharacter(at: caret - 1)
+                    if prevGlyph < lm.numberOfGlyphs {
                         let lineRect = lm.lineFragmentRect(forGlyphAt: prevGlyph, effectiveRange: nil)
                         drawX = origin.x + lineRect.minX
                         drawY = origin.y + lineRect.maxY
-                        lineH = max(20, lineRect.height)
+                        lineH = singleLineH
                     }
-                } else {
-                    let prevGlyph = lm.glyphIndexForCharacter(at: caret - 1)
+                }
+            } else {
+                let prevGlyph = lm.glyphIndexForCharacter(at: caret - 1)
+                if prevGlyph < lm.numberOfGlyphs {
                     let lineRect = lm.lineFragmentRect(forGlyphAt: prevGlyph, effectiveRange: nil)
                     let usedRect = lm.lineFragmentUsedRect(forGlyphAt: prevGlyph, effectiveRange: nil)
                     let prevRect = lm.boundingRect(forGlyphRange: NSRange(location: prevGlyph, length: 1), in: tc)
                     drawX = origin.x + max(usedRect.maxX, prevRect.maxX)
-                    drawY = origin.y + lineRect.minY
-                    lineH = max(20, lineRect.height)
+                    // Align ghost text baseline with the actual line baseline: hidden PUA icons
+                    // (skills, images, attachments) resolve to a fallback font with a taller ascender
+                    // that shifts the line's baseline down inside `lineRect`.
+                    let lineBaseline = lineRect.minY + lm.location(forGlyphAt: prevGlyph).y
+                    let ghostBaselineOffset = lm.defaultBaselineOffset(for: ghostFont)
+                    drawY = origin.y + lineBaseline - ghostBaselineOffset
+                    lineH = singleLineH
                 }
             }
-            let maxRight = origin.x + max(0, tc.containerSize.width - 2)
-            let availW = max(0, maxRight - drawX)
-            if availW > 4 {
-                let singleLineGhost = ghostText.replacingOccurrences(of: "\n", with: " ↵ ")
-                let drawRect = NSRect(x: drawX, y: drawY, width: availW, height: lineH)
-                (singleLineGhost as NSString).draw(
-                    with: drawRect,
-                    options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-                    attributes: ghostAttrs
-                )
-            }
         }
+        let maxRight = origin.x + max(0, tc.containerSize.width - 2)
+        let availW = max(0, maxRight - drawX)
+        guard availW > 4 else { return nil }
+        return NSRect(x: drawX, y: drawY, width: availW, height: lineH)
     }
 
     var isCaretAtEndOfLine: Bool {
