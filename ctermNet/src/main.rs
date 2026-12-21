@@ -334,7 +334,11 @@ async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
         }
         "install-log" => {
             let bytes = read_input_bytes(args.get("in"))?;
-            let verified = swarm::install_verified_log(&state, &bytes)?;
+            let expect_self = args
+                .get("expect-self")
+                .map(|s| s.parse::<EndpointId>().context("--expect-self"))
+                .transpose()?;
+            let verified = swarm::install_verified_log_expecting(&state, &bytes, expect_self)?;
             println!("{}", swarm::status_json(&state, &verified, false)?);
         }
         "status" => {

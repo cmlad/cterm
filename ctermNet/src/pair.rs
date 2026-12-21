@@ -652,9 +652,26 @@ async fn commit_and_mark(
         serves,
     };
     let committed = match client
-        .commit_with_rebase(state, IO_TIMEOUT, |cur| {
-            propose_add_member(cur, &key, rec.clone())
-        })
+        .commit_with_rebase_guarded(
+            state,
+            IO_TIMEOUT,
+            |cur| propose_add_member(cur, &key, rec.clone()),
+            || {
+                let still_committing = state.with_lock(PAIRING_LOCK, || {
+                    Ok(matches!(
+                        PairingFile::read(state)?,
+                        Some(offer)
+                            if constant_time_eq(offer.secret.as_bytes(), my_secret.as_bytes())
+                                && offer.expires > now()
+                                && matches!(offer.state, OfferState::Committing { remote: r, .. } if r == remote)
+                    ))
+                })?;
+                if !still_committing {
+                    bail!("pairing offer was cancelled before commit submission");
+                }
+                Ok(())
+            },
+        )
         .await
     {
         Ok(v) => v,

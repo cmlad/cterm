@@ -317,7 +317,18 @@ async fn serve_mux(
             conn.close(CLOSE_NOT_AUTHORIZED.into(), b"device not authorized");
             return Ok(());
         }
-        conn.accept_bi().await.context("waiting for the mux stream")?
+        let stream = conn.accept_bi().await.context("waiting for the mux stream")?;
+        // Recheck immediately before spawning `cterm-mux proxy` so a legacy connection that
+        // waited across swarm cutover or revocation cannot open a terminal.
+        if state.is_swarm_enabled().unwrap_or(true)
+            || std::fs::symlink_metadata(state.path("swarm.log")).is_ok()
+            || !state.is_authorized(&remote).unwrap_or(false)
+        {
+            eprintln!("cterm-net: refused {remote}: authorization changed before mux start");
+            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"device not authorized");
+            return Ok(());
+        }
+        stream
     };
 
     let mut child = match Command::new(mux_exe)

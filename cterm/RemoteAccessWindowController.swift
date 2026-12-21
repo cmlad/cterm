@@ -284,7 +284,12 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
 
         if startOfferIfHosting {
             if mode == .swarmActive {
-                Task { await access.refreshSwarmStatus(refresh: true) }
+                Task {
+                    await access.refreshSwarmStatus(refresh: true)
+                    if let warning = await access.reconcileOutstandingApprovedJoins() {
+                        setStatus(macStatus, warning)
+                    }
+                }
                 if access.hostingEnabled && pairingCode == nil && pairingTask == nil {
                     startLiveOffer()
                 }
@@ -398,29 +403,12 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 guard self.offerGeneration == gen else { return }
                 self.showCode(nil)
                 if let joined {
-                    self.access.clearOutstandingApprovedJoin()
+                    self.access.clearOutstandingApprovedJoin(id: joined.id)
                     self.setStatus(self.macStatus, "Admitted \(joined.label) (\(RemoteAccess.fingerprint(joined.id))) to the swarm. Click New Join Code to add another Mac.")
                 } else if let deniedLabel = self.lastOfferDeniedLabel {
                     self.setStatus(self.macStatus, "Denied join request from \(deniedLabel) and invalidated the join code.")
-                } else if let approved = self.access.outstandingApprovedJoin {
-                    // Query a strict fresh relay status so stale cache never hides a live admission.
-                    do {
-                        let fresh = try await self.access.fetchStrictSwarmStatus(timeoutMs: 5000)
-                        self.access.clearOutstandingApprovedJoin()
-                        if fresh.members?.contains(where: { $0.id == approved.id }) == true {
-                            self.setStatus(
-                                self.macStatus,
-                                "\(approved.label) (\(RemoteAccess.fingerprint(approved.id))) was admitted to the swarm (final confirmation was lost). Kick it below if unintended."
-                            )
-                        } else {
-                            self.setStatus(self.macStatus, "Join code ended or expired without admitting \(approved.label).")
-                        }
-                    } catch {
-                        self.setStatus(
-                            self.macStatus,
-                            "Admission outcome for \(approved.label) (\(RemoteAccess.fingerprint(approved.id))) is unknown (relay unreachable). Check Swarm Members once the relay is reachable and Kick it if unintended."
-                        )
-                    }
+                } else if let warning = await self.access.reconcileOutstandingApprovedJoins() {
+                    self.setStatus(self.macStatus, warning)
                 } else {
                     self.setStatus(self.macStatus, "Join code ended or expired. Click New Join Code to create another.")
                 }
@@ -647,8 +635,40 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     @objc private func setUpLinuxServer() {
         let host = linuxHostField.stringValue
         run(linuxButton, status: linuxStatus) { [access] progress in
-            let peer = try await access.enableLinuxHost(sshHost: host, onStatus: progress)
-            return "\(peer.name) joined the swarm. Open File › Connect to Server… on any Mac."
+            var confirmed: ConfirmedHostIDChange?
+            while true {
+                do {
+                    let peer = try await access.enableLinuxHost(
+                        sshHost: host,
+                        confirmedChange: confirmed,
+                        onStatus: progress
+                    )
+                    return "\(peer.name) joined the swarm. Open File › Connect to Server… on any Mac."
+                } catch let changed as MigrationChangedHostIDError {
+                    let activeNote = changed.previousIDActive == true
+                        ? "\n\nNote: The previous identity is still active in Swarm Members. Kick it below if it should no longer have access."
+                        : ""
+                    let confirm = NSAlert()
+                    confirm.messageText = "Host Identity Changed for “\(changed.sshHost)”"
+                    confirm.informativeText = """
+                    Previous fingerprint: \(RemoteAccess.fingerprint(changed.oldID))
+                    Current fingerprint: \(RemoteAccess.fingerprint(changed.newID))\(activeNote)
+
+                    Only confirm if you intentionally rebuilt or replaced \(changed.sshHost).
+                    """
+                    confirm.alertStyle = .warning
+                    confirm.addButton(withTitle: "Cancel")
+                    confirm.addButton(withTitle: "Confirm Replacement")
+                    guard confirm.runModal() == .alertSecondButtonReturn else {
+                        throw RemoteAccessError("Cancelled adding \(changed.sshHost) because its identity changed.")
+                    }
+                    confirmed = ConfirmedHostIDChange(
+                        sshHost: changed.sshHost,
+                        previousID: changed.oldID,
+                        replacementID: changed.newID
+                    )
+                }
+            }
         }
     }
 
@@ -657,13 +677,36 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         case .secondaryMac:
             promptJoinSwarm()
         case .migrationInProgress:
-            runMigrationWithHostIDConfirmation(button: migrationPrimaryButton, relayHost: nil, linuxHosts: nil)
-        case .provisioningMac:
+            guard let staged = access.stagedMigrationState else { return }
+            let stagedHosts = staged.linuxTargets.map(\.sshHost)
             let knownHosts = access.linuxServers.compactMap(\.sshHost)
-            guard confirmMigrationInventory(relayHost: access.relayAdminHost ?? "(from saved config)", selectedLinuxHosts: knownHosts, knownLinuxHosts: knownHosts) else {
+            guard confirmMigrationInventory(
+                relayHost: staged.relayAdminHost,
+                selectedLinuxHosts: stagedHosts,
+                knownLinuxHosts: knownHosts
+            ) else {
                 return
             }
-            runMigrationWithHostIDConfirmation(button: migrationPrimaryButton, relayHost: nil, linuxHosts: nil)
+            runMigrationWithHostIDConfirmation(
+                button: migrationPrimaryButton,
+                relayHost: staged.relayAdminHost,
+                linuxHosts: stagedHosts
+            )
+        case .provisioningMac:
+            let knownHosts = access.linuxServers.compactMap(\.sshHost)
+            guard confirmMigrationInventory(
+                relayHost: access.relayAdminHost ?? "(from saved config)",
+                selectedLinuxHosts: knownHosts,
+                knownLinuxHosts: knownHosts
+            ) else {
+                return
+            }
+            // Pass the exact reviewed [String] inventory so migration cannot silently drift.
+            runMigrationWithHostIDConfirmation(
+                button: migrationPrimaryButton,
+                relayHost: access.relayAdminHost,
+                linuxHosts: knownHosts
+            )
         case .swarmActive, .fresh:
             break
         }
@@ -765,5 +808,10 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         pairingTask = nil
         access.cancelPairing()
         showCode(nil)
+        if !access.outstandingApprovedJoins.isEmpty {
+            Task { [access] in
+                _ = await access.reconcileOutstandingApprovedJoins()
+            }
+        }
     }
 }

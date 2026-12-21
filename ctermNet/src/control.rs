@@ -611,7 +611,20 @@ impl ControlClient {
         &self,
         state: &StateDir,
         timeout: Duration,
+        build: impl FnMut(&VerifiedSwarm) -> Result<Option<SignedEntry>>,
+    ) -> Result<VerifiedSwarm, ControlError> {
+        self.commit_with_rebase_guarded(state, timeout, build, || Ok(()))
+            .await
+    }
+
+    /// Like `commit_with_rebase`, invoking `before_submit` immediately before each initial and
+    /// `409`-rebased `POST /v1/swarm/commit` attempt so cancelled offers never submit late.
+    pub async fn commit_with_rebase_guarded(
+        &self,
+        state: &StateDir,
+        timeout: Duration,
         mut build: impl FnMut(&VerifiedSwarm) -> Result<Option<SignedEntry>>,
+        mut before_submit: impl FnMut() -> Result<()>,
     ) -> Result<VerifiedSwarm, ControlError> {
         let deadline = Instant::now() + timeout;
         for _ in 0..16 {
@@ -620,6 +633,7 @@ impl ControlClient {
             let Some(entry) = build(&local)? else {
                 return Ok(local);
             };
+            before_submit()?;
             let body = serde_json::to_vec(&entry).context("serializing commit entry")?;
             let (status, resp_body) = self
                 .authed_request_by("POST", "/v1/swarm/commit", &body, deadline)

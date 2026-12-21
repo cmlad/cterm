@@ -24,7 +24,10 @@ use tokio::task::JoinHandle;
 
 use crate::{
     control::server::{RelaySwarmStore, spawn_control_server},
-    state::{lock_file, parse_id_lines, read_private, sanitize_label, write_private},
+    state::{
+        lock_file, parse_id_lines, read_private, sanitize_label, try_lock_file_exclusive,
+        write_private,
+    },
     swarm::{self, VerifiedSwarm},
 };
 
@@ -39,6 +42,7 @@ pub struct RelayHandle {
     control_addr: SocketAddr,
     control_shutdown: tokio::sync::watch::Sender<bool>,
     control_task: JoinHandle<()>,
+    _relay_lock: std::fs::File,
 }
 
 impl RelayHandle {
@@ -72,6 +76,8 @@ impl Drop for RelayHandle {
 /// discovery on UDP `listen`, and the swarm control server on TCP `listen.port() + 1`.
 pub async fn spawn(ip: IpAddr, dir: &Path, listen: SocketAddr) -> Result<RelayHandle> {
     ensure_dir(dir)?;
+    let relay_lock = try_lock_file_exclusive(&dir.join("relay.lock"))?
+        .ok_or_else(|| anyhow!("another cterm-net relay is already running in {}", dir.display()))?;
     let tls = tls_config(dir, ip)?;
     let store = Arc::new(RelaySwarmStore::open(dir)?);
     let control_port = listen
@@ -97,7 +103,13 @@ pub async fn spawn(ip: IpAddr, dir: &Path, listen: SocketAddr) -> Result<RelayHa
     config.relay = Some(relay);
     config.quic = Some(quic);
     match Server::spawn(config).await {
-        Ok(server) => Ok(RelayHandle { server, control_addr, control_shutdown, control_task }),
+        Ok(server) => Ok(RelayHandle {
+            server,
+            control_addr,
+            control_shutdown,
+            control_task,
+            _relay_lock: relay_lock,
+        }),
         Err(err) => {
             let _ = control_shutdown.send(true);
             control_task.abort();
@@ -113,6 +125,14 @@ pub fn init_swarm(dir: &Path, log_bytes: &[u8]) -> Result<VerifiedSwarm> {
     ensure_dir(dir)?;
     let incoming = swarm::verify_log(log_bytes, None).context("verifying incoming swarm.log")?;
     lock_file(&dir.join("swarm.lock"), || {
+        // Reject live re-import into an already-initialized running relay (disk would diverge
+        // from in-memory RelaySwarmStore). Initial Stage-3 genesis activation before swarm.enabled
+        // exists is allowed.
+        if read_private(&dir.join("swarm.enabled"))?.is_some()
+            && try_lock_file_exclusive(&dir.join("relay.lock"))?.is_none()
+        {
+            bail!("stop the running relay before importing a new swarm log");
+        }
         let log_path = dir.join("swarm.log");
         let chosen = if let Some(existing_bytes) = read_private(&log_path)? {
             let existing = swarm::verify_log(&existing_bytes, None)

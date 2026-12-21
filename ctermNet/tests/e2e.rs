@@ -593,7 +593,8 @@ async fn swarm_interrupted_cutover_recovery_and_post_cutover_fail_closed() {
     assert_eq!(v.epoch, 1);
     assert!(world.relay_dir.join("swarm.enabled").exists());
 
-    // 2. Different genesis is rejected.
+    // 2. Different genesis is rejected (even when relay is stopped).
+    world.stop_relay();
     let other_key = iroh::SecretKey::generate();
     let other_genesis = swarm::create_genesis(
         &other_key,
@@ -608,7 +609,9 @@ async fn swarm_interrupted_cutover_recovery_and_post_cutover_fail_closed() {
             .is_err()
     );
 
-    // 3. Install on mac1, advance relay to epoch 2, then re-run init_swarm with epoch 1 -> preserves epoch 2.
+    // 3. Install on mac1, advance relay to epoch 2, verify live re-import is rejected while relay
+    //    holds relay.lock, and offline re-import preserves epoch 2.
+    world.restart_relay().await;
     swarm::install_verified_log(&mac1, &gbytes).unwrap();
     let client1 = ControlClient::from_state(&mac1).unwrap();
     let mac2_id = iroh::SecretKey::generate().public();
@@ -623,11 +626,15 @@ async fn swarm_interrupted_cutover_recovery_and_post_cutover_fail_closed() {
         .await
         .unwrap();
     assert_eq!(ep2.epoch, 2);
+    assert!(
+        relay::init_swarm(&world.relay_dir, &gbytes).is_err(),
+        "live init_swarm re-import while initialized relay holds relay.lock must fail"
+    );
+    world.stop_relay();
     let preserved = relay::init_swarm(&world.relay_dir, &gbytes).unwrap();
-    assert_eq!(preserved.epoch, 2, "re-running init_swarm must preserve newer verified tip");
+    assert_eq!(preserved.epoch, 2, "offline re-running init_swarm must preserve newer verified tip");
 
     // 4. Stopping relay makes strict pull fail (never succeeds on stale cache).
-    world.stop_relay();
     assert!(client1.pull(&mac1, Duration::from_secs(1)).await.is_err());
 
     // 5. Corrupt swarm.log post-cutover fails closed even when `authorized_devices` lists `peer`.
@@ -1142,4 +1149,70 @@ async fn swarm_cancel_during_committing_prevents_recovery_admission() {
     assert!(pair::join(joiner.clone(), &code, "joiner", false, Some(code.id)).await.unwrap().is_none());
     let committed = swarm::load_state_swarm(&host).unwrap().unwrap();
     assert!(!committed.is_member(&id(&joiner)), "cancelled committing offer must never admit joiner");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_legacy_connection_refused_after_cutover_before_open_bi() {
+    let world = World::new().await;
+    let host = world.machine("host", true);
+    let legacy_peer = world.machine("legacy-peer", true);
+    host.authorize(&id(&legacy_peer), "legacy").unwrap();
+    let marker = world.host(host.clone()).await;
+
+    let serve_addrs: Vec<std::net::SocketAddr> = std::fs::read_to_string(host.path("serve-addrs"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    // Legacy peer completes QUIC handshake BEFORE swarm cutover, then waits before opening bi-stream.
+    let ep = endpoint::bind(&legacy_peer, &[], Relay::Off).await.unwrap();
+    let conn = ep
+        .connect(
+            EndpointAddr::new(id(&host)).with_ip_addr(([127, 0, 0, 1], serve_addrs[0].port()).into()),
+            MUX_ALPN,
+        )
+        .await
+        .unwrap();
+
+    // Perform swarm cutover on host (installs swarm.log + swarm.enabled and removes authorized_devices)
+    // while the legacy daemon is still running.
+    world.init_swarm(&host, "host", vec![]);
+
+    // Now legacy peer opens the bi-stream; host must recheck before spawning mux and refuse.
+    if let Ok((mut s, mut r)) = conn.open_bi().await {
+        let _ = s.write_all(b"hi").await;
+        let mut buf = [0u8; 4];
+        let _ = tokio::time::timeout(Duration::from_secs(3), r.read(&mut buf)).await;
+    }
+    assert!(!marker.exists(), "legacy connection waiting across cutover must not spawn mux");
+    ep.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_cancel_before_commit_retry_prevents_admission() {
+    let world = World::new().await;
+    let host = world.machine("host", false);
+    world.init_swarm(&host, "host", vec![]);
+    let key = host.node_key().unwrap();
+    let target = iroh::SecretKey::generate().public();
+
+    let client = ControlClient::from_state(&host).unwrap();
+    let res = client
+        .commit_with_rebase_guarded(
+            &host,
+            Duration::from_secs(5),
+            |cur| {
+                swarm::propose_add_member(
+                    cur,
+                    &key,
+                    MemberRecord { id: target, label: "late".into(), role: Role::Admin, serves: false },
+                )
+            },
+            || anyhow::bail!("offer cancelled before commit submission"),
+        )
+        .await;
+    assert!(res.is_err(), "guarded commit must abort when cancellation hook fires");
+
+    let latest = client.pull(&host, Duration::from_secs(5)).await.unwrap();
+    assert!(!latest.is_member(&target), "cancelled commit must not land on relay");
 }

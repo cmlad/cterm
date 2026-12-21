@@ -223,6 +223,36 @@ pub(crate) fn lock_file<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result
     result
 }
 
+/// Non-blocking exclusive `flock` on a private `0600` file. Returns `Ok(Some(file))` holding the
+/// lock until dropped, or `Ok(None)` if another process currently holds it.
+#[cfg(feature = "relay")]
+pub(crate) fn try_lock_file_exclusive(path: &Path) -> Result<Option<fs::File>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("opening lock {}", path.display()))?;
+    check_private(path, false)?;
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: `fd` is an open file descriptor owned by `file`.
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(file));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        return Err(err).with_context(|| format!("try-locking {}", path.display()));
+    }
+}
+
 /// `<node-id> <label…>` lines; blank lines, `#` comments and unparsable ids are skipped.
 pub(crate) fn parse_id_lines(text: &str) -> Vec<(EndpointId, String)> {
     text.lines()

@@ -19,8 +19,23 @@ nonisolated struct MigrationChangedHostIDError: LocalizedError {
     let sshHost: String
     let oldID: String
     let newID: String
+    let previousIDActive: Bool?
+
+    init(sshHost: String, oldID: String, newID: String, previousIDActive: Bool? = nil) {
+        self.sshHost = sshHost
+        self.oldID = oldID
+        self.newID = newID
+        self.previousIDActive = previousIDActive
+    }
+
     var errorDescription: String? {
-        "Host \(sshHost) changed its cterm-net identity from \(RemoteAccess.fingerprint(oldID)) to \(RemoteAccess.fingerprint(newID)). Confirm this replacement before migrating."
+        let activeNote: String
+        if previousIDActive == true {
+            activeNote = " The previous identity is still active in the swarm and can be revoked via Kick."
+        } else {
+            activeNote = ""
+        }
+        return "Host \(sshHost) changed its cterm-net identity from \(RemoteAccess.fingerprint(oldID)) to \(RemoteAccess.fingerprint(newID)).\(activeNote)"
     }
 }
 
@@ -113,8 +128,9 @@ final class RemoteAccess {
     /// an old UserDefaults preference at launch).
     private var pendingServesChange: Bool?
     private var reconcilingServes = false
-    /// Window-independent tracking of approved joiners whose final ACK has not yet been confirmed.
-    private(set) var outstandingApprovedJoin: PendingJoin?
+    /// Window-independent tracking of approved joiners whose final ACK has not yet been confirmed,
+    /// keyed by EndpointId so a later approval never overwrites an earlier unsettled one.
+    private(set) var outstandingApprovedJoins: [String: PendingJoin] = [:]
 
     var localName: String { Host.current().localizedName ?? ProcessInfo.processInfo.hostName }
 
@@ -137,10 +153,33 @@ final class RemoteAccess {
     }
 
     private var migrationStatePath: String { statePath("migration-state.json") }
+    private var pendingLinuxPath: String { statePath("pending-linux.json") }
+
+    var stagedMigrationState: MigrationState? { loadMigrationState() }
 
     private func loadMigrationState() -> MigrationState? {
         guard let data = FileManager.default.contents(atPath: migrationStatePath) else { return nil }
         return try? JSONDecoder().decode(MigrationState.self, from: data)
+    }
+
+    private func loadPendingLinuxAdditions() -> [String: String] {
+        guard let data = FileManager.default.contents(atPath: pendingLinuxPath),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func savePendingLinuxAdditions(_ map: [String: String]) {
+        let fm = FileManager.default
+        if map.isEmpty {
+            try? fm.removeItem(atPath: pendingLinuxPath)
+            return
+        }
+        if let data = try? JSONEncoder().encode(map) {
+            try? data.write(to: URL(fileURLWithPath: pendingLinuxPath), options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: pendingLinuxPath)
+        }
     }
 
     var isSwarmEnabled: Bool {
@@ -586,11 +625,36 @@ final class RemoteAccess {
     }
 
     func recordApprovedJoin(_ pending: PendingJoin) {
-        outstandingApprovedJoin = pending
+        outstandingApprovedJoins[pending.id] = pending
     }
 
-    func clearOutstandingApprovedJoin() {
-        outstandingApprovedJoin = nil
+    func clearOutstandingApprovedJoin(id: String) {
+        outstandingApprovedJoins.removeValue(forKey: id)
+    }
+
+    /// Reconciles all unsettled approved joins against a strict fresh relay status.
+    /// Returns a human-readable warning/summary if any unsettled approval was admitted or remains unknown.
+    func reconcileOutstandingApprovedJoins() async -> String? {
+        guard !outstandingApprovedJoins.isEmpty else { return nil }
+        let pending = Array(outstandingApprovedJoins.values)
+        do {
+            let fresh = try await fetchStrictSwarmStatus(timeoutMs: 5000)
+            let activeIDs = Set((fresh.members ?? []).map(\.id))
+            var admittedMsgs: [String] = []
+            for p in pending {
+                outstandingApprovedJoins.removeValue(forKey: p.id)
+                if activeIDs.contains(p.id) {
+                    admittedMsgs.append("\(p.label) (\(Self.fingerprint(p.id)))")
+                }
+            }
+            if !admittedMsgs.isEmpty {
+                return "\(admittedMsgs.joined(separator: ", ")) was admitted to the swarm (final confirmation was lost). Kick it below if unintended."
+            }
+            return nil
+        } catch {
+            let list = pending.map { "\($0.label) (\(Self.fingerprint($0.id)))" }.joined(separator: ", ")
+            return "Admission outcome for \(list) is unknown (relay unreachable). Check Swarm Members once the relay is reachable and Kick if unintended."
+        }
     }
 
     func decideJoinOffer(secret: String, id: String, approve: Bool) async throws {
@@ -611,10 +675,11 @@ final class RemoteAccess {
     func joinSwarm(code rawCode: String, expectedInviterID: String? = nil, serves: Bool) async throws -> SwarmStatus {
         let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
         // Clear any prior hosting preference & stop local serve BEFORE activating swarm when opted out.
+        // Never suppress a failed stopServe() during a client-only join.
         if !serves {
+            try await stopServe()
             UserDefaults.standard.set(false, forKey: Self.hostingKey)
             pendingServesChange = nil
-            try? await stopServe()
         }
         var args = ["pair", code, "--label", localName]
         if serves { args.append("--serves") }
@@ -629,9 +694,9 @@ final class RemoteAccess {
         UserDefaults.standard.set(serves, forKey: Self.hostingKey)
         pendingServesChange = nil
         if serves {
-            try? await restartServe()
+            try await restartServe()
         } else {
-            try? await stopServe()
+            try await stopServe()
         }
         applySwarmStatus(status)
         startSwarmWatcher()
@@ -755,8 +820,16 @@ final class RemoteAccess {
         return nil
     }
 
-    /// Adds a Linux server to the swarm (idempotent on retry) and seeds its `swarm.log` over SSH.
-    func enableLinuxHost(sshHost rawHost: String, onStatus: @escaping (String) -> Void) async throws -> MuxPeerHost {
+    /// Adds a Linux server to the swarm (binding retries to the attempted ID, pinning and verifying
+    /// the effective systemd unit + running daemon `--state-dir`).
+    func enableLinuxHost(
+        sshHost rawHost: String,
+        confirmedChange: ConfirmedHostIDChange? = nil,
+        onStatus: @escaping (String) -> Void
+    ) async throws -> MuxPeerHost {
+        if migrationMode == .migrationInProgress {
+            throw RemoteAccessError("Finish or resume the in-progress swarm migration before adding new Linux servers.")
+        }
         let host = try MuxHostValidation.validateSshHost(rawHost)
         guard let relay = relayURL else { throw RemoteAccessError("Set up the relay first.") }
         guard let caData = FileManager.default.contents(atPath: statePath("relay-ca.der")) else {
@@ -772,7 +845,28 @@ final class RemoteAccess {
             let hostID = try await Self.ssh(host, "\(netWithDir) use-relay \(Self.shellQuote(relay)) \(ca) && \(netWithDir) id")
             try Self.requireNodeID(hostID)
             let fp = Self.fingerprint(hostID)
+
             await refreshSwarmStatus(refresh: true)
+            var pendingMap = loadPendingLinuxAdditions()
+            let savedID = legacyPairedHosts.first(where: { $0.sshHost == host })?.id
+            let previousID = pendingMap[host] ?? savedID
+            if let previousID, previousID != hostID {
+                let expected = ConfirmedHostIDChange(sshHost: host, previousID: previousID, replacementID: hostID)
+                if confirmedChange != expected {
+                    let prevActive = latestSwarmStatus?.members?.contains(where: { $0.id == previousID }) == true
+                    throw MigrationChangedHostIDError(
+                        sshHost: host,
+                        oldID: previousID,
+                        newID: hostID,
+                        previousIDActive: prevActive
+                    )
+                }
+            }
+
+            // Persist attempted ID before submitting admission so retries stay bound to it.
+            pendingMap[host] = hostID
+            savePendingLinuxAdditions(pendingMap)
+
             let wasAlreadyMember = latestSwarmStatus?.members?.contains(where: { $0.id == hostID }) == true
             onStatus("Admitting \(host) (\(fp)) to the swarm…")
             do {
@@ -786,6 +880,8 @@ final class RemoteAccess {
                     if fresh.members?.contains(where: { $0.id == hostID }) == true {
                         throw RemoteAccessError("\(host) (\(fp)) was admitted to the swarm despite a lost reply (\(error.localizedDescription)). Retry setup safely or revoke it via Kick in Swarm Members.")
                     }
+                    pendingMap.removeValue(forKey: host)
+                    savePendingLinuxAdditions(pendingMap)
                     throw error
                 }
                 throw RemoteAccessError("Admission outcome for \(host) (\(fp)) is uncertain (\(error.localizedDescription)) and the relay could not be reached to confirm. Check Swarm Members once the relay is reachable and Kick it if unintended.")
@@ -795,20 +891,17 @@ final class RemoteAccess {
             }
             let logText = String(decoding: logBytes, as: UTF8.self)
             do {
-                onStatus("Installing swarm state and starting cterm-net on \(host)…")
-                _ = try await Self.ssh(host, "\(netWithDir) swarm install-log", stdin: logText)
-                let unit = MuxSshRemoteScripts.linuxUserUnit(
-                    description: "cterm remote access",
-                    command: "cterm-net --state-dir \(Self.shellQuote(remoteStateDir)) serve"
-                )
-                _ = try await Self.ssh(host, "/bin/sh -s", stdin: MuxSshRemoteScripts.linuxUserUnitInstallCommand(name: "cterm-net", unit: unit))
-                _ = try await Self.ssh(host, "systemctl --user restart cterm-net && systemctl --user is-active cterm-net")
+                onStatus("Installing swarm state and verifying cterm-net service on \(host)…")
+                _ = try await Self.ssh(host, "\(netWithDir) swarm install-log --expect-self \(hostID)", stdin: logText)
+                try await Self.installAndVerifyLinuxNetService(on: host, stateDir: remoteStateDir)
             } catch {
                 if wasAlreadyMember {
                     throw RemoteAccessError("Failed configuring \(host) (\(fp)): \(error.localizedDescription). Retry safely; existing membership was not revoked.")
                 }
                 throw RemoteAccessError("\(host) (\(fp)) was already admitted to the swarm, but remote setup failed (\(error.localizedDescription)). You can retry safely or revoke it via Kick in Swarm Members.")
             }
+            pendingMap.removeValue(forKey: host)
+            savePendingLinuxAdditions(pendingMap)
             return MuxPeerHost(id: hostID, name: host, addrs: [], sshHost: host)
         }
 
@@ -944,7 +1037,8 @@ final class RemoteAccess {
             state = built
         }
 
-        // Stage 2: Disable legacy admission on all serving nodes (Linux hosts + this Mac) with pinned --state-dir.
+        // Stage 2: Disable legacy admission on all serving nodes (Linux hosts + this Mac) with
+        // `--expect-self`, pinned `--state-dir`, and effective systemd unit + MainPID verification.
         for target in state.linuxTargets {
             let remoteDir: String
             if let pinned = target.stateDir, !pinned.isEmpty {
@@ -954,13 +1048,12 @@ final class RemoteAccess {
             }
             let netWithDir = "\(Self.remoteNet) --state-dir \(Self.shellQuote(remoteDir))"
             onStatus("Switching \(target.sshHost) to swarm mode…")
-            _ = try await Self.ssh(target.sshHost, "\(netWithDir) swarm install-log", stdin: state.genesisLog)
-            let unit = MuxSshRemoteScripts.linuxUserUnit(
-                description: "cterm remote access",
-                command: "cterm-net --state-dir \(Self.shellQuote(remoteDir)) serve"
+            _ = try await Self.ssh(
+                target.sshHost,
+                "\(netWithDir) swarm install-log --expect-self \(target.id)",
+                stdin: state.genesisLog
             )
-            _ = try await Self.ssh(target.sshHost, "/bin/sh -s", stdin: MuxSshRemoteScripts.linuxUserUnitInstallCommand(name: "cterm-net", unit: unit))
-            _ = try await Self.ssh(target.sshHost, "systemctl --user restart cterm-net && systemctl --user is-active cterm-net")
+            try await Self.installAndVerifyLinuxNetService(on: target.sshHost, stateDir: remoteDir)
         }
         onStatus("Switching this Mac to swarm mode…")
         _ = try await net(["swarm", "install-log"], stdin: Data(state.genesisLog.utf8))
@@ -1054,6 +1147,65 @@ final class RemoteAccess {
             throw RemoteAccessError("Could not resolve absolute remote state directory on \(host): got \(dir)")
         }
         return dir
+    }
+
+    /// Writes `cterm-net.service` into systemd's effective user configuration directory (failing on
+    /// any reload/enable/restart error) and verifies ActiveState, FragmentPath, and MainPID args.
+    nonisolated static func installAndVerifyLinuxNetService(on host: String, stateDir: String) async throws {
+        let userConfigDir = try await ssh(
+            host,
+            #"sh -c 'systemd-path user-configuration 2>/dev/null || printf %s "${XDG_CONFIG_HOME:-$HOME/.config}"'"#
+        )
+        guard userConfigDir.hasPrefix("/") else {
+            throw RemoteAccessError("Could not resolve systemd user-configuration directory on \(host): got \(userConfigDir)")
+        }
+        let unitDir = "\(userConfigDir)/systemd/user"
+        let unitPath = "\(unitDir)/cterm-net.service"
+        let unitContent = MuxSshRemoteScripts.linuxUserUnit(
+            description: "cterm remote access",
+            command: "cterm-net --state-dir \(shellQuote(stateDir)) serve"
+        )
+        let installScript = """
+        set -e
+        mkdir -p \(shellQuote(unitDir))
+        cat > \(shellQuote(unitPath)) <<'CTERM_UNIT_EOF'
+        \(unitContent)
+        CTERM_UNIT_EOF
+        systemctl --user daemon-reload
+        systemctl --user enable cterm-net
+        systemctl --user restart cterm-net
+        """
+        _ = try await ssh(host, "/bin/sh -s", stdin: installScript)
+
+        let showOut = try await ssh(
+            host,
+            "systemctl --user show cterm-net -p ActiveState -p FragmentPath -p MainPID --value"
+        )
+        let parts = showOut.split(separator: "\n", omittingEmptySubsequences: false).map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard parts.count >= 3 else {
+            throw RemoteAccessError("Unexpected systemd status for cterm-net on \(host): \(showOut)")
+        }
+        let activeState = parts[0]
+        let fragmentPath = parts[1]
+        let mainPID = parts[2]
+        guard activeState == "active" else {
+            throw RemoteAccessError("cterm-net service on \(host) is \(activeState), expected active.")
+        }
+        guard fragmentPath == unitPath else {
+            throw RemoteAccessError("cterm-net on \(host) loaded unexpected unit \(fragmentPath) instead of \(unitPath).")
+        }
+        guard let pid = Int(mainPID), pid > 0 else {
+            throw RemoteAccessError("cterm-net on \(host) has invalid MainPID \(mainPID).")
+        }
+        let cmdline = try await ssh(
+            host,
+            "sh -c 'if [ -r /proc/\(pid)/cmdline ]; then tr \"\\0\" \" \" < /proc/\(pid)/cmdline; else ps -o args= -p \(pid); fi'"
+        )
+        guard cmdline.contains("--state-dir \(stateDir)") else {
+            throw RemoteAccessError("Running cterm-net daemon (PID \(pid)) on \(host) is not using pinned --state-dir \(stateDir) (got: \(cmdline)).")
+        }
     }
 
     nonisolated static func shellQuote(_ value: String) -> String {

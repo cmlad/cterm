@@ -520,8 +520,27 @@ pub fn save_state_swarm_monotonic(
 /// Verifies `log_bytes`, merges monotonically into `swarm.log`, ensures relay config is set, and
 /// durably writes `swarm.enabled`.
 pub fn install_verified_log(state: &StateDir, log_bytes: &[u8]) -> Result<VerifiedSwarm> {
+    install_verified_log_expecting(state, log_bytes, None)
+}
+
+/// Like `install_verified_log`, optionally asserting that this machine's `node.key` equals
+/// `expect_self` and that `expect_self` is an active member in `log_bytes` before writing anything.
+pub fn install_verified_log_expecting(
+    state: &StateDir,
+    log_bytes: &[u8],
+    expect_self: Option<EndpointId>,
+) -> Result<VerifiedSwarm> {
     let incoming = verify_log(log_bytes, None).context("verifying incoming swarm.log")?;
     let ca_der = incoming.relay.ca_der()?;
+    if let Some(expected) = expect_self {
+        let actual = state.node_key()?.public();
+        if actual != expected {
+            bail!("local node id {actual} does not match --expect-self {expected}");
+        }
+        if !incoming.is_member(&expected) {
+            bail!("expected node id {expected} is not an active member of the incoming swarm.log");
+        }
+    }
     state.with_lock("swarm.lock", || {
         let merged = save_state_swarm_monotonic_unlocked(state, &incoming)?;
         state.set_relay(&merged.relay.url, &ca_der)?;
@@ -824,5 +843,25 @@ mod tests {
         assert!(state.path("authorized_devices").exists());
         install_verified_log(&state, &serialize_log(&s1.entries).unwrap()).unwrap();
         assert!(!state.path("authorized_devices").exists());
+    }
+
+    #[test]
+    fn install_verified_log_expect_self_rejects_mismatch_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::open(dir.path().join("remote")).unwrap();
+        let founder = SecretKey::generate();
+        let s1 = create_genesis(&founder, "mac1", true, test_relay(), vec![]).unwrap();
+        let bytes = serialize_log(&s1.entries).unwrap();
+
+        // Wrong expect_self fails without creating swarm.log or swarm.enabled.
+        assert!(install_verified_log_expecting(&state, &bytes, Some(founder.public())).is_err());
+        assert!(!state.path("swarm.log").exists());
+        assert!(!state.path("swarm.enabled").exists());
+
+        // Matching local key that is NOT in swarm.log also fails without writing.
+        let local_id = state.node_key().unwrap().public();
+        assert!(install_verified_log_expecting(&state, &bytes, Some(local_id)).is_err());
+        assert!(!state.path("swarm.log").exists());
+        assert!(!state.path("swarm.enabled").exists());
     }
 }
