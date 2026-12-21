@@ -479,9 +479,12 @@ final class UiSnapshotTests: XCTestCase {
     }
 
     func testSnapshotTabBarRemoteServer() throws {
+        let routes: [ServerRoute?] = [.ssh, .relay, .direct, nil]
         for tint in 0..<TabBarPalette.tintCount {
             let tabBar = TabBarView(frame: NSRect(x: 0, y: 0, width: 600, height: 28))
             tabBar.serverName = "gpu-node-04"
+            tabBar.serverRoute = routes[tint % routes.count]
+            tabBar.serverNeedsUpdate = tint < 3
             tabBar.serverTint = tint
             let items: [TabBarView.Item] = [
                 .init(title: "zsh ~", isSelected: true, isMaximized: false),

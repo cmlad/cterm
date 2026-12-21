@@ -176,6 +176,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         tabBarView.serverName = serverLabel?.text
         tabBarView.serverToolTip = serverLabel?.toolTip
         tabBarView.serverRoute = session.muxClient.route
+        tabBarView.serverNeedsUpdate = session.serverOutdated
         applyServerTint()
         refreshTabBar()
     }
@@ -287,6 +288,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         tabBarView.serverName = serverLabel?.text
         tabBarView.serverToolTip = serverLabel?.toolTip
         tabBarView.serverRoute = session.muxClient.route
+        tabBarView.serverNeedsUpdate = session.serverOutdated
         tabBarView.serverTint = session.remoteHost.map(TabBarPalette.tint(forHost:))
         self.tabBarView = tabBarView
         self.tabBarAccessory = TabBarAccessoryViewController(tabBarView: tabBarView)

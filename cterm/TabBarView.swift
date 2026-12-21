@@ -63,7 +63,8 @@ final class TabBarView: NSView {
     private var dropIndicatorIndex: Int?
     private let serverLabel: NSTextField
     private let serverRouteIcon: NSImageView
-    private static let serverRouteIconSize: CGFloat = 13
+    private let serverUpdateIcon: NSImageView
+    private static let serverIconSize: CGFloat = 13
     /// Shows each tab's cmd+option+number shortcut next to its close button.
     var showsShortcutHints = false {
         didSet {
@@ -98,7 +99,7 @@ final class TabBarView: NSView {
         didSet {
             guard serverRoute != oldValue else { return }
             let symbol: (name: String, toolTip: String)? = switch serverRoute {
-            case .ssh: ("terminal", "Connected over SSH")
+            case .ssh: ("key.fill", "Connected over SSH")
             case .relay: ("point.3.filled.connected.trianglepath.dotted", "Connected through the relay")
             case .direct: ("bolt.horizontal.fill", "Connected directly")
             case nil: nil
@@ -111,22 +112,35 @@ final class TabBarView: NSView {
         }
     }
 
+    /// Shows an upgrade icon after the server name/route when the remote daemon is outdated.
+    var serverNeedsUpdate = false {
+        didSet {
+            guard serverNeedsUpdate != oldValue else { return }
+            updateTabsOrigin()
+        }
+    }
+
     private func updateTabsOrigin() {
         serverRouteIcon.isHidden = serverName == nil || serverRouteIcon.image == nil
+        serverUpdateIcon.isHidden = serverName == nil || !serverNeedsUpdate
         guard serverName != nil else {
             tabsOriginX = Self.leadingPadding
             needsLayout = true
             return
         }
         var width = ceil(serverLabel.fittingSize.width)
-        if !serverRouteIcon.isHidden { width += 4 + Self.serverRouteIconSize }
+        if !serverRouteIcon.isHidden { width += 4 + Self.serverIconSize }
+        if !serverUpdateIcon.isHidden { width += 4 + Self.serverIconSize }
         tabsOriginX = Self.leadingPadding + width + 8
         needsLayout = true
     }
 
     var serverToolTip: String? {
         get { serverLabel.toolTip }
-        set { serverLabel.toolTip = newValue }
+        set {
+            serverLabel.toolTip = newValue
+            serverUpdateIcon.toolTip = newValue
+        }
     }
 
     override init(frame frameRect: NSRect) {
@@ -135,11 +149,20 @@ final class TabBarView: NSView {
         serverLabel.textColor = .white
         serverLabel.lineBreakMode = .byClipping
         serverLabel.isHidden = true
-        serverRouteIcon = NonInteractiveImageView()
+        serverRouteIcon = ServerBadgeImageView()
         serverRouteIcon.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
         serverRouteIcon.contentTintColor = .white
         serverRouteIcon.imageScaling = .scaleProportionallyDown
         serverRouteIcon.isHidden = true
+        serverUpdateIcon = ServerBadgeImageView()
+        serverUpdateIcon.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
+        serverUpdateIcon.contentTintColor = .white
+        serverUpdateIcon.imageScaling = .scaleProportionallyDown
+        serverUpdateIcon.image = NSImage(
+            systemSymbolName: "chevron.up.2",
+            accessibilityDescription: "Server update available"
+        )
+        serverUpdateIcon.isHidden = true
         dropIndicator = NSView()
         dropIndicator.wantsLayer = true
         dropIndicator.layer?.backgroundColor = NSColor(
@@ -153,6 +176,7 @@ final class TabBarView: NSView {
         wantsLayer = true
         addSubview(serverLabel)
         addSubview(serverRouteIcon)
+        addSubview(serverUpdateIcon)
         addSubview(dropIndicator)
     }
     @available(*, unavailable)
@@ -262,13 +286,16 @@ final class TabBarView: NSView {
                 width: ceil(size.width),
                 height: ceil(size.height)
             )
-            let iconSize = Self.serverRouteIconSize
-            serverRouteIcon.frame = NSRect(
-                x: serverLabel.frame.maxX + 4,
-                y: floor((bounds.height - iconSize) / 2),
-                width: iconSize,
-                height: iconSize
-            )
+            var cursorX = serverLabel.frame.maxX
+            let iconSize = Self.serverIconSize
+            let iconY = floor((bounds.height - iconSize) / 2)
+            if !serverRouteIcon.isHidden {
+                serverRouteIcon.frame = NSRect(x: cursorX + 4, y: iconY, width: iconSize, height: iconSize)
+                cursorX = serverRouteIcon.frame.maxX
+            }
+            if !serverUpdateIcon.isHidden {
+                serverUpdateIcon.frame = NSRect(x: cursorX + 4, y: iconY, width: iconSize, height: iconSize)
+            }
         }
         guard !itemViews.isEmpty else { return }
         let height = bounds.height
@@ -414,6 +441,10 @@ final class TabBarView: NSView {
 @MainActor
 private final class NonInteractiveImageView: NSImageView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private final class ServerBadgeImageView: NSImageView {
+    override var mouseDownCanMoveWindow: Bool { true }
 }
 
 /// Title-bar colors. Remote-server windows are tinted so they are recognizable at a glance; the tint's

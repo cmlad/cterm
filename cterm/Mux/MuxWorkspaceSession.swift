@@ -822,12 +822,12 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         muxAttachReady && muxClient.serverBuild != MuxProtocolVersion.daemonBuildTag
     }
 
-    /// Tab-bar server label; a trailing `*` marks a remote server that needs a restart to update.
+    /// Tab-bar server label; `toolTip` is set when a remote server needs a restart to update.
     var serverLabel: (text: String, toolTip: String?)? {
         guard let remoteHost else { return nil }
         guard serverOutdated else { return (remoteHost, nil) }
         return (
-            "\(remoteHost) *",
+            remoteHost,
             """
             \(remoteHost) is running \(muxClient.serverBuild ?? "an older cterm-mux"); \
             this cTerm ships \(MuxProtocolVersion.daemonBuildTag). cTerm never restarts a running \
