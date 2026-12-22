@@ -1075,7 +1075,7 @@ extension TspSurfaceView {
         let iconView = NSImageView()
         iconView.translatesAutoresizingMaskIntoConstraints = false
         if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Speech to text") {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 20, weight: .regular)
+            let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
             iconView.image = img.withSymbolConfiguration(cfg) ?? img
         }
         let restBg: NSColor
@@ -1102,7 +1102,7 @@ extension TspSurfaceView {
 
         box.addSubview(iconView)
         NSLayoutConstraint.activate([
-            box.widthAnchor.constraint(equalToConstant: 48),
+            box.widthAnchor.constraint(equalToConstant: 38),
             box.heightAnchor.constraint(equalToConstant: 78),
             iconView.centerXAnchor.constraint(equalTo: box.centerXAnchor),
             iconView.centerYAnchor.constraint(equalTo: box.centerYAnchor),
@@ -1287,7 +1287,7 @@ extension TspSurfaceView {
         iconView.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(iconView)
         NSLayoutConstraint.activate([
-            box.widthAnchor.constraint(equalToConstant: 48),
+            box.widthAnchor.constraint(equalToConstant: 38),
             box.heightAnchor.constraint(equalToConstant: 78),
             iconView.centerXAnchor.constraint(equalTo: box.centerXAnchor),
             iconView.centerYAnchor.constraint(equalTo: box.centerYAnchor),
