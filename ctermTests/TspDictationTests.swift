@@ -314,6 +314,14 @@ final class TspDictationTests: XCTestCase {
 
     @MainActor
     func testAnchoredPartialsEchoesAndInvalidation() throws {
+        let emptyEditor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 78))
+        emptyEditor.activeSurfaceId = "s:empty"
+        emptyEditor.activeNodeId = "input"
+        emptyEditor.applyDictationPartial(sessionID: 99, text: "Can you hear this?")
+        let firstAttrs = emptyEditor.textStorage?.attributes(at: 0, effectiveRange: nil)
+        XCTAssertEqual(firstAttrs?[.foregroundColor] as? NSColor, TspPalette.fg)
+        XCTAssertEqual((firstAttrs?[.font] as? NSFont)?.pointSize ?? 0, 14, accuracy: 0.1)
+
         let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 78))
         editor.activeSurfaceId = "s:1"
         editor.activeNodeId = "input"

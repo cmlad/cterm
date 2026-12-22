@@ -758,10 +758,16 @@ final class UiSnapshotTests: XCTestCase {
         view.applyNativeDictationState(.idle)
         view.renderNow()
         try renderAndAudit(name: "tsp_composer_native_dictation_idle", view: view, window: window)
+        let micFrameIdle = view.nativeDictationMicBox?.convert(view.nativeDictationMicBox?.bounds ?? .zero, to: view) ?? .zero
+        XCTAssertGreaterThan(micFrameIdle.height, 0)
 
         let startedAt = ProcessInfo.processInfo.systemUptime - 14.0
         view.applyNativeDictationState(.recording(level: 0.72, startedAtUptime: startedAt, partialPreview: ""))
         try renderAndAudit(name: "tsp_composer_native_dictation_recording", view: view, window: window)
+        let micFrameRecording = view.nativeDictationMicBox?.convert(view.nativeDictationMicBox?.bounds ?? .zero, to: view) ?? .zero
+        XCTAssertEqual(micFrameIdle.origin.y, micFrameRecording.origin.y, accuracy: 0.5,
+                       "Composer box must not jump vertically when dictation starts")
+        XCTAssertEqual(micFrameIdle.height, micFrameRecording.height, accuracy: 0.5)
 
         // Narrow-width (560pt) stability check across token-rate updates: footer pill must not shift and must pass ViewLayoutAudit.
         let narrowWindow = makeOffscreenWindow(width: 560, height: 220, contentView: view)

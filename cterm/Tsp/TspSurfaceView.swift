@@ -2093,7 +2093,7 @@ final class TspSurfaceView: NSView {
         let text = TspTextFormatter.formatDuration(elapsedMs, clock: true)
         if label.stringValue != text {
             label.attributedStringValue = NSAttributedString(string: text, attributes: [
-                .font: TspPalette.digitFont(size: 11.5, weight: .medium),
+                .font: TspPalette.digitFont(size: 13.5, weight: .regular),
                 .foregroundColor: TspPalette.error,
             ])
         }

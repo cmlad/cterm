@@ -313,7 +313,7 @@ final class TspEditorTextView: NSTextView {
             isApplyingDictationEdit = true
             defer { isApplyingDictationEdit = false }
             if shouldChangeText(in: range, replacementString: restore) {
-                textStorage?.replaceCharacters(in: range, with: restore)
+                replaceDictationText(in: range, with: restore)
                 if anchor.replacedSelectionText != nil {
                     setSelectedRange(NSRange(location: start, length: restoreLen))
                     didChangeText()
@@ -336,10 +336,12 @@ final class TspEditorTextView: NSTextView {
         isApplyingDictationEdit = true
         defer { isApplyingDictationEdit = false }
         if shouldChangeText(in: range, replacementString: inserted) {
-            textStorage?.replaceCharacters(in: range, with: inserted)
+            replaceDictationText(in: range, with: inserted)
             let newEnd = start + insertedLen
-            setSelectedRange(NSRange(location: newEnd, length: 0))
+            let caretRange = NSRange(location: newEnd, length: 0)
+            setSelectedRange(caretRange)
             didChangeText()
+            scrollRangeToVisible(caretRange)
             if isFinal {
                 anchor.startUtf16 = newEnd
                 anchor.partialLen = 0
@@ -366,7 +368,7 @@ final class TspEditorTextView: NSTextView {
         isApplyingDictationEdit = true
         defer { isApplyingDictationEdit = false }
         if shouldChangeText(in: range, replacementString: restore) {
-            textStorage?.replaceCharacters(in: range, with: restore)
+            replaceDictationText(in: range, with: restore)
             if anchor.replacedSelectionText != nil {
                 setSelectedRange(NSRange(location: start, length: (restore as NSString).length))
             } else {
@@ -374,6 +376,16 @@ final class TspEditorTextView: NSTextView {
             }
             didChangeText()
         }
+    }
+
+    private func replaceDictationText(in range: NSRange, with text: String) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: TspPalette.unscaledBodyFont(size: 14),
+            .foregroundColor: TspPalette.fg,
+            .paragraphStyle: TspPalette.bodyParagraphStyle(lineSpacing: 4),
+        ]
+        textStorage?.replaceCharacters(in: range, with: NSAttributedString(string: text, attributes: attrs))
+        typingAttributes = attrs
     }
 
     func clearDictationAnchor(sessionID: UInt64?, discardPartial: Bool) {

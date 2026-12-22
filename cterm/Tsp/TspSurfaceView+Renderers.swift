@@ -1336,11 +1336,14 @@ extension TspSurfaceView {
 
         let restBg: NSColor
         let borderColor: NSColor
+        var borderless = false
 
         switch state {
         case .recording(let level, let startedAt, _):
-            restBg = TspPalette.error.withAlphaComponent(0.14)
-            borderColor = TspPalette.error.withAlphaComponent(0.38)
+            restBg = .clear
+            borderColor = .clear
+            borderless = true
+            pill.identifier = NSUserInterfaceItemIdentifier("tsp:cterm.dictation.recording")
 
             let wave = TspDictationWaveView()
             wave.translatesAutoresizingMaskIntoConstraints = false
@@ -1352,7 +1355,7 @@ extension TspSurfaceView {
             row.addArrangedSubview(wave)
 
             let clockLbl = makeLabel(NSAttributedString(string: "0:00", attributes: [
-                .font: TspPalette.digitFont(size: 11.5, weight: .medium),
+                .font: TspPalette.digitFont(size: 13.5, weight: .regular),
                 .foregroundColor: TspPalette.error,
             ]), selectable: false, wraps: false)
             clockLbl.setContentHuggingPriority(.required, for: .horizontal)
@@ -1360,64 +1363,6 @@ extension TspSurfaceView {
             updateNativeDictationClockLabel(clockLbl, startedAtUptime: startedAt)
             nativeDictationClockLabel = clockLbl
             row.addArrangedSubview(clockLbl)
-
-            let stopBtn = TspInteractiveBox()
-            stopBtn.translatesAutoresizingMaskIntoConstraints = false
-            stopBtn.setContentHuggingPriority(.required, for: .horizontal)
-            stopBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-            let stopRow = NSStackView()
-            stopRow.translatesAutoresizingMaskIntoConstraints = false
-            stopRow.orientation = .horizontal
-            stopRow.alignment = .centerY
-            stopRow.spacing = 4
-            let stopIcon = NSImageView()
-            stopIcon.translatesAutoresizingMaskIntoConstraints = false
-            if let img = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "Stop") {
-                let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
-                stopIcon.image = img.withSymbolConfiguration(cfg) ?? img
-            }
-            stopIcon.contentTintColor = TspPalette.error
-            stopRow.addArrangedSubview(stopIcon)
-            let stopLbl = makeLabel(NSAttributedString(string: "Stop", attributes: [
-                .font: TspPalette.bodyFont(sans: sans, size: 12, weight: .medium),
-                .foregroundColor: TspPalette.error,
-            ]), selectable: false, wraps: false)
-            stopRow.addArrangedSubview(stopLbl)
-            stopBtn.addSubview(stopRow)
-            NSLayoutConstraint.activate([
-                stopRow.leadingAnchor.constraint(equalTo: stopBtn.leadingAnchor),
-                stopRow.trailingAnchor.constraint(equalTo: stopBtn.trailingAnchor),
-                stopRow.topAnchor.constraint(equalTo: stopBtn.topAnchor),
-                stopRow.bottomAnchor.constraint(equalTo: stopBtn.bottomAnchor),
-            ])
-            stopBtn.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
-            stopBtn.onClick = { [weak self] _ in self?.onStopNativeDictation?() }
-            stopBtn.identifier = NSUserInterfaceItemIdentifier("tsp:cterm.dictation.stop")
-            row.addArrangedSubview(stopBtn)
-
-            let cancelBtn = TspInteractiveBox()
-            cancelBtn.translatesAutoresizingMaskIntoConstraints = false
-            cancelBtn.toolTip = "Cancel dictation"
-            cancelBtn.setContentHuggingPriority(.required, for: .horizontal)
-            cancelBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-            let cancelIcon = NSImageView()
-            cancelIcon.translatesAutoresizingMaskIntoConstraints = false
-            if let img = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Cancel") {
-                let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
-                cancelIcon.image = img.withSymbolConfiguration(cfg) ?? img
-            }
-            cancelIcon.contentTintColor = TspPalette.muted
-            cancelBtn.addSubview(cancelIcon)
-            NSLayoutConstraint.activate([
-                cancelBtn.widthAnchor.constraint(equalToConstant: 16),
-                cancelBtn.heightAnchor.constraint(equalToConstant: 16),
-                cancelIcon.centerXAnchor.constraint(equalTo: cancelBtn.centerXAnchor),
-                cancelIcon.centerYAnchor.constraint(equalTo: cancelBtn.centerYAnchor),
-            ])
-            cancelBtn.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
-            cancelBtn.onClick = { [weak self] _ in self?.onCancelNativeDictation?() }
-            cancelBtn.identifier = NSUserInterfaceItemIdentifier("tsp:cterm.dictation.cancel")
-            row.addArrangedSubview(cancelBtn)
 
         case .downloading(let progress):
             restBg = TspPalette.fg.withAlphaComponent(0.06)
@@ -1472,13 +1417,14 @@ extension TspSurfaceView {
         }
 
         pill.layer?.backgroundColor = restBg.cgColor
-        pill.layer?.borderWidth = 1
+        pill.layer?.borderWidth = borderless ? 0 : 1
         pill.layer?.borderColor = borderColor.cgColor
+        let hPad: CGFloat = borderless ? 0 : 8
         pill.addSubview(row)
         NSLayoutConstraint.activate([
             pill.heightAnchor.constraint(equalToConstant: 22),
-            row.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 8),
-            row.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8),
+            row.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: hPad),
+            row.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -hPad),
             row.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
         ])
         return pill
@@ -1540,8 +1486,10 @@ extension TspSurfaceView {
         row.spacing = 16
         // Keep vertical edgeInsets symmetric on a `.centerY`-aligned NSStackView so AppKit's
         // equal-priority Min.Top / Min.Bottom constraints never become ambiguous (±6pt jitter);
-        // top spacing is applied via the outer wrapper below.
+        // top spacing is applied via the outer wrapper below. Reserve the 22pt height of the
+        // dictation pill so toggling dictation never shifts the composer box vertically.
         row.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+        row.heightAnchor.constraint(greaterThanOrEqualToConstant: 22).isActive = true
         row.setClippingResistancePriority(.init(240), for: .horizontal)
         row.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 

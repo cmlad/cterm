@@ -3542,7 +3542,7 @@ final class ControlServerTests: XCTestCase {
         XCTAssertEqual(tspTree["ok"] as? Bool, true)
         let tspTreeJson = String(data: try JSONSerialization.data(withJSONObject: tspTree), encoding: .utf8) ?? ""
         XCTAssertTrue(tspTreeJson.contains("tsp:cterm.dictation.mic"), "Native mic button must be mounted")
-        XCTAssertFalse(tspTreeJson.contains("tsp:cterm.dictation.stop"), "Dictation must not enter recording under --no-activate")
+        XCTAssertFalse(tspTreeJson.contains("tsp:cterm.dictation.recording"), "Dictation must not enter recording under --no-activate")
 
         let ping = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "ping"])
         XCTAssertEqual(ping["ok"] as? Bool, true)
