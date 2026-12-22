@@ -120,14 +120,14 @@ struct PanePagerView: View {
     }
 
     private var compactHeaderBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Button {
                 dismiss()
             } label: {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(TspIosPalette.fg)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 44, height: 34)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -180,18 +180,19 @@ struct PanePagerView: View {
                             .controlSize(.mini)
                     } else {
                         Image(systemName: "ellipsis")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(TspIosPalette.fg)
                     }
                 }
-                .frame(width: 28, height: 28)
+                .frame(width: 44, height: 34)
                 .contentShape(Rectangle())
             }
-            .disabled(!canMutatePanes)
+            .contentShape(Rectangle())
+            .disabled(!session.isReady || session.isDisplaced)
             .accessibilityLabel("Options")
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
+        .padding(.horizontal, 2)
+        .padding(.vertical, 1)
         .background(TspIosPalette.cardBg)
         .overlay(alignment: .bottom) {
             Divider().background(TspIosPalette.border)
@@ -450,7 +451,7 @@ private struct PaneSwipeGestureInstaller: UIViewRepresentable {
             }
             // Do not hijack drags in the top header bar (e.g. scrolling many pane bubbles).
             let location = pan.location(in: host)
-            if location.y < host.safeAreaInsets.top + 38 {
+            if location.y < host.safeAreaInsets.top + 48 {
                 return false
             }
             let velocity = pan.velocity(in: host)

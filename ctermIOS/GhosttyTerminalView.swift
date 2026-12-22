@@ -27,14 +27,16 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
     private nonisolated(unsafe) var rowIterator: GhosttyRenderStateRowIterator?
     private nonisolated(unsafe) var rowCells: GhosttyRenderStateRowCells?
 
-    private let baseFont = TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: 13, weight: .regular))
-    private let boldFont = TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: 13, weight: .bold))
+    private let baseFont = TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: 12, weight: .regular))
+    private let boldFont = TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: 12, weight: .bold))
     private var cellWidth: CGFloat = 8
     private var cellHeight: CGFloat = 17
     private var fontAscent: CGFloat = 13
     private var lastReportedSize: MuxPaneSize?
     private var scrollAccumulator: CGFloat = 0
     private var stickyCtrl = false
+    private var stickyAlt = false
+    private var stickyShift = false
 
     private lazy var accessoryBar: TerminalAccessoryBar = {
         let bar = TerminalAccessoryBar(frame: CGRect(x: 0, y: 0, width: 320, height: 42))
@@ -44,11 +46,32 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
         bar.onToggleCtrl = { [weak self] enabled in
             self?.stickyCtrl = enabled
         }
+        bar.onToggleAlt = { [weak self] enabled in
+            self?.stickyAlt = enabled
+        }
+        bar.onToggleShift = { [weak self] enabled in
+            self?.stickyShift = enabled
+        }
         bar.onDismissKeyboard = { [weak self] in
             self?.resignFirstResponder()
         }
         return bar
     }()
+
+    private func clearStickyModifiers() {
+        if stickyCtrl {
+            stickyCtrl = false
+            accessoryBar.setCtrlActive(false)
+        }
+        if stickyAlt {
+            stickyAlt = false
+            accessoryBar.setAltActive(false)
+        }
+        if stickyShift {
+            stickyShift = false
+            accessoryBar.setShiftActive(false)
+        }
+    }
 
     override var inputAccessoryView: UIView? { pane?.isExited == true ? nil : accessoryBar }
     override var canBecomeFirstResponder: Bool { pane?.isExited != true }
@@ -392,19 +415,39 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
     // MARK: - UIKeyInput & Hardware Keyboard
 
     func insertText(_ text: String) {
-        if stickyCtrl, text.count == 1, let ascii = text.lowercased().utf8.first {
-            stickyCtrl = false
-            accessoryBar.setCtrlActive(false)
-            if ascii >= UInt8(ascii: "a") && ascii <= UInt8(ascii: "z") {
-                pane?.sendTerminalInput(Data([ascii - UInt8(ascii: "a") + 1]))
-                return
-            }
-        }
         if text == "\n" {
-            pane?.sendTerminalInput(Data([0x0D]))
+            if stickyCtrl || stickyAlt || stickyShift {
+                sendSpecialKey(GHOSTTY_KEY_ENTER)
+            } else {
+                pane?.sendTerminalInput(Data([0x0D]))
+            }
             return
         }
-        pane?.sendTerminalInput(Data(text.utf8))
+
+        let ctrl = stickyCtrl
+        let alt = stickyAlt
+        let shift = stickyShift
+        if ctrl || alt || shift {
+            clearStickyModifiers()
+        }
+
+        if ctrl, text.count == 1, let ascii = text.lowercased().utf8.first,
+           ascii >= UInt8(ascii: "a"), ascii <= UInt8(ascii: "z") {
+            let ctrlByte = ascii - UInt8(ascii: "a") + 1
+            let payload = alt ? Data([0x1B, ctrlByte]) : Data([ctrlByte])
+            pane?.sendTerminalInput(payload)
+            return
+        }
+
+        let effectiveText = shift ? text.uppercased() : text
+        if alt {
+            var payload = Data([0x1B])
+            payload.append(contentsOf: effectiveText.utf8)
+            pane?.sendTerminalInput(payload)
+            return
+        }
+
+        pane?.sendTerminalInput(Data(effectiveText.utf8))
     }
 
     func deleteBackward() {
@@ -473,10 +516,11 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
         ghostty_key_event_set_action(event, GHOSTTY_KEY_ACTION_PRESS)
         ghostty_key_event_set_key(event, key)
         var mods: GhosttyMods = 0
-        if stickyCtrl {
-            mods |= GhosttyMods(GHOSTTY_MODS_CTRL)
-            stickyCtrl = false
-            accessoryBar.setCtrlActive(false)
+        if stickyCtrl { mods |= GhosttyMods(GHOSTTY_MODS_CTRL) }
+        if stickyAlt { mods |= GhosttyMods(GHOSTTY_MODS_ALT) }
+        if stickyShift { mods |= GhosttyMods(GHOSTTY_MODS_SHIFT) }
+        if mods != 0 {
+            clearStickyModifiers()
         }
         ghostty_key_event_set_mods(event, mods)
 
@@ -547,23 +591,29 @@ extension GhosttyTerminalUIView: UIGestureRecognizerDelegate {
 private final class TerminalAccessoryBar: UIInputView {
     var onSendKey: ((GhosttyKey) -> Void)?
     var onToggleCtrl: ((Bool) -> Void)?
+    var onToggleAlt: ((Bool) -> Void)?
+    var onToggleShift: ((Bool) -> Void)?
     var onDismissKeyboard: (() -> Void)?
 
     private var ctrlActive = false
+    private var altActive = false
+    private var shiftActive = false
     private let ctrlButton = UIButton(type: .system)
+    private let altButton = UIButton(type: .system)
+    private let shiftButton = UIButton(type: .system)
 
     init(frame: CGRect) {
         super.init(frame: frame, inputViewStyle: .keyboard)
         allowsSelfSizing = true
         let stack = UIStackView()
         stack.axis = .horizontal
-        stack.spacing = 6
+        stack.spacing = 4
         stack.distribution = .fillEqually
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 6),
-            stack.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -6),
+            stack.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 4),
+            stack.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -4),
             stack.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
         ])
@@ -579,11 +629,32 @@ private final class TerminalAccessoryBar: UIInputView {
         }, for: .touchUpInside)
         stack.addArrangedSubview(ctrlButton)
 
+        styleButton(altButton, title: "Alt")
+        altButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.setAltActive(!self.altActive)
+            self.onToggleAlt?(self.altActive)
+        }, for: .touchUpInside)
+        stack.addArrangedSubview(altButton)
+
+        styleButton(shiftButton, title: "Shift")
+        shiftButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.setShiftActive(!self.shiftActive)
+            self.onToggleShift?(self.shiftActive)
+        }, for: .touchUpInside)
+        stack.addArrangedSubview(shiftButton)
+
         stack.addArrangedSubview(makeKeyButton("↑") { [weak self] in self?.onSendKey?(GHOSTTY_KEY_ARROW_UP) })
         stack.addArrangedSubview(makeKeyButton("↓") { [weak self] in self?.onSendKey?(GHOSTTY_KEY_ARROW_DOWN) })
         stack.addArrangedSubview(makeKeyButton("←") { [weak self] in self?.onSendKey?(GHOSTTY_KEY_ARROW_LEFT) })
         stack.addArrangedSubview(makeKeyButton("→") { [weak self] in self?.onSendKey?(GHOSTTY_KEY_ARROW_RIGHT) })
-        stack.addArrangedSubview(makeKeyButton("⌄") { [weak self] in self?.onDismissKeyboard?() })
+        stack.addArrangedSubview(makeIconButton(
+            systemName: "keyboard.chevron.compact.down",
+            accessibilityLabel: "Hide Keyboard"
+        ) { [weak self] in
+            self?.onDismissKeyboard?()
+        })
     }
 
     @available(*, unavailable)
@@ -593,7 +664,21 @@ private final class TerminalAccessoryBar: UIInputView {
 
     func setCtrlActive(_ active: Bool) {
         ctrlActive = active
-        ctrlButton.backgroundColor = active
+        applyToggleStyle(ctrlButton, active: active)
+    }
+
+    func setAltActive(_ active: Bool) {
+        altActive = active
+        applyToggleStyle(altButton, active: active)
+    }
+
+    func setShiftActive(_ active: Bool) {
+        shiftActive = active
+        applyToggleStyle(shiftButton, active: active)
+    }
+
+    private func applyToggleStyle(_ button: UIButton, active: Bool) {
+        button.backgroundColor = active
             ? UIColor.systemBlue.withAlphaComponent(0.85)
             : UIColor.secondarySystemFill
     }
@@ -605,10 +690,28 @@ private final class TerminalAccessoryBar: UIInputView {
         return button
     }
 
+    private func makeIconButton(
+        systemName: String,
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> UIButton {
+        let button = UIButton(type: .system)
+        let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        button.setImage(UIImage(systemName: systemName, withConfiguration: config), for: .normal)
+        button.tintColor = .label
+        button.backgroundColor = .secondarySystemFill
+        button.layer.cornerRadius = 6
+        button.accessibilityLabel = accessibilityLabel
+        button.addAction(UIAction { _ in action() }, for: .touchUpInside)
+        return button
+    }
+
     private func styleButton(_ button: UIButton, title: String) {
         button.setTitle(title, for: .normal)
         button.setTitleColor(.label, for: .normal)
-        button.titleLabel?.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
+        button.titleLabel?.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        button.titleLabel?.adjustsFontSizeToFitWidth = true
+        button.titleLabel?.minimumScaleFactor = 0.75
         button.backgroundColor = .secondarySystemFill
         button.layer.cornerRadius = 6
     }

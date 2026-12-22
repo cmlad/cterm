@@ -1703,7 +1703,7 @@ final class IosAppTests: XCTestCase {
     }
 
     @MainActor
-    func testPaneBubbleLabelHostSortingAndHostTintParity() {
+    func testPaneBubbleLabelAndHostSorting() {
         XCTAssertEqual(PanePagerView.paneBubbleLabel(for: "Terminal"), "Termi")
         XCTAssertEqual(PanePagerView.paneBubbleLabel(for: "zsh"), "zsh")
         XCTAssertEqual(PanePagerView.paneBubbleLabel(for: "\u{F0EB} omp — cterm"), "omp —")
@@ -1715,10 +1715,6 @@ final class IosAppTests: XCTestCase {
             SwarmServer(id: "2", name: "beta", addrs: []),
         ]
         XCTAssertEqual(HostsListView.sortedServers(servers).map(\.name), ["Alpha", "beta", "zeta"])
-
-        // Deterministic case-insensitive FNV-1a tint matching macOS TabBarPalette.
-        XCTAssertEqual(HostTintPalette.tint(forHost: "Mac Studio"), HostTintPalette.tint(forHost: "mac studio"))
-        XCTAssertTrue((0..<HostTintPalette.tintCount).contains(HostTintPalette.tint(forHost: "gpu-01")))
     }
 
     @MainActor

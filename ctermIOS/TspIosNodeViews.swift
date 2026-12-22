@@ -105,28 +105,63 @@ struct TspIosNodeView: View {
         case "card":
             let isUser = node.role == "omp.user" || node.role == "user" || node.props["tone"]?.stringValue == "user"
             let tone = isUser ? "user" : node.props["tone"]?.stringValue
-            VStack(alignment: .leading, spacing: 6) {
-                if let headSpans = node.props["head"]?.arrayValue, !headSpans.isEmpty {
-                    TspIosPalette.styledSpansText(headSpans, baseSize: 13, baseColor: TspIosPalette.muted, defaultWeight: .medium)
-                } else if let head = node.props["head"]?.stringValue, !head.isEmpty {
-                    TspIosPalette.richText(head, font: TspIosPalette.bodyFont(size: 13, weight: .semibold), color: TspIosPalette.muted)
-                }
-                renderChildren(node)
+            let visibleChildren = node.children.compactMap { document.node($0) }.filter {
+                Self.hasVisibleContent($0, in: document, inDock: false)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(isUser ? 12 : 10)
-            .background(TspIosPalette.cardBackground(forTone: tone))
-            .clipShape(RoundedRectangle(cornerRadius: isUser ? 14 : 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: isUser ? 14 : 10, style: .continuous)
-                    .stroke(TspIosPalette.cardBorder(forTone: tone), lineWidth: 1)
-            )
+            let bodyChildren = isUser ? visibleChildren.filter { $0.role != "omp.user.tools" } : visibleChildren
+            let toolsChild = isUser ? visibleChildren.first(where: { $0.role == "omp.user.tools" }) : nil
+
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let headSpans = node.props["head"]?.arrayValue, !headSpans.isEmpty {
+                        TspIosPalette.styledSpansText(headSpans, baseSize: 12.5, baseColor: TspIosPalette.muted, defaultWeight: .medium)
+                    } else if let head = node.props["head"]?.stringValue, !head.isEmpty {
+                        TspIosPalette.richText(head, font: TspIosPalette.bodyFont(size: 12.5, weight: .semibold), color: TspIosPalette.muted)
+                    }
+                    ForEach(bodyChildren, id: \.id) { child in
+                        TspIosNodeView(
+                            nodeID: child.id,
+                            subtreeVersion: child.subtreeVersion,
+                            document: document,
+                            surfaceID: surfaceID,
+                            session: session,
+                            isBusy: isBusy
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, isUser ? 10 : 11)
+                .padding(.top, isUser ? 9 : 8)
+                .padding(.bottom, isUser ? 8 : 8)
+                .background(TspIosPalette.cardBackground(forTone: tone))
+                .clipShape(RoundedRectangle(cornerRadius: isUser ? 10 : 8, style: .continuous))
+                .overlay {
+                    if !isUser {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(TspIosPalette.cardBorder(forTone: tone), lineWidth: 1)
+                    }
+                }
+
+                if let toolsChild {
+                    TspIosNodeView(
+                        nodeID: toolsChild.id,
+                        subtreeVersion: toolsChild.subtreeVersion,
+                        document: document,
+                        surfaceID: surfaceID,
+                        session: session,
+                        isBusy: isBusy
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.top, 3)
+                    .opacity(0.75)
+                }
+            }
 
         case "rule":
             Divider().overlay(TspIosPalette.borderMuted)
 
         case "spacer":
-            Spacer(minLength: 4)
+            EmptyView()
 
         case "empty":
             EmptyView()
@@ -325,18 +360,120 @@ struct TspIosNodeView: View {
 
     @ViewBuilder
     private func renderChildren(_ node: TspNode) -> some View {
+        let isHorizontal = node.kind == "row"
         ForEach(node.children, id: \.self) { childID in
-            if let child = document.node(childID), !child.isHidden {
-                TspIosNodeView(
-                    nodeID: childID,
-                    subtreeVersion: child.subtreeVersion,
-                    document: document,
-                    surfaceID: surfaceID,
-                    session: session,
-                    isBusy: isBusy
-                )
+            if let child = document.node(childID) {
+                if isHorizontal && child.kind == "spacer" && !child.isHidden {
+                    Spacer(minLength: 4)
+                } else if Self.hasVisibleContent(child, in: document, inDock: false) {
+                    TspIosNodeView(
+                        nodeID: childID,
+                        subtreeVersion: child.subtreeVersion,
+                        document: document,
+                        surfaceID: surfaceID,
+                        session: session,
+                        isBusy: isBusy
+                    )
+                }
             }
         }
+    }
+
+    /// Mirrors macOS `TspSurfaceView.hasVisibleContent` so empty layout containers, collapsed
+    /// placeholders, and bare vertical spacers never leave black voids in the transcript.
+    static func hasVisibleContent(_ node: TspNode, in doc: TspDocument, inDock: Bool) -> Bool {
+        guard !node.isHidden,
+              node.role != "omp.editor-gap" else { return false }
+        if !inDock && node.role == "omp.composer.context" {
+            return false
+        }
+        if node.kind == "spacer" {
+            return false
+        }
+        if node.role == "omp.welcome"
+            || node.role == "omp.editor"
+            || node.role?.hasPrefix("omp.editor.") == true
+            || node.role?.hasPrefix("omp.notice.") == true {
+            return true
+        }
+        switch node.kind {
+        case "col", "row", "scroll", "buttons", "status":
+            if let title = node.props["title"]?.textValue,
+               !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               node.role != "omp.assistant" {
+                return true
+            }
+            return node.children.contains { cid in
+                guard let child = doc.node(cid) else { return false }
+                return hasVisibleContent(child, in: doc, inDock: inDock)
+            }
+        case "card":
+            if let headSpans = node.props["head"]?.arrayValue,
+               headSpans.contains(where: { !($0["t"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                return true
+            }
+            if let head = node.props["head"]?.stringValue, !head.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+            if let title = node.props["title"]?.stringValue, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+            return node.children.contains { cid in
+                guard let child = doc.node(cid) else { return false }
+                return hasVisibleContent(child, in: doc, inDock: inDock)
+            }
+        case "icon":
+            let name = node.props["name"]?.stringValue ?? ""
+            return TspPalette.symbolName(forIcon: name) != nil
+        case "md":
+            let t = (node.props["text"]?.textValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return !t.isEmpty
+        case "text", "shimmer":
+            let t = (node.props["text"]?.textValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasSpans = (node.props["spans"]?.arrayValue ?? []).contains {
+                !($0["t"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            return !t.isEmpty || hasSpans
+        case "empty":
+            let t = (node.props["text"]?.textValue ?? node.props["title"]?.textValue ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return !t.isEmpty
+        case "checklist":
+            if let items = node.props["items"]?.arrayValue, !items.isEmpty { return true }
+            if let phases = node.props["phases"]?.arrayValue {
+                return phases.contains { !($0["items"]?.arrayValue ?? []).isEmpty }
+            }
+            return false
+        case "rows":
+            let lines = node.props["lines"]?.arrayValue ?? node.props["rows"]?.arrayValue ?? []
+            return !lines.isEmpty
+        case "kv", "stats":
+            let items = node.props["items"]?.arrayValue ?? node.props["entries"]?.arrayValue ?? []
+            return !items.isEmpty
+        case "section":
+            let headNodeID = sectionHeadNode(node, in: doc)?.id
+            if headNodeID != nil {
+                if let headNode = doc.node(headNodeID!), hasVisibleContent(headNode, in: doc, inDock: inDock) {
+                    return true
+                }
+            } else if let title = node.props["title"]?.textValue ?? node.props["head"]?.textValue,
+                      !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+            return node.children.contains { cid in
+                guard cid != headNodeID, let child = doc.node(cid) else { return false }
+                return hasVisibleContent(child, in: doc, inDock: inDock)
+            }
+        default:
+            return true
+        }
+    }
+
+    static func sectionHeadNode(_ node: TspNode, in doc: TspDocument) -> TspNode? {
+        if let headId = node.props["head"]?.stringValue, !headId.isEmpty, let headNode = doc.node(headId) {
+            return headNode
+        }
+        return node.children.compactMap { doc.node($0) }.first { $0.props["key"]?.stringValue == "head" }
     }
 
     static func gapPoints(_ raw: String?) -> CGFloat {
@@ -927,14 +1064,27 @@ private struct TspIosSectionView: View {
         return session.effectiveCollapsed(node: node, defaultValue: defaultCollapsed)
     }
 
+    private var headNode: TspNode? {
+        TspIosNodeView.sectionHeadNode(node, in: document)
+    }
+
     private var title: String {
-        node.props["title"]?.textValue ?? node.props["head"]?.textValue ?? ""
+        if headNode != nil { return "" }
+        return node.props["title"]?.textValue ?? node.props["head"]?.textValue ?? ""
+    }
+
+    private var hasHeader: Bool {
+        if let headNode, TspIosNodeView.hasVisibleContent(headNode, in: document, inDock: false) {
+            return true
+        }
+        return !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
         let _ = subtreeVersion
+        let headID = headNode?.id
         VStack(alignment: .leading, spacing: 6) {
-            if isCollapsible {
+            if isCollapsible && hasHeader {
                 Button {
                     session.toggleFold(
                         surfaceId: surfaceID,
@@ -947,23 +1097,42 @@ private struct TspIosSectionView: View {
                         Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(TspIosPalette.muted)
-                        if !title.isEmpty {
+                        if let headNode {
+                            TspIosNodeView(
+                                nodeID: headNode.id,
+                                subtreeVersion: headNode.subtreeVersion,
+                                document: document,
+                                surfaceID: surfaceID,
+                                session: session,
+                                isBusy: isBusy
+                            )
+                        } else if !title.isEmpty {
                             TspIosPalette.richText(title, font: TspIosPalette.bodyFont(size: 13.5, weight: .medium), color: TspIosPalette.muted)
                                 .lineLimit(1)
                         }
-                        Spacer()
+                        Spacer(minLength: 0)
                     }
-                    .frame(minHeight: 36)
+                    .frame(minHeight: 24)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+            } else if let headNode, TspIosNodeView.hasVisibleContent(headNode, in: document, inDock: false) {
+                TspIosNodeView(
+                    nodeID: headNode.id,
+                    subtreeVersion: headNode.subtreeVersion,
+                    document: document,
+                    surfaceID: surfaceID,
+                    session: session,
+                    isBusy: isBusy
+                )
             } else if !title.isEmpty {
                 TspIosPalette.richText(title, font: TspIosPalette.bodyFont(size: 13.5, weight: .semibold), color: TspIosPalette.muted)
             }
 
             if !isCollapsible || !isCollapsed {
-                ForEach(node.children, id: \.self) { childID in
-                    if let child = document.node(childID), !child.isHidden {
+                ForEach(node.children.filter { $0 != headID }, id: \.self) { childID in
+                    if let child = document.node(childID),
+                       TspIosNodeView.hasVisibleContent(child, in: document, inDock: false) {
                         TspIosNodeView(
                             nodeID: childID,
                             subtreeVersion: child.subtreeVersion,
@@ -1008,8 +1177,20 @@ private struct TspIosToolCardView: View {
         node.props["tone"]?.stringValue ?? node.props["status"]?.stringValue
     }
 
+    private var isErrorOrConfirm: Bool {
+        let status = node.props["status"]?.stringValue
+        return status == "error" || status == "failed" || node.props["confirm"] != nil
+    }
+
+    private var isCompactRow: Bool {
+        isCollapsed && !isErrorOrConfirm
+    }
+
     var body: some View {
         let _ = subtreeVersion
+        let visibleChildren = node.children.compactMap { document.node($0) }.filter {
+            TspIosNodeView.hasVisibleContent($0, in: document, inDock: false)
+        }
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 session.toggleFold(
@@ -1019,9 +1200,9 @@ private struct TspIosToolCardView: View {
                     currentlyCollapsed: isCollapsed
                 )
             } label: {
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
                     Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(TspIosPalette.muted)
                     if let iconName = node.props["icon"]?.stringValue,
                        let sym = TspPalette.symbolName(forIcon: iconName) {
@@ -1031,7 +1212,7 @@ private struct TspIosToolCardView: View {
                     }
                     TspIosPalette.richText(
                         title,
-                        font: TspIosPalette.monoFont(size: 13, weight: .medium),
+                        font: TspIosPalette.monoFont(size: 12.5, weight: .medium),
                         color: TspIosPalette.color(forTone: statusTone)
                     )
                     .lineLimit(1)
@@ -1046,34 +1227,37 @@ private struct TspIosToolCardView: View {
                     }
                     Spacer(minLength: 0)
                 }
-                .frame(minHeight: 34)
+                .frame(minHeight: isCompactRow ? 24 : 28)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if !isCollapsed {
-                ForEach(node.children, id: \.self) { childID in
-                    if let child = document.node(childID), !child.isHidden {
-                        TspIosNodeView(
-                            nodeID: childID,
-                            subtreeVersion: child.subtreeVersion,
-                            document: document,
-                            surfaceID: surfaceID,
-                            session: session,
-                            isBusy: isBusy
-                        )
-                    }
+                ForEach(visibleChildren, id: \.id) { child in
+                    TspIosNodeView(
+                        nodeID: child.id,
+                        subtreeVersion: child.subtreeVersion,
+                        document: document,
+                        surfaceID: surfaceID,
+                        session: session,
+                        isBusy: isBusy
+                    )
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(TspIosPalette.cardBg)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(TspIosPalette.borderMuted, lineWidth: 1)
-        )
+        .padding(.horizontal, isCompactRow ? 4 : 10)
+        .padding(.vertical, isCompactRow ? 1 : 6)
+        .background(isCompactRow ? Color.clear : TspIosPalette.cardBg)
+        .clipShape(RoundedRectangle(cornerRadius: isCompactRow ? 0 : 8, style: .continuous))
+        .overlay {
+            if !isCompactRow {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(
+                        isErrorOrConfirm ? TspIosPalette.error.opacity(0.6) : TspIosPalette.borderMuted,
+                        lineWidth: 1
+                    )
+            }
+        }
     }
 }
 

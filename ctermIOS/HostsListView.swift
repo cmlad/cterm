@@ -125,19 +125,10 @@ struct HostsListView: View {
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "desktopcomputer")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(HostTintPalette.accent(forHost: server.name))
-                                    .frame(width: 30, height: 30)
-                                    .background(HostTintPalette.badgeBackground(forHost: server.name))
-                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .stroke(HostTintPalette.border(forHost: server.name), lineWidth: 1)
-                                    )
+                                    .foregroundStyle(TspIosPalette.accent)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(server.name)
                                         .font(.body.weight(.medium))
-                                        .foregroundStyle(TspIosPalette.fg)
                                     Text(CtermNetBridge.fingerprintPrefix(nodeID: server.id))
                                         .font(.caption.monospaced())
                                         .foregroundStyle(.secondary)
@@ -145,7 +136,6 @@ struct HostsListView: View {
                             }
                             .padding(.vertical, 2)
                         }
-                        .listRowBackground(HostTintPalette.barBackground(forHost: server.name))
                     }
                 }
             }

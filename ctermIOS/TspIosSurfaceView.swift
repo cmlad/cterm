@@ -31,8 +31,14 @@ struct TspIosSurfaceView: View {
                     ScrollViewReader { proxy in
                         ZStack(alignment: .bottomTrailing) {
                             ScrollView(.vertical) {
-                                LazyVStack(alignment: .leading, spacing: 12) {
-                                    ForEach(layout.scrollIDs, id: \.self) { childID in
+                                LazyVStack(alignment: .leading, spacing: 0) {
+                                    ForEach(Array(layout.scrollIDs.enumerated()), id: \.element) { idx, childID in
+                                        let gap = Self.bottomSpacing(
+                                            at: idx,
+                                            in: layout.scrollIDs,
+                                            doc: doc,
+                                            session: pane.tspSession
+                                        )
                                         TspIosNodeView(
                                             nodeID: childID,
                                             subtreeVersion: doc.node(childID)?.subtreeVersion ?? tspRevision,
@@ -41,6 +47,7 @@ struct TspIosSurfaceView: View {
                                             session: pane.tspSession,
                                             isBusy: isBusy
                                         )
+                                        .padding(.bottom, gap)
                                         .id(childID)
                                     }
                                     Color.clear
@@ -334,14 +341,14 @@ struct TspIosSurfaceView: View {
         if hasRegions {
             if let main = doc.mainNode, !main.isHidden {
                 layout.scrollIDs = main.children.filter { id in
-                    guard let n = doc.node(id), !n.isHidden else { return false }
-                    return n.kind != "spacer" && n.role != "omp.editor-gap"
+                    guard let n = doc.node(id) else { return false }
+                    return TspIosNodeView.hasVisibleContent(n, in: doc, inDock: false)
                 }
             }
             if let dock = doc.dockNode, !dock.isHidden {
                 layout.dockIDs = dock.children.filter { id in
-                    guard let n = doc.node(id), !n.isHidden else { return false }
-                    return n.kind != "spacer" && n.role != "omp.editor-gap"
+                    guard let n = doc.node(id) else { return false }
+                    return TspIosNodeView.hasVisibleContent(n, in: doc, inDock: true)
                 }
             }
             if let layer = doc.layerNode, !layer.isHidden {
@@ -370,11 +377,56 @@ struct TspIosSurfaceView: View {
                 layout.overlayIDs.append(childID)
             } else if role == "dock" || child.kind == "editor" || child.kind == "input" {
                 layout.dockIDs.append(childID)
-            } else {
+            } else if TspIosNodeView.hasVisibleContent(child, in: doc, inDock: false) {
                 layout.scrollIDs.append(childID)
             }
         }
         return layout
+    }
+
+    /// Mirrors macOS `TspSurfaceView.reconcileMain` custom spacing so turns, compact tool rows,
+    /// and intro blocks have identical vertical rhythm without oversized gaps.
+    static func bottomSpacing(
+        at index: Int,
+        in ids: [String],
+        doc: TspDocument,
+        session: TspSession
+    ) -> CGFloat {
+        guard index < ids.count - 1, let node = doc.node(ids[index]) else { return 0 }
+        let nextNode = doc.node(ids[index + 1])
+        let role = node.role ?? ""
+        let nextRole = nextNode?.role ?? ""
+
+        func isCompactToolRow(_ n: TspNode) -> Bool {
+            guard n.kind == "tool", n.props["confirm"] == nil else { return false }
+            let status = n.props["status"]?.stringValue
+            guard status != "error", status != "failed" else { return false }
+            let defaultCollapsed = n.props["collapsed"]?.boolValue ?? true
+            return n.children.isEmpty || session.effectiveCollapsed(node: n, defaultValue: defaultCollapsed)
+        }
+
+        if isCompactToolRow(node), let nextNode, isCompactToolRow(nextNode) {
+            return 1
+        }
+        if role == "omp.welcome" || role == "omp.welcome.block" {
+            if nextRole.hasPrefix("omp.notice.") { return 10 }
+            if nextRole == "omp.user" || nextRole == "omp.assistant" { return 18 }
+        }
+        if role.hasPrefix("omp.notice."), nextRole == "omp.user" || nextRole == "omp.assistant" {
+            return 18
+        }
+        if role == "omp.user" {
+            return 6
+        }
+        if role == "omp.assistant" {
+            let hasUsage = node.children.contains { cid in
+                doc.node(cid).map { $0.role == "omp.turn.usage" && !$0.isHidden } ?? false
+            }
+            if hasUsage { return 4 }
+            if nextRole == "omp.user" { return 14 }
+            return 6
+        }
+        return 6
     }
 
     private func hasBusyIndicator(in doc: TspDocument) -> Bool {
