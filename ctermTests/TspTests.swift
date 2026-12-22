@@ -4187,6 +4187,22 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertTrue(onPayload.contains(#""key":"space""#))
         XCTAssertTrue(onPayload.contains(#""on":true"#))
         XCTAssertTrue(offPayload.contains(#""on":false"#))
+
+        // Mirror sessions (used by mux-backed cTerm windows) must forward `hold` events.
+        var mirrorPayloads: [Data] = []
+        let mirror = TspSession(role: .mirror, writePty: { _ in })
+        mirror.onMirrorInteraction = { _, _, data in mirrorPayloads.append(data) }
+        mirror.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","listen":true}"#.utf8))
+        mirror.sendHold(surfaceId: "s:1", nodeId: "ed", key: "space", on: true)
+        mirror.sendHold(surfaceId: "s:1", nodeId: "ed", key: "space", on: false)
+        XCTAssertEqual(mirrorPayloads.count, 2, "Mirror session must forward hold events to mux")
+        if mirrorPayloads.count == 2 {
+            let mOn = String(data: mirrorPayloads[0], encoding: .utf8) ?? ""
+            let mOff = String(data: mirrorPayloads[1], encoding: .utf8) ?? ""
+            XCTAssertTrue(mOn.contains(#""ev":"hold""#))
+            XCTAssertTrue(mOn.contains(#""on":true"#))
+            XCTAssertTrue(mOff.contains(#""on":false"#))
+        }
     }
 
     @MainActor
@@ -4252,10 +4268,18 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertEqual(tv.string, " ", "Auto-repeats of a held key must be swallowed")
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
         XCTAssertEqual(holdEvents.count, 1)
+        XCTAssertEqual(tv.string, "", "Triggering hold must remove the initial space typed on keyDown")
         if holdEvents.count == 1 {
             XCTAssertEqual(holdEvents[0].0, "space")
             XCTAssertEqual(holdEvents[0].1, true)
         }
+        // Transient reparenting (e.g. dock rebuild when omp shows the recording block) must not release the hold.
+        tv.isReparenting = true
+        tv.removeFromSuperview()
+        window.contentView?.addSubview(tv)
+        _ = window.makeFirstResponder(tv)
+        tv.isReparenting = false
+        XCTAssertEqual(holdEvents.count, 1, "Dock reparenting must preserve an active hold")
         tv.keyUp(with: makeKey(.keyUp, chars: " ", keyCode: 0x31))
         XCTAssertEqual(holdEvents.count, 2)
         if holdEvents.count == 2 {

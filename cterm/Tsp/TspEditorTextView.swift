@@ -146,8 +146,11 @@ final class TspEditorTextView: NSTextView {
         let nodeId: String
         let keyName: String
         var timer: DispatchWorkItem?
+        var insertedRange: NSRange?
     }
     private var activeHold: ActiveHold?
+    /// True while `TspSurfaceView` transiently detaches and re-mounts the native editor box during a dock rebuild.
+    var isReparenting = false
 
     @objc private func handleWindowOrAppResign(_ notification: Notification) {
         releaseActiveHold()
@@ -157,7 +160,9 @@ final class TspEditorTextView: NSTextView {
         super.viewDidMoveToWindow()
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSApplication.didResignActiveNotification, object: nil)
-        releaseActiveHold()
+        if !isReparenting {
+            releaseActiveHold()
+        }
         guard let window else { return }
         NotificationCenter.default.addObserver(
             self,
@@ -190,7 +195,9 @@ final class TspEditorTextView: NSTextView {
     }
 
     override func resignFirstResponder() -> Bool {
-        releaseActiveHold()
+        if !isReparenting {
+            releaseActiveHold()
+        }
         return super.resignFirstResponder()
     }
 
@@ -1218,6 +1225,8 @@ final class TspEditorTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        var startedHoldPreLen: Int?
+        var startedHoldPreSel: NSRange?
         if let held = activeHold {
             if event.keyCode == held.keyCode {
                 // Swallow auto-repeats of a held key (both before and after the hold threshold).
@@ -1228,10 +1237,21 @@ final class TspEditorTextView: NSTextView {
                   let sf = activeSurfaceId,
                   let id = activeNodeId,
                   let matchedName = Self.matchingHoldKey(for: event, in: holdKeys) {
+            startedHoldPreLen = (string as NSString).length
+            startedHoldPreSel = selectedRange()
             let work = DispatchWorkItem { [weak self] in
                 guard let self, var current = self.activeHold, current.timer != nil else { return }
                 current.timer = nil
+                let rangeToDelete = current.insertedRange
+                current.insertedRange = nil
                 self.activeHold = current
+                if let r = rangeToDelete,
+                   self.selectedRange() == NSRange(location: NSMaxRange(r), length: 0),
+                   NSMaxRange(r) <= (self.string as NSString).length,
+                   self.shouldChangeText(in: r, replacementString: "") {
+                    self.replaceCharacters(in: r, with: "")
+                    self.didChangeText()
+                }
                 let holdSf = current.surfaceId
                 let holdId = current.nodeId
                 let holdKey = current.keyName
@@ -1244,7 +1264,8 @@ final class TspEditorTextView: NSTextView {
                 surfaceId: sf,
                 nodeId: id,
                 keyName: matchedName,
-                timer: work
+                timer: work,
+                insertedRange: nil
             )
             DispatchQueue.main.asyncAfter(deadline: .now() + holdDurationSeconds, execute: work)
         }
@@ -1361,6 +1382,20 @@ final class TspEditorTextView: NSTextView {
             }
         }
         super.keyDown(with: event)
+        if let preLen = startedHoldPreLen,
+           let preSel = startedHoldPreSel,
+           var held = activeHold,
+           held.keyCode == event.keyCode,
+           held.timer != nil {
+            let postLen = (string as NSString).length
+            let delta = postLen - preLen
+            let postSel = selectedRange()
+            if delta > 0, preSel.length == 0, postSel.length == 0,
+               postSel.location == preSel.location + delta {
+                held.insertedRange = NSRange(location: preSel.location, length: delta)
+                activeHold = held
+            }
+        }
     }
 }
 

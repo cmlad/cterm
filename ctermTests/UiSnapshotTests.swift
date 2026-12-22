@@ -697,6 +697,63 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tsp_wrapping_paste_chips", view: view, window: window)
     }
 
+    /// Composer dictation: idle shows a full mic button to the right of the input box (nothing in footer);
+    /// active recording pins the waveform + clock + Stop block to the far right of the footer.
+    func testComposerDictationIdleAndRecordingSnapshots() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","hold"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:stt","mode":"inline","title":"omp","font":"sans"}"#.utf8))
+        let idleFrame = #"""
+        f;{"sf":"s:stt","s":1,"ops":[
+          ["add","main","s:stt",null,{"id":"main","k":"col"}],
+          ["add","dock","s:stt",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"","cursor":0,"hold":["space"]}}
+              ]},
+              {"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+                {"id":"model","k":"row","p":{"role":"omp.composer.model"},"c":[
+                  {"id":"model/n","k":"text","p":{"text":"Gemini 4 Neon"}}
+                ]},
+                {"id":"eff","k":"row","p":{"role":"omp.composer.effort"},"c":[
+                  {"id":"eff/t","k":"text","p":{"text":"medium"}}
+                ]},
+                {"id":"rate","k":"rate","p":{"role":"omp.composer.rate","value":80.9,"unit":"tok/s"}},
+                {"id":"extras","k":"row","p":{"role":"omp.composer.extras"},"c":[
+                  {"id":"extras/git","k":"text","p":{"text":"main"}}
+                ]},
+                {"id":"dict","k":"row","p":{"role":"omp.composer.dictation","title":"Start dictation","actions":{"click":"dictation.toggle"}},"c":[
+                  {"id":"dict/icon","k":"icon","p":{"name":"mic"}}
+                ]}
+              ]}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(idleFrame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        view.workingDirectoryProvider = { "~/src/cterm" }
+        let window = makeOffscreenWindow(width: 820, height: 220, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_composer_dictation_idle", view: view, window: window)
+
+        let recordingFrame = #"""
+        f;{"sf":"s:stt","s":2,"ops":[
+          ["set","dict",{"role":"omp.composer.dictation","tone":"error","title":"Stop recording and transcribe","actions":{"click":"dictation.toggle"}}],
+          ["rm","dict/icon"],
+          ["add","dict/stop","dict",null,{"id":"dict/stop","k":"icon","p":{"name":"stop"}}],
+          ["add","dict/wave","dict",null,{"id":"dict/wave","k":"meter","p":{"role":"omp.composer.dictation.wave","style":"wave","size":"sm","tone":"error","value":0.72}}],
+          ["add","dict/time","dict",null,{"id":"dict/time","k":"elapsed","p":{"age":12000,"format":"clock","stopped":12000}}]
+        ]}
+        """#
+        session.handleApcPayload(Data(recordingFrame.utf8))
+        view.renderNow()
+        try renderAndAudit(name: "tsp_composer_dictation_recording", view: view, window: window)
+    }
+
     /// A reply interrupted by a follow-up prompt has no usage row; its gaps to the surrounding
     /// prompt cards must still match.
     func testUsagelessAssistantTurnHasEqualMargins() throws {

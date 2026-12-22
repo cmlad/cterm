@@ -1548,6 +1548,20 @@ final class TspSurfaceView: NSView {
             lastMainRenderUptime = ProcessInfo.processInfo.systemUptime
         }
 
+        // Keep any active push-to-talk hold alive while the dock transiently detaches and re-mounts the native editor.
+        let reparentingNativeEditor = willRebuildDock && nativeEditorBox.superview != nil
+        if reparentingNativeEditor {
+            nativeEditorView.isReparenting = true
+        }
+        defer {
+            if reparentingNativeEditor {
+                nativeEditorView.isReparenting = false
+                if nativeEditorView.window == nil || (window != nil && window?.firstResponder !== nativeEditorView) {
+                    nativeEditorView.releaseActiveHold()
+                }
+            }
+        }
+
         // 2. Rebuild `dock` only when structural/non-editor nodes changed, focus/preedit changed, or blobs updated.
         if willRebuildDock {
             rebuildDock(surface: surface, doc: doc, sans: sans)

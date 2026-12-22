@@ -985,12 +985,287 @@ extension TspSurfaceView {
             topRow.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
         }
 
-        for child in inputNodes {
-            let v = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-            outer.addArrangedSubview(v)
-            v.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
+        let dictationNode = composerDictationNode(in: doc)
+        if let dictationNode, !inputNodes.isEmpty {
+            let inputRow = NSStackView()
+            inputRow.translatesAutoresizingMaskIntoConstraints = false
+            inputRow.orientation = .horizontal
+            inputRow.alignment = .bottom
+            inputRow.spacing = 8
+            inputRow.setClippingResistancePriority(.init(1), for: .horizontal)
+            inputRow.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+            let inputCol = NSStackView()
+            inputCol.translatesAutoresizingMaskIntoConstraints = false
+            inputCol.orientation = .vertical
+            inputCol.alignment = .leading
+            inputCol.spacing = 5
+            inputCol.setContentHuggingPriority(.init(1), for: .horizontal)
+            inputCol.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+            for child in inputNodes {
+                let v = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+                inputCol.addArrangedSubview(v)
+                v.widthAnchor.constraint(equalTo: inputCol.widthAnchor).isActive = true
+            }
+            inputRow.addArrangedSubview(inputCol)
+
+            let micBtn = buildComposerMicButton(dictationNode, doc: doc, surface: surface)
+            inputRow.addArrangedSubview(micBtn)
+
+            outer.addArrangedSubview(inputRow)
+            inputRow.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
+        } else {
+            for child in inputNodes {
+                let v = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+                outer.addArrangedSubview(v)
+                v.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
+            }
         }
         return outer
+    }
+
+    private enum ComposerDictationState {
+        case idle
+        case starting
+        case recording
+        case transcribing
+    }
+
+    private func composerDictationNode(in doc: TspDocument) -> TspNode? {
+        guard let dock = doc.dockNode else { return nil }
+        return findDescendant(in: doc, root: dock) { $0.role == "omp.composer.dictation" && !$0.isHidden }
+    }
+
+    private func composerDictationState(of node: TspNode, in doc: TspDocument) -> ComposerDictationState {
+        let tone = node.props["tone"]?.stringValue
+        let children = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
+        if tone == "error"
+            || children.contains(where: { $0.role == "omp.composer.dictation.wave" })
+            || children.contains(where: { $0.kind == "icon" && $0.props["name"]?.stringValue == "stop" }) {
+            return .recording
+        }
+        if let spinner = children.first(where: { $0.kind == "spinner" }) {
+            let label = spinner.props["label"]?.textValue?.lowercased() ?? ""
+            return label.contains("start") ? .starting : .transcribing
+        }
+        if tone == "pending" {
+            let title = node.props["title"]?.stringValue?.lowercased() ?? ""
+            return title.contains("cancel") || title.contains("start") ? .starting : .transcribing
+        }
+        return .idle
+    }
+
+    /// Full-size microphone button placed immediately to the right of the composer editor box.
+    private func buildComposerMicButton(_ node: TspNode, doc: TspDocument, surface: TspSurface) -> NSView {
+        let state = composerDictationState(of: node, in: doc)
+        let box = TspInteractiveBox()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 10
+        box.setContentHuggingPriority(.required, for: .horizontal)
+        box.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let symbolName = (state == .recording) ? "mic.fill" : "mic"
+        let iconView = NSImageView()
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Speech to text") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 20, weight: .regular)
+            iconView.image = img.withSymbolConfiguration(cfg) ?? img
+        }
+        let restBg: NSColor
+        let restTint: NSColor
+        let borderColor: NSColor
+        switch state {
+        case .recording:
+            restBg = TspPalette.error.withAlphaComponent(0.14)
+            restTint = TspPalette.error
+            borderColor = TspPalette.error.withAlphaComponent(0.40)
+        case .starting, .transcribing:
+            restBg = TspPalette.editorBg
+            restTint = TspPalette.dim
+            borderColor = .clear
+        case .idle:
+            restBg = TspPalette.editorBg
+            restTint = TspPalette.footerFg
+            borderColor = .clear
+        }
+        iconView.contentTintColor = restTint
+        box.layer?.backgroundColor = restBg.cgColor
+        box.layer?.borderWidth = borderColor == .clear ? 0 : 1
+        box.layer?.borderColor = borderColor.cgColor
+
+        box.addSubview(iconView)
+        NSLayoutConstraint.activate([
+            box.widthAnchor.constraint(equalToConstant: 48),
+            box.heightAnchor.constraint(equalToConstant: 78),
+            iconView.centerXAnchor.constraint(equalTo: box.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: box.centerYAnchor),
+        ])
+
+        if let tip = node.props["title"]?.stringValue, !tip.isEmpty {
+            box.toolTip = tip
+        }
+        let clickAction = node.props["actions"]?["click"]?.stringValue
+        box.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+        if let clickAction, !clickAction.isEmpty {
+            let sf = surface.id
+            let nid = node.id
+            box.onClick = { [weak self] event in
+                self?.session.sendAction(
+                    surfaceId: sf,
+                    nodeId: nid,
+                    rawAction: clickAction,
+                    mods: Self.modifierNames(event)
+                )
+            }
+        }
+        box.identifier = NSUserInterfaceItemIdentifier(state == .idle ? "tsp:\(node.id)" : "tsp:\(node.id):mic")
+        return box
+    }
+
+    /// Recording / starting / transcribing pill pinned to the far right of the composer footer.
+    private func buildComposerDictationFooterBlock(
+        _ node: TspNode,
+        doc: TspDocument,
+        surface: TspSurface,
+        sans: Bool,
+        nowMs: Double
+    ) -> NSView {
+        let state = composerDictationState(of: node, in: doc)
+        let children = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
+
+        let pill = TspInteractiveBox()
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        pill.wantsLayer = true
+        pill.layer?.cornerRadius = 6
+        pill.setContentHuggingPriority(.required, for: .horizontal)
+        pill.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let row = NSStackView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        row.setHuggingPriority(.required, for: .horizontal)
+
+        let restBg: NSColor
+        let borderColor: NSColor
+
+        switch state {
+        case .recording:
+            restBg = TspPalette.error.withAlphaComponent(0.14)
+            borderColor = TspPalette.error.withAlphaComponent(0.38)
+
+            if let waveNode = children.first(where: { $0.role == "omp.composer.dictation.wave" || ($0.kind == "meter" && $0.props["style"]?.stringValue == "wave") }) {
+                let wave = TspDictationWaveView()
+                wave.translatesAutoresizingMaskIntoConstraints = false
+                wave.tintColor = TspPalette.error
+                wave.level = CGFloat(waveNode.props["value"]?.numberValue ?? 0)
+                wave.setContentHuggingPriority(.required, for: .horizontal)
+                wave.setContentCompressionResistancePriority(.required, for: .horizontal)
+                if isBuildingDock && !waveNode.id.isEmpty {
+                    dockTextUpdaters[waveNode.id] = { [weak wave] updatedNode in
+                        guard let wave else { return }
+                        wave.level = CGFloat(updatedNode.props["value"]?.numberValue ?? 0)
+                    }
+                }
+                row.addArrangedSubview(wave)
+            }
+
+            if let elapsedNode = children.first(where: { $0.kind == "elapsed" }) {
+                let clock = elapsedNode.props["format"]?.stringValue == "clock"
+                let stopped = elapsedNode.props["stopped"]?.numberValue
+                let timeAttrs: [NSAttributedString.Key: Any] = [
+                    .font: TspPalette.digitFont(size: 11.5, weight: .medium),
+                    .foregroundColor: TspPalette.error,
+                ]
+                func timeText(_ now: Double) -> String {
+                    let ms = stopped ?? elapsedNode.displayedAgeMs(nowMs: now) ?? max(0, elapsedNode.props["age"]?.numberValue ?? 0)
+                    return TspTextFormatter.formatDuration(ms, clock: clock)
+                }
+                let timeLbl = makeLabel(NSAttributedString(string: timeText(nowMs), attributes: timeAttrs), selectable: false, wraps: false)
+                timeLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+                timeLbl.setContentHuggingPriority(.required, for: .horizontal)
+                if stopped == nil {
+                    appendToolClockUpdater { [weak timeLbl, weak elapsedNode] _, tickNowMs in
+                        guard let timeLbl, elapsedNode != nil else { return }
+                        let next = timeText(tickNowMs)
+                        if timeLbl.stringValue != next {
+                            timeLbl.attributedStringValue = NSAttributedString(string: next, attributes: timeAttrs)
+                        }
+                    }
+                }
+                row.addArrangedSubview(timeLbl)
+            }
+
+            let stopIcon = NSImageView()
+            stopIcon.translatesAutoresizingMaskIntoConstraints = false
+            if let img = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "Stop") {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
+                stopIcon.image = img.withSymbolConfiguration(cfg) ?? img
+            }
+            stopIcon.contentTintColor = TspPalette.error
+            stopIcon.setContentHuggingPriority(.required, for: .horizontal)
+            stopIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
+            row.addArrangedSubview(stopIcon)
+
+            let fallbackText = children.first(where: { $0.kind == "text" }).map { plainText(of: $0) }
+            let stopText = (fallbackText?.isEmpty == false) ? fallbackText! : "Stop"
+            let stopLbl = makeLabel(NSAttributedString(string: stopText, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 12, weight: .medium),
+                .foregroundColor: TspPalette.error,
+            ]), selectable: false, wraps: false)
+            stopLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+            stopLbl.setContentHuggingPriority(.required, for: .horizontal)
+            row.addArrangedSubview(stopLbl)
+
+        case .starting, .transcribing, .idle:
+            restBg = TspPalette.fg.withAlphaComponent(0.06)
+            borderColor = TspPalette.borderMuted.withAlphaComponent(0.6)
+            if let spinnerNode = children.first(where: { $0.kind == "spinner" }) {
+                let sv = buildSpinner(spinnerNode)
+                sv.setContentCompressionResistancePriority(.required, for: .horizontal)
+                row.addArrangedSubview(sv)
+            } else {
+                let lbl = makeLabel(NSAttributedString(string: state == .starting ? "Starting…" : "Transcribing…", attributes: [
+                    .font: TspPalette.bodyFont(sans: sans, size: 12),
+                    .foregroundColor: TspPalette.muted,
+                ]), selectable: false, wraps: false)
+                lbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+                row.addArrangedSubview(lbl)
+            }
+        }
+
+        pill.layer?.backgroundColor = restBg.cgColor
+        pill.layer?.borderWidth = 1
+        pill.layer?.borderColor = borderColor.cgColor
+        pill.addSubview(row)
+        NSLayoutConstraint.activate([
+            pill.heightAnchor.constraint(equalToConstant: 22),
+            row.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 8),
+            row.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8),
+            row.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
+        ])
+
+        if let tip = node.props["title"]?.stringValue, !tip.isEmpty {
+            pill.toolTip = tip
+        }
+        let clickAction = node.props["actions"]?["click"]?.stringValue
+        pill.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+        if let clickAction, !clickAction.isEmpty {
+            let sf = surface.id
+            let nid = node.id
+            pill.onClick = { [weak self] event in
+                self?.session.sendAction(
+                    surfaceId: sf,
+                    nodeId: nid,
+                    rawAction: clickAction,
+                    mods: Self.modifierNames(event)
+                )
+            }
+        }
+        pill.identifier = NSUserInterfaceItemIdentifier("tsp:\(node.id)")
+        return pill
     }
 
     /// Composer metadata bar: model name, effort, cwd before git branch, session name, context % / total, usage.
@@ -1019,12 +1294,14 @@ extension TspSurfaceView {
         let extrasNode = visible.first { $0.role == "omp.composer.extras" }
         let usageNode = visible.first { $0.role == "omp.composer.usage" }
         let rateNode = visible.first { $0.role == "omp.composer.rate" }
+        let dictationNode = visible.first { $0.role == "omp.composer.dictation" }
         let otherNodes = visible.filter {
             $0.role != "omp.composer.model"
                 && $0.role != "omp.composer.effort"
                 && $0.role != "omp.composer.rate"
                 && $0.role != "omp.composer.extras"
                 && $0.role != "omp.composer.usage"
+                && $0.role != "omp.composer.dictation"
         }
 
         let contextNode: TspNode? = {
@@ -1213,6 +1490,11 @@ extension TspSurfaceView {
                 }
                 addFixed(attachActionsIfNeeded(usageLbl, node: usageNode, surface: surface))
             }
+        }
+        // 7. Active dictation block (recording waveform + clock + Stop, or starting/transcribing) pinned far right.
+        if let dictationNode, composerDictationState(of: dictationNode, in: doc) != .idle {
+            let pill = buildComposerDictationFooterBlock(dictationNode, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+            addFixed(pill, compression: 1000)
         }
 
         let wrapper = FlippedView()
@@ -3146,6 +3428,20 @@ extension TspSurfaceView {
         let value = max(0, min(1, node.props["value"]?.numberValue ?? 0))
         let label = node.props["label"]?.textValue
         let total = node.props["total"]?.textValue
+
+        if node.props["style"]?.stringValue == "wave" {
+            let wave = TspDictationWaveView()
+            wave.translatesAutoresizingMaskIntoConstraints = false
+            wave.level = CGFloat(value)
+            if node.props["tone"]?.stringValue == "error" {
+                wave.tintColor = TspPalette.error
+            } else {
+                wave.tintColor = TspPalette.accent
+            }
+            wave.setContentHuggingPriority(.required, for: .horizontal)
+            wave.setContentCompressionResistancePriority(.required, for: .horizontal)
+            return wave
+        }
 
         if node.props["style"]?.stringValue == "ring" {
             // The ask's countdown: a small ring and the seconds left beside it.

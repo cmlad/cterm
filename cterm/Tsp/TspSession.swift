@@ -1388,7 +1388,7 @@ final class TspSession {
             writePty(encoded)
             return
         }
-        let interactions: Set<String> = ["toggle", "focus", "select", "activate", "action", "edit", "undo"]
+        let interactions: Set<String> = ["toggle", "focus", "select", "activate", "action", "edit", "undo", "hold"]
         guard role == .mirror, interactions.contains(ev), let sf,
               let surface = openSurface(id: sf) else { return }
         onMirrorInteraction?(sf, surface.incarnation, encoded)

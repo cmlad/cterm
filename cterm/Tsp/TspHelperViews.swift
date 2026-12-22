@@ -1597,6 +1597,46 @@ extension NSView {
     }
 }
 
+/// Compact 5-bar live audio level meter for dictation recording (`omp.composer.dictation.wave`).
+final class TspDictationWaveView: NSView {
+    var level: CGFloat = 0 {
+        didSet {
+            let clamped = max(0, min(1, level))
+            if abs(clamped - displayedLevel) > 0.01 {
+                displayedLevel = clamped
+                needsDisplay = true
+            }
+        }
+    }
+    var tintColor: NSColor = TspPalette.error {
+        didSet { needsDisplay = true }
+    }
+    private var displayedLevel: CGFloat = 0
+    private static let weights: [CGFloat] = [0.45, 0.85, 1.0, 0.78, 0.5]
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 22, height: 14) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let barCount = Self.weights.count
+        let barW: CGFloat = 2.5
+        let gap: CGFloat = 2.2
+        let totalW = CGFloat(barCount) * barW + CGFloat(barCount - 1) * gap
+        let startX = (bounds.width - totalW) * 0.5
+        let maxH = max(4, bounds.height - 2)
+        let minH: CGFloat = 3.0
+        let active = max(0.15, displayedLevel)
+        tintColor.setFill()
+        for idx in 0..<barCount {
+            let frac = min(1, active * Self.weights[idx])
+            let h = minH + (maxH - minH) * frac
+            let x = startX + CGFloat(idx) * (barW + gap)
+            let y = (bounds.height - h) * 0.5
+            let path = NSBezierPath(roundedRect: NSRect(x: x, y: y, width: barW, height: h), xRadius: barW * 0.5, yRadius: barW * 0.5)
+            path.fill()
+        }
+    }
+}
+
 enum TspTerminalMenuAction {
     case clearTerminal
     case increaseFontSize
