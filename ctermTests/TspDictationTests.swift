@@ -281,21 +281,30 @@ final class TspDictationTests: XCTestCase {
                 keyCode: 0x24
             )!
 
-            // With autocomplete open, Return accepts autocomplete without settling dictation.
+            // With autocomplete open and an unacked partial edit, Return must wait for whenEditsAcknowledged
+            // before accepting autocomplete (never accepting against a stale draft) and must not settle dictation.
             editor.keyDown(with: returnDown)
+            XCTAssertTrue(eventsOrder.isEmpty, "Autocomplete must wait for edit ack before firing")
+            XCTAssertTrue(editor.hasActiveDictationAnchor)
+
+            editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "draft partial", cursorUtf16: 13)
+            let autocompleteRan = expectation(description: "queued autocomplete runs after ack")
+            DispatchQueue.main.async { autocompleteRan.fulfill() }
+            wait(for: [autocompleteRan], timeout: 1.0)
             XCTAssertEqual(eventsOrder, ["autocomplete"])
             XCTAssertTrue(editor.hasActiveDictationAnchor)
 
             // Without autocomplete, Return settles dictation synchronously before whenEditsAcknowledged submits.
             eventsOrder.removeAll()
             autocompleteActive = false
+            editor.applyDictationPartial(sessionID: 7, text: "partial2")
             editor.keyDown(with: returnDown)
             XCTAssertEqual(eventsOrder.first, "settle")
             XCTAssertFalse(editor.hasActiveDictationAnchor)
-            XCTAssertEqual(editor.string, "draft partial", "Partial text must remain frozen for submit")
+            XCTAssertEqual(editor.string, "draft partial2", "Partial text must remain frozen for submit")
 
             // Acknowledge the edit so queued submit runs.
-            editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "draft partial", cursorUtf16: 13)
+            editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "draft partial2", cursorUtf16: 14)
             let submitRan = expectation(description: "queued submit runs after ack")
             DispatchQueue.main.async { submitRan.fulfill() }
             wait(for: [submitRan], timeout: 1.0)
@@ -580,6 +589,84 @@ final class TspDictationTests: XCTestCase {
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(unloadCounter.withLock { $0 }, 1, "Newer session must not be unloaded by prior session's idle timer")
         scheduler.shutdown()
+    }
+
+    @MainActor
+    func testInferenceSchedulerAbandonedWarmLoadSchedulesIdleUnload() async throws {
+        let unloadCounter = OSAllocatedUnfairLock(initialState: 0)
+        let loadGate = DispatchSemaphore(value: 0)
+        let loadStarted = DispatchSemaphore(value: 0)
+        let scheduler = SttInferenceScheduler(
+            maxQueuedSegments: 4,
+            idleUnloadSeconds: 0.05,
+            decodeAudio: { _ in "ok" },
+            unloadModel: { unloadCounter.withLock { $0 += 1 } }
+        )
+
+        // Start a gated warm-load that finishes with no active session (abandoned during handoff/cancel).
+        let loadTask = Task.detached {
+            try await scheduler.runOnInferenceQueue {
+                loadStarted.signal()
+                loadGate.wait()
+            }
+        }
+        XCTAssertEqual(loadStarted.wait(timeout: .now() + 2.0), .success)
+        loadTask.cancel()
+        loadGate.signal()
+        _ = try? await loadTask.value
+
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertEqual(unloadCounter.withLock { $0 }, 1, "Abandoned warm-load with no successor must schedule idle unload")
+        scheduler.shutdown()
+    }
+
+    func testUtteranceTimelineRolloverThenSilenceEndsSpeechAndAllowsNewUtterance() throws {
+        var timeline = SttUtteranceTimeline(
+            windowSamples: 512,
+            preRollSamples: 1024,
+            partialIntervalSamples: 1024,
+            maxUtteranceSamples: 2048,
+            minFlushSamples: 512,
+            minFlushRms: 0.003,
+            postRolloverGraceSamples: 1024
+        )
+        let speechChunk = [Float](repeating: 0.1, count: 512)
+        let silenceChunk = [Float](repeating: 0.0, count: 512)
+
+        // 1. Trigger forced rollover at 2048 samples.
+        var rolloverCount = 0
+        for _ in 0..<4 {
+            _ = timeline.appendAudio(
+                speechChunk,
+                onHardRollover: { rolloverCount += 1 },
+                feedVadWindow: { _ in (detected: true, completedSegments: []) }
+            )
+        }
+        XCTAssertEqual(rolloverCount, 1)
+        XCTAssertTrue(timeline.inSpeech)
+
+        // 2. Speaker pauses right at rollover (Silero returns detected == false for >= postRolloverGraceSamples).
+        var silenceEvents: [SttEndpointerEvent] = []
+        for _ in 0..<4 {
+            silenceEvents.append(contentsOf: timeline.appendAudio(silenceChunk) { _ in
+                (detected: false, completedSegments: [])
+            })
+        }
+        XCTAssertFalse(timeline.inSpeech, "Post-rollover silence must exit carried speech instead of decoding silence forever")
+        XCTAssertTrue(silenceEvents.isEmpty, "Pure silence after rollover must not emit spurious partials or segments")
+
+        // 3. New speech onset later cleanly starts a new utterance.
+        var resumedEvents: [SttEndpointerEvent] = []
+        for _ in 0..<3 {
+            resumedEvents.append(contentsOf: timeline.appendAudio(speechChunk) { _ in
+                (detected: true, completedSegments: [])
+            })
+        }
+        XCTAssertTrue(timeline.inSpeech)
+        XCTAssertTrue(resumedEvents.contains(where: {
+            if case .partial(let uid, _) = $0 { return uid == 2 }
+            return false
+        }))
     }
 
     @MainActor

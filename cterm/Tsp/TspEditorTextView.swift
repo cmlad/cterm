@@ -1406,22 +1406,32 @@ final class TspEditorTextView: NSTextView {
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
         if mods.isEmpty && (event.keyCode == 0x24 || event.keyCode == 0x4C) {
-            if hasCaretAnchoredOverlay?() == true, onAcceptAutocomplete?() == true {
-                return
+            let overlayOpen = (hasCaretAnchoredOverlay?() == true)
+            if !overlayOpen {
+                if let held = activeHold, held.isNativeSpace {
+                    held.timer?.cancel()
+                    activeHold = nil
+                } else {
+                    releaseActiveHold()
+                }
+                settleDictationAnchor(discardPartial: false)
+                onSettleDictationBeforeSubmit?()
             }
-            if let held = activeHold, held.isNativeSpace {
-                held.timer?.cancel()
-                activeHold = nil
-            } else {
-                releaseActiveHold()
-            }
-            settleDictationAnchor(discardPartial: false)
-            onSettleDictationBeforeSubmit?()
-            // Submit only once omp holds every typed character.
+            // Submit (or accept autocomplete) only once omp holds every typed character.
             whenEditsAcknowledged { [weak self] in
                 guard let self else { return }
                 if onAcceptAutocomplete?() == true {
                     return
+                }
+                if overlayOpen {
+                    if let held = activeHold, held.isNativeSpace {
+                        held.timer?.cancel()
+                        activeHold = nil
+                    } else {
+                        releaseActiveHold()
+                    }
+                    settleDictationAnchor(discardPartial: false)
+                    onSettleDictationBeforeSubmit?()
                 }
                 if allowBareExitCommand,
                    hasCaretAnchoredOverlay?() != true,

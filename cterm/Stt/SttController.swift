@@ -392,7 +392,7 @@ final class SttController {
                 expectedSessionID: active.sessionID,
                 cancelled: true,
                 stopAudio: false,
-                cancelWorker: false,
+                cancelWorker: true,
                 notifyEnded: true,
                 finalState: .idle,
                 launchPending: true

@@ -43,6 +43,7 @@ nonisolated struct SttUtteranceTimeline: Sendable {
     static let defaultMaxUtteranceSamples: Int = 320_000  // 20 s
     static let defaultMinFlushSamples: Int = 4_000        // 250 ms
     static let defaultMinFlushRms: Float = 0.003
+    static let defaultPostRolloverGraceSamples: Int = 8_000 // 500 ms
 
     let windowSamples: Int
     let preRollSamples: Int
@@ -50,6 +51,7 @@ nonisolated struct SttUtteranceTimeline: Sendable {
     let maxUtteranceSamples: Int
     let minFlushSamples: Int
     let minFlushRms: Float
+    let postRolloverGraceSamples: Int
 
     private(set) var totalSamplesPushed: Int64 = 0
     private(set) var vadTimelineBaseSample: Int64 = 0
@@ -61,6 +63,7 @@ nonisolated struct SttUtteranceTimeline: Sendable {
     private(set) var samplesSincePartial: Int = 0
     private(set) var preRollRing: [Float] = []
     private(set) var trailingSubWindow: [Float] = []
+    private var postRolloverUnconfirmedSamples: Int?
 
     init(
         windowSamples: Int = SttUtteranceTimeline.defaultWindowSamples,
@@ -68,7 +71,8 @@ nonisolated struct SttUtteranceTimeline: Sendable {
         partialIntervalSamples: Int = SttUtteranceTimeline.defaultPartialIntervalSamples,
         maxUtteranceSamples: Int = SttUtteranceTimeline.defaultMaxUtteranceSamples,
         minFlushSamples: Int = SttUtteranceTimeline.defaultMinFlushSamples,
-        minFlushRms: Float = SttUtteranceTimeline.defaultMinFlushRms
+        minFlushRms: Float = SttUtteranceTimeline.defaultMinFlushRms,
+        postRolloverGraceSamples: Int = SttUtteranceTimeline.defaultPostRolloverGraceSamples
     ) {
         self.windowSamples = windowSamples
         self.preRollSamples = preRollSamples
@@ -76,6 +80,7 @@ nonisolated struct SttUtteranceTimeline: Sendable {
         self.maxUtteranceSamples = maxUtteranceSamples
         self.minFlushSamples = minFlushSamples
         self.minFlushRms = minFlushRms
+        self.postRolloverGraceSamples = postRolloverGraceSamples
     }
 
     mutating func appendAudio(
@@ -109,6 +114,7 @@ nonisolated struct SttUtteranceTimeline: Sendable {
                 activeBuffer.removeAll(keepingCapacity: true)
                 samplesSincePartial = 0
                 inSpeech = false
+                postRolloverUnconfirmedSamples = nil
             }
 
             if vadResult.detected || inSpeech {
@@ -130,6 +136,28 @@ nonisolated struct SttUtteranceTimeline: Sendable {
                     samplesSincePartial += windowSamples
                 }
 
+                if let unconfirmed = postRolloverUnconfirmedSamples {
+                    if vadResult.detected {
+                        postRolloverUnconfirmedSamples = nil
+                    } else {
+                        let nextUnconfirmed = unconfirmed + windowSamples
+                        if nextUnconfirmed >= postRolloverGraceSamples {
+                            if activeBuffer.count >= minFlushSamples, Self.rms(of: activeBuffer) >= minFlushRms {
+                                events.append(.segment(utteranceID: utteranceID, audio: activeBuffer))
+                                utteranceID += 1
+                                lastEmittedEndSample = max(lastEmittedEndSample, totalSamplesPushed)
+                            }
+                            activeBuffer.removeAll(keepingCapacity: true)
+                            samplesSincePartial = 0
+                            inSpeech = false
+                            postRolloverUnconfirmedSamples = nil
+                            continue
+                        } else {
+                            postRolloverUnconfirmedSamples = nextUnconfirmed
+                        }
+                    }
+                }
+
                 if activeBuffer.count >= maxUtteranceSamples {
                     let rolled = activeBuffer
                     events.append(.segment(utteranceID: utteranceID, audio: rolled))
@@ -139,8 +167,9 @@ nonisolated struct SttUtteranceTimeline: Sendable {
                     activeStartSample = totalSamplesPushed
                     samplesSincePartial = 0
                     // Reset native VAD history to bound memory & per-window copy work while
-                    // rebasing subsequent VAD segment offsets and staying inSpeech with zero gap.
+                    // rebasing subsequent VAD segment offsets and arming the post-rollover grace window.
                     vadTimelineBaseSample = totalSamplesPushed
+                    postRolloverUnconfirmedSamples = 0
                     onHardRollover()
                 } else if samplesSincePartial >= partialIntervalSamples, !activeBuffer.isEmpty {
                     events.append(.partial(utteranceID: utteranceID, audio: activeBuffer))
@@ -200,6 +229,7 @@ nonisolated struct SttUtteranceTimeline: Sendable {
         }
 
         inSpeech = false
+        postRolloverUnconfirmedSamples = nil
         activeBuffer.removeAll(keepingCapacity: false)
         preRollRing.removeAll(keepingCapacity: false)
         trailingSubWindow.removeAll(keepingCapacity: false)
@@ -285,12 +315,20 @@ nonisolated final class SttInferenceScheduler: @unchecked Sendable {
     }
 
     func runOnInferenceQueue<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        state.withLock { $0.unloadGeneration &+= 1 }
+        let generation: UInt64 = state.withLock { s in
+            s.unloadGeneration &+= 1
+            return s.unloadGeneration
+        }
         return try await withCheckedThrowingContinuation { continuation in
             inferenceQueue.async {
                 self.cancelIdleUnloadTimerOnQueue()
                 do {
-                    continuation.resume(returning: try work())
+                    let result = try work()
+                    let isIdle = self.state.withLock { $0.unloadGeneration == generation && $0.activeSessionID == 0 && !$0.isPumping }
+                    if isIdle {
+                        self.scheduleIdleUnloadOnQueue(generation: generation)
+                    }
+                    continuation.resume(returning: result)
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -496,22 +534,26 @@ nonisolated final class SttInferenceScheduler: @unchecked Sendable {
         idleUnloadWorkItem = nil
     }
 
+    private func scheduleIdleUnloadOnQueue(generation: UInt64) {
+        cancelIdleUnloadTimerOnQueue()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let canUnload = self.state.withLock { s in
+                s.unloadGeneration == generation && s.activeSessionID == 0 && !s.isPumping
+            }
+            guard canUnload else { return }
+            self.unloadModel()
+            self.idleUnloadWorkItem = nil
+        }
+        idleUnloadWorkItem = work
+        inferenceQueue.asyncAfter(deadline: .now() + idleUnloadSeconds, execute: work)
+    }
+
     private func scheduleIdleUnloadIfIdle() {
         let generation = state.withLock { $0.unloadGeneration }
         inferenceQueue.async { [weak self] in
             guard let self else { return }
-            self.cancelIdleUnloadTimerOnQueue()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                let canUnload = self.state.withLock { s in
-                    s.unloadGeneration == generation && s.activeSessionID == 0 && !s.isPumping
-                }
-                guard canUnload else { return }
-                self.unloadModel()
-                self.idleUnloadWorkItem = nil
-            }
-            self.idleUnloadWorkItem = work
-            self.inferenceQueue.asyncAfter(deadline: .now() + self.idleUnloadSeconds, execute: work)
+            self.scheduleIdleUnloadOnQueue(generation: generation)
         }
     }
 }

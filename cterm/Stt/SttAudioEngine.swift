@@ -1,10 +1,12 @@
 @preconcurrency import AVFoundation
 import Foundation
+import os
 
 nonisolated enum SttAudioEngineError: LocalizedError {
     case invalidInputFormat
     case converterInitFailed
     case vadInitFailed
+    case captureBacklogOverflow
 
     var errorDescription: String? {
         switch self {
@@ -14,6 +16,8 @@ nonisolated enum SttAudioEngineError: LocalizedError {
             return "Failed to configure 16 kHz audio resampler"
         case .vadInitFailed:
             return "Failed to initialize Silero VAD"
+        case .captureBacklogOverflow:
+            return "Audio capture overloaded"
         }
     }
 }
@@ -21,7 +25,15 @@ nonisolated enum SttAudioEngineError: LocalizedError {
 /// Per-session 16 kHz mono Float32 microphone capture + Silero VAD + `SttUtteranceTimeline`
 /// running on a dedicated serial capture queue.
 nonisolated final class SttAudioEngine: @unchecked Sendable {
+    private static let maxPendingCaptureBuffers = 32
+
+    private struct TapBacklogState: Sendable {
+        var pendingCount: Int = 0
+        var reportedOverflow: Bool = false
+    }
+
     private let captureQueue = DispatchQueue(label: "com.cmlad.cterm.stt.capture", qos: .userInitiated)
+    private let tapBacklog = OSAllocatedUnfairLock(initialState: TapBacklogState())
     private var engine: AVAudioEngine?
     private var converter: AVAudioConverter?
     private var targetFormat: AVAudioFormat?
@@ -63,6 +75,10 @@ nonisolated final class SttAudioEngine: @unchecked Sendable {
             throw SttAudioEngineError.vadInitFailed
         }
 
+        tapBacklog.withLock {
+            $0.pendingCount = 0
+            $0.reportedOverflow = false
+        }
         captureQueue.sync {
             self.engine = audioEngine
             self.converter = audioConverter
@@ -78,8 +94,26 @@ nonisolated final class SttAudioEngine: @unchecked Sendable {
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
             guard let self else { return }
+            let admitted: (ok: Bool, shouldReportOverflow: Bool) = self.tapBacklog.withLock { state in
+                if state.pendingCount >= Self.maxPendingCaptureBuffers {
+                    let report = !state.reportedOverflow
+                    state.reportedOverflow = true
+                    return (false, report)
+                }
+                state.pendingCount += 1
+                return (true, false)
+            }
+            guard admitted.ok else {
+                if admitted.shouldReportOverflow {
+                    onError(SttAudioEngineError.captureBacklogOverflow)
+                }
+                return
+            }
             let copied = Self.copyBuffer(buffer)
             self.captureQueue.async {
+                defer {
+                    self.tapBacklog.withLock { $0.pendingCount = max(0, $0.pendingCount - 1) }
+                }
                 self.processInputBuffer(copied)
             }
         }
