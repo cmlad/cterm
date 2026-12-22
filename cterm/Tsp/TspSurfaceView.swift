@@ -2030,7 +2030,7 @@ final class TspSurfaceView: NSView {
         lastNativeDictationMicStyle = styleKey
 
         if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Speech to text") {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
+            let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
             iconView.image = img.withSymbolConfiguration(cfg) ?? img
         }
         iconView.contentTintColor = restTint

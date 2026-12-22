@@ -1016,7 +1016,8 @@ extension TspSurfaceView {
             } else {
                 micBtn = buildComposerMicButton(dictationNode!, doc: doc, surface: surface)
             }
-            inputRow.addArrangedSubview(micBtn)
+            let actionCol = buildComposerActionColumn(micButton: micBtn)
+            inputRow.addArrangedSubview(actionCol)
 
             outer.addArrangedSubview(inputRow)
             inputRow.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
@@ -1067,7 +1068,7 @@ extension TspSurfaceView {
         let box = TspInteractiveBox()
         box.translatesAutoresizingMaskIntoConstraints = false
         box.wantsLayer = true
-        box.layer?.cornerRadius = 10
+        box.layer?.cornerRadius = 8
         box.setContentHuggingPriority(.required, for: .horizontal)
         box.setContentCompressionResistancePriority(.required, for: .horizontal)
 
@@ -1075,7 +1076,7 @@ extension TspSurfaceView {
         let iconView = NSImageView()
         iconView.translatesAutoresizingMaskIntoConstraints = false
         if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Speech to text") {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
+            let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
             iconView.image = img.withSymbolConfiguration(cfg) ?? img
         }
         let restBg: NSColor
@@ -1103,7 +1104,7 @@ extension TspSurfaceView {
         box.addSubview(iconView)
         NSLayoutConstraint.activate([
             box.widthAnchor.constraint(equalToConstant: 38),
-            box.heightAnchor.constraint(equalToConstant: 78),
+            box.heightAnchor.constraint(equalToConstant: 36),
             iconView.centerXAnchor.constraint(equalTo: box.centerXAnchor),
             iconView.centerYAnchor.constraint(equalTo: box.centerYAnchor),
         ])
@@ -1274,12 +1275,55 @@ extension TspSurfaceView {
         return pill
     }
 
-    /// Native cTerm full-height microphone button placed to the right of the composer editor box.
+    /// Stacks the microphone button (top) and submit button (bottom) to match the 78pt composer height.
+    private func buildComposerActionColumn(micButton: NSView) -> NSView {
+        let col = NSStackView()
+        col.translatesAutoresizingMaskIntoConstraints = false
+        col.orientation = .vertical
+        col.alignment = .centerX
+        col.spacing = 6
+        col.setHuggingPriority(.required, for: .horizontal)
+        col.setContentCompressionResistancePriority(.required, for: .horizontal)
+        col.addArrangedSubview(micButton)
+
+        let submitBox = TspInteractiveBox()
+        submitBox.translatesAutoresizingMaskIntoConstraints = false
+        submitBox.wantsLayer = true
+        submitBox.layer?.cornerRadius = 8
+        submitBox.layer?.backgroundColor = TspPalette.editorBg.cgColor
+        submitBox.toolTip = "Send (Return)"
+        submitBox.identifier = NSUserInterfaceItemIdentifier("tsp:cterm.composer.submit")
+        submitBox.setContentHuggingPriority(.required, for: .horizontal)
+        submitBox.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let sendIcon = NSImageView()
+        sendIcon.translatesAutoresizingMaskIntoConstraints = false
+        if let img = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: "Send") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+            sendIcon.image = img.withSymbolConfiguration(cfg) ?? img
+        }
+        sendIcon.contentTintColor = TspPalette.footerFg
+        submitBox.addSubview(sendIcon)
+        NSLayoutConstraint.activate([
+            submitBox.widthAnchor.constraint(equalToConstant: 38),
+            submitBox.heightAnchor.constraint(equalToConstant: 36),
+            sendIcon.centerXAnchor.constraint(equalTo: submitBox.centerXAnchor),
+            sendIcon.centerYAnchor.constraint(equalTo: submitBox.centerYAnchor),
+        ])
+        submitBox.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+        submitBox.onClick = { [weak self] _ in
+            self?.nativeEditorView.submitFromButton()
+        }
+        col.addArrangedSubview(submitBox)
+        return col
+    }
+
+    /// Native cTerm microphone button (top half of the composer action column).
     func buildNativeComposerMicButton(surface: TspSurface, editorNodeId: String) -> NSView {
         let box = TspInteractiveBox()
         box.translatesAutoresizingMaskIntoConstraints = false
         box.wantsLayer = true
-        box.layer?.cornerRadius = 10
+        box.layer?.cornerRadius = 8
         box.setContentHuggingPriority(.required, for: .horizontal)
         box.setContentCompressionResistancePriority(.required, for: .horizontal)
 
@@ -1288,7 +1332,7 @@ extension TspSurfaceView {
         box.addSubview(iconView)
         NSLayoutConstraint.activate([
             box.widthAnchor.constraint(equalToConstant: 38),
-            box.heightAnchor.constraint(equalToConstant: 78),
+            box.heightAnchor.constraint(equalToConstant: 36),
             iconView.centerXAnchor.constraint(equalTo: box.centerXAnchor),
             iconView.centerYAnchor.constraint(equalTo: box.centerYAnchor),
         ])

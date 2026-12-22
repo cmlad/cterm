@@ -388,6 +388,48 @@ final class TspEditorTextView: NSTextView {
         typingAttributes = attrs
     }
 
+    /// Submits the composer as if the user pressed Return (settling active dictation and waiting for edit acks).
+    func submitFromButton() {
+        if let held = activeHold, held.isNativeSpace {
+            held.timer?.cancel()
+            activeHold = nil
+        } else {
+            releaseActiveHold()
+        }
+        settleDictationAnchor(discardPartial: false)
+        onSettleDictationBeforeSubmit?()
+        let event = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window?.windowNumber ?? 0,
+            context: nil,
+            characters: "\r",
+            charactersIgnoringModifiers: "\r",
+            isARepeat: false,
+            keyCode: 36
+        )
+        whenEditsAcknowledged { [weak self] in
+            guard let self else { return }
+            if self.allowBareExitCommand,
+               self.hasCaretAnchoredOverlay?() != true,
+               self.string.trimmingCharacters(in: .whitespacesAndNewlines) == "exit",
+               let sf = self.activeSurfaceId,
+               let id = self.activeNodeId {
+                let beforeLen = (self.string as NSString).length
+                self.onEdit?(sf, id, 0, beforeLen, "/exit", 5, beforeLen)
+            }
+            if self.hasCaretAnchoredOverlay?() != true,
+               !self.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.onSubmit?()
+            }
+            if let event {
+                self.forwardKey(event)
+            }
+        }
+    }
+
     func clearDictationAnchor(sessionID: UInt64?, discardPartial: Bool) {
         if let sessionID, dictationAnchor?.sessionID != sessionID { return }
         settleDictationAnchor(discardPartial: discardPartial)
