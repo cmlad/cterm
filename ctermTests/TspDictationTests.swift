@@ -621,6 +621,8 @@ final class TspDictationTests: XCTestCase {
     }
 
     func testUtteranceTimelineRolloverThenSilenceEndsSpeechAndAllowsNewUtterance() throws {
+        // Use partialIntervalSamples < postRolloverGraceSamples (matching production 7200 < 8000)
+        // to ensure no spurious partial is emitted during post-rollover silence before grace expiry.
         var timeline = SttUtteranceTimeline(
             windowSamples: 512,
             preRollSamples: 1024,
@@ -628,7 +630,7 @@ final class TspDictationTests: XCTestCase {
             maxUtteranceSamples: 2048,
             minFlushSamples: 512,
             minFlushRms: 0.003,
-            postRolloverGraceSamples: 1024
+            postRolloverGraceSamples: 1536
         )
         let speechChunk = [Float](repeating: 0.1, count: 512)
         let silenceChunk = [Float](repeating: 0.0, count: 512)
@@ -667,6 +669,34 @@ final class TspDictationTests: XCTestCase {
             if case .partial(let uid, _) = $0 { return uid == 2 }
             return false
         }))
+    }
+
+    @MainActor
+    func testTspOverlayAndModalBlockRawPaneDictation() throws {
+        // 1. Empty / hidden TSP overlay does NOT block raw terminal dictation.
+        let rawSession = TspSession(role: .authoritative) { _ in }
+        let rawOverlay = TspSurfaceView(session: rawSession)
+        let rawWindow = makeOffscreenWindow(contentView: rawOverlay)
+        withExtendedLifetime(rawWindow) {
+            rawOverlay.renderNow()
+            XCTAssertTrue(rawOverlay.isHidden)
+            XCTAssertFalse(rawOverlay.blocksRawPaneDictation)
+
+            // When a TSP surface opens on the pane, raw dictation is immediately blocked.
+            rawSession.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+            rawSession.handleApcPayload(Data(#"o;{"id":"s:takeover","mode":"inline","title":"omp","font":"sans"}"#.utf8))
+            rawSession.handleApcPayload(Data(#"f;{"sf":"s:takeover","s":1,"ops":[["add","main","s:takeover",null,{"id":"main","k":"col"}]]}"#.utf8))
+            rawOverlay.renderNow()
+            XCTAssertFalse(rawOverlay.isHidden)
+            XCTAssertTrue(rawOverlay.blocksRawPaneDictation)
+        }
+
+        // 2. Modal overlay over a TSP composer makes TSP composer ineligible AND blocks raw PTY fallback.
+        let (_, modalOverlay, modalWindow) = makeComposerSurface(includeModalOverlay: true)
+        withExtendedLifetime(modalWindow) {
+            XCTAssertNil(modalOverlay.activeNativeDictationTarget())
+            XCTAssertTrue(modalOverlay.blocksRawPaneDictation)
+        }
     }
 
     @MainActor

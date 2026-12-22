@@ -192,6 +192,7 @@ final class TspSurfaceView: NSView {
         case idle, recording, busy, error(String)
     }
     private var lastNativeDictationMicStyle: MicButtonStyleKey?
+    private var lastNativeDictationDownloadPercent: Int?
     /// Raw unformatted working directory path (e.g. `/Users/chris/src/cterm`) used to resolve git remote for PR links.
     var rawWorkingDirectoryProvider: (() -> String)?
     /// Git remote URL reported by the shell (`git_remote` user var); preferred over reading the
@@ -1592,6 +1593,7 @@ final class TspSurfaceView: NSView {
             lastDockBlobVersion = session.blobVersion
             lastDockNativeDictationEditorId = currentNativeDictationEditorId
             lastNativeDictationMicStyle = nil
+            lastNativeDictationDownloadPercent = nil
             focusedEditorView = nil
             focusedCaretUpdater = nil
         }
@@ -1960,6 +1962,12 @@ final class TspSurfaceView: NSView {
         return editor
     }
 
+    /// True when an active TSP surface or modal overlay owns input for this pane,
+    /// so raw PTY dictation must not start or continue pasting into the underlying terminal.
+    var blocksRawPaneDictation: Bool {
+        !isHidden && (session.activeSurface != nil || session.inputSurface != nil || session.hasModalLayerOverlay)
+    }
+
     func activeNativeDictationTarget() -> (surfaceId: String, surfaceIncarnation: UInt64, editorNodeId: String)? {
         guard !isHidden,
               isUsingNativeEditor,
@@ -2043,6 +2051,17 @@ final class TspSurfaceView: NSView {
             wave.level = level
             updateNativeDictationClockLabel(clock, startedAtUptime: startedAt)
             return
+        }
+
+        // Fast path: downloading percentage unchanged — avoid rebuilding pill on every chunk.
+        if case .downloading(let progress) = state {
+            let pct = Int((max(0, min(1, progress)) * 100).rounded())
+            if !slot.isHidden, lastNativeDictationDownloadPercent == pct {
+                return
+            }
+            lastNativeDictationDownloadPercent = pct
+        } else {
+            lastNativeDictationDownloadPercent = nil
         }
 
         slot.subviews.forEach { $0.removeFromSuperview() }

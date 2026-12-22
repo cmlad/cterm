@@ -171,7 +171,7 @@ nonisolated struct SttUtteranceTimeline: Sendable {
                     vadTimelineBaseSample = totalSamplesPushed
                     postRolloverUnconfirmedSamples = 0
                     onHardRollover()
-                } else if samplesSincePartial >= partialIntervalSamples, !activeBuffer.isEmpty {
+                } else if postRolloverUnconfirmedSamples == nil, samplesSincePartial >= partialIntervalSamples, !activeBuffer.isEmpty {
                     events.append(.partial(utteranceID: utteranceID, audio: activeBuffer))
                     samplesSincePartial = 0
                 }

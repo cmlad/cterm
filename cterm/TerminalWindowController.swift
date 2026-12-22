@@ -2413,6 +2413,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         return SttController.TargetCallbacks(
             validateLiveTarget: { [weak self, weak surface] in
                 guard let self, let surface, surface.owner != nil, !surface.hasExited else { return false }
+                guard surface.tspOverlayView?.blocksRawPaneDictation != true else { return false }
                 return self.allSurfaces.contains(where: { $0 === surface })
             },
             onStateChanged: { [weak self, weak surface] state in
@@ -2449,17 +2450,21 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     @IBAction func toggleDictation(_ sender: Any?) {
         guard !tabs.isEmpty, let surface = selectedTab.focusedSurface else { return }
-        if let overlay = surface.tspOverlayView,
-           let tspTarget = overlay.activeNativeDictationTarget() {
-            let target = SttController.Target.tsp(
-                paneID: surface.paneID,
-                surfaceId: tspTarget.surfaceId,
-                surfaceIncarnation: tspTarget.surfaceIncarnation,
-                editorNodeId: tspTarget.editorNodeId
-            )
-            let callbacks = makeTspDictationCallbacks(for: surface, overlay: overlay, target: target)
-            sttController.toggle(target: target, callbacks: callbacks)
-            return
+        if let overlay = surface.tspOverlayView {
+            if let tspTarget = overlay.activeNativeDictationTarget() {
+                let target = SttController.Target.tsp(
+                    paneID: surface.paneID,
+                    surfaceId: tspTarget.surfaceId,
+                    surfaceIncarnation: tspTarget.surfaceIncarnation,
+                    editorNodeId: tspTarget.editorNodeId
+                )
+                let callbacks = makeTspDictationCallbacks(for: surface, overlay: overlay, target: target)
+                sttController.toggle(target: target, callbacks: callbacks)
+                return
+            }
+            if overlay.blocksRawPaneDictation {
+                return
+            }
         }
         let target = SttController.Target.rawPane(paneID: surface.paneID)
         let callbacks = makeRawPaneDictationCallbacks(for: surface)

@@ -7,6 +7,7 @@ nonisolated enum SttAudioEngineError: LocalizedError {
     case converterInitFailed
     case vadInitFailed
     case captureBacklogOverflow
+    case audioConfigurationChanged
 
     var errorDescription: String? {
         switch self {
@@ -18,6 +19,8 @@ nonisolated enum SttAudioEngineError: LocalizedError {
             return "Failed to initialize Silero VAD"
         case .captureBacklogOverflow:
             return "Audio capture overloaded"
+        case .audioConfigurationChanged:
+            return "Audio input device changed"
         }
     }
 }
@@ -44,6 +47,7 @@ nonisolated final class SttAudioEngine: @unchecked Sendable {
     private var lastLevelReportUptime: TimeInterval = 0
     private var onLevel: (@Sendable (Float) -> Void)?
     private var onEvents: (@Sendable ([SttEndpointerEvent]) -> Void)?
+    private var configChangeObserver: NSObjectProtocol?
 
     func start(
         vadModelPath: String,
@@ -118,6 +122,22 @@ nonisolated final class SttAudioEngine: @unchecked Sendable {
             }
         }
 
+        let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: audioEngine,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.captureQueue.async {
+                guard self.isRunning else { return }
+                self.isRunning = false
+                onError(SttAudioEngineError.audioConfigurationChanged)
+            }
+        }
+        captureQueue.sync {
+            self.configChangeObserver = observer
+        }
+
         do {
             audioEngine.prepare()
             try audioEngine.start()
@@ -130,10 +150,16 @@ nonisolated final class SttAudioEngine: @unchecked Sendable {
 
     func stop(flush: Bool) -> [SttEndpointerEvent] {
         var engineToStop: AVAudioEngine?
+        var observerToRemove: NSObjectProtocol?
         captureQueue.sync {
             engineToStop = self.engine
             self.engine = nil
+            observerToRemove = self.configChangeObserver
+            self.configChangeObserver = nil
             self.isRunning = false
+        }
+        if let observerToRemove {
+            NotificationCenter.default.removeObserver(observerToRemove)
         }
         if let engineToStop {
             engineToStop.inputNode.removeTap(onBus: 0)

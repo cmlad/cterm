@@ -1690,6 +1690,7 @@ final class RawDictationHudView: NSView {
 
     private var currentState: TspDictationUiState = .idle
     private var clockTimer: Timer?
+    private var lastDownloadPercent: Int?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1817,26 +1818,32 @@ final class RawDictationHudView: NSView {
         currentState = state
         switch state {
         case .idle:
+            lastDownloadPercent = nil
             isHidden = true
             stopClockTimer()
             previewLabel.stringValue = ""
             previewLabel.isHidden = true
 
         case .downloading(let progress):
-            isHidden = false
-            stopClockTimer()
-            waveView.isHidden = true
-            clockLabel.isHidden = true
             let pct = Int((max(0, min(1, progress)) * 100).rounded())
+            if !isHidden, lastDownloadPercent == pct, !statusLabel.isHidden {
+                return
+            }
+            lastDownloadPercent = pct
+            if isHidden { isHidden = false }
+            stopClockTimer()
+            if !waveView.isHidden { waveView.isHidden = true }
+            if !clockLabel.isHidden { clockLabel.isHidden = true }
             statusLabel.textColor = NSColor(srgbRed: 0xD4 / 255.0, green: 0xD4 / 255.0, blue: 0xD4 / 255.0, alpha: 1.0)
             statusLabel.stringValue = "Downloading \(pct)%"
-            statusLabel.isHidden = false
-            stopButton.isHidden = true
-            cancelButton.isHidden = false
-            previewLabel.stringValue = ""
-            previewLabel.isHidden = true
+            if statusLabel.isHidden { statusLabel.isHidden = false }
+            if !stopButton.isHidden { stopButton.isHidden = true }
+            if cancelButton.isHidden { cancelButton.isHidden = false }
+            if !previewLabel.stringValue.isEmpty { previewLabel.stringValue = "" }
+            if !previewLabel.isHidden { previewLabel.isHidden = true }
 
         case .starting:
+            lastDownloadPercent = nil
             isHidden = false
             stopClockTimer()
             waveView.isHidden = true
@@ -1850,6 +1857,7 @@ final class RawDictationHudView: NSView {
             previewLabel.isHidden = true
 
         case .recording(let level, let startedAt, let preview):
+            lastDownloadPercent = nil
             if isHidden { isHidden = false }
             if waveView.isHidden { waveView.isHidden = false }
             waveView.level = level
@@ -1869,6 +1877,7 @@ final class RawDictationHudView: NSView {
             startClockTimerIfNeeded()
 
         case .finalizing:
+            lastDownloadPercent = nil
             isHidden = false
             stopClockTimer()
             waveView.isHidden = true
@@ -1881,6 +1890,7 @@ final class RawDictationHudView: NSView {
             previewLabel.isHidden = true
 
         case .error(let message):
+            lastDownloadPercent = nil
             isHidden = false
             stopClockTimer()
             waveView.isHidden = true
