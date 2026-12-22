@@ -158,6 +158,34 @@ final class TspSurfaceView: NSView {
     var workingDirectoryProvider: (() -> String)?
     /// Current session title derived from terminal OSC 0/2 title or surface title.
     var sessionNameProvider: (() -> String)?
+
+    // MARK: - Native Dictation (state & callbacks wired by TerminalWindowController)
+    var nativeDictationEnabled: Bool = false {
+        didSet {
+            if nativeDictationEnabled != oldValue {
+                lastDockSubtreeVersion = 0
+                lastDockStructuralSignature = ""
+            }
+        }
+    }
+    private(set) var nativeDictationState: TspDictationUiState = .idle
+    var onToggleNativeDictation: ((_ surfaceId: String, _ surfaceIncarnation: UInt64, _ editorNodeId: String) -> Void)?
+    var onStopNativeDictation: (() -> Void)?
+    var onCancelNativeDictation: (() -> Void)?
+    var onNativeSpaceHoldStart: ((_ surfaceId: String, _ surfaceIncarnation: UInt64, _ editorNodeId: String) -> UInt64?)?
+    var onNativeSpaceHoldEnd: ((_ token: UInt64) -> Void)?
+    var onSettleDictationBeforeSubmit: (() -> Void)?
+    var onDictationAnchorInvalidated: ((_ sessionID: UInt64) -> Void)?
+    var onNativeDictationTargetLost: (() -> Void)?
+
+    weak var nativeDictationMicBox: TspInteractiveBox?
+    weak var nativeDictationMicIcon: NSImageView?
+    weak var nativeDictationBarRow: TspComposerBarRow?
+    weak var nativeDictationFooterSlot: NSView?
+    weak var nativeDictationWaveView: TspDictationWaveView?
+    weak var nativeDictationClockLabel: NSTextField?
+    var nativeDictationSans: Bool = false
+    private var nativeDictationClockTimer: Timer?
     /// Raw unformatted working directory path (e.g. `/Users/chris/src/cterm`) used to resolve git remote for PR links.
     var rawWorkingDirectoryProvider: (() -> String)?
     /// Git remote URL reported by the shell (`git_remote` user var); preferred over reading the
@@ -253,6 +281,7 @@ final class TspSurfaceView: NSView {
 
     isolated deinit {
         clockTimer?.invalidate()
+        nativeDictationClockTimer?.invalidate()
         pendingRenderWorkItem?.cancel()
         if let selectionObserver {
             NotificationCenter.default.removeObserver(selectionObserver)
@@ -498,6 +527,7 @@ final class TspSurfaceView: NSView {
             unregisterDraggedTypes()
             nativeEditorView.unregisterDraggedTypes()
             stopClockTimer()
+            stopNativeDictationClockTimer()
             clearHoverState()
             pendingRenderWorkItem?.cancel()
             pendingRenderWorkItem = nil
@@ -523,6 +553,7 @@ final class TspSurfaceView: NSView {
             let needsClock = hasLiveClockNodes || dockHasLiveClockNodes
                 || (!isUsingNativeEditor && session.activeSurface?.document.focusedId != nil)
             updateClockTimer(needed: needsClock)
+            updateNativeDictationClockTimer()
         }
     }
 
@@ -771,6 +802,21 @@ final class TspSurfaceView: NSView {
         }
         nativeEditorView.onHold = { [weak self] sf, id, key, on in
             self?.session.sendHold(surfaceId: sf, nodeId: id, key: key, on: on)
+        }
+        nativeEditorView.onNativeSpaceHoldStart = { [weak self] sf, id in
+            guard let self,
+                  let surface = self.session.activeSurface,
+                  surface.id == sf else { return nil }
+            return self.onNativeSpaceHoldStart?(sf, surface.incarnation, id)
+        }
+        nativeEditorView.onNativeSpaceHoldEnd = { [weak self] token in
+            self?.onNativeSpaceHoldEnd?(token)
+        }
+        nativeEditorView.onSettleDictationBeforeSubmit = { [weak self] in
+            self?.onSettleDictationBeforeSubmit?()
+        }
+        nativeEditorView.onDictationAnchorInvalidated = { [weak self] sessionID in
+            self?.onDictationAnchorInvalidated?(sessionID)
         }
         nativeEditorView.onForwardKey = { [weak self] event in
             self?.onForwardKeyToTerminal?(event)
@@ -1394,10 +1440,12 @@ final class TspSurfaceView: NSView {
         let decor = TspEditorDecor.parse(editorNode.props["decor"])
         let ghost = editorNode.props["ghost"]?.textValue ?? ""
         let holdKeys = editorNode.props["hold"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        let ownsNativeDictation = (eligibleNativeDictationEditor(in: doc, surface: surface)?.id == editorNode.id)
         if nativeEditorPlaceholder.stringValue != placeholder {
             nativeEditorPlaceholder.stringValue = placeholder
         }
         nativeEditorView.canNativeUndo = session.supportsNativeUndo
+        nativeEditorView.nativeSpaceHoldEnabled = ownsNativeDictation
         nativeEditorView.syncFromProgram(
             surfaceId: surface.id,
             nodeId: editorNode.id,
@@ -1405,8 +1453,11 @@ final class TspSurfaceView: NSView {
             cursorUtf16: cursorUtf16,
             decor: decor,
             ghost: ghost,
-            holdKeys: holdKeys
+            holdKeys: Self.filteredHoldKeys(holdKeys, strippingSpace: ownsNativeDictation)
         )
+        if nativeDictationState.isActive && activeNativeDictationTarget() == nil {
+            onNativeDictationTargetLost?()
+        }
         let heightChanged = updateNativeEditorHeightAndPlaceholder()
         return (true, heightChanged)
     }
@@ -1432,6 +1483,10 @@ final class TspSurfaceView: NSView {
                 onVisibilityChanged?(false)
             }
             isUsingNativeEditor = false
+            nativeEditorView.nativeSpaceHoldEnabled = false
+            if nativeDictationState.isActive {
+                onNativeDictationTargetLost?()
+            }
             lastRenderedSurfaceId = nil
             lastRenderedSurfaceIncarnation = 0
             lastRenderedComposerCwd = nil
@@ -1662,6 +1717,15 @@ final class TspSurfaceView: NSView {
             }
         }
 
+        if nativeDictationState.isActive {
+            let liveTarget = activeNativeDictationTarget()
+            if liveTarget == nil
+                || liveTarget?.surfaceId != nativeEditorView.activeSurfaceId
+                || liveTarget?.editorNodeId != nativeEditorView.activeNodeId {
+                onNativeDictationTargetLost?()
+            }
+        }
+
         // 6. Manage live clock timer (spinners, elapsed ages, fallback caret blink).
         updateClockTimer(needed: hasLiveClockNodes || dockHasLiveClockNodes || (!isUsingNativeEditor && doc.focusedId != nil))
         if findState.isActive {
@@ -1844,6 +1908,179 @@ final class TspSurfaceView: NSView {
     func stopClockTimer() {
         clockTimer?.invalidate()
         clockTimer = nil
+    }
+
+    // MARK: - Native Dictation Ownership & In-Place UI Updates
+
+    static func filteredHoldKeys(_ holdKeys: [String], strippingSpace: Bool) -> [String] {
+        guard strippingSpace else { return holdKeys }
+        return holdKeys.filter { $0.lowercased() != "space" }
+    }
+
+    func eligibleNativeDictationEditor(in doc: TspDocument, surface: TspSurface) -> TspNode? {
+        guard nativeDictationEnabled,
+              session.supportsNativeEdit,
+              surface.drawsInline,
+              surface === session.inputSurface,
+              !session.hasModalLayerOverlay,
+              let dock = doc.dockNode else {
+            return nil
+        }
+        guard let composerLine = findDescendant(in: doc, root: dock, matching: {
+            $0.role == "omp.composer.line" && !$0.isHidden
+        }) else {
+            return nil
+        }
+        guard let editor = findDescendant(in: doc, root: composerLine, matching: {
+            ($0.kind == "editor" || $0.kind == "input")
+                && !$0.isHidden
+                && $0.props["readonly"]?.boolValue != true
+                && $0.props["mode"]?.stringValue == nil
+        }) else {
+            return nil
+        }
+        let typingEditorId = keyboardEditorId(forFocus: doc.focusedId, in: doc)
+        if let fid = typingEditorId, fid != editor.id, let focused = doc.node(fid) {
+            if focused.props["readonly"]?.boolValue != true && focused.props["mode"]?.stringValue == nil {
+                return nil
+            }
+        }
+        return editor
+    }
+
+    func activeNativeDictationTarget() -> (surfaceId: String, surfaceIncarnation: UInt64, editorNodeId: String)? {
+        guard !isHidden,
+              isUsingNativeEditor,
+              let surface = session.activeSurface,
+              let editor = eligibleNativeDictationEditor(in: surface.document, surface: surface),
+              nativeEditorView.activeNodeId == editor.id else {
+            return nil
+        }
+        return (surface.id, surface.incarnation, editor.id)
+    }
+
+    func applyNativeDictationState(_ state: TspDictationUiState) {
+        nativeDictationState = state
+        syncNativeDictationMicButton(state)
+        syncNativeDictationFooterSlot(state)
+        updateNativeDictationClockTimer()
+    }
+
+    func syncNativeDictationMicButton(_ state: TspDictationUiState) {
+        guard let box = nativeDictationMicBox, let iconView = nativeDictationMicIcon else { return }
+        let symbolName: String
+        let restBg: NSColor
+        let restTint: NSColor
+        let borderColor: NSColor
+        let tip: String
+
+        switch state {
+        case .recording:
+            symbolName = "mic.fill"
+            restBg = TspPalette.error.withAlphaComponent(0.14)
+            restTint = TspPalette.error
+            borderColor = TspPalette.error.withAlphaComponent(0.40)
+            tip = "Stop dictation"
+        case .downloading, .starting, .finalizing:
+            symbolName = "mic"
+            restBg = TspPalette.editorBg
+            restTint = TspPalette.dim
+            borderColor = .clear
+            tip = "Cancel dictation"
+        case .error(let msg):
+            symbolName = "mic"
+            restBg = TspPalette.error.withAlphaComponent(0.10)
+            restTint = TspPalette.error
+            borderColor = TspPalette.error.withAlphaComponent(0.32)
+            tip = msg
+        case .idle:
+            symbolName = "mic"
+            restBg = TspPalette.editorBg
+            restTint = TspPalette.footerFg
+            borderColor = .clear
+            tip = "Start dictation (hold Space or ⌘⇧.)"
+        }
+
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Speech to text") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 20, weight: .regular)
+            iconView.image = img.withSymbolConfiguration(cfg) ?? img
+        }
+        iconView.contentTintColor = restTint
+        box.layer?.backgroundColor = restBg.cgColor
+        box.layer?.borderWidth = borderColor == .clear ? 0 : 1
+        box.layer?.borderColor = borderColor.cgColor
+        box.toolTip = tip
+    }
+
+    func syncNativeDictationFooterSlot(_ state: TspDictationUiState) {
+        guard let slot = nativeDictationFooterSlot else { return }
+
+        // Fast path: already recording and only audio level / partial changed.
+        if case .recording(let level, let startedAt, _) = state,
+           !slot.isHidden,
+           let wave = nativeDictationWaveView,
+           let clock = nativeDictationClockLabel {
+            wave.level = level
+            updateNativeDictationClockLabel(clock, startedAtUptime: startedAt)
+            return
+        }
+
+        slot.subviews.forEach { $0.removeFromSuperview() }
+        nativeDictationWaveView = nil
+        nativeDictationClockLabel = nil
+
+        if case .idle = state {
+            if !slot.isHidden {
+                slot.isHidden = true
+                nativeDictationBarRow?.invalidateNaturalWidth(of: slot)
+            }
+            return
+        }
+
+        let pill = buildNativeComposerDictationPill(for: state, sans: nativeDictationSans)
+        slot.addSubview(pill)
+        NSLayoutConstraint.activate([
+            pill.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
+            pill.trailingAnchor.constraint(equalTo: slot.trailingAnchor),
+            pill.topAnchor.constraint(equalTo: slot.topAnchor),
+            pill.bottomAnchor.constraint(equalTo: slot.bottomAnchor),
+        ])
+        slot.isHidden = false
+        nativeDictationBarRow?.invalidateNaturalWidth(of: slot)
+    }
+
+    func updateNativeDictationClockLabel(_ label: NSTextField, startedAtUptime: TimeInterval) {
+        let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - startedAtUptime) * 1000.0)
+        let text = TspTextFormatter.formatDuration(elapsedMs, clock: true)
+        if label.stringValue != text {
+            label.attributedStringValue = NSAttributedString(string: text, attributes: [
+                .font: TspPalette.digitFont(size: 11.5, weight: .medium),
+                .foregroundColor: TspPalette.error,
+            ])
+        }
+    }
+
+    private func updateNativeDictationClockTimer() {
+        if case .recording = nativeDictationState, !isViewOccluded {
+            guard nativeDictationClockTimer == nil else { return }
+            let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          case .recording(_, let startedAt, _) = self.nativeDictationState,
+                          let clock = self.nativeDictationClockLabel else { return }
+                    self.updateNativeDictationClockLabel(clock, startedAtUptime: startedAt)
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            nativeDictationClockTimer = timer
+        } else {
+            stopNativeDictationClockTimer()
+        }
+    }
+
+    private func stopNativeDictationClockTimer() {
+        nativeDictationClockTimer?.invalidate()
+        nativeDictationClockTimer = nil
     }
 
     // MARK: - Region Builders

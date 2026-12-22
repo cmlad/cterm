@@ -985,8 +985,9 @@ extension TspSurfaceView {
             topRow.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
         }
 
-        let dictationNode = composerDictationNode(in: doc)
-        if let dictationNode, !inputNodes.isEmpty {
+        let nativeEditor = eligibleNativeDictationEditor(in: doc, surface: surface)
+        let dictationNode = (nativeEditor == nil) ? composerDictationNode(in: doc) : nil
+        if !inputNodes.isEmpty, (nativeEditor != nil || dictationNode != nil) {
             let inputRow = NSStackView()
             inputRow.translatesAutoresizingMaskIntoConstraints = false
             inputRow.orientation = .horizontal
@@ -1009,7 +1010,12 @@ extension TspSurfaceView {
             }
             inputRow.addArrangedSubview(inputCol)
 
-            let micBtn = buildComposerMicButton(dictationNode, doc: doc, surface: surface)
+            let micBtn: NSView
+            if let nativeEditor {
+                micBtn = buildNativeComposerMicButton(surface: surface, editorNodeId: nativeEditor.id)
+            } else {
+                micBtn = buildComposerMicButton(dictationNode!, doc: doc, surface: surface)
+            }
             inputRow.addArrangedSubview(micBtn)
 
             outer.addArrangedSubview(inputRow)
@@ -1268,6 +1274,216 @@ extension TspSurfaceView {
         return pill
     }
 
+    /// Native cTerm full-height microphone button placed to the right of the composer editor box.
+    func buildNativeComposerMicButton(surface: TspSurface, editorNodeId: String) -> NSView {
+        let box = TspInteractiveBox()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 10
+        box.setContentHuggingPriority(.required, for: .horizontal)
+        box.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let iconView = NSImageView()
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(iconView)
+        NSLayoutConstraint.activate([
+            box.widthAnchor.constraint(equalToConstant: 48),
+            box.heightAnchor.constraint(equalToConstant: 78),
+            iconView.centerXAnchor.constraint(equalTo: box.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: box.centerYAnchor),
+        ])
+
+        let sf = surface.id
+        let inc = surface.incarnation
+        box.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+        box.onClick = { [weak self] _ in
+            self?.onToggleNativeDictation?(sf, inc, editorNodeId)
+        }
+        box.identifier = NSUserInterfaceItemIdentifier("tsp:cterm.dictation.mic")
+        nativeDictationMicBox = box
+        nativeDictationMicIcon = iconView
+        syncNativeDictationMicButton(nativeDictationState)
+        return box
+    }
+
+    /// Stable far-right footer slot for native dictation state; updated in place without dock rebuilds.
+    func buildNativeComposerDictationFooterSlot(sans: Bool) -> NSView {
+        let slot = FlippedView()
+        slot.translatesAutoresizingMaskIntoConstraints = false
+        slot.setContentHuggingPriority(.required, for: .horizontal)
+        slot.setContentCompressionResistancePriority(.required, for: .horizontal)
+        slot.identifier = NSUserInterfaceItemIdentifier("tsp:cterm.dictation.footer")
+        nativeDictationFooterSlot = slot
+        nativeDictationSans = sans
+        syncNativeDictationFooterSlot(nativeDictationState)
+        return slot
+    }
+
+    func buildNativeComposerDictationPill(for state: TspDictationUiState, sans: Bool) -> NSView {
+        let pill = NSView()
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        pill.wantsLayer = true
+        pill.layer?.cornerRadius = 6
+        pill.setContentHuggingPriority(.required, for: .horizontal)
+        pill.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let row = NSStackView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        row.setHuggingPriority(.required, for: .horizontal)
+
+        let restBg: NSColor
+        let borderColor: NSColor
+
+        switch state {
+        case .recording(let level, let startedAt, _):
+            restBg = TspPalette.error.withAlphaComponent(0.14)
+            borderColor = TspPalette.error.withAlphaComponent(0.38)
+
+            let wave = TspDictationWaveView()
+            wave.translatesAutoresizingMaskIntoConstraints = false
+            wave.tintColor = TspPalette.error
+            wave.level = level
+            wave.setContentHuggingPriority(.required, for: .horizontal)
+            wave.setContentCompressionResistancePriority(.required, for: .horizontal)
+            nativeDictationWaveView = wave
+            row.addArrangedSubview(wave)
+
+            let clockLbl = makeLabel(NSAttributedString(string: "0:00", attributes: [
+                .font: TspPalette.digitFont(size: 11.5, weight: .medium),
+                .foregroundColor: TspPalette.error,
+            ]), selectable: false, wraps: false)
+            clockLbl.setContentHuggingPriority(.required, for: .horizontal)
+            clockLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+            updateNativeDictationClockLabel(clockLbl, startedAtUptime: startedAt)
+            nativeDictationClockLabel = clockLbl
+            row.addArrangedSubview(clockLbl)
+
+            let stopBtn = TspInteractiveBox()
+            stopBtn.translatesAutoresizingMaskIntoConstraints = false
+            stopBtn.setContentHuggingPriority(.required, for: .horizontal)
+            stopBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let stopRow = NSStackView()
+            stopRow.translatesAutoresizingMaskIntoConstraints = false
+            stopRow.orientation = .horizontal
+            stopRow.alignment = .centerY
+            stopRow.spacing = 4
+            let stopIcon = NSImageView()
+            stopIcon.translatesAutoresizingMaskIntoConstraints = false
+            if let img = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "Stop") {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
+                stopIcon.image = img.withSymbolConfiguration(cfg) ?? img
+            }
+            stopIcon.contentTintColor = TspPalette.error
+            stopRow.addArrangedSubview(stopIcon)
+            let stopLbl = makeLabel(NSAttributedString(string: "Stop", attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 12, weight: .medium),
+                .foregroundColor: TspPalette.error,
+            ]), selectable: false, wraps: false)
+            stopRow.addArrangedSubview(stopLbl)
+            stopBtn.addSubview(stopRow)
+            NSLayoutConstraint.activate([
+                stopRow.leadingAnchor.constraint(equalTo: stopBtn.leadingAnchor),
+                stopRow.trailingAnchor.constraint(equalTo: stopBtn.trailingAnchor),
+                stopRow.topAnchor.constraint(equalTo: stopBtn.topAnchor),
+                stopRow.bottomAnchor.constraint(equalTo: stopBtn.bottomAnchor),
+            ])
+            stopBtn.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+            stopBtn.onClick = { [weak self] _ in self?.onStopNativeDictation?() }
+            stopBtn.identifier = NSUserInterfaceItemIdentifier("tsp:cterm.dictation.stop")
+            row.addArrangedSubview(stopBtn)
+
+            let cancelBtn = TspInteractiveBox()
+            cancelBtn.translatesAutoresizingMaskIntoConstraints = false
+            cancelBtn.toolTip = "Cancel dictation"
+            cancelBtn.setContentHuggingPriority(.required, for: .horizontal)
+            cancelBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let cancelIcon = NSImageView()
+            cancelIcon.translatesAutoresizingMaskIntoConstraints = false
+            if let img = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Cancel") {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
+                cancelIcon.image = img.withSymbolConfiguration(cfg) ?? img
+            }
+            cancelIcon.contentTintColor = TspPalette.muted
+            cancelBtn.addSubview(cancelIcon)
+            NSLayoutConstraint.activate([
+                cancelBtn.widthAnchor.constraint(equalToConstant: 16),
+                cancelBtn.heightAnchor.constraint(equalToConstant: 16),
+                cancelIcon.centerXAnchor.constraint(equalTo: cancelBtn.centerXAnchor),
+                cancelIcon.centerYAnchor.constraint(equalTo: cancelBtn.centerYAnchor),
+            ])
+            cancelBtn.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+            cancelBtn.onClick = { [weak self] _ in self?.onCancelNativeDictation?() }
+            cancelBtn.identifier = NSUserInterfaceItemIdentifier("tsp:cterm.dictation.cancel")
+            row.addArrangedSubview(cancelBtn)
+
+        case .downloading(let progress):
+            restBg = TspPalette.fg.withAlphaComponent(0.06)
+            borderColor = TspPalette.borderMuted.withAlphaComponent(0.6)
+            let pct = Int((max(0, min(1, progress)) * 100).rounded())
+            let lbl = makeLabel(NSAttributedString(string: "Downloading \(pct)%", attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 12),
+                .foregroundColor: TspPalette.muted,
+            ]), selectable: false, wraps: false)
+            lbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+            row.addArrangedSubview(lbl)
+
+            let cancelBtn = TspInteractiveBox()
+            cancelBtn.translatesAutoresizingMaskIntoConstraints = false
+            cancelBtn.toolTip = "Cancel download"
+            let cancelLbl = makeLabel(NSAttributedString(string: "Cancel", attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 11.5, weight: .medium),
+                .foregroundColor: TspPalette.muted,
+            ]), selectable: false, wraps: false)
+            cancelBtn.addSubview(cancelLbl)
+            NSLayoutConstraint.activate([
+                cancelLbl.leadingAnchor.constraint(equalTo: cancelBtn.leadingAnchor),
+                cancelLbl.trailingAnchor.constraint(equalTo: cancelBtn.trailingAnchor),
+                cancelLbl.topAnchor.constraint(equalTo: cancelBtn.topAnchor),
+                cancelLbl.bottomAnchor.constraint(equalTo: cancelBtn.bottomAnchor),
+            ])
+            cancelBtn.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+            cancelBtn.onClick = { [weak self] _ in self?.onCancelNativeDictation?() }
+            row.addArrangedSubview(cancelBtn)
+
+        case .starting, .finalizing, .idle:
+            restBg = TspPalette.fg.withAlphaComponent(0.06)
+            borderColor = TspPalette.borderMuted.withAlphaComponent(0.6)
+            let title = (state == .starting) ? "Starting…" : "Finalizing…"
+            let lbl = makeLabel(NSAttributedString(string: title, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 12),
+                .foregroundColor: TspPalette.muted,
+            ]), selectable: false, wraps: false)
+            lbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+            row.addArrangedSubview(lbl)
+
+        case .error(let msg):
+            restBg = TspPalette.error.withAlphaComponent(0.14)
+            borderColor = TspPalette.error.withAlphaComponent(0.38)
+            let lbl = makeLabel(NSAttributedString(string: msg, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 11.5, weight: .medium),
+                .foregroundColor: TspPalette.error,
+            ]), selectable: false, wraps: false)
+            lbl.lineBreakMode = .byTruncatingTail
+            lbl.setContentCompressionResistancePriority(.init(250), for: .horizontal)
+            row.addArrangedSubview(lbl)
+        }
+
+        pill.layer?.backgroundColor = restBg.cgColor
+        pill.layer?.borderWidth = 1
+        pill.layer?.borderColor = borderColor.cgColor
+        pill.addSubview(row)
+        NSLayoutConstraint.activate([
+            pill.heightAnchor.constraint(equalToConstant: 22),
+            row.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 8),
+            row.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8),
+            row.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
+        ])
+        return pill
+    }
+
     /// Composer metadata bar: model name, effort, cwd before git branch, session name, context % / total, usage.
     /// Suppresses the Enter icon and deduplicates Stop when `omp.working.stop` is shown above the box.
     func buildComposerBar(
@@ -1315,6 +1531,8 @@ extension TspSurfaceView {
 
         let row = TspComposerBarRow()
         row.translatesAutoresizingMaskIntoConstraints = false
+        nativeDictationBarRow = row
+        nativeDictationSans = sans
         row.orientation = .horizontal
         row.alignment = .centerY
         row.normalSpacing = 16
@@ -1491,8 +1709,11 @@ extension TspSurfaceView {
                 addFixed(attachActionsIfNeeded(usageLbl, node: usageNode, surface: surface))
             }
         }
-        // 7. Active dictation block (recording waveform + clock + Stop, or starting/transcribing) pinned far right.
-        if let dictationNode, composerDictationState(of: dictationNode, in: doc) != .idle {
+        // 7. Active dictation block (recording waveform + clock + Stop, or downloading/starting/finalizing) pinned far right.
+        if eligibleNativeDictationEditor(in: doc, surface: surface) != nil {
+            let slot = buildNativeComposerDictationFooterSlot(sans: sans)
+            addFixed(slot, compression: 1000)
+        } else if let dictationNode, composerDictationState(of: dictationNode, in: doc) != .idle {
             let pill = buildComposerDictationFooterBlock(dictationNode, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
             addFixed(pill, compression: 1000)
         }
@@ -3590,8 +3811,10 @@ extension TspSurfaceView {
             }
             nativeEditorBox.removeFromSuperview()
             nativeEditorPlaceholder.stringValue = placeholder
+            let ownsNativeDictation = (eligibleNativeDictationEditor(in: doc, surface: surface)?.id == node.id)
             nativeEditorView.canNativeUndo = session.supportsNativeUndo
             nativeEditorView.allowBareExitCommand = isDockComposer && (surface.role == "omp.session")
+            nativeEditorView.nativeSpaceHoldEnabled = ownsNativeDictation
             nativeEditorView.syncFromProgram(
                 surfaceId: surface.id,
                 nodeId: node.id,
@@ -3599,7 +3822,7 @@ extension TspSurfaceView {
                 cursorUtf16: cursorUtf16,
                 decor: decor,
                 ghost: ghost,
-                holdKeys: holdKeys
+                holdKeys: Self.filteredHoldKeys(holdKeys, strippingSpace: ownsNativeDictation)
             )
             updateNativeEditorHeightAndPlaceholder()
             if effectiveNativeFocus {

@@ -30,6 +30,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     private(set) var workingDirectory: String
     private(set) var executableName: String
     private(set) var hasExited = false
+    var onShutdown: (() -> Void)?
     private(set) var isMuxReady = false
     private var bootstrapGeneration: UInt64?
 
@@ -219,6 +220,9 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     func shutdown() {
+        let shutdownCallback = onShutdown
+        onShutdown = nil
+        shutdownCallback?()
         cancelPendingSearch()
         isMuxReady = false
         cancelPendingClipboardRequest()
@@ -506,6 +510,9 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     override func keyDown(with event: NSEvent) {
+        if owner?.handleDictationKeyDown(event, for: self) == true {
+            return
+        }
         guard let surface else {
             interpretKeyEvents([event])
             return

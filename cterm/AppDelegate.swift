@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var ompForkServer: OmpForkServer?
     private var controlServer: ControlServer?
     let launchConfig: ControlLaunchConfig
+    let sttController: SttController
     var noActivate: Bool { launchConfig.noActivate }
     var forkSocketPath: String? { ompForkServer?.socketPath }
     private var notificationAuthorized = false
@@ -39,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     init(launchConfig: ControlLaunchConfig = ControlLaunchConfig.parse()) {
         self.launchConfig = launchConfig
+        self.sttController = SttController(noActivate: launchConfig.noActivate)
         super.init()
     }
 
@@ -241,6 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        sttController.shutdown()
         QuickOmpHotKey.unregister()
         hideWindowNumberHints()
         if let windowNumberHintMonitor {
@@ -843,6 +846,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let findPrevious = editMenu.addItem(withTitle: "Find Previous", action: #selector(TerminalWindowController.findPrevious(_:)), keyEquivalent: "g")
         findPrevious.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(withTitle: "Use Selection for Find", action: #selector(TerminalWindowController.useSelectionForFind(_:)), keyEquivalent: "e")
+        editMenu.addItem(.separator())
+        let dictationItem = editMenu.addItem(
+            withTitle: "Start Dictation",
+            action: #selector(TerminalWindowController.toggleDictation(_:)),
+            keyEquivalent: "."
+        )
+        dictationItem.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Clear", action: #selector(GhosttySurfaceView.clearTerminal(_:)), keyEquivalent: "k")
 

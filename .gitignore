@@ -10,6 +10,7 @@ xcuserdata/
 *.xccheckout
 *.moved-aside
 Vendor/ghostty/
+Vendor/sherpa-onnx/
 .DS_Store
 .env
 .env.*

@@ -1869,10 +1869,26 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
     }
 
+    private var sttController: SttController {
+        session.appDelegate.sttController
+    }
+
     private func attachTspOverlay(
         to surface: GhosttySurfaceView,
         in paneTree: PaneTree<GhosttySurfaceView>
     ) {
+        let paneID = surface.paneID
+        surface.onShutdown = { [weak stt = sttController] in
+            stt?.invalidateIfTargeting(paneID: paneID)
+        }
+        if let hud = paneTree.dictationHud(for: surface) {
+            hud.onStop = { [weak stt = sttController] in
+                stt?.stop()
+            }
+            hud.onCancel = { [weak stt = sttController] in
+                stt?.cancel()
+            }
+        }
         let overlay: TspSurfaceView
         if let existing = surface.tspOverlayView {
             overlay = existing
@@ -1922,6 +1938,49 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
         overlay.geometryProvider = { [weak surface] in
             surface?.currentTspGeometry() ?? (80, 8, 16)
+        }
+        overlay.nativeDictationEnabled = true
+        overlay.onToggleNativeDictation = { [weak self, weak surface, weak overlay] sf, inc, editorId in
+            guard let self, let surface, let overlay else { return }
+            let target = SttController.Target.tsp(
+                paneID: surface.paneID,
+                surfaceId: sf,
+                surfaceIncarnation: inc,
+                editorNodeId: editorId
+            )
+            let callbacks = self.makeTspDictationCallbacks(for: surface, overlay: overlay, target: target)
+            self.sttController.toggle(target: target, callbacks: callbacks)
+        }
+        overlay.onStopNativeDictation = { [weak self] in
+            self?.sttController.stop()
+        }
+        overlay.onCancelNativeDictation = { [weak self] in
+            self?.sttController.cancel()
+        }
+        overlay.onNativeSpaceHoldStart = { [weak self, weak surface, weak overlay] sf, inc, editorId in
+            guard let self, let surface, let overlay else { return nil }
+            let target = SttController.Target.tsp(
+                paneID: surface.paneID,
+                surfaceId: sf,
+                surfaceIncarnation: inc,
+                editorNodeId: editorId
+            )
+            let callbacks = self.makeTspDictationCallbacks(for: surface, overlay: overlay, target: target)
+            return self.sttController.start(target: target, callbacks: callbacks, isSpaceHold: true)
+        }
+        overlay.onNativeSpaceHoldEnd = { [weak self] token in
+            self?.sttController.releaseSpaceHold(token: token)
+        }
+        overlay.onSettleDictationBeforeSubmit = { [weak self, weak surface] in
+            guard let self, let surface else { return }
+            self.sttController.settleAndDetachForSubmit(paneID: surface.paneID)
+        }
+        overlay.onDictationAnchorInvalidated = { [weak self] sessionID in
+            self?.sttController.invalidateIfTargeting(sessionID: sessionID)
+        }
+        overlay.onNativeDictationTargetLost = { [weak self, weak surface] in
+            guard let self, let surface else { return }
+            self.sttController.invalidateIfTargeting(paneID: surface.paneID)
         }
         overlay.onVisibilityChanged = { [weak surface] _ in
             surface?.updateGhosttyOcclusion()
@@ -2307,10 +2366,127 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
     }
 
+    // MARK: - Native Dictation (TSP & Raw Terminal Panes)
+
+    private func makeTspDictationCallbacks(
+        for surface: GhosttySurfaceView,
+        overlay: TspSurfaceView,
+        target: SttController.Target
+    ) -> SttController.TargetCallbacks {
+        guard case .tsp(_, let targetSf, let targetInc, let targetEditorId) = target else {
+            preconditionFailure("Expected .tsp target")
+        }
+        return SttController.TargetCallbacks(
+            validateLiveTarget: { [weak surface, weak overlay] in
+                guard let surface, let overlay,
+                      surface.owner != nil,
+                      !overlay.isHidden,
+                      let live = overlay.session.activeSurface,
+                      live.id == targetSf,
+                      live.incarnation == targetInc,
+                      overlay.isUsingNativeEditor,
+                      overlay.nativeEditorView.activeSurfaceId == targetSf,
+                      overlay.nativeEditorView.activeNodeId == targetEditorId,
+                      overlay.eligibleNativeDictationEditor(in: live.document, surface: live)?.id == targetEditorId else {
+                    return false
+                }
+                return true
+            },
+            onStateChanged: { [weak overlay] state in
+                overlay?.applyNativeDictationState(state)
+            },
+            onPartial: { [weak overlay] sid, text in
+                overlay?.nativeEditorView.applyDictationPartial(sessionID: sid, text: text)
+            },
+            onSegment: { [weak overlay] sid, text in
+                overlay?.nativeEditorView.commitDictationFinal(sessionID: sid, text: text)
+            },
+            onSessionEnded: { [weak overlay] sid, cancelled in
+                overlay?.nativeEditorView.clearDictationAnchor(sessionID: sid, discardPartial: cancelled)
+                overlay?.applyNativeDictationState(.idle)
+            }
+        )
+    }
+
+    private func makeRawPaneDictationCallbacks(for surface: GhosttySurfaceView) -> SttController.TargetCallbacks {
+        var hasCommittedSegment = false
+        return SttController.TargetCallbacks(
+            validateLiveTarget: { [weak self, weak surface] in
+                guard let self, let surface, surface.owner != nil, !surface.hasExited else { return false }
+                return self.allSurfaces.contains(where: { $0 === surface })
+            },
+            onStateChanged: { [weak self, weak surface] state in
+                guard let self, let surface else { return }
+                for tab in self.tabs {
+                    if tab.paneTree.dictationHud(for: surface) != nil {
+                        tab.paneTree.setDictationState(state, for: surface)
+                        break
+                    }
+                }
+            },
+            onPartial: { _, _ in
+                // Raw terminal partials stay strictly in the HUD pill (`state.recording.partialPreview`).
+            },
+            onSegment: { [weak surface] _, text in
+                guard let surface else { return }
+                let trimmed = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+                guard !trimmed.isEmpty else { return }
+                let formatted = hasCommittedSegment ? " \(trimmed)" : trimmed
+                hasCommittedSegment = true
+                surface.pasteText(formatted)
+            },
+            onSessionEnded: { [weak self, weak surface] _, _ in
+                guard let self, let surface else { return }
+                for tab in self.tabs {
+                    if tab.paneTree.dictationHud(for: surface) != nil {
+                        tab.paneTree.setDictationState(.idle, for: surface)
+                        break
+                    }
+                }
+            }
+        )
+    }
+
+    @IBAction func toggleDictation(_ sender: Any?) {
+        guard !tabs.isEmpty, let surface = selectedTab.focusedSurface else { return }
+        if let overlay = surface.tspOverlayView,
+           let tspTarget = overlay.activeNativeDictationTarget() {
+            let target = SttController.Target.tsp(
+                paneID: surface.paneID,
+                surfaceId: tspTarget.surfaceId,
+                surfaceIncarnation: tspTarget.surfaceIncarnation,
+                editorNodeId: tspTarget.editorNodeId
+            )
+            let callbacks = makeTspDictationCallbacks(for: surface, overlay: overlay, target: target)
+            sttController.toggle(target: target, callbacks: callbacks)
+            return
+        }
+        let target = SttController.Target.rawPane(paneID: surface.paneID)
+        let callbacks = makeRawPaneDictationCallbacks(for: surface)
+        sttController.toggle(target: target, callbacks: callbacks)
+    }
+
+    func handleDictationKeyDown(_ event: NSEvent, for surface: GhosttySurfaceView) -> Bool {
+        let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
+        guard mods.isEmpty, event.keyCode == 0x35 else { return false }
+        if sttController.activeTarget == .rawPane(paneID: surface.paneID) {
+            sttController.cancel()
+            return true
+        }
+        return false
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         guard !tabs.isEmpty else { return false }
         let tab = selectedTab
         switch menuItem.action {
+        case #selector(toggleDictation(_:)):
+            guard let surface = tab.focusedSurface else {
+                menuItem.title = "Start Dictation"
+                return false
+            }
+            menuItem.title = sttController.isActive(for: surface.paneID) ? "Stop Dictation" : "Start Dictation"
+            return true
         case #selector(splitRight(_:)), #selector(splitDown(_:)):
             return canMutatePanes && !isQuickOmp
         case #selector(toggleMaximizePane(_:)):

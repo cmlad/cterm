@@ -29,6 +29,7 @@ A minimal, native macOS terminal emulator built in Swift/AppKit on top of [Ghost
 | `⌘⇧=` / `⌘⇧-` | Increase / Decrease Font Size |
 | `⌘K` | Clear Terminal |
 | `⌘F` / `⌘G` / `⌘⇧G` / `⌘E` | Find / Next / Previous / Use Selection |
+| `⌘⇧.` | Start / Stop Dictation |
 | `⌘X` / `⌘C` / `⌘V` / `⌘A` | Cut / Copy / Paste / Select All |
 | `⌘⌃F` | Toggle Full Screen |
 | `⇧↩` | Send newline (`\n`) |
@@ -50,10 +51,13 @@ cd cterm
 # 1. Clone pinned Ghostty v1.4.0 and build GhosttyKit + GhosttyVt
 ./Scripts/build-ghostty.sh
 
-# 2. Build Release app
+# 2. Stage pinned universal2 macOS sherpa-onnx C-API + onnxruntime dylibs
+./Scripts/build-sherpa-onnx.sh
+
+# 3. Build Release app
 xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Release -derivedDataPath .build/DerivedData build
 
-# 3. Launch
+# 4. Launch
 open .build/DerivedData/Build/Products/Release/cTerm.app
 ```
 

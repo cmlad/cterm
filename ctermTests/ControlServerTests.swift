@@ -3451,6 +3451,79 @@ final class ControlServerTests: XCTestCase {
         XCTAssertFalse(lsResult.stdout.contains("prompt-test"), "ephemeral pane remained: \(lsResult.stdout)")
     }
 
+    func testNoActivateDictationShortcutGuard() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm")
+        let muxBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux")
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: appBin.path)
+                && FileManager.default.isExecutableFile(atPath: muxBin.path),
+            "Built cterm.app / cterm-mux not found next to test bundle at \(productsDir.path)"
+        )
+
+        let runID = "\(getpid())-\(Int.random(in: 1000...9999))"
+        let muxSock = "/tmp/cterm-stt-guard-mux-\(runID).sock"
+        let ctrlSock = "/tmp/cterm-stt-guard-ctrl-\(runID).sock"
+        let netStateDir = "/tmp/cterm-stt-guard-net-\(runID)"
+
+        let muxProc = Process()
+        muxProc.executableURL = muxBin
+        muxProc.arguments = ["serve", "--socket", muxSock]
+        muxProc.standardOutput = FileHandle.nullDevice
+        muxProc.standardError = FileHandle.nullDevice
+        try muxProc.run()
+
+        var cleanEnv = ProcessInfo.processInfo.environment
+        cleanEnv.removeValue(forKey: "CTERM_MUX_SOCKET")
+        cleanEnv.removeValue(forKey: "CTERM_CONTROL_SOCKET")
+        cleanEnv.removeValue(forKey: "TERN_PANE_SOCKET")
+        cleanEnv.removeValue(forKey: "TERN_BLOCK_ID")
+        cleanEnv["CTERM_NET_STATE_DIR"] = netStateDir
+
+        let appProc = Process()
+        appProc.executableURL = appBin
+        appProc.environment = cleanEnv
+        appProc.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
+        appProc.standardOutput = FileHandle.nullDevice
+        appProc.standardError = FileHandle.nullDevice
+
+        defer {
+            if FileManager.default.fileExists(atPath: ctrlSock) {
+                _ = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "quit"])
+                usleep(250_000)
+            }
+            if appProc.isRunning { appProc.terminate() }
+            if muxProc.isRunning { muxProc.terminate() }
+            unlink(muxSock)
+            unlink(ctrlSock)
+            try? FileManager.default.removeItem(atPath: netStateDir)
+        }
+
+        XCTAssertTrue(Self.waitForFile(muxSock, timeoutSeconds: 5.0))
+        try appProc.run()
+        XCTAssertTrue(Self.waitForFile(ctrlSock, timeoutSeconds: 8.0))
+
+        let idle = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 6000])
+        XCTAssertEqual(idle["ok"] as? Bool, true)
+
+        // Send ⌘⇧. (Start Dictation). Under --no-activate, SttController must silently no-op without TCC/mic activation.
+        let keyRes = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "key",
+            "key_code": 0x2F,
+            "chars": ".",
+            "modifiers": ["command", "shift"],
+            "send_key_up": true,
+        ])
+        XCTAssertEqual(keyRes["ok"] as? Bool, true)
+
+        let ping = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "ping"])
+        XCTAssertEqual(ping["ok"] as? Bool, true)
+
+        let audit = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "audit", "target": "window"])
+        XCTAssertEqual(audit["ok"] as? Bool, true)
+        XCTAssertEqual(audit["clean"] as? Bool, true, "Window layout audit failed after ⌘⇧.: \(audit)")
+    }
+
     private nonisolated static func readJSONLine(from fd: Int32) throws -> [String: Any] {
         var buf = Data()
         var ch: UInt8 = 0

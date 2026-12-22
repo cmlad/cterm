@@ -67,6 +67,16 @@ if [ "$(cat "$ghostty_source" 2>/dev/null)" != "$(Scripts/build-ghostty.sh --sou
   }
 fi
 
+sherpa_source="$ROOT/Vendor/sherpa-onnx/macos/sherpa-onnx.source"
+if [ "$(cat "$sherpa_source" 2>/dev/null)" != "$(Scripts/build-sherpa-onnx.sh --source-hash)" ]; then
+  echo "==> Staging sherpa-onnx"
+  Scripts/build-sherpa-onnx.sh >"$ROOT/.build/ship-sherpa-onnx.log" 2>&1 || {
+    tail -20 "$ROOT/.build/ship-sherpa-onnx.log" >&2
+    echo "sherpa-onnx staging failed; full log: $ROOT/.build/ship-sherpa-onnx.log" >&2
+    exit 1
+  }
+fi
+
 mux_out="$ROOT/.build/linux-mux"
 mux_hash="$(Scripts/build-linux-mux.sh --source-hash)"
 mux_stale=0

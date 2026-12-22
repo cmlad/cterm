@@ -752,6 +752,30 @@ final class UiSnapshotTests: XCTestCase {
         session.handleApcPayload(Data(recordingFrame.utf8))
         view.renderNow()
         try renderAndAudit(name: "tsp_composer_dictation_recording", view: view, window: window)
+
+        // Native cTerm dictation ownership: suppresses legacy omp.composer.dictation and renders native mic + far-right footer pill.
+        view.nativeDictationEnabled = true
+        view.applyNativeDictationState(.idle)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_composer_native_dictation_idle", view: view, window: window)
+
+        let startedAt = ProcessInfo.processInfo.systemUptime - 14.0
+        view.applyNativeDictationState(.recording(level: 0.72, startedAtUptime: startedAt, partialPreview: ""))
+        try renderAndAudit(name: "tsp_composer_native_dictation_recording", view: view, window: window)
+
+        // Narrow-width (560pt) stability check across token-rate updates: footer pill must not shift and must pass ViewLayoutAudit.
+        let narrowWindow = makeOffscreenWindow(width: 560, height: 220, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_composer_native_dictation_narrow", view: view, window: narrowWindow)
+        let footerBefore = view.nativeDictationFooterSlot?.convert(view.nativeDictationFooterSlot?.bounds ?? .zero, to: view) ?? .zero
+
+        let rateUpdate = #"f;{"sf":"s:stt","s":3,"ops":[["set","rate",{"role":"omp.composer.rate","value":124.7,"unit":"tok/s"}]]}"#
+        session.handleApcPayload(Data(rateUpdate.utf8))
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+        let footerAfter = view.nativeDictationFooterSlot?.convert(view.nativeDictationFooterSlot?.bounds ?? .zero, to: view) ?? .zero
+        XCTAssertEqual(footerBefore.maxX, footerAfter.maxX, accuracy: 1.0, "Far-right native dictation pill must stay pinned across rate updates")
+        try renderAndAudit(name: "tsp_composer_native_dictation_narrow_after_rate", view: view, window: narrowWindow)
     }
 
     /// A reply interrupted by a follow-up prompt has no usage row; its gaps to the surrounding
@@ -1719,6 +1743,48 @@ final class UiSnapshotTests: XCTestCase {
         _ = tree.setZoomed(leaf1)
         try mountRoot()
         try renderAndAudit(name: "panetree_chrome_zoomed", view: host, window: window)
+    }
+
+    func testSnapshotRawPaneDictationHud() throws {
+        let leaf = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 320))
+        leaf.wantsLayer = true
+        leaf.layer?.backgroundColor = NSColor(srgbRed: 0.04, green: 0.05, blue: 0.06, alpha: 1).cgColor
+        let prompt = NSTextField(labelWithString: "chris@mac ~/src/cterm % git status")
+        prompt.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        prompt.textColor = NSColor(white: 0.85, alpha: 1)
+        prompt.translatesAutoresizingMaskIntoConstraints = false
+        leaf.addSubview(prompt)
+        NSLayoutConstraint.activate([
+            prompt.leadingAnchor.constraint(equalTo: leaf.leadingAnchor, constant: 12),
+            prompt.topAnchor.constraint(equalTo: leaf.topAnchor, constant: 16),
+        ])
+
+        let tree = PaneTree(root: leaf)
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 320))
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.black.cgColor
+        let window = makeOffscreenWindow(width: 640, height: 320, contentView: host)
+
+        let rv = try XCTUnwrap(tree.rootViewController?.view)
+        rv.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(rv)
+        NSLayoutConstraint.activate([
+            rv.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            rv.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            rv.topAnchor.constraint(equalTo: host.topAnchor),
+            rv.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+        ])
+
+        tree.setDictationState(
+            .recording(
+                level: 0.68,
+                startedAtUptime: ProcessInfo.processInfo.systemUptime - 19.0,
+                partialPreview: "Check out the native dictation HUD pill with a two-line live transcript preview in raw terminals"
+            ),
+            for: leaf
+        )
+        host.layoutSubtreeIfNeeded()
+        try renderAndAudit(name: "panetree_raw_dictation_hud", view: host, window: window)
     }
 
     func testSnapshotEditorGhostTextWithSkillAndImage() throws {
