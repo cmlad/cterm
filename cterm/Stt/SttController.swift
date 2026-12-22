@@ -496,6 +496,7 @@ final class SttController {
     private func failSession(_ session: ActiveSession, message: String) {
         let sid = session.sessionID
         guard isCurrent(sid) else { return }
+        clearPendingErrorIfNeeded()
         retireActiveSession(
             expectedSessionID: sid,
             cancelled: true,
@@ -506,8 +507,12 @@ final class SttController {
             launchPending: true
         )
 
-        clearPendingErrorIfNeeded()
-        pendingErrorClear = {
+        // If a pending start synchronously launched on the same target, it already owns the UI state.
+        guard activeSession?.target != session.target else { return }
+
+        let failedTarget = session.target
+        pendingErrorClear = { [weak self] in
+            guard let self, self.activeSession?.target != failedTarget else { return }
             if session.callbacks.validateLiveTarget() {
                 session.callbacks.onStateChanged(.idle)
             }
