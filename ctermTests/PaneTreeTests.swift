@@ -246,7 +246,7 @@ final class PaneTreeTests: XCTestCase {
     }
 
     @MainActor
-    func testSplitDoesNotAutoRebalanceAndEqualizeAllPanesBalancesEveryDirection() {
+    func testSplitEqualizesWhenEvenAndPreservesWhenUneven() {
         let a = NSView()
         let b = NSView()
         let c = NSView()
@@ -261,34 +261,105 @@ final class PaneTreeTests: XCTestCase {
         drainMainQueue()
         rootView.layoutSubtreeIfNeeded()
 
+        // 2 (even) -> 3 (even)
         _ = tree.split(b, with: c, axis: .sideBySide)
         drainMainQueue()
         rootView.layoutSubtreeIfNeeded()
-        XCTAssertEqual(a.frame.width, 450.5, accuracy: 1.5)
-        XCTAssertEqual(b.frame.width, 224.75, accuracy: 1.5)
-        XCTAssertEqual(c.frame.width, 224.75, accuracy: 1.5)
+        XCTAssertEqual(a.frame.width, 300, accuracy: 1.5)
+        XCTAssertEqual(b.frame.width, 300, accuracy: 1.5)
+        XCTAssertEqual(c.frame.width, 300, accuracy: 1.5)
 
-        tree.equalizeAllPanes()
-        drainMainQueue()
-        rootView.layoutSubtreeIfNeeded()
-        XCTAssertEqual(a.frame.width, 300, accuracy: 1)
-        XCTAssertEqual(b.frame.width, 300, accuracy: 1)
-        XCTAssertEqual(c.frame.width, 300, accuracy: 1)
-
+        // 3 (even) -> 4 (even)
         _ = tree.split(a, with: d, axis: .sideBySide)
-        _ = tree.split(b, with: b2, axis: .stacked)
-        _ = tree.split(b2, with: b3, axis: .stacked)
-        drainMainQueue()
-        rootView.layoutSubtreeIfNeeded()
-
-        tree.equalizeAllPanes()
         drainMainQueue()
         rootView.layoutSubtreeIfNeeded()
         for leaf in [a, d, b, c] {
             XCTAssertEqual(leaf.frame.width, 224.75, accuracy: 1.5)
         }
+
+        // Stacked splits inside b: 2 (even) -> 3 (even) without touching horizontal splits.
+        _ = tree.split(b, with: b2, axis: .stacked)
+        drainMainQueue()
+        rootView.layoutSubtreeIfNeeded()
+        _ = tree.split(b2, with: b3, axis: .stacked)
+        drainMainQueue()
+        rootView.layoutSubtreeIfNeeded()
         for leaf in [b, b2, b3] {
-            XCTAssertEqual(leaf.frame.height, 200, accuracy: 1)
+            XCTAssertEqual(leaf.frame.height, 200, accuracy: 1.5)
+        }
+        for leaf in [a, d, b, c] {
+            XCTAssertEqual(leaf.frame.width, 224.75, accuracy: 1.5)
+        }
+    }
+
+    @MainActor
+    func testUnevenSplitDoesNotAutoEqualizeAndEqualizeAllPanesRestoresBalance() {
+        let a = NSView()
+        let b = NSView()
+        let c = NSView()
+        let d = NSView()
+        let e = NSView()
+        let b2 = NSView()
+        let b3 = NSView()
+        let tree = PaneTree(root: a)
+        _ = tree.split(a, with: b, axis: .sideBySide)
+        let rootBranch = try! XCTUnwrap(tree.root as? PaneTree<NSView>.BranchNode)
+        let rootView = rootBranch.viewController.view
+        rootView.frame = NSRect(x: 0, y: 0, width: 1600, height: 602)
+        rootView.layoutSubtreeIfNeeded()
+        drainMainQueue()
+        rootView.layoutSubtreeIfNeeded()
+
+        // Make the 2-pane split uneven.
+        rootBranch.splitController.splitView.setPosition(700, ofDividerAt: 0)
+        rootView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(a.frame.width, 700, accuracy: 1.5)
+
+        // 2 (uneven) -> 3 (stays uneven: a stays 700, b|c splits the remainder in half)
+        _ = tree.split(b, with: c, axis: .sideBySide)
+        drainMainQueue()
+        rootView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(a.frame.width, 700, accuracy: 1.5)
+        XCTAssertEqual(b.frame.width, 449, accuracy: 1.5)
+        XCTAssertEqual(c.frame.width, 449, accuracy: 1.5)
+
+        // 3 (uneven) -> 4 (still stays uneven)
+        _ = tree.split(c, with: d, axis: .sideBySide)
+        drainMainQueue()
+        rootView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(a.frame.width, 700, accuracy: 1.5)
+        XCTAssertEqual(b.frame.width, 449, accuracy: 1.5)
+        XCTAssertEqual(c.frame.width, 224, accuracy: 1.5)
+        XCTAssertEqual(d.frame.width, 224, accuracy: 1.5)
+
+        // Orthogonal stacked split inside b still auto-equalizes its own axis without disturbing horizontal widths.
+        _ = tree.split(b, with: b2, axis: .stacked)
+        drainMainQueue()
+        rootView.layoutSubtreeIfNeeded()
+        _ = tree.split(b2, with: b3, axis: .stacked)
+        drainMainQueue()
+        rootView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(a.frame.width, 700, accuracy: 1.5)
+        for leaf in [b, b2, b3] {
+            XCTAssertEqual(leaf.frame.height, 200, accuracy: 1.5)
+        }
+
+        // Manual equalizeAllPanes balances every direction, and subsequent splits auto-equalize again.
+        tree.equalizeAllPanes()
+        drainMainQueue()
+        rootView.layoutSubtreeIfNeeded()
+        for leaf in [a, b, c, d] {
+            XCTAssertEqual(leaf.frame.width, 399.25, accuracy: 1.5)
+        }
+        for leaf in [b, b2, b3] {
+            XCTAssertEqual(leaf.frame.height, 200, accuracy: 1.5)
+        }
+
+        _ = tree.split(d, with: e, axis: .sideBySide)
+        drainMainQueue()
+        rootView.layoutSubtreeIfNeeded()
+        for leaf in [a, b, c, d, e] {
+            XCTAssertEqual(leaf.frame.width, 319.2, accuracy: 1.5)
         }
     }
 

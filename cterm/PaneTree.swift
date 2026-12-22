@@ -1056,6 +1056,14 @@ final class PaneTree<Leaf: NSView> {
             pendingFirstFraction = normalized
         }
 
+        func setFallbackFirstFraction(_ fraction: Double) {
+            lastValidFirstFraction = max(0.001, min(0.999, fraction))
+        }
+
+        func clearPendingFirstFraction() {
+            pendingFirstFraction = nil
+        }
+
         /// Places the divider at the pending ratio once the split view has a size; returns whether it did.
         func applyPendingFirstFraction() -> Bool {
             guard let pending = pendingFirstFraction else { return false }
@@ -1323,6 +1331,16 @@ final class PaneTree<Leaf: NSView> {
         guard let existing = leafNode(for: leaf) else { return .notFound }
         let oldParent = existing.parent
         let oldDividerPosition = oldParent?.dividerPosition
+        var oldTopSameAxis: BranchNode?
+        if let oldParent, oldParent.axis == axis {
+            var top = oldParent
+            while let parent = top.parent, parent.axis == axis {
+                top = parent
+            }
+            oldTopSameAxis = top
+        }
+        let shouldEqualize = oldTopSameAxis.map { isEvenSameAxis($0, axis: axis) } ?? false
+
         let replacement = BranchNode(
             axis: axis,
             first: existing,
@@ -1334,7 +1352,7 @@ final class PaneTree<Leaf: NSView> {
             oldParent.replace(existing, with: replacement)
             replacement.first.parent = replacement
             replacement.second.parent = replacement
-            if let oldDividerPosition {
+            if !shouldEqualize, let oldDividerPosition {
                 oldParent.setDividerPosition(oldDividerPosition)
             }
         } else {
@@ -1347,8 +1365,99 @@ final class PaneTree<Leaf: NSView> {
             topSameAxis = parent
         }
         updateMinimumThicknesses(in: topSameAxis, axis: axis)
-        replacement.setEqualDivider()
+        if shouldEqualize {
+            equalizeSameAxis(topSameAxis, axis: axis)
+        } else {
+            replacement.setEqualDivider()
+        }
         return .updated
+    }
+
+    private func isEvenSameAxis(_ branch: BranchNode, axis: Axis) -> Bool {
+        let firstWeight = sameAxisWeight(branch.first, axis: axis)
+        let secondWeight = sameAxisWeight(branch.second, axis: axis)
+        let totalWeight = firstWeight + secondWeight
+        guard totalWeight > 0 else { return false }
+
+        let splitView = branch.splitController.splitView
+        branch.splitController.view.layoutSubtreeIfNeeded()
+        let dimension = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
+        if branch.pendingFirstFraction == nil, dimension > 0 {
+            let divider = splitView.dividerThickness
+            let usable = max(0, dimension - CGFloat(totalWeight - 1) * divider)
+            let slot = usable / CGFloat(totalWeight)
+            let expected = CGFloat(firstWeight) * slot + CGFloat(firstWeight - 1) * divider
+            let tolerance = max(3.0, dimension * 0.005)
+            guard abs(branch.dividerPosition - expected) <= tolerance else { return false }
+        } else {
+            let expected = Double(firstWeight) / Double(totalWeight)
+            guard abs(branch.firstFraction - expected) <= 0.01 else { return false }
+        }
+
+        if let firstBranch = branch.first as? BranchNode, firstBranch.axis == axis,
+           !isEvenSameAxis(firstBranch, axis: axis) {
+            return false
+        }
+        if let secondBranch = branch.second as? BranchNode, secondBranch.axis == axis,
+           !isEvenSameAxis(secondBranch, axis: axis) {
+            return false
+        }
+        return true
+    }
+
+    private func equalizeSameAxis(_ topBranch: BranchNode, axis: Axis) {
+        var writes: [(BranchNode, UInt)] = []
+        collectSameAxisBranches(topBranch, axis: axis) { branch in
+            branch.clearPendingFirstFraction()
+            writes.append((branch, branch.invalidateAndIncrementGeneration()))
+        }
+        applySameAxisBalance(topBranch, axis: axis)
+        DispatchQueue.main.async { [weak self, weak topBranch] in
+            guard let self, let topBranch, self.zoomedLeaf == nil,
+                  writes.allSatisfy({ $0.0.matchesGeneration($0.1) }) else { return }
+            self.applySameAxisBalance(topBranch, axis: axis)
+        }
+    }
+
+    private func collectSameAxisBranches(
+        _ branch: BranchNode,
+        axis: Axis,
+        _ body: (BranchNode) -> Void
+    ) {
+        body(branch)
+        if let firstBranch = branch.first as? BranchNode, firstBranch.axis == axis {
+            collectSameAxisBranches(firstBranch, axis: axis, body)
+        }
+        if let secondBranch = branch.second as? BranchNode, secondBranch.axis == axis {
+            collectSameAxisBranches(secondBranch, axis: axis, body)
+        }
+    }
+
+    private func applySameAxisBalance(_ branch: BranchNode, axis: Axis) {
+        let firstWeight = sameAxisWeight(branch.first, axis: axis)
+        let secondWeight = sameAxisWeight(branch.second, axis: axis)
+        let totalWeight = firstWeight + secondWeight
+        let splitView = branch.splitController.splitView
+        branch.splitController.view.layoutSubtreeIfNeeded()
+        let dimension = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
+        if totalWeight > 0 {
+            if dimension > 0 {
+                let divider = splitView.dividerThickness
+                let usable = max(0, dimension - CGFloat(totalWeight - 1) * divider)
+                let slot = usable / CGFloat(totalWeight)
+                let position = round(CGFloat(firstWeight) * slot + CGFloat(firstWeight - 1) * divider)
+                splitView.setPosition(position, ofDividerAt: 0)
+                branch.splitController.view.layoutSubtreeIfNeeded()
+            } else {
+                branch.setFallbackFirstFraction(Double(firstWeight) / Double(totalWeight))
+            }
+        }
+        if let firstBranch = branch.first as? BranchNode, firstBranch.axis == axis {
+            applySameAxisBalance(firstBranch, axis: axis)
+        }
+        if let secondBranch = branch.second as? BranchNode, secondBranch.axis == axis {
+            applySameAxisBalance(secondBranch, axis: axis)
+        }
     }
 
     private func updateMinimumThicknesses(in branch: BranchNode, axis: Axis) {

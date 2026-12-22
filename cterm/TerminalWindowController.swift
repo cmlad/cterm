@@ -1087,6 +1087,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                     tab.paneTree.updateDimming(activeLeaf: newSurface, enabled: true)
                     self.window?.title = self.session.formattedWindowTitle(tab.title)
                     self.refreshTabBar()
+                    self.publishLayout()
                     self.orderWindowRespectingNoActivate(activateApp: true)
                 }
             } reject: { [newSurface] in
