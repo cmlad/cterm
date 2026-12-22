@@ -992,7 +992,7 @@ extension TspSurfaceView {
             inputRow.translatesAutoresizingMaskIntoConstraints = false
             inputRow.orientation = .horizontal
             inputRow.alignment = .bottom
-            inputRow.spacing = 8
+            inputRow.spacing = 6
             inputRow.setClippingResistancePriority(.init(1), for: .horizontal)
             inputRow.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
