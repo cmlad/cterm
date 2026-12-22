@@ -364,6 +364,86 @@ final class PaneTreeTests: XCTestCase {
     }
 
     @MainActor
+    func testRemoveEqualizesWhenEvenAndPreservesWhenUneven() {
+        // 4 (even) -> close 1 -> 3 (even) -> close root-side leaf -> 2 (even)
+        let a = NSView()
+        let b = NSView()
+        let c = NSView()
+        let d = NSView()
+        let tree = PaneTree(root: a)
+        _ = tree.split(a, with: b, axis: .sideBySide)
+        let rootView = try! XCTUnwrap(tree.rootViewController?.view)
+        rootView.frame = NSRect(x: 0, y: 0, width: 902, height: 602)
+        rootView.layoutSubtreeIfNeeded()
+        drainMainQueue()
+        rootView.layoutSubtreeIfNeeded()
+
+        _ = tree.split(b, with: c, axis: .sideBySide)
+        drainMainQueue()
+        rootView.layoutSubtreeIfNeeded()
+        _ = tree.split(c, with: d, axis: .sideBySide)
+        drainMainQueue()
+        rootView.layoutSubtreeIfNeeded()
+        for leaf in [a, b, c, d] {
+            XCTAssertEqual(leaf.frame.width, 224.75, accuracy: 1.5)
+        }
+
+        // 4 (even) -> 3 (even)
+        _ = tree.remove(d)
+        drainMainQueue()
+        rootView.layoutSubtreeIfNeeded()
+        for leaf in [a, b, c] {
+            XCTAssertEqual(leaf.frame.width, 300, accuracy: 1.5)
+        }
+
+        // 3 (even) -> 2 (even), closing the root-level leaf `a`
+        _ = tree.remove(a)
+        let newRootView = try! XCTUnwrap(tree.rootViewController?.view)
+        newRootView.frame = NSRect(x: 0, y: 0, width: 902, height: 602)
+        newRootView.layoutSubtreeIfNeeded()
+        drainMainQueue()
+        newRootView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(b.frame.width, 450.5, accuracy: 1.5)
+        XCTAssertEqual(c.frame.width, 450.5, accuracy: 1.5)
+
+        // Uneven 4 -> close 1 -> stays uneven (does not equalize)
+        let u1 = NSView()
+        let u2 = NSView()
+        let u3 = NSView()
+        let u4 = NSView()
+        let unevenTree = PaneTree(root: u1)
+        _ = unevenTree.split(u1, with: u2, axis: .sideBySide)
+        let unevenRoot = try! XCTUnwrap(unevenTree.root as? PaneTree<NSView>.BranchNode)
+        let unevenView = unevenRoot.viewController.view
+        unevenView.frame = NSRect(x: 0, y: 0, width: 1600, height: 602)
+        unevenView.layoutSubtreeIfNeeded()
+        drainMainQueue()
+        unevenView.layoutSubtreeIfNeeded()
+
+        unevenRoot.splitController.splitView.setPosition(700, ofDividerAt: 0)
+        unevenView.layoutSubtreeIfNeeded()
+        _ = unevenTree.split(u2, with: u3, axis: .sideBySide)
+        drainMainQueue()
+        unevenView.layoutSubtreeIfNeeded()
+        _ = unevenTree.split(u3, with: u4, axis: .sideBySide)
+        drainMainQueue()
+        unevenView.layoutSubtreeIfNeeded()
+
+        _ = unevenTree.remove(u4)
+        drainMainQueue()
+        unevenView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(u1.frame.width, 700, accuracy: 1.5)
+        XCTAssertEqual(u2.frame.width, 449, accuracy: 1.5)
+        XCTAssertEqual(u3.frame.width, 449, accuracy: 1.5)
+
+        _ = unevenTree.remove(u3)
+        drainMainQueue()
+        unevenView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(u1.frame.width, 700, accuracy: 1.5)
+        XCTAssertEqual(u2.frame.width, 899, accuracy: 1.5)
+    }
+
+    @MainActor
     func testDividerCannotShrinkPaneBelowMinimumThickness() {
         let a = NSView()
         let b = NSView()

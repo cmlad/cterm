@@ -1540,6 +1540,13 @@ final class PaneTree<Leaf: NSView> {
             return .emptied
         }
 
+        let axis = parent.axis
+        var oldTopSameAxis = parent
+        while let ancestor = oldTopSameAxis.parent, ancestor.axis == axis {
+            oldTopSameAxis = ancestor
+        }
+        let shouldEqualize = isEvenSameAxis(oldTopSameAxis, axis: axis)
+
         let sibling = parent.first === node ? parent.second : parent.first
         let focusLeaf = nearestLeaf(in: sibling)
         if let grandparent = parent.parent {
@@ -1550,7 +1557,18 @@ final class PaneTree<Leaf: NSView> {
                 topSameAxis = ancestor
             }
             updateMinimumThicknesses(in: topSameAxis, axis: grandparent.axis)
-            grandparent.setDividerPosition(dividerPosition)
+            if grandparent.axis == axis {
+                if shouldEqualize {
+                    equalizeSameAxis(topSameAxis, axis: axis)
+                } else {
+                    grandparent.setDividerPosition(dividerPosition)
+                }
+            } else {
+                grandparent.setDividerPosition(dividerPosition)
+                if shouldEqualize, let siblingBranch = sibling as? BranchNode, siblingBranch.axis == axis {
+                    equalizeSameAxis(siblingBranch, axis: axis)
+                }
+            }
             return .surviving(focusLeaf)
         }
 
@@ -1559,6 +1577,9 @@ final class PaneTree<Leaf: NSView> {
         parent.second.parent = nil
         sibling.parent = nil
         root = sibling
+        if shouldEqualize, let siblingBranch = sibling as? BranchNode, siblingBranch.axis == axis {
+            equalizeSameAxis(siblingBranch, axis: axis)
+        }
         return .surviving(focusLeaf)
     }
 
