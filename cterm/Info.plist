@@ -13,5 +13,7 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>cTerm uses your local network to discover and connect directly to nearby mesh hosts with low latency.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Programs running in cTerm require microphone access for audio input and speech-to-text.</string>
 </dict>
 </plist>
