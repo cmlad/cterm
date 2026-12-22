@@ -185,30 +185,30 @@ final class TspDictationTests: XCTestCase {
             }
 
             // 1. Collapsed-caret Space hold deletes initial space and starts immediately WITHOUT waiting for edit ack.
-            let spaceDown = NSEvent.keyEvent(
+            let commaDown = NSEvent.keyEvent(
                 with: .keyDown,
                 location: .zero,
                 modifierFlags: [],
                 timestamp: 0,
                 windowNumber: window.windowNumber,
                 context: nil,
-                characters: " ",
-                charactersIgnoringModifiers: " ",
+                characters: ",",
+                charactersIgnoringModifiers: ",",
                 isARepeat: false,
-                keyCode: 0x31
+                keyCode: 0x2B
             )!
-            editor.keyDown(with: spaceDown)
-            XCTAssertEqual(editor.string, " ")
-            XCTAssertFalse(sentEdits.isEmpty, "Initial space edit is unacked")
+            editor.keyDown(with: commaDown)
+            XCTAssertEqual(editor.string, ",")
+            XCTAssertFalse(sentEdits.isEmpty, "Initial comma edit is unacked")
 
-            let holdStarted = expectation(description: "native Space hold fires immediately without edit ack")
+            let holdStarted = expectation(description: "native Comma hold fires immediately without edit ack")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                 holdStarted.fulfill()
             }
             wait(for: [holdStarted], timeout: 1.0)
 
             XCTAssertEqual(startedTokens, [100])
-            XCTAssertEqual(editor.string, "", "Initial space must be deleted when hold threshold fires")
+            XCTAssertEqual(editor.string, "", "Initial comma must be deleted when hold threshold fires")
 
             // Reparenting during dock rebuild must NOT release active hold.
             editor.isReparenting = true
@@ -217,31 +217,31 @@ final class TspDictationTests: XCTestCase {
             editor.isReparenting = false
             XCTAssertTrue(endedTokens.isEmpty)
 
-            // Releasing Space calls onNativeSpaceHoldEnd immediately without waiting for ack.
-            let spaceUp = NSEvent.keyEvent(
+            // Releasing Comma calls onNativeSpaceHoldEnd immediately without waiting for ack.
+            let commaUp = NSEvent.keyEvent(
                 with: .keyUp,
                 location: .zero,
                 modifierFlags: [],
                 timestamp: 0,
                 windowNumber: window.windowNumber,
                 context: nil,
-                characters: " ",
-                charactersIgnoringModifiers: " ",
+                characters: ",",
+                charactersIgnoringModifiers: ",",
                 isARepeat: false,
-                keyCode: 0x31
+                keyCode: 0x2B
             )!
-            editor.keyUp(with: spaceUp)
+            editor.keyUp(with: commaUp)
             XCTAssertEqual(endedTokens, [100])
 
-            // 2. Non-empty selection: Space behaves as normal replacement and does NOT start native hold.
+            // 2. Non-empty selection: Comma behaves as normal replacement and does NOT start native hold.
             editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "hello", cursorUtf16: 5)
             editor.setSelectedRange(NSRange(location: 0, length: 5))
-            editor.keyDown(with: spaceDown)
-            let noHoldExp = expectation(description: "selection space does not trigger hold")
+            editor.keyDown(with: commaDown)
+            let noHoldExp = expectation(description: "selection comma does not trigger hold")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { noHoldExp.fulfill() }
             wait(for: [noHoldExp], timeout: 1.0)
             XCTAssertEqual(startedTokens, [100])
-            XCTAssertEqual(editor.string, " ")
+            XCTAssertEqual(editor.string, ",")
 
             // 3. Return preserves autocomplete-first, otherwise settles dictation synchronously BEFORE submit.
             editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "draft", cursorUtf16: 5)

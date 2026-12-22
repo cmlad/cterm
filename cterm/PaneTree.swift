@@ -1844,17 +1844,8 @@ final class RawDictationHudView: NSView {
 
         case .starting:
             lastDownloadPercent = nil
-            isHidden = false
+            isHidden = true
             stopClockTimer()
-            waveView.isHidden = true
-            clockLabel.isHidden = true
-            statusLabel.textColor = NSColor(srgbRed: 0xD4 / 255.0, green: 0xD4 / 255.0, blue: 0xD4 / 255.0, alpha: 1.0)
-            statusLabel.stringValue = "Starting…"
-            statusLabel.isHidden = false
-            stopButton.isHidden = true
-            cancelButton.isHidden = false
-            previewLabel.stringValue = ""
-            previewLabel.isHidden = true
 
         case .recording(let level, let startedAt, let preview):
             lastDownloadPercent = nil
@@ -1878,16 +1869,8 @@ final class RawDictationHudView: NSView {
 
         case .finalizing:
             lastDownloadPercent = nil
-            isHidden = false
             stopClockTimer()
-            waveView.isHidden = true
-            clockLabel.isHidden = true
-            statusLabel.textColor = NSColor(srgbRed: 0xD4 / 255.0, green: 0xD4 / 255.0, blue: 0xD4 / 255.0, alpha: 1.0)
-            statusLabel.stringValue = "Finalizing…"
-            statusLabel.isHidden = false
-            stopButton.isHidden = true
-            cancelButton.isHidden = true
-            previewLabel.isHidden = true
+            waveView.level = 0
 
         case .error(let message):
             lastDownloadPercent = nil

@@ -45,6 +45,8 @@ extension TspSurfaceView {
             content = agentView
         } else if let askView = buildAskRole(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs) {
             content = askView
+        } else if let usageView = buildUsageRole(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs) {
+            content = usageView
         } else if node.kind == "row" && node.role == "omp.btn" {
             content = buildOmpButtonRow(node, doc: doc, sans: sans)
         } else {
@@ -85,6 +87,8 @@ extension TspSurfaceView {
             content = buildStats(node, sans: sans)
         case "table":
             content = buildTable(node, sans: sans)
+        case "chart":
+            content = buildChart(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "json":
             content = buildJson(node)
         case "badge":
@@ -2349,7 +2353,8 @@ extension TspSurfaceView {
         // intrinsic width, so the row would squeeze it to a few points and stack it one glyph per line.
         let isInRow = ["row", "status", "buttons"].contains(parent?.kind ?? "")
         let wrap = node.props["wrap"]?.stringValue
-        let wrapNone = wrap == "none" || isSingleLineRole || (isInRow && wrap == nil)
+        let truncate = node.props["truncate"]?.stringValue
+        let wrapNone = wrap == "none" || isSingleLineRole || (isInRow && wrap == nil) || (truncate != nil && wrap != "word")
         if wrapNone, !isSingleLineRole, let lines = node.props["lines"]?.intValue, lines > 1,
            let clipped = Self.truncatedLines(attr, max: lines) {
             // `wrap: "none"` with `lines: N` (a paste preview): up to N unwrapped lines, each ending in `…`.
@@ -2358,7 +2363,15 @@ extension TspSurfaceView {
             label.attributedStringValue = clipped // the cell's line break mode restyles every run
             return label
         }
-        return makeLabel(attr, selectable: !isSingleLineRole, wraps: !wrapNone)
+        let label = makeLabel(attr, selectable: !isSingleLineRole, wraps: !wrapNone)
+        if wrapNone, let truncate {
+            switch truncate {
+            case "start": label.lineBreakMode = .byTruncatingHead
+            case "middle": label.lineBreakMode = .byTruncatingMiddle
+            default: label.lineBreakMode = .byTruncatingTail
+            }
+        }
+        return label
     }
 
     /// The first `max` lines of `attr`, each truncated at its tail instead of wrapping; nil when it is one line.
@@ -3696,9 +3709,12 @@ extension TspSurfaceView {
         let fill = NSView()
         fill.translatesAutoresizingMaskIntoConstraints = false
         fill.wantsLayer = true
-        let barColor: NSColor = value > 0.85 ? TspPalette.error : (value > 0.65 ? TspPalette.warning : TspPalette.muted)
+        let tone = node.props["tone"]?.stringValue
+        let barColor: NSColor = tone.map { TspPalette.color(forTone: $0) }
+            ?? (value > 0.85 ? TspPalette.error : (value > 0.65 ? TspPalette.warning : TspPalette.muted))
         fill.layer?.backgroundColor = barColor.cgColor
         fill.layer?.cornerRadius = 2
+        fill.isHidden = value <= 0.001
         track.addSubview(fill)
 
         NSLayoutConstraint.activate([
@@ -4426,6 +4442,7 @@ extension TspSurfaceView {
             // Labels default to wrapping cells: a squeezed single-line label would break at a word and
             // clip the rest instead of ending in `…`.
             field.usesSingleLineMode = true
+            field.cell?.isScrollable = false
             field.cell?.wraps = false
             field.cell?.truncatesLastVisibleLine = true
             field.lineBreakMode = .byTruncatingTail // `wraps = false` resets it to clipping

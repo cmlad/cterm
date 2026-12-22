@@ -20,7 +20,8 @@ final class TspSurfaceView: NSView {
         case centeredModal(
             maxWidth: NSLayoutConstraint,
             minWidth: NSLayoutConstraint,
-            maxHeight: NSLayoutConstraint
+            maxHeight: NSLayoutConstraint,
+            isLarge: Bool
         )
     }
 
@@ -1167,11 +1168,18 @@ final class TspSurfaceView: NSView {
                 }
                 setIfChanged(width, targetW)
                 setIfChanged(height, targetH)
-            case let .centeredModal(maxWidth, minWidth, maxHeight):
-                let targetMaxW = max(1, w * 0.85)
-                setIfChanged(maxWidth, targetMaxW)
-                setIfChanged(minWidth, min(320, targetMaxW))
-                setIfChanged(maxHeight, max(1, h * 0.78))
+            case let .centeredModal(maxWidth, minWidth, maxHeight, isLarge):
+                if isLarge {
+                    let targetMaxW = max(1, min(780, w - 32, w * 0.90))
+                    setIfChanged(maxWidth, targetMaxW)
+                    setIfChanged(minWidth, min(720, targetMaxW))
+                    setIfChanged(maxHeight, max(1, min(h - 32, h * 0.86)))
+                } else {
+                    let targetMaxW = max(1, w * 0.85)
+                    setIfChanged(maxWidth, targetMaxW)
+                    setIfChanged(minWidth, min(320, targetMaxW))
+                    setIfChanged(maxHeight, max(1, h * 0.78))
+                }
             }
         }
     }
@@ -1996,20 +2004,20 @@ final class TspSurfaceView: NSView {
         let tip: String
 
         switch state {
-        case .recording:
+        case .recording, .finalizing:
             styleKey = .recording
             symbolName = "mic.fill"
             restBg = TspPalette.error.withAlphaComponent(0.14)
             restTint = TspPalette.error
             borderColor = TspPalette.error.withAlphaComponent(0.40)
             tip = "Stop dictation"
-        case .downloading, .starting, .finalizing:
+        case .downloading:
             styleKey = .busy
             symbolName = "mic"
             restBg = TspPalette.editorBg
             restTint = TspPalette.dim
             borderColor = .clear
-            tip = "Cancel dictation"
+            tip = "Cancel download"
         case .error(let msg):
             styleKey = .error(msg)
             symbolName = "mic"
@@ -2017,13 +2025,13 @@ final class TspSurfaceView: NSView {
             restTint = TspPalette.error
             borderColor = TspPalette.error.withAlphaComponent(0.32)
             tip = msg
-        case .idle:
+        case .idle, .starting:
             styleKey = .idle
             symbolName = "mic"
             restBg = TspPalette.editorBg
             restTint = TspPalette.footerFg
             borderColor = .clear
-            tip = "Start dictation (hold Space or ⌘⇧.)"
+            tip = "Start dictation (hold , or ⌘⇧.)"
         }
 
         guard lastNativeDictationMicStyle != styleKey || iconView.image == nil else { return }
@@ -2053,6 +2061,12 @@ final class TspSurfaceView: NSView {
             return
         }
 
+        // Keep the previous red recording display in place while finalizing (no flash).
+        if case .finalizing = state {
+            nativeDictationWaveView?.level = 0
+            return
+        }
+
         // Fast path: downloading percentage unchanged — avoid rebuilding pill on every chunk.
         if case .downloading(let progress) = state {
             let pct = Int((max(0, min(1, progress)) * 100).rounded())
@@ -2068,12 +2082,15 @@ final class TspSurfaceView: NSView {
         nativeDictationWaveView = nil
         nativeDictationClockLabel = nil
 
-        if case .idle = state {
+        switch state {
+        case .idle, .starting:
             if !slot.isHidden {
                 slot.isHidden = true
                 nativeDictationBarRow?.invalidateNaturalWidth(of: slot)
             }
             return
+        default:
+            break
         }
 
         let pill = buildNativeComposerDictationPill(for: state, sans: nativeDictationSans)
@@ -2650,10 +2667,12 @@ final class TspSurfaceView: NSView {
                     minWidth,
                     maxHeight,
                 ])
+                let isLarge = child.props["size"]?.stringValue == "lg" || child.role == "omp.overlay.usage"
                 layerOverlayLayouts.append(.centeredModal(
                     maxWidth: maxWidth,
                     minWidth: minWidth,
-                    maxHeight: maxHeight
+                    maxHeight: maxHeight,
+                    isLarge: isLarge
                 ))
             }
         }

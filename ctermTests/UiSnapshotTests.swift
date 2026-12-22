@@ -1844,6 +1844,157 @@ final class UiSnapshotTests: XCTestCase {
         let window = makeOffscreenWindow(width: 564, height: 162, contentView: stack)
         try renderAndAudit(name: "editor-ghost-baseline", view: stack, window: window)
     }
+
+    func testUsageDashboardOverlaySnapshot() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:usage","mode":"inline","title":"omp","role":"omp.session","font":"mono","chat":true}"#.utf8))
+        let sparkValues = [40, 120, 80, 15, 220, 180, 95, 60, 310, 140, 90, 440, 1706, 278]
+        let sparkSeries = sparkValues.enumerated().map { idx, v in
+            #"{"value":\#(v),"title":"Day \#(idx + 1) · $\#(v)"}"#
+        }.joined(separator: ",")
+        let heatVals: [String] = (0..<24).map { i in
+            if i % 5 == 0 { return "0" }
+            let lvl = Double((i % 4) + 1) * 0.25
+            return String(format: "%.2f", lvl)
+        }
+        let heatRow = "[" + heatVals.joined(separator: ",") + "]"
+        let heatCells = "[" + Array(repeating: heatRow, count: 7).joined(separator: ",") + "]"
+        let frame = """
+        f;{"sf":"s:usage","s":1,"ops":[
+          ["add","main","s:usage",null,{"id":"main","k":"col","c":[{"id":"m/0","k":"text","p":{"text":"Background transcript"}}]}],
+          ["add","layer","s:usage",null,{"id":"layer","k":"col","c":[
+            {"id":"layer/usage","k":"overlay","p":{"role":"omp.overlay.usage","modal":true,"anchor":"center","size":"lg","head":"Usage"},"c":[
+              {"id":"u/col","k":"col","p":{"gap":"lg"},"c":[
+                {"id":"u/head","k":"row","p":{"role":"omp.usage.head","gap":"md","align":"center"},"c":[
+                  {"id":"u/tabs","k":"tabs","p":{"variant":"segmented","active":"overview","items":[{"id":"overview","label":"Overview"},{"id":"detail","label":"Details"}]}},
+                  {"id":"u/sp","k":"spacer","p":{"grow":1}},
+                  {"id":"u/upd","k":"text","p":{"spans":[{"t":"Updated 1m ago","s":"dim"}]}},
+                  {"id":"u/ref","k":"button","p":{"role":"omp.btn","text":"Refresh"}}
+                ]},
+                {"id":"u/body","k":"col","p":{"role":"omp.usage.body","gap":"lg"},"c":[
+                  {"id":"u/stats","k":"row","p":{"role":"omp.usage.stats","wrap":true},"c":[
+                    {"id":"u/s1","k":"col","p":{"role":"omp.usage.stat","gap":"xs"},"c":[
+                      {"id":"u/s1/l","k":"text","p":{"role":"omp.usage.stat.label","truncate":"end","spans":[{"t":"Tightest quota"}]}},
+                      {"id":"u/s1/f","k":"row","p":{"align":"end","gap":"md"},"c":[
+                        {"id":"u/s1/v","k":"text","p":{"role":"omp.usage.stat.value","truncate":"end","spans":[{"t":"72%","s":"mono"},{"t":" left","s":"dim"}]}}
+                      ]},
+                      {"id":"u/s1/sub","k":"text","p":{"role":"omp.usage.stat.sub","truncate":"end","spans":[{"t":"Spend cap (credits) · OpenAI Codex","s":"dim"}]}}
+                    ]},
+                    {"id":"u/s2","k":"col","p":{"role":"omp.usage.stat","gap":"xs"},"c":[
+                      {"id":"u/s2/l","k":"text","p":{"role":"omp.usage.stat.label","truncate":"end","spans":[{"t":"Past year"}]}},
+                      {"id":"u/s2/f","k":"row","p":{"align":"end","gap":"md"},"c":[
+                        {"id":"u/s2/v","k":"text","p":{"role":"omp.usage.stat.value","truncate":"end","spans":[{"t":"$14,116"}]}}
+                      ]},
+                      {"id":"u/s2/sub","k":"text","p":{"role":"omp.usage.stat.sub","truncate":"end","spans":[{"t":"193.2K requests","s":"dim"}]}}
+                    ]},
+                    {"id":"u/s3","k":"col","p":{"role":"omp.usage.stat","gap":"xs"},"c":[
+                      {"id":"u/s3/l","k":"text","p":{"role":"omp.usage.stat.label","truncate":"end","spans":[{"t":"Last 30 days"}]}},
+                      {"id":"u/s3/f","k":"row","p":{"align":"end","gap":"md"},"c":[
+                        {"id":"u/s3/v","k":"text","p":{"role":"omp.usage.stat.value","truncate":"end","spans":[{"t":"$6,384"}]}},
+                        {"id":"u/s3/sp","k":"chart","p":{"kind":"spark","token":"accent","series":[\(sparkSeries)]}}
+                      ]},
+                      {"id":"u/s3/sub","k":"text","p":{"role":"omp.usage.stat.sub","truncate":"end","spans":[{"t":"92.7K requests","s":"dim"}]}}
+                    ]},
+                    {"id":"u/s4","k":"col","p":{"role":"omp.usage.stat","gap":"xs"},"c":[
+                      {"id":"u/s4/l","k":"text","p":{"role":"omp.usage.stat.label","truncate":"end","spans":[{"t":"Busiest day"}]}},
+                      {"id":"u/s4/f","k":"row","p":{"align":"end","gap":"md"},"c":[
+                        {"id":"u/s4/v","k":"text","p":{"role":"omp.usage.stat.value","truncate":"end","spans":[{"t":"$1,706"}]}}
+                      ]},
+                      {"id":"u/s4/sub","k":"text","p":{"role":"omp.usage.stat.sub","truncate":"end","spans":[{"t":"Sat 19 Dec · 30.6K requests","s":"dim"}]}}
+                    ]}
+                  ]},
+                  {"id":"u/q","k":"col","p":{"role":"omp.usage.quotas"},"c":[
+                    {"id":"u/q/h","k":"row","p":{"role":"omp.usage.section","gap":"sm","align":"center"},"c":[
+                      {"id":"u/q/h0","k":"text","p":{"role":"omp.usage.section.title","spans":[{"t":"Quotas"}]}},
+                      {"id":"u/q/h1","k":"spacer","p":{"grow":1}},
+                      {"id":"u/q/h2","k":"text","p":{"role":"omp.usage.section.meta","spans":[{"t":"2 providers","s":"dim"}]}}
+                    ]},
+                    {"id":"u/q/p1","k":"row","p":{"role":"omp.usage.provider","gap":"lg","align":"start"},"c":[
+                      {"id":"u/q/p1/who","k":"col","p":{"role":"omp.usage.provider.head","gap":"xs"},"c":[
+                        {"id":"u/q/p1/n","k":"row","p":{"gap":"sm","align":"center"},"c":[
+                          {"id":"u/q/p1/d","k":"text","p":{"role":"omp.usage.dot","spans":[{"t":"●","s":"success"}]}},
+                          {"id":"u/q/p1/t","k":"text","p":{"role":"omp.usage.provider.name","truncate":"end","spans":[{"t":"OpenAI Codex"}]}}
+                        ]},
+                        {"id":"u/q/p1/m1","k":"text","p":{"role":"omp.usage.provider.meta","truncate":"middle","spans":[{"t":"Daybreak · chris@fal.ai","s":"success"}]}}
+                      ]},
+                      {"id":"u/q/p1/ws","k":"col","p":{"role":"omp.usage.windows","grow":1},"c":[
+                        {"id":"u/q/p1/w0","k":"row","p":{"role":"omp.usage.window","gap":"md","align":"center"},"c":[
+                          {"id":"u/q/p1/w0/l","k":"text","p":{"role":"omp.usage.label","truncate":"end","spans":[{"t":"Spend cap (credits)"}]}},
+                          {"id":"u/q/p1/w0/m","k":"meter","p":{"value":0.28,"style":"bar","tone":"accent"}},
+                          {"id":"u/q/p1/w0/p","k":"text","p":{"role":"omp.usage.pct","spans":[{"t":"72%","s":"mono"},{"t":" left","s":"dim"}]}},
+                          {"id":"u/q/p1/w0/r","k":"text","p":{"role":"omp.usage.reset","spans":[{"t":"resets in 9d17h","s":"dim"}]}}
+                        ]}
+                      ]}
+                    ]},
+                    {"id":"u/q/p2","k":"row","p":{"role":"omp.usage.provider","gap":"lg","align":"start"},"c":[
+                      {"id":"u/q/p2/who","k":"col","p":{"role":"omp.usage.provider.head","gap":"xs"},"c":[
+                        {"id":"u/q/p2/n","k":"row","p":{"gap":"sm","align":"center"},"c":[
+                          {"id":"u/q/p2/d","k":"text","p":{"role":"omp.usage.dot","spans":[{"t":"●","s":"success"}]}},
+                          {"id":"u/q/p2/t","k":"text","p":{"role":"omp.usage.provider.name","truncate":"end","spans":[{"t":"Anthropic"}]}}
+                        ]}
+                      ]},
+                      {"id":"u/q/p2/ws","k":"col","p":{"role":"omp.usage.windows","grow":1},"c":[
+                        {"id":"u/q/p2/w0","k":"row","p":{"role":"omp.usage.window","gap":"md","align":"center"},"c":[
+                          {"id":"u/q/p2/w0/l","k":"text","p":{"role":"omp.usage.label","truncate":"end","spans":[{"t":"Claude Extra Usage"}]}},
+                          {"id":"u/q/p2/w0/m","k":"meter","p":{"value":0.21,"style":"bar","tone":"accent"}},
+                          {"id":"u/q/p2/w0/p","k":"text","p":{"role":"omp.usage.pct","spans":[{"t":"79%","s":"mono"},{"t":" left","s":"dim"}]}}
+                        ]}
+                      ]}
+                    ]}
+                  ]},
+                  {"id":"u/act","k":"col","p":{"role":"omp.usage.activity"},"c":[
+                    {"id":"u/act/h","k":"row","p":{"role":"omp.usage.section","gap":"sm","align":"center"},"c":[
+                      {"id":"u/act/h0","k":"text","p":{"role":"omp.usage.section.title","spans":[{"t":"Activity"}]}},
+                      {"id":"u/act/h1","k":"spacer","p":{"grow":1}},
+                      {"id":"u/act/h2","k":"text","p":{"role":"omp.usage.section.meta","spans":[{"t":"22 Dec 2025 – 21 Dec 2026","s":"dim"}]}}
+                    ]},
+                    {"id":"u/act/map","k":"chart","p":{"kind":"heatmap","token":"accent","rows":["M","","W","","F","",""],"cols":[{"at":0,"label":"Jul"},{"at":8,"label":"Sep"},{"at":16,"label":"Nov"}],"cells":\(heatCells)}},
+                    {"id":"u/act/f","k":"row","p":{"role":"omp.usage.activity.foot","gap":"md","align":"center"},"c":[
+                      {"id":"u/act/f0","k":"text","p":{"truncate":"end","spans":[{"t":"132 active days · longest streak 43 days","s":"dim"}]}},
+                      {"id":"u/act/f1","k":"spacer","p":{"grow":1}},
+                      {"id":"u/act/leg","k":"row","p":{"role":"omp.usage.legend","gap":"sm","align":"center"},"c":[
+                        {"id":"u/act/l0","k":"text","p":{"spans":[{"t":"Less","s":"dim"}]}},
+                        {"id":"u/act/l1","k":"chart","p":{"kind":"heatmap","token":"accent","cells":[[0,0.25,0.5,0.75,1]]}},
+                        {"id":"u/act/l2","k":"text","p":{"spans":[{"t":"More","s":"dim"}]}}
+                      ]}
+                    ]}
+                  ]}
+                ]},
+                {"id":"u/actbar","k":"row","p":{"role":"omp.actions","gap":"sm","align":"center"},"c":[
+                  {"id":"u/actbar/0","k":"spacer","p":{"grow":1}},
+                  {"id":"u/actbar/c","k":"button","p":{"role":"omp.btn","text":"Close"}}
+                ]}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """
+        session.handleApcPayload(Data(frame.utf8))
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 960, height: 760, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_usage_dashboard", view: view, window: window)
+
+        func allDescendants(of root: NSView) -> [NSView] {
+            root.subviews + root.subviews.flatMap(allDescendants(of:))
+        }
+        let descendants = allDescendants(of: view.layerHost)
+        let statsGrid = try XCTUnwrap(descendants.first { $0 is TspUsageStatsGridView })
+        XCTAssertEqual(statsGrid.subviews.count, 4, "4 stat cards rendered")
+        for i in 1..<statsGrid.subviews.count {
+            let prev = statsGrid.subviews[i - 1].frame
+            let curr = statsGrid.subviews[i].frame
+            XCTAssertEqual(prev.minY, curr.minY, accuracy: 0.5, "stat cards share one row at wide width")
+            XCTAssertGreaterThanOrEqual(curr.minX, prev.maxX, "stat cards never overlap horizontally")
+            XCTAssertEqual(prev.height, curr.height, accuracy: 0.5, "stat cards share uniform height")
+        }
+        XCTAssertTrue(descendants.contains { $0 is TspSparkChartView && $0.frame.width > 20 && $0.frame.height > 10 })
+        let heatmaps = descendants.compactMap { $0 as? TspHeatmapChartView }
+        XCTAssertEqual(heatmaps.count, 2, "full heatmap + inline legend heatmap")
+        XCTAssertTrue(heatmaps.allSatisfy { $0.frame.width > 40 && $0.frame.height >= 10 })
+    }
 }
 
 /// Clicks selectable labels the way a user does and measures whether any text moves.
