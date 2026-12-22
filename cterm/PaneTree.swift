@@ -1850,21 +1850,21 @@ final class RawDictationHudView: NSView {
             previewLabel.isHidden = true
 
         case .recording(let level, let startedAt, let preview):
-            isHidden = false
-            waveView.isHidden = false
+            if isHidden { isHidden = false }
+            if waveView.isHidden { waveView.isHidden = false }
             waveView.level = level
-            clockLabel.isHidden = false
+            if clockLabel.isHidden { clockLabel.isHidden = false }
             updateClock(startedAtUptime: startedAt)
-            statusLabel.isHidden = true
-            stopButton.isHidden = false
-            cancelButton.isHidden = false
+            if !statusLabel.isHidden { statusLabel.isHidden = true }
+            if stopButton.isHidden { stopButton.isHidden = false }
+            if cancelButton.isHidden { cancelButton.isHidden = false }
             let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
-                previewLabel.stringValue = ""
-                previewLabel.isHidden = true
+                if !previewLabel.stringValue.isEmpty { previewLabel.stringValue = "" }
+                if !previewLabel.isHidden { previewLabel.isHidden = true }
             } else {
-                previewLabel.stringValue = trimmed
-                previewLabel.isHidden = false
+                if previewLabel.stringValue != trimmed { previewLabel.stringValue = trimmed }
+                if previewLabel.isHidden { previewLabel.isHidden = false }
             }
             startClockTimerIfNeeded()
 

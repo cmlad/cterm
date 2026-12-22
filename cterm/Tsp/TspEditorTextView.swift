@@ -167,6 +167,8 @@ final class TspEditorTextView: NSTextView {
         var startUtf16: Int
         var partialLen: Int
         var hasCommittedSegment: Bool
+        /// Original selected text replaced by the first provisional partial (restored on Cancel or empty final).
+        var replacedSelectionText: String?
     }
     private var dictationAnchor: DictationAnchor?
     private var isApplyingDictationEdit = false
@@ -264,51 +266,18 @@ final class TspEditorTextView: NSTextView {
     }
 
     func applyDictationPartial(sessionID: UInt64, text: String) {
-        let normalized = Self.normalizeDictationText(text)
-        let nsLen = (string as NSString).length
-        var anchor: DictationAnchor
-        if let existing = dictationAnchor, existing.sessionID == sessionID {
-            anchor = existing
-        } else {
-            guard !normalized.isEmpty else { return }
-            let sel = selectedRange()
-            let start = max(0, min(nsLen, sel.location))
-            let len = max(0, min(nsLen - start, sel.length))
-            anchor = DictationAnchor(
-                sessionID: sessionID,
-                startUtf16: start,
-                partialLen: len,
-                hasCommittedSegment: false
-            )
-        }
-
-        let start = max(0, min(nsLen, anchor.startUtf16))
-        let replaceLen = max(0, min(nsLen - start, anchor.partialLen))
-        let range = NSRange(location: start, length: replaceLen)
-        let inserted: String
-        if normalized.isEmpty {
-            inserted = ""
-        } else {
-            let prefix = needsLeadingSpace(at: start) ? " " : ""
-            inserted = prefix + normalized
-        }
-
-        isApplyingDictationEdit = true
-        defer { isApplyingDictationEdit = false }
-        if shouldChangeText(in: range, replacementString: inserted) {
-            textStorage?.replaceCharacters(in: range, with: inserted)
-            let insertedLen = (inserted as NSString).length
-            setSelectedRange(NSRange(location: start + insertedLen, length: 0))
-            didChangeText()
-            anchor.startUtf16 = start
-            anchor.partialLen = insertedLen
-            dictationAnchor = anchor
-        }
+        applyDictationReplacement(sessionID: sessionID, text: text, isFinal: false)
     }
 
     func commitDictationFinal(sessionID: UInt64, text: String) {
+        applyDictationReplacement(sessionID: sessionID, text: text, isFinal: true)
+    }
+
+    private func applyDictationReplacement(sessionID: UInt64, text: String, isFinal: Bool) {
         let normalized = Self.normalizeDictationText(text)
-        let nsLen = (string as NSString).length
+        let ns = string as NSString
+        let nsLen = ns.length
+
         var anchor: DictationAnchor
         if let existing = dictationAnchor, existing.sessionID == sessionID {
             anchor = existing
@@ -317,37 +286,68 @@ final class TspEditorTextView: NSTextView {
             let sel = selectedRange()
             let start = max(0, min(nsLen, sel.location))
             let len = max(0, min(nsLen - start, sel.length))
+            let savedSelection = (!isFinal && len > 0) ? ns.substring(with: NSRange(location: start, length: len)) : nil
             anchor = DictationAnchor(
                 sessionID: sessionID,
                 startUtf16: start,
                 partialLen: len,
-                hasCommittedSegment: false
+                hasCommittedSegment: false,
+                replacedSelectionText: savedSelection
             )
         }
 
         let start = max(0, min(nsLen, anchor.startUtf16))
         let replaceLen = max(0, min(nsLen - start, anchor.partialLen))
         let range = NSRange(location: start, length: replaceLen)
-        let inserted: String
+
         if normalized.isEmpty {
-            inserted = ""
-        } else {
-            let prefix = needsLeadingSpace(at: start) ? " " : ""
-            inserted = prefix + normalized
+            guard replaceLen > 0 || anchor.replacedSelectionText != nil else {
+                if isFinal {
+                    anchor.partialLen = 0
+                    dictationAnchor = anchor
+                }
+                return
+            }
+            let restore = anchor.replacedSelectionText ?? ""
+            let restoreLen = (restore as NSString).length
+            isApplyingDictationEdit = true
+            defer { isApplyingDictationEdit = false }
+            if shouldChangeText(in: range, replacementString: restore) {
+                textStorage?.replaceCharacters(in: range, with: restore)
+                if anchor.replacedSelectionText != nil {
+                    setSelectedRange(NSRange(location: start, length: restoreLen))
+                    didChangeText()
+                    dictationAnchor = nil
+                } else {
+                    setSelectedRange(NSRange(location: start, length: 0))
+                    didChangeText()
+                    anchor.startUtf16 = start
+                    anchor.partialLen = 0
+                    dictationAnchor = anchor
+                }
+            }
+            return
         }
+
+        let prefix = needsLeadingSpace(at: start) ? " " : ""
+        let inserted = prefix + normalized
+        let insertedLen = (inserted as NSString).length
 
         isApplyingDictationEdit = true
         defer { isApplyingDictationEdit = false }
         if shouldChangeText(in: range, replacementString: inserted) {
             textStorage?.replaceCharacters(in: range, with: inserted)
-            let insertedLen = (inserted as NSString).length
             let newEnd = start + insertedLen
             setSelectedRange(NSRange(location: newEnd, length: 0))
             didChangeText()
-            anchor.startUtf16 = newEnd
-            anchor.partialLen = 0
-            if insertedLen > 0 {
+            if isFinal {
+                anchor.startUtf16 = newEnd
+                anchor.partialLen = 0
                 anchor.hasCommittedSegment = true
+                anchor.replacedSelectionText = nil
+            } else {
+                anchor.startUtf16 = start
+                anchor.partialLen = insertedLen
             }
             dictationAnchor = anchor
         }
@@ -356,17 +356,22 @@ final class TspEditorTextView: NSTextView {
     func settleDictationAnchor(discardPartial: Bool) {
         guard let anchor = dictationAnchor else { return }
         dictationAnchor = nil
-        guard discardPartial, anchor.partialLen > 0 else { return }
+        guard discardPartial, (anchor.partialLen > 0 || anchor.replacedSelectionText != nil) else { return }
         let nsLen = (string as NSString).length
         let start = max(0, min(nsLen, anchor.startUtf16))
         let len = max(0, min(nsLen - start, anchor.partialLen))
-        guard len > 0 else { return }
+        let restore = anchor.replacedSelectionText ?? ""
+        guard len > 0 || !restore.isEmpty else { return }
         let range = NSRange(location: start, length: len)
         isApplyingDictationEdit = true
         defer { isApplyingDictationEdit = false }
-        if shouldChangeText(in: range, replacementString: "") {
-            textStorage?.replaceCharacters(in: range, with: "")
-            setSelectedRange(NSRange(location: start, length: 0))
+        if shouldChangeText(in: range, replacementString: restore) {
+            textStorage?.replaceCharacters(in: range, with: restore)
+            if anchor.replacedSelectionText != nil {
+                setSelectedRange(NSRange(location: start, length: (restore as NSString).length))
+            } else {
+                setSelectedRange(NSRange(location: start, length: 0))
+            }
             didChangeText()
         }
     }

@@ -1,4 +1,6 @@
 import AppKit
+import CryptoKit
+import os
 import XCTest
 
 final class TspDictationTests: XCTestCase {
@@ -360,13 +362,17 @@ final class TspDictationTests: XCTestCase {
         )
 
         // 1. Feed 6 windows (3072 samples) of continuous detected speech -> should emit partial at 1024,
-        //    hard rollover segment at 2048 (utterance 1), and continue utterance 2 with zero gap.
+        //    hard rollover segment at 2048 (utterance 1), invoke onHardRollover to reset native VAD,
+        //    and continue utterance 2 with zero gap.
         let speechChunk = [Float](repeating: 0.1, count: 512)
         var allEvents: [SttEndpointerEvent] = []
+        var rolloverResets = 0
         for _ in 0..<6 {
-            let evs = timeline.appendAudio(speechChunk) { _ in
-                (detected: true, completedSegments: [])
-            }
+            let evs = timeline.appendAudio(
+                speechChunk,
+                onHardRollover: { rolloverResets += 1 },
+                feedVadWindow: { _ in (detected: true, completedSegments: []) }
+            )
             allEvents.append(contentsOf: evs)
         }
 
@@ -374,23 +380,26 @@ final class TspDictationTests: XCTestCase {
             if case .segment(let uid, let audio) = ev { return (uid, audio.count) }
             return nil
         }
+        XCTAssertEqual(rolloverResets, 1, "Forced 20 s rollover must reset native VAD history")
         XCTAssertEqual(rolloverSegments.count, 1)
         XCTAssertEqual(rolloverSegments.first?.0, 1)
         XCTAssertEqual(rolloverSegments.first?.1, 2048)
+        XCTAssertEqual(timeline.vadTimelineBaseSample, 2048)
         XCTAssertTrue(timeline.inSpeech, "Timeline must stay inSpeech across forced rollover")
         XCTAssertEqual(timeline.utteranceID, 2)
 
-        // 2. Silero VAD later completes a segment spanning [0, 3584) -> must clip to [2048, 3584) = 1536 samples (zero overlap).
-        let vadSegSamples = [Float](repeating: 0.2, count: 3584)
+        // 2. After VAD reset at 2048, Silero emits a segment with local startSample = 0 covering the
+        //    next 1536 samples ([2048, 3584) globally) -> translated with zero overlap and zero gap.
+        let vadSegSamples = [Float](repeating: 0.2, count: 1536)
         let afterVad = timeline.appendAudio(speechChunk) { _ in
             (detected: false, completedSegments: [(startSample: Int64(0), samples: vadSegSamples)])
         }
         XCTAssertEqual(afterVad.count, 1)
         if case .segment(let uid, let audio) = afterVad[0] {
             XCTAssertEqual(uid, 2)
-            XCTAssertEqual(audio.count, 3584 - 2048)
+            XCTAssertEqual(audio.count, 1536)
         } else {
-            XCTFail("Expected clipped VAD segment")
+            XCTFail("Expected rebased VAD segment")
         }
         XCTAssertFalse(timeline.inSpeech)
         XCTAssertEqual(timeline.utteranceID, 3)
@@ -418,5 +427,294 @@ final class TspDictationTests: XCTestCase {
         } else {
             XCTFail("Expected final flushed segment")
         }
+    }
+
+    @MainActor
+    func testComposerCancelRestoresSelectionAndEmptyFinalClearsPartial() throws {
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 78))
+        editor.activeSurfaceId = "s:1"
+        editor.activeNodeId = "input"
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "Hello world!", cursorUtf16: 12)
+
+        var emittedTexts: [String] = []
+        editor.onEdit = { _, _, from, to, text, _, _ in
+            emittedTexts.append("\(from):\(to):\(text)")
+        }
+
+        // 1. Select "world", apply provisional partial, then Cancel -> original selection text & range restored.
+        editor.setSelectedRange(NSRange(location: 6, length: 5))
+        editor.applyDictationPartial(sessionID: 1, text: "dictated")
+        XCTAssertEqual(editor.string, "Hello dictated!")
+        editor.clearDictationAnchor(sessionID: 1, discardPartial: true)
+        XCTAssertEqual(editor.string, "Hello world!")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 6, length: 5))
+        XCTAssertFalse(emittedTexts.isEmpty)
+
+        // 2. Provisional partial followed by empty final restores original selection and clears anchor.
+        editor.applyDictationPartial(sessionID: 2, text: "noise")
+        XCTAssertEqual(editor.string, "Hello noise!")
+        editor.commitDictationFinal(sessionID: 2, text: "")
+        XCTAssertEqual(editor.string, "Hello world!")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 6, length: 5))
+        XCTAssertFalse(editor.hasActiveDictationAnchor)
+
+        // 3. Collapsed-caret partial followed by empty final clears the partial cleanly without deleting pre-existing text.
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "Hello", cursorUtf16: 5)
+        editor.applyDictationPartial(sessionID: 3, text: "uh")
+        XCTAssertEqual(editor.string, "Hello uh")
+        editor.commitDictationFinal(sessionID: 3, text: "")
+        XCTAssertEqual(editor.string, "Hello")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 0))
+    }
+
+    @MainActor
+    func testModalOpenAndCloseUpdatesOwnershipWithoutDockOrFocusChange() throws {
+        let (session, view, window) = makeComposerSurface(hold: ["space", "f1"])
+        withExtendedLifetime(window) {
+            XCTAssertNotNil(findView(withIdentifier: "tsp:cterm.dictation.mic", in: view))
+            XCTAssertTrue(view.nativeEditorView.nativeSpaceHoldEnabled)
+            XCTAssertEqual(view.nativeEditorView.holdKeys, ["f1"])
+
+            // Open modal layer WITHOUT modifying dock or document focus.
+            session.handleApcPayload(Data(#"f;{"sf":"s:dict","s":2,"ops":[["add","layer","s:dict",null,{"id":"layer","k":"col","c":[{"id":"modal","k":"box","p":{"modal":true},"c":[{"id":"modal/t","k":"text","p":{"text":"Confirm"}}]}]}]]}"#.utf8))
+            view.renderNow()
+            XCTAssertNil(view.activeNativeDictationTarget())
+            XCTAssertNil(findView(withIdentifier: "tsp:cterm.dictation.mic", in: view))
+            XCTAssertFalse(view.nativeEditorView.nativeSpaceHoldEnabled)
+
+            // Close modal layer WITHOUT modifying dock or document focus -> native ownership restores.
+            session.handleApcPayload(Data(#"f;{"sf":"s:dict","s":3,"ops":[["del","layer"]]}"#.utf8))
+            view.renderNow()
+            XCTAssertNotNil(view.activeNativeDictationTarget())
+            XCTAssertNotNil(findView(withIdentifier: "tsp:cterm.dictation.mic", in: view))
+            XCTAssertTrue(view.nativeEditorView.nativeSpaceHoldEnabled)
+            XCTAssertEqual(view.nativeEditorView.holdKeys, ["f1"])
+        }
+    }
+
+    @MainActor
+    func testInferenceSchedulerPreservesFinalOrderAndSignalsExplicitOverload() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let firstStarted = DispatchSemaphore(value: 0)
+        let scheduler = SttInferenceScheduler(
+            maxQueuedSegments: 2,
+            idleUnloadSeconds: 60,
+            decodeAudio: { audio in
+                let tag = Int(audio.first ?? 0)
+                if tag == 1 {
+                    firstStarted.signal()
+                    gate.wait()
+                }
+                return "seg-\(tag)"
+            },
+            unloadModel: {}
+        )
+
+        var delivered: [String] = []
+        var overloadedSession: UInt64?
+        scheduler.beginSession(
+            sessionID: 10,
+            onPartial: { _, _, _ in },
+            onSegment: { _, _, text in delivered.append(text) },
+            onOverload: { sid in overloadedSession = sid }
+        )
+
+        // Start decoding seg-1 (blocks on gate), then queue seg-2 and seg-3 (fills 2-slot queue).
+        scheduler.enqueue(sessionID: 10, events: [.segment(utteranceID: 1, audio: [1])])
+        XCTAssertEqual(firstStarted.wait(timeout: .now() + 2.0), .success)
+        scheduler.enqueue(sessionID: 10, events: [
+            .segment(utteranceID: 2, audio: [2]),
+            .segment(utteranceID: 3, audio: [3]),
+        ])
+        // Release decoder and finish -> all 3 finals must arrive in exact FIFO order (zero silent drops).
+        gate.signal()
+        await scheduler.finishSession(sessionID: 10, finalEvents: [])
+        XCTAssertEqual(delivered, ["seg-1", "seg-2", "seg-3"])
+        XCTAssertNil(overloadedSession)
+
+        // Now exceed maxQueuedSegments while decoder is stalled -> must explicitly signal overload.
+        scheduler.beginSession(
+            sessionID: 11,
+            onPartial: { _, _, _ in },
+            onSegment: { _, _, _ in },
+            onOverload: { sid in overloadedSession = sid }
+        )
+        scheduler.enqueue(sessionID: 11, events: [.segment(utteranceID: 1, audio: [1])])
+        XCTAssertEqual(firstStarted.wait(timeout: .now() + 2.0), .success)
+        scheduler.enqueue(sessionID: 11, events: [
+            .segment(utteranceID: 2, audio: [2]),
+            .segment(utteranceID: 3, audio: [3]),
+            .segment(utteranceID: 4, audio: [4]),
+        ])
+        gate.signal()
+        let deadline = Date().addingTimeInterval(2.0)
+        while overloadedSession == nil && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(overloadedSession, 11)
+        scheduler.shutdown()
+    }
+
+    @MainActor
+    func testInferenceSchedulerIdleUnloadAfterNormalStopAndCanceledByNewSession() async throws {
+        let unloadCounter = OSAllocatedUnfairLock(initialState: 0)
+        let scheduler = SttInferenceScheduler(
+            maxQueuedSegments: 4,
+            idleUnloadSeconds: 0.06,
+            decodeAudio: { _ in "ok" },
+            unloadModel: { unloadCounter.withLock { $0 += 1 } }
+        )
+
+        // 1. Normal Stop must retire activeSessionID and unload after idle interval.
+        scheduler.beginSession(sessionID: 1, onPartial: { _, _, _ in }, onSegment: { _, _, _ in }, onOverload: { _ in })
+        scheduler.enqueue(sessionID: 1, events: [.segment(utteranceID: 1, audio: [0.1])])
+        await scheduler.finishSession(sessionID: 1, finalEvents: [])
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertEqual(unloadCounter.withLock { $0 }, 1, "Normal Stop must unload model after idle interval")
+
+        // 2. Starting a new session before the idle interval must cancel the pending unload.
+        scheduler.beginSession(sessionID: 2, onPartial: { _, _, _ in }, onSegment: { _, _, _ in }, onOverload: { _ in })
+        await scheduler.finishSession(sessionID: 2, finalEvents: [])
+        try await Task.sleep(nanoseconds: 20_000_000)
+        scheduler.beginSession(sessionID: 3, onPartial: { _, _, _ in }, onSegment: { _, _, _ in }, onOverload: { _ in })
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(unloadCounter.withLock { $0 }, 1, "Newer session must not be unloaded by prior session's idle timer")
+        scheduler.shutdown()
+    }
+
+    @MainActor
+    func testTwoPaneHandoffLaunchesPaneBWhenPaneAClosesDuringFinalization() throws {
+        let coord = SttSessionHandoffCoordinator<String>()
+        var launched: [(String, UInt64)] = []
+
+        // Pane A starts recording.
+        let entryA = coord.beginActive(target: "paneA", holdToken: nil)
+        XCTAssertEqual(coord.active?.target, "paneA")
+
+        // Pane B requests start while Pane A begins finalizing.
+        coord.markFinalizing(sessionID: entryA.sessionID)
+        coord.queuePending(target: "paneB", holdToken: nil, validate: { true }) { sid, _ in
+            launched.append(("paneB", sid))
+        }
+
+        // Pane A closes mid-finalization -> retiring A with launchPending: true MUST launch Pane B.
+        coord.retireActive(expectedSessionID: entryA.sessionID, launchPending: true) { _ in }
+        XCTAssertEqual(launched.count, 1)
+        XCTAssertEqual(launched.first?.0, "paneB")
+        XCTAssertEqual(coord.active?.target, "paneB")
+
+        // Now queue Pane C via Space hold, release its hold token BEFORE Pane B finishes -> C must NOT launch.
+        let holdTokenC = coord.allocateHoldToken()
+        coord.queuePending(target: "paneC", holdToken: holdTokenC, validate: { true }) { sid, _ in
+            launched.append(("paneC", sid))
+        }
+        XCTAssertTrue(coord.releasePendingHold(token: holdTokenC))
+        coord.retireActive(expectedSessionID: coord.active?.sessionID, launchPending: true) { _ in }
+        XCTAssertEqual(launched.count, 1, "Released pending Space hold must not launch after outgoing pane retires")
+        XCTAssertNil(coord.active)
+    }
+
+    func testModelStoreCancelDuringTransferCleansStagingAndRetries() async throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cterm-stt-store-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let payload = Data("hello-stt-model-bytes".utf8)
+        let sha = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let spec = SttModelFileSpec(
+            repo: SttModelManifest.fluidRepo,
+            revision: SttModelManifest.fluidRevision,
+            filename: "vocab.txt",
+            expectedBytes: Int64(payload.count),
+            expectedSha256: sha
+        )
+
+        SttStubURLProtocol.configure(payload: payload, stallFirstRequest: true)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [SttStubURLProtocol.self]
+
+        let store = SttModelStore(
+            sttBaseDir: tmpRoot.appendingPathComponent("stt", isDirectory: true),
+            ompCacheDir: tmpRoot.appendingPathComponent("empty-omp", isDirectory: true),
+            manifestFiles: [spec],
+            urlSessionConfiguration: cfg
+        )
+
+        // 1. Start download, wait until request is in flight, then cancel parent task -> must propagate cancellation & remove staging.
+        let task1 = Task {
+            try await store.ensureModels { _ in }
+        }
+        XCTAssertTrue(SttStubURLProtocol.waitForFirstRequestStarted(timeout: 2.0))
+        task1.cancel()
+        do {
+            _ = try await task1.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        let sttDir = tmpRoot.appendingPathComponent("stt", isDirectory: true)
+        let entriesAfterCancel = (try? FileManager.default.contentsOfDirectory(atPath: sttDir.path)) ?? []
+        XCTAssertFalse(
+            entriesAfterCancel.contains(where: { $0.hasPrefix("staging-") }),
+            "Staging directory must be cleaned up on cancellation: \(entriesAfterCancel)"
+        )
+
+        // 2. Retry succeeds and atomically publishes verified bundle.
+        let paths = try await store.ensureModels { _ in }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.tokens))
+    }
+}
+
+private nonisolated final class SttStubURLProtocol: URLProtocol, @unchecked Sendable {
+    private struct State: Sendable {
+        var payload = Data()
+        var stallFirstRequest = false
+        var requestCount = 0
+        var stopped = false
+    }
+    private static let state = OSAllocatedUnfairLock(initialState: State())
+    private static let firstStarted = DispatchSemaphore(value: 0)
+
+    static func configure(payload: Data, stallFirstRequest: Bool) {
+        state.withLock { s in
+            s.payload = payload
+            s.stallFirstRequest = stallFirstRequest
+            s.requestCount = 0
+            s.stopped = false
+        }
+    }
+
+    static func waitForFirstRequestStarted(timeout: TimeInterval) -> Bool {
+        firstStarted.wait(timeout: .now() + timeout) == .success
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let (shouldStall, payload): (Bool, Data) = Self.state.withLock { s in
+            s.requestCount += 1
+            return (s.stallFirstRequest && s.requestCount == 1, s.payload)
+        }
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Length": "\(payload.count)"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if shouldStall {
+            // Send partial chunk and stall until cancelled.
+            client?.urlProtocol(self, didLoad: payload.prefix(4))
+            Self.firstStarted.signal()
+            return
+        }
+        client?.urlProtocol(self, didLoad: payload)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {
+        Self.state.withLock { $0.stopped = true }
     }
 }

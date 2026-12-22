@@ -165,6 +165,7 @@ final class TspSurfaceView: NSView {
             if nativeDictationEnabled != oldValue {
                 lastDockSubtreeVersion = 0
                 lastDockStructuralSignature = ""
+                lastDockNativeDictationEditorId = nil
             }
         }
     }
@@ -186,6 +187,11 @@ final class TspSurfaceView: NSView {
     weak var nativeDictationClockLabel: NSTextField?
     var nativeDictationSans: Bool = false
     private var nativeDictationClockTimer: Timer?
+    private var lastDockNativeDictationEditorId: String?
+    private enum MicButtonStyleKey: Equatable {
+        case idle, recording, busy, error(String)
+    }
+    private var lastNativeDictationMicStyle: MicButtonStyleKey?
     /// Raw unformatted working directory path (e.g. `/Users/chris/src/cterm`) used to resolve git remote for PR links.
     var rawWorkingDirectoryProvider: (() -> String)?
     /// Git remote URL reported by the shell (`git_remote` user var); preferred over reading the
@@ -1529,6 +1535,7 @@ final class TspSurfaceView: NSView {
             }
             lastDockSubtreeVersion = 0
             lastDockStructuralSignature = ""
+            lastDockNativeDictationEditorId = nil
             lastMountedDockEditorId = nil
             dockLiveClockUpdaters.removeAll()
             dockTextUpdaters.removeAll()
@@ -1554,16 +1561,19 @@ final class TspSurfaceView: NSView {
         mainHasLiveClockNodes = false
         let dockVer = doc.dockNode?.subtreeVersion ?? 0
         let focusChanged = lastFocusedId != doc.focusedId || lastPreeditText != preeditText
+        let currentNativeDictationEditorId = eligibleNativeDictationEditor(in: doc, surface: surface)?.id
+        let nativeDictationOwnershipChanged = (currentNativeDictationEditorId != lastDockNativeDictationEditorId)
         let dockDirty = surfaceChanged
             || dockVer != lastDockSubtreeVersion
             || session.blobVersion != lastDockBlobVersion
             || focusChanged
+            || nativeDictationOwnershipChanged
             || dockContainer.subviews.isEmpty
             || nativeEditorView.needsProgramResync
         var willRebuildDock = dockDirty
         var dockChanged = false
 
-        if dockDirty && !surfaceChanged && !focusChanged && session.blobVersion == lastDockBlobVersion {
+        if dockDirty && !surfaceChanged && !focusChanged && !nativeDictationOwnershipChanged && session.blobVersion == lastDockBlobVersion {
             let inPlace = tryUpdateMountedDockEditorInPlace(surface: surface, doc: doc)
             if inPlace.handled {
                 willRebuildDock = false
@@ -1580,6 +1590,8 @@ final class TspSurfaceView: NSView {
         if willRebuildDock {
             dockHasLiveClockNodes = false
             lastDockBlobVersion = session.blobVersion
+            lastDockNativeDictationEditorId = currentNativeDictationEditorId
+            lastNativeDictationMicStyle = nil
             focusedEditorView = nil
             focusedCaretUpdater = nil
         }
@@ -1968,6 +1980,7 @@ final class TspSurfaceView: NSView {
 
     func syncNativeDictationMicButton(_ state: TspDictationUiState) {
         guard let box = nativeDictationMicBox, let iconView = nativeDictationMicIcon else { return }
+        let styleKey: MicButtonStyleKey
         let symbolName: String
         let restBg: NSColor
         let restTint: NSColor
@@ -1976,30 +1989,37 @@ final class TspSurfaceView: NSView {
 
         switch state {
         case .recording:
+            styleKey = .recording
             symbolName = "mic.fill"
             restBg = TspPalette.error.withAlphaComponent(0.14)
             restTint = TspPalette.error
             borderColor = TspPalette.error.withAlphaComponent(0.40)
             tip = "Stop dictation"
         case .downloading, .starting, .finalizing:
+            styleKey = .busy
             symbolName = "mic"
             restBg = TspPalette.editorBg
             restTint = TspPalette.dim
             borderColor = .clear
             tip = "Cancel dictation"
         case .error(let msg):
+            styleKey = .error(msg)
             symbolName = "mic"
             restBg = TspPalette.error.withAlphaComponent(0.10)
             restTint = TspPalette.error
             borderColor = TspPalette.error.withAlphaComponent(0.32)
             tip = msg
         case .idle:
+            styleKey = .idle
             symbolName = "mic"
             restBg = TspPalette.editorBg
             restTint = TspPalette.footerFg
             borderColor = .clear
             tip = "Start dictation (hold Space or ⌘⇧.)"
         }
+
+        guard lastNativeDictationMicStyle != styleKey || iconView.image == nil else { return }
+        lastNativeDictationMicStyle = styleKey
 
         if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Speech to text") {
             let cfg = NSImage.SymbolConfiguration(pointSize: 20, weight: .regular)

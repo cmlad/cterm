@@ -3,7 +3,8 @@ import Foundation
 
 /// Single app-wide `@MainActor` speech-to-text session owner.
 /// Binds every session to `(sessionID, target)` with live target revalidation on every async boundary,
-/// ordered drain-and-apply finalization on Stop and pane switching, and `--no-activate` hardware guard.
+/// a single consolidated retirement path (launching any still-valid pending start on both normal
+/// finalization and mid-handoff invalidation), and `--no-activate` hardware guard.
 @MainActor
 final class SttController {
     enum Target: Equatable {
@@ -24,12 +25,6 @@ final class SttController {
         let onPartial: (UInt64, String) -> Void
         let onSegment: (UInt64, String) -> Void
         let onSessionEnded: (UInt64, Bool) -> Void
-    }
-
-    private struct PendingStart {
-        let target: Target
-        let callbacks: TargetCallbacks
-        let holdToken: UInt64?
     }
 
     private final class ActiveSession {
@@ -64,11 +59,9 @@ final class SttController {
     private let modelStore = SttModelStore()
     private let audioEngine = SttAudioEngine()
     private let worker = SttRecognizerWorker()
+    private let handoff = SttSessionHandoffCoordinator<Target>()
 
-    private var nextSessionID: UInt64 = 1
-    private var nextHoldToken: UInt64 = 1
     private var activeSession: ActiveSession?
-    private var pendingStart: PendingStart?
     private var errorClearWorkItem: DispatchWorkItem?
 
     init(noActivate: Bool) {
@@ -93,15 +86,22 @@ final class SttController {
         guard !noActivate else { return nil }
         guard callbacks.validateLiveTarget() else { return nil }
 
-        let holdToken: UInt64? = isSpaceHold ? allocateHoldToken() : nil
+        let holdToken: UInt64? = isSpaceHold ? handoff.allocateHoldToken() : nil
 
         if activeSession != nil {
-            pendingStart = PendingStart(target: target, callbacks: callbacks, holdToken: holdToken)
+            handoff.queuePending(
+                target: target,
+                holdToken: holdToken,
+                validate: callbacks.validateLiveTarget
+            ) { [weak self] sid, token in
+                self?.launchSession(sessionID: sid, target: target, callbacks: callbacks, holdToken: token)
+            }
             finalizeActiveSession()
             return holdToken
         }
 
-        beginSessionImmediately(target: target, callbacks: callbacks, holdToken: holdToken)
+        let entry = handoff.beginActive(target: target, holdToken: holdToken)
+        launchSession(sessionID: entry.sessionID, target: target, callbacks: callbacks, holdToken: entry.holdToken)
         return holdToken
     }
 
@@ -122,8 +122,7 @@ final class SttController {
     }
 
     func releaseSpaceHold(token: UInt64) {
-        if pendingStart?.holdToken == token {
-            pendingStart = nil
+        if handoff.releasePendingHold(token: token) {
             return
         }
         guard let active = activeSession, active.holdToken == token else { return }
@@ -138,43 +137,39 @@ final class SttController {
     }
 
     func stop() {
-        pendingStart = nil
+        handoff.clearPending()
         finalizeActiveSession()
     }
 
     func cancel(expectedSessionID: UInt64? = nil) {
-        if expectedSessionID == nil {
-            pendingStart = nil
-        }
-        guard let active = activeSession else { return }
-        if let expectedSessionID, active.sessionID != expectedSessionID { return }
-
-        activeSession = nil
-        active.setupTask?.cancel()
-        active.finalizeTask?.cancel()
-        _ = audioEngine.stop(flush: false)
-        worker.cancelSession(sessionID: active.sessionID)
-        active.callbacks.onSessionEnded(active.sessionID, true)
-        active.callbacks.onStateChanged(.idle)
+        let launchPending = (expectedSessionID != nil)
+        retireActiveSession(
+            expectedSessionID: expectedSessionID,
+            cancelled: true,
+            stopAudio: true,
+            cancelWorker: true,
+            notifyEnded: true,
+            finalState: .idle,
+            launchPending: launchPending
+        )
     }
 
     func settleAndDetachForSubmit(paneID: MuxPaneID) {
-        if pendingStart?.target.paneID == paneID {
-            pendingStart = nil
-        }
+        handoff.clearPending { $0.paneID == paneID }
         guard let active = activeSession, active.target.paneID == paneID else { return }
-        activeSession = nil
-        active.setupTask?.cancel()
-        active.finalizeTask?.cancel()
-        _ = audioEngine.stop(flush: false)
-        worker.cancelSession(sessionID: active.sessionID)
-        active.callbacks.onStateChanged(.idle)
+        retireActiveSession(
+            expectedSessionID: active.sessionID,
+            cancelled: false,
+            stopAudio: true,
+            cancelWorker: true,
+            notifyEnded: false,
+            finalState: .idle,
+            launchPending: true
+        )
     }
 
     func invalidateIfTargeting(paneID: MuxPaneID) {
-        if pendingStart?.target.paneID == paneID {
-            pendingStart = nil
-        }
+        handoff.clearPending { $0.paneID == paneID }
         guard let active = activeSession, active.target.paneID == paneID else { return }
         cancel(expectedSessionID: active.sessionID)
     }
@@ -191,19 +186,14 @@ final class SttController {
         worker.shutdown()
     }
 
-    // MARK: - Internal Session Lifecycle
-
-    private func allocateHoldToken() -> UInt64 {
-        let token = nextHoldToken
-        nextHoldToken += 1
-        return token
-    }
+    // MARK: - Consolidated Session Lifecycle & Retirement
 
     private func isCurrent(_ sessionID: UInt64) -> Bool {
         activeSession?.sessionID == sessionID
     }
 
-    private func beginSessionImmediately(
+    private func launchSession(
+        sessionID sid: UInt64,
         target: Target,
         callbacks: TargetCallbacks,
         holdToken: UInt64?
@@ -211,8 +201,6 @@ final class SttController {
         errorClearWorkItem?.cancel()
         errorClearWorkItem = nil
 
-        let sid = nextSessionID
-        nextSessionID += 1
         let session = ActiveSession(
             sessionID: sid,
             holdToken: holdToken,
@@ -227,6 +215,44 @@ final class SttController {
             guard let self else { return }
             await self.runSetup(for: session)
         }
+    }
+
+    private func retireActiveSession(
+        expectedSessionID: UInt64?,
+        cancelled: Bool,
+        stopAudio: Bool,
+        cancelWorker: Bool,
+        notifyEnded: Bool,
+        finalState: TspDictationUiState,
+        launchPending: Bool
+    ) {
+        guard let session = activeSession else {
+            if launchPending {
+                handoff.consumePendingIfValid()
+            } else {
+                handoff.clearPending()
+            }
+            return
+        }
+        if let expectedSessionID, session.sessionID != expectedSessionID {
+            return
+        }
+
+        activeSession = nil
+        session.setupTask?.cancel()
+        session.finalizeTask?.cancel()
+        if stopAudio {
+            _ = audioEngine.stop(flush: false)
+        }
+        if cancelWorker {
+            worker.cancelSession(sessionID: session.sessionID)
+        }
+        if notifyEnded {
+            session.callbacks.onSessionEnded(session.sessionID, cancelled)
+        }
+        session.callbacks.onStateChanged(finalState)
+
+        handoff.retireActive(expectedSessionID: session.sessionID, launchPending: launchPending) { _ in }
     }
 
     private func runSetup(for session: ActiveSession) async {
@@ -303,6 +329,10 @@ final class SttController {
             },
             onSegment: { [weak self] cbSid, uid, text in
                 self?.handleWorkerSegment(sessionID: cbSid, utteranceID: uid, text: text)
+            },
+            onOverload: { [weak self] cbSid in
+                guard let self, let active = self.activeSession, active.sessionID == cbSid else { return }
+                self.failSession(active, message: "Speech recognition overloaded")
             }
         )
 
@@ -327,7 +357,6 @@ final class SttController {
             )
         } catch {
             guard isCurrent(sid) else { return }
-            worker.cancelSession(sessionID: sid)
             failSession(session, message: error.localizedDescription)
             return
         }
@@ -346,52 +375,57 @@ final class SttController {
 
     private func finalizeActiveSession() {
         guard let active = activeSession else {
-            launchPendingIfValid()
+            handoff.consumePendingIfValid()
             return
         }
 
         switch active.state {
         case .downloading, .starting:
-            activeSession = nil
-            active.setupTask?.cancel()
-            active.callbacks.onSessionEnded(active.sessionID, true)
-            active.callbacks.onStateChanged(.idle)
-            launchPendingIfValid()
+            retireActiveSession(
+                expectedSessionID: active.sessionID,
+                cancelled: true,
+                stopAudio: false,
+                cancelWorker: false,
+                notifyEnded: true,
+                finalState: .idle,
+                launchPending: true
+            )
 
         case .recording:
             active.state = .finalizing
+            handoff.markFinalizing(sessionID: active.sessionID)
             active.callbacks.onStateChanged(.finalizing)
             let finalEvents = audioEngine.stop(flush: true)
             let sid = active.sessionID
             active.finalizeTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.worker.finishSession(sessionID: sid, finalEvents: finalEvents)
-                guard let stillActive = self.activeSession, stillActive.sessionID == sid else { return }
-                self.activeSession = nil
-                stillActive.callbacks.onSessionEnded(sid, false)
-                stillActive.callbacks.onStateChanged(.idle)
-                self.launchPendingIfValid()
+                self.retireActiveSession(
+                    expectedSessionID: sid,
+                    cancelled: false,
+                    stopAudio: false,
+                    cancelWorker: false,
+                    notifyEnded: true,
+                    finalState: .idle,
+                    launchPending: true
+                )
             }
 
         case .finalizing:
-            // Already draining; `pendingStart` (if any) will launch once `finalizeTask` completes.
+            // Already draining; `pending` will launch once `retireActiveSession` runs.
             break
 
         case .idle, .error:
-            activeSession = nil
-            launchPendingIfValid()
+            retireActiveSession(
+                expectedSessionID: active.sessionID,
+                cancelled: false,
+                stopAudio: false,
+                cancelWorker: false,
+                notifyEnded: false,
+                finalState: .idle,
+                launchPending: true
+            )
         }
-    }
-
-    private func launchPendingIfValid() {
-        guard activeSession == nil, let pending = pendingStart else { return }
-        pendingStart = nil
-        guard pending.callbacks.validateLiveTarget() else { return }
-        beginSessionImmediately(
-            target: pending.target,
-            callbacks: pending.callbacks,
-            holdToken: pending.holdToken
-        )
     }
 
     private func handleAudioLevel(sessionID: UInt64, level: CGFloat) {
@@ -448,20 +482,22 @@ final class SttController {
             active.state = state
             active.callbacks.onStateChanged(state)
         }
-        guard !text.isEmpty else { return }
+        // Always deliver even empty final decodes so TSP composers clear/restore provisional partials.
         active.callbacks.onSegment(sessionID, text)
     }
 
     private func failSession(_ session: ActiveSession, message: String) {
         let sid = session.sessionID
         guard isCurrent(sid) else { return }
-        activeSession = nil
-        session.setupTask?.cancel()
-        session.finalizeTask?.cancel()
-        _ = audioEngine.stop(flush: false)
-        worker.cancelSession(sessionID: sid)
-        session.callbacks.onSessionEnded(sid, true)
-        session.callbacks.onStateChanged(.error(message))
+        retireActiveSession(
+            expectedSessionID: sid,
+            cancelled: true,
+            stopAudio: true,
+            cancelWorker: true,
+            notifyEnded: true,
+            finalState: .error(message),
+            launchPending: true
+        )
 
         errorClearWorkItem?.cancel()
         let clear = DispatchWorkItem { [weak self] in

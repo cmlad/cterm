@@ -141,10 +141,14 @@ private nonisolated struct OmpCacheVerificationRecord: Codable, Sendable {
 nonisolated final class SttModelStore: @unchecked Sendable {
     private let sttBaseDir: URL
     private let ompCacheDir: URL
+    private let manifestFiles: [SttModelFileSpec]
+    private let urlSessionConfiguration: URLSessionConfiguration
 
     init(
         sttBaseDir: URL? = nil,
-        ompCacheDir: URL? = nil
+        ompCacheDir: URL? = nil,
+        manifestFiles: [SttModelFileSpec] = SttModelManifest.files,
+        urlSessionConfiguration: URLSessionConfiguration = .ephemeral
     ) {
         let fm = FileManager.default
         if let sttBaseDir {
@@ -156,6 +160,8 @@ nonisolated final class SttModelStore: @unchecked Sendable {
         }
         self.ompCacheDir = ompCacheDir
             ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".omp/agent/cache/tiny-models", isDirectory: true)
+        self.manifestFiles = manifestFiles
+        self.urlSessionConfiguration = urlSessionConfiguration
     }
 
     private var managedBundleDir: URL {
@@ -169,7 +175,7 @@ nonisolated final class SttModelStore: @unchecked Sendable {
     func ensureModels(
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> SttResolvedModelPaths {
-        try await Task.detached(priority: .userInitiated) {
+        let workerTask = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
 
             // 1. Check cTerm-managed verified bundle.
@@ -184,7 +190,12 @@ nonisolated final class SttModelStore: @unchecked Sendable {
 
             // 3. Download on demand into staging, verify per-file SHA-256 while streaming, and publish atomically.
             return try await self.downloadAndPublish(onProgress: onProgress)
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await workerTask.value
+        } onCancel: {
+            workerTask.cancel()
+        }
     }
 
     private func isManagedBundleValid(at dir: URL) -> Bool {
@@ -194,7 +205,7 @@ nonisolated final class SttModelStore: @unchecked Sendable {
               markerContent.trimmingCharacters(in: .whitespacesAndNewlines) == SttModelManifest.revisionKey else {
             return false
         }
-        for spec in SttModelManifest.files {
+        for spec in manifestFiles {
             let fileURL = dir.appendingPathComponent(spec.relativePath)
             guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
                   let size = (attrs[.size] as? NSNumber)?.int64Value,
@@ -208,9 +219,9 @@ nonisolated final class SttModelStore: @unchecked Sendable {
     private func verifyAndRecordExternalOmpCache() throws -> Bool {
         let fm = FileManager.default
         var currentEntries: [String: OmpCacheVerificationRecord.Entry] = [:]
-        currentEntries.reserveCapacity(SttModelManifest.files.count)
+        currentEntries.reserveCapacity(manifestFiles.count)
 
-        for spec in SttModelManifest.files {
+        for spec in manifestFiles {
             let fileURL = ompCacheDir.appendingPathComponent(spec.relativePath)
             guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
                   let size = (attrs[.size] as? NSNumber)?.int64Value,
@@ -232,8 +243,8 @@ nonisolated final class SttModelStore: @unchecked Sendable {
             return true
         }
 
-        // Stream-hash all 8 files off-main to verify exact SHA-256 match.
-        for spec in SttModelManifest.files {
+        // Stream-hash all manifest files off-main to verify exact SHA-256 match.
+        for spec in manifestFiles {
             try Task.checkCancellation()
             let fileURL = ompCacheDir.appendingPathComponent(spec.relativePath)
             guard let actual = try? Self.sha256File(at: fileURL), actual == spec.expectedSha256 else {
@@ -258,17 +269,22 @@ nonisolated final class SttModelStore: @unchecked Sendable {
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
         do {
-            let totalBytes = Double(max(1, SttModelManifest.totalBytes))
+            let manifestTotalBytes = manifestFiles.reduce(Int64(0)) { $0 + $1.expectedBytes }
+            let totalBytes = Double(max(1, manifestTotalBytes))
             var completedBytes: Int64 = 0
             onProgress(0)
 
-            for spec in SttModelManifest.files {
+            for spec in manifestFiles {
                 try Task.checkCancellation()
                 let destURL = stagingDir.appendingPathComponent(spec.relativePath)
                 try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
                 let baseCompleted = completedBytes
-                try await Self.downloadAndVerifyFile(spec: spec, to: destURL) { fileBytes in
+                try await Self.downloadAndVerifyFile(
+                    spec: spec,
+                    to: destURL,
+                    sessionConfiguration: urlSessionConfiguration
+                ) { fileBytes in
                     let fraction = min(1.0, max(0.0, Double(baseCompleted + fileBytes) / totalBytes))
                     onProgress(fraction)
                 }
@@ -322,8 +338,10 @@ nonisolated final class SttModelStore: @unchecked Sendable {
     private static func downloadAndVerifyFile(
         spec: SttModelFileSpec,
         to destination: URL,
+        sessionConfiguration: URLSessionConfiguration,
         onBytesWritten: @escaping @Sendable (Int64) -> Void
     ) async throws {
+        try Task.checkCancellation()
         let fm = FileManager.default
         if fm.fileExists(atPath: destination.path) {
             try fm.removeItem(at: destination)
@@ -338,21 +356,21 @@ nonisolated final class SttModelStore: @unchecked Sendable {
             fileHandle: handle,
             onBytesWritten: onBytesWritten
         )
-        let config = URLSessionConfiguration.ephemeral
+        let config = (sessionConfiguration.copy() as? URLSessionConfiguration) ?? .ephemeral
         config.waitsForConnectivity = true
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
 
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                delegate.start(continuation: continuation)
                 let task = session.dataTask(with: spec.downloadURL)
-                delegate.setTask(task)
-                task.resume()
+                if delegate.start(continuation: continuation, task: task) {
+                    task.resume()
+                }
             }
         } onCancel: {
             delegate.cancel()
         }
-        session.finishTasksAndInvalidate()
     }
 }
 
@@ -368,6 +386,7 @@ private nonisolated final class StreamingDownloadDelegate: NSObject, URLSessionD
     private var task: URLSessionDataTask?
     private var failedError: Error?
     private var closed = false
+    private var cancelled = false
 
     init(
         spec: SttModelFileSpec,
@@ -379,20 +398,27 @@ private nonisolated final class StreamingDownloadDelegate: NSObject, URLSessionD
         self.onBytesWritten = onBytesWritten
     }
 
-    func start(continuation: CheckedContinuation<Void, Error>) {
+    func start(continuation: CheckedContinuation<Void, Error>, task: URLSessionDataTask) -> Bool {
         lock.lock()
+        if cancelled {
+            if !closed {
+                closed = true
+                try? fileHandle.close()
+            }
+            lock.unlock()
+            task.cancel()
+            continuation.resume(throwing: CancellationError())
+            return false
+        }
         self.continuation = continuation
-        lock.unlock()
-    }
-
-    func setTask(_ task: URLSessionDataTask) {
-        lock.lock()
         self.task = task
         lock.unlock()
+        return true
     }
 
     func cancel() {
         lock.lock()
+        cancelled = true
         let t = task
         lock.unlock()
         t?.cancel()
@@ -465,7 +491,12 @@ private nonisolated final class StreamingDownloadDelegate: NSObject, URLSessionD
         lock.unlock()
 
         if let capturedError {
-            finish(with: .failure(capturedError))
+            if (capturedError as NSError).domain == NSURLErrorDomain,
+               (capturedError as NSError).code == NSURLErrorCancelled {
+                finish(with: .failure(CancellationError()))
+            } else {
+                finish(with: .failure(capturedError))
+            }
             return
         }
         if total != spec.expectedBytes {

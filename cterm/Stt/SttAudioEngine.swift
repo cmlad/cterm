@@ -149,16 +149,22 @@ nonisolated final class SttAudioEngine: @unchecked Sendable {
             onLevel?(smoothedLevel)
         }
 
-        let events = timeline.appendAudio(samples) { window in
-            window.withUnsafeBufferPointer { ptr in
-                if let base = ptr.baseAddress {
-                    SherpaOnnxVoiceActivityDetectorAcceptWaveform(vad, base, Int32(window.count))
+        let events = timeline.appendAudio(
+            samples,
+            onHardRollover: {
+                SherpaOnnxVoiceActivityDetectorReset(vad)
+            },
+            feedVadWindow: { window in
+                window.withUnsafeBufferPointer { ptr in
+                    if let base = ptr.baseAddress {
+                        SherpaOnnxVoiceActivityDetectorAcceptWaveform(vad, base, Int32(window.count))
+                    }
                 }
+                let detected = SherpaOnnxVoiceActivityDetectorDetected(vad) != 0
+                let completed = Self.drainVadSegments(vad)
+                return (detected: detected, completedSegments: completed)
             }
-            let detected = SherpaOnnxVoiceActivityDetectorDetected(vad) != 0
-            let completed = Self.drainVadSegments(vad)
-            return (detected: detected, completedSegments: completed)
-        }
+        )
         if !events.isEmpty {
             onEvents?(events)
         }

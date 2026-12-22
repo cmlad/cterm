@@ -1,5 +1,6 @@
-import Foundation
 import CoreGraphics
+import Foundation
+import os
 
 nonisolated enum TspDictationUiState: Equatable, Sendable {
     case idle
@@ -31,12 +32,13 @@ nonisolated enum SttEndpointerEvent: Sendable, Equatable {
 
 /// Pure-Swift single-timeline endpointer state machine (16 kHz mono Float32).
 /// Coordinates Silero VAD 512-sample windows, 600 ms speech-onset pre-roll,
-/// ~450 ms partial cadence, uninterrupted 20 s hard rollover (never overlapping
-/// subsequent Silero VAD segments), and trailing `< 512` sub-window flush.
+/// ~450 ms partial cadence, uninterrupted 20 s hard rollover (resetting native VAD
+/// history to bound memory/work while keeping global sample offsets exact and
+/// speech continuity gap-free), and trailing `< 512` sub-window flush.
 nonisolated struct SttUtteranceTimeline: Sendable {
     static let sampleRate: Int = 16_000
     static let defaultWindowSamples: Int = 512
-    static let defaultPreRollSamples: Int = 9_600       // 600 ms
+    static let defaultPreRollSamples: Int = 9_600         // 600 ms
     static let defaultPartialIntervalSamples: Int = 7_200 // 450 ms
     static let defaultMaxUtteranceSamples: Int = 320_000  // 20 s
     static let defaultMinFlushSamples: Int = 4_000        // 250 ms
@@ -50,6 +52,7 @@ nonisolated struct SttUtteranceTimeline: Sendable {
     let minFlushRms: Float
 
     private(set) var totalSamplesPushed: Int64 = 0
+    private(set) var vadTimelineBaseSample: Int64 = 0
     private(set) var lastEmittedEndSample: Int64 = 0
     private(set) var utteranceID: UInt64 = 1
     private(set) var inSpeech: Bool = false
@@ -77,6 +80,7 @@ nonisolated struct SttUtteranceTimeline: Sendable {
 
     mutating func appendAudio(
         _ samples: [Float],
+        onHardRollover: () -> Void = {},
         feedVadWindow: ([Float]) -> (detected: Bool, completedSegments: [(startSample: Int64, samples: [Float])])
     ) -> [SttEndpointerEvent] {
         guard !samples.isEmpty else { return [] }
@@ -99,7 +103,8 @@ nonisolated struct SttUtteranceTimeline: Sendable {
 
             if !vadResult.completedSegments.isEmpty {
                 for seg in vadResult.completedSegments {
-                    emitClippedSegment(startSample: seg.startSample, samples: seg.samples, into: &events)
+                    let globalStart = vadTimelineBaseSample + seg.startSample
+                    emitClippedSegment(startSample: globalStart, samples: seg.samples, into: &events)
                 }
                 activeBuffer.removeAll(keepingCapacity: true)
                 samplesSincePartial = 0
@@ -133,7 +138,10 @@ nonisolated struct SttUtteranceTimeline: Sendable {
                     activeBuffer.removeAll(keepingCapacity: true)
                     activeStartSample = totalSamplesPushed
                     samplesSincePartial = 0
-                    // Keep inSpeech = true and do not reset Silero so continuous speech rolls over with zero gap.
+                    // Reset native VAD history to bound memory & per-window copy work while
+                    // rebasing subsequent VAD segment offsets and staying inSpeech with zero gap.
+                    vadTimelineBaseSample = totalSamplesPushed
+                    onHardRollover()
                 } else if samplesSincePartial >= partialIntervalSamples, !activeBuffer.isEmpty {
                     events.append(.partial(utteranceID: utteranceID, audio: activeBuffer))
                     samplesSincePartial = 0
@@ -170,7 +178,8 @@ nonisolated struct SttUtteranceTimeline: Sendable {
 
         let vadSegments = flushVad(paddedWindow)
         for seg in vadSegments {
-            emitClippedSegment(startSample: seg.startSample, samples: seg.samples, into: &events)
+            let globalStart = vadTimelineBaseSample + seg.startSample
+            emitClippedSegment(startSample: globalStart, samples: seg.samples, into: &events)
         }
         if !vadSegments.isEmpty {
             activeBuffer.removeAll(keepingCapacity: false)
@@ -223,5 +232,396 @@ nonisolated struct SttUtteranceTimeline: Sendable {
             sumSq += d * d
         }
         return Float(sqrt(sumSq / Double(samples.count)))
+    }
+}
+
+/// Pure-Swift background inference queue scheduler used by `SttRecognizerWorker`.
+/// - Coalesces stale partials (at most 1 pending partial).
+/// - Prioritizes finalized segments in strict FIFO order and NEVER silently drops a final:
+///   hitting `maxQueuedSegments` signals an explicit overload failure instead of evicting speech.
+/// - Retires `activeSessionID` on normal `finishSession` after all MainActor deliveries complete,
+///   then schedules a generation-checked idle unload so normal Stop releases memory without
+///   affecting a newer session.
+nonisolated final class SttInferenceScheduler: @unchecked Sendable {
+    private let inferenceQueue = DispatchQueue(label: "com.cmlad.cterm.stt.inference", qos: .userInitiated)
+    private let maxQueuedSegments: Int
+    private let idleUnloadSeconds: TimeInterval
+    private let decodeAudio: @Sendable ([Float]) -> String
+    private let unloadModel: @Sendable () -> Void
+
+    private var idleUnloadWorkItem: DispatchWorkItem?
+
+    private struct QueuedItem: Sendable {
+        let sessionID: UInt64
+        let utteranceID: UInt64
+        let audio: [Float]
+        let isFinal: Bool
+    }
+
+    private struct LockedState: Sendable {
+        var activeSessionID: UInt64 = 0
+        var unloadGeneration: UInt64 = 0
+        var segmentQueue: [QueuedItem] = []
+        var pendingPartial: QueuedItem?
+        var isPumping: Bool = false
+        var onPartial: (@MainActor @Sendable (UInt64, UInt64, String) -> Void)?
+        var onSegment: (@MainActor @Sendable (UInt64, UInt64, String) -> Void)?
+        var onOverload: (@MainActor @Sendable (UInt64) -> Void)?
+        var deliveryTail: Task<Void, Never>?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: LockedState())
+
+    init(
+        maxQueuedSegments: Int = 16,
+        idleUnloadSeconds: TimeInterval = 300,
+        decodeAudio: @escaping @Sendable ([Float]) -> String,
+        unloadModel: @escaping @Sendable () -> Void
+    ) {
+        self.maxQueuedSegments = maxQueuedSegments
+        self.idleUnloadSeconds = idleUnloadSeconds
+        self.decodeAudio = decodeAudio
+        self.unloadModel = unloadModel
+    }
+
+    func runOnInferenceQueue<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        state.withLock { $0.unloadGeneration &+= 1 }
+        return try await withCheckedThrowingContinuation { continuation in
+            inferenceQueue.async {
+                self.cancelIdleUnloadTimerOnQueue()
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func beginSession(
+        sessionID: UInt64,
+        onPartial: @escaping @MainActor @Sendable (UInt64, UInt64, String) -> Void,
+        onSegment: @escaping @MainActor @Sendable (UInt64, UInt64, String) -> Void,
+        onOverload: @escaping @MainActor @Sendable (UInt64) -> Void
+    ) {
+        state.withLock { s in
+            s.unloadGeneration &+= 1
+            s.activeSessionID = sessionID
+            s.segmentQueue.removeAll(keepingCapacity: true)
+            s.pendingPartial = nil
+            s.onPartial = onPartial
+            s.onSegment = onSegment
+            s.onOverload = onOverload
+        }
+        inferenceQueue.async {
+            self.cancelIdleUnloadTimerOnQueue()
+        }
+    }
+
+    func enqueue(sessionID: UInt64, events: [SttEndpointerEvent]) {
+        guard !events.isEmpty else { return }
+        enum Action {
+            case none
+            case startPump
+            case overload(@MainActor @Sendable (UInt64) -> Void)
+        }
+        let action: Action = state.withLock { s in
+            guard s.activeSessionID == sessionID else { return .none }
+            for ev in events {
+                switch ev {
+                case .segment(let uid, let audio):
+                    if s.segmentQueue.count >= maxQueuedSegments {
+                        let cb = s.onOverload
+                        s.activeSessionID = 0
+                        s.segmentQueue.removeAll(keepingCapacity: false)
+                        s.pendingPartial = nil
+                        s.onPartial = nil
+                        s.onSegment = nil
+                        s.onOverload = nil
+                        if let cb {
+                            return .overload(cb)
+                        }
+                        return .none
+                    }
+                    s.segmentQueue.append(QueuedItem(sessionID: sessionID, utteranceID: uid, audio: audio, isFinal: true))
+                    if let pending = s.pendingPartial, pending.utteranceID <= uid {
+                        s.pendingPartial = nil
+                    }
+                case .partial(let uid, let audio):
+                    s.pendingPartial = QueuedItem(sessionID: sessionID, utteranceID: uid, audio: audio, isFinal: false)
+                }
+            }
+            if !s.isPumping {
+                s.isPumping = true
+                return .startPump
+            }
+            return .none
+        }
+        switch action {
+        case .none:
+            break
+        case .startPump:
+            inferenceQueue.async { [weak self] in
+                self?.pump()
+            }
+        case .overload(let cb):
+            Task { @MainActor in
+                cb(sessionID)
+            }
+            scheduleIdleUnloadIfIdle()
+        }
+    }
+
+    func finishSession(sessionID: UInt64, finalEvents: [SttEndpointerEvent]) async {
+        let shouldStartPump: Bool = state.withLock { s in
+            guard s.activeSessionID == sessionID else { return false }
+            s.pendingPartial = nil
+            // Never evict flush segments on Stop.
+            for ev in finalEvents {
+                if case .segment(let uid, let audio) = ev {
+                    s.segmentQueue.append(QueuedItem(sessionID: sessionID, utteranceID: uid, audio: audio, isFinal: true))
+                }
+            }
+            if !s.isPumping, !s.segmentQueue.isEmpty {
+                s.isPumping = true
+                return true
+            }
+            return false
+        }
+        if shouldStartPump {
+            inferenceQueue.async { [weak self] in
+                self?.pump()
+            }
+        }
+
+        // Wait for inferenceQueue to finish draining all queued segments for this session.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            inferenceQueue.async {
+                continuation.resume()
+            }
+        }
+
+        // Await all MainActor deliveries scheduled for this session so finals apply before retiring.
+        let tail = state.withLock { $0.deliveryTail }
+        await tail?.value
+
+        // Retire the matching session so the idle-unload timer can release the recognizer when idle.
+        let shouldScheduleIdle: Bool = state.withLock { s in
+            guard s.activeSessionID == sessionID else { return false }
+            s.activeSessionID = 0
+            s.segmentQueue.removeAll(keepingCapacity: false)
+            s.pendingPartial = nil
+            s.onPartial = nil
+            s.onSegment = nil
+            s.onOverload = nil
+            return true
+        }
+        if shouldScheduleIdle {
+            scheduleIdleUnloadIfIdle()
+        }
+    }
+
+    func cancelSession(sessionID: UInt64) {
+        state.withLock { s in
+            if s.activeSessionID == sessionID {
+                s.activeSessionID = 0
+                s.segmentQueue.removeAll(keepingCapacity: false)
+                s.pendingPartial = nil
+                s.onPartial = nil
+                s.onSegment = nil
+                s.onOverload = nil
+            }
+        }
+        scheduleIdleUnloadIfIdle()
+    }
+
+    func shutdown() {
+        state.withLock { s in
+            s.unloadGeneration &+= 1
+            s.activeSessionID = 0
+            s.segmentQueue.removeAll(keepingCapacity: false)
+            s.pendingPartial = nil
+            s.onPartial = nil
+            s.onSegment = nil
+            s.onOverload = nil
+        }
+        inferenceQueue.sync {
+            self.cancelIdleUnloadTimerOnQueue()
+            self.unloadModel()
+        }
+    }
+
+    private func pump() {
+        while true {
+            let nextItem: QueuedItem? = state.withLock { s in
+                if !s.segmentQueue.isEmpty {
+                    return s.segmentQueue.removeFirst()
+                }
+                if let partial = s.pendingPartial {
+                    s.pendingPartial = nil
+                    return partial
+                }
+                s.isPumping = false
+                return nil
+            }
+            guard let item = nextItem else { return }
+
+            let stillValid = state.withLock { $0.activeSessionID == item.sessionID }
+            guard stillValid else { continue }
+
+            let text = decodeAudio(item.audio)
+
+            state.withLock { s in
+                guard s.activeSessionID == item.sessionID else { return }
+                let prev = s.deliveryTail
+                if item.isFinal {
+                    guard let callback = s.onSegment else { return }
+                    s.deliveryTail = Task { @MainActor in
+                        await prev?.value
+                        callback(item.sessionID, item.utteranceID, text)
+                    }
+                } else {
+                    guard let callback = s.onPartial else { return }
+                    s.deliveryTail = Task { @MainActor in
+                        await prev?.value
+                        callback(item.sessionID, item.utteranceID, text)
+                    }
+                }
+            }
+        }
+    }
+
+    private func cancelIdleUnloadTimerOnQueue() {
+        idleUnloadWorkItem?.cancel()
+        idleUnloadWorkItem = nil
+    }
+
+    private func scheduleIdleUnloadIfIdle() {
+        let generation = state.withLock { $0.unloadGeneration }
+        inferenceQueue.async { [weak self] in
+            guard let self else { return }
+            self.cancelIdleUnloadTimerOnQueue()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let canUnload = self.state.withLock { s in
+                    s.unloadGeneration == generation && s.activeSessionID == 0 && !s.isPumping
+                }
+                guard canUnload else { return }
+                self.unloadModel()
+                self.idleUnloadWorkItem = nil
+            }
+            self.idleUnloadWorkItem = work
+            self.inferenceQueue.asyncAfter(deadline: .now() + self.idleUnloadSeconds, execute: work)
+        }
+    }
+}
+
+/// Pure-Swift `@MainActor` session handoff and retirement coordinator.
+/// Ensures a single retirement path always consumes and revalidates `pendingStart` whether the
+/// outgoing session finishes normally, fails, or is invalidated mid-finalization (e.g. pane closed).
+@MainActor
+final class SttSessionHandoffCoordinator<Target: Equatable> {
+    struct Entry {
+        let sessionID: UInt64
+        let holdToken: UInt64?
+        let target: Target
+        var isFinalizing: Bool = false
+    }
+
+    struct Pending {
+        let target: Target
+        let holdToken: UInt64?
+        let validate: () -> Bool
+        let launch: (UInt64, UInt64?) -> Void
+    }
+
+    private var nextSessionID: UInt64 = 1
+    private var nextHoldToken: UInt64 = 1
+    private(set) var active: Entry?
+    private(set) var pending: Pending?
+
+    func allocateHoldToken() -> UInt64 {
+        let t = nextHoldToken
+        nextHoldToken += 1
+        return t
+    }
+
+    func allocateSessionID() -> UInt64 {
+        let s = nextSessionID
+        nextSessionID += 1
+        return s
+    }
+
+    func beginActive(target: Target, holdToken: UInt64?) -> Entry {
+        let entry = Entry(sessionID: allocateSessionID(), holdToken: holdToken, target: target, isFinalizing: false)
+        active = entry
+        return entry
+    }
+
+    func markFinalizing(sessionID: UInt64) {
+        if var cur = active, cur.sessionID == sessionID {
+            cur.isFinalizing = true
+            active = cur
+        }
+    }
+
+    func queuePending(target: Target, holdToken: UInt64?, validate: @escaping () -> Bool, launch: @escaping (UInt64, UInt64?) -> Void) {
+        pending = Pending(target: target, holdToken: holdToken, validate: validate, launch: launch)
+    }
+
+    func clearPending() {
+        pending = nil
+    }
+
+    func clearPending(matching predicate: (Target) -> Bool) {
+        if let p = pending, predicate(p.target) {
+            pending = nil
+        }
+    }
+
+    func releasePendingHold(token: UInt64) -> Bool {
+        if pending?.holdToken == token {
+            pending = nil
+            return true
+        }
+        return false
+    }
+
+    /// Retires the active session (if it matches `expectedSessionID` or `expectedSessionID == nil`)
+    /// and, when `launchPending` is true, immediately consumes and launches any still-valid pending start.
+    @discardableResult
+    func retireActive(
+        expectedSessionID: UInt64? = nil,
+        launchPending: Bool,
+        onRetire: (Entry) -> Void
+    ) -> Bool {
+        guard let cur = active else {
+            if launchPending {
+                consumePendingIfValid()
+            } else {
+                pending = nil
+            }
+            return false
+        }
+        if let expectedSessionID, cur.sessionID != expectedSessionID {
+            return false
+        }
+        active = nil
+        onRetire(cur)
+        if launchPending {
+            consumePendingIfValid()
+        } else {
+            pending = nil
+        }
+        return true
+    }
+
+    func consumePendingIfValid() {
+        guard active == nil, let next = pending else { return }
+        pending = nil
+        guard next.validate() else { return }
+        let sid = allocateSessionID()
+        active = Entry(sessionID: sid, holdToken: next.holdToken, target: next.target, isFinalizing: false)
+        next.launch(sid, next.holdToken)
     }
 }

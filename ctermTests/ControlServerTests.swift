@@ -3506,7 +3506,7 @@ final class ControlServerTests: XCTestCase {
         let idle = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 6000])
         XCTAssertEqual(idle["ok"] as? Bool, true)
 
-        // Send ⌘⇧. (Start Dictation). Under --no-activate, SttController must silently no-op without TCC/mic activation.
+        // 1. Raw pane shortcut path: send ⌘⇧. and confirm hardware guard blocks HUD/TCC activation.
         let keyRes = try Self.sendControl(socketPath: ctrlSock, command: [
             "cmd": "key",
             "key_code": 0x2F,
@@ -3516,12 +3516,40 @@ final class ControlServerTests: XCTestCase {
         ])
         XCTAssertEqual(keyRes["ok"] as? Bool, true)
 
+        let paneTree = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "view_tree", "target": "pane", "max_depth": 8])
+        XCTAssertEqual(paneTree["ok"] as? Bool, true)
+        let paneTreeJson = String(data: try JSONSerialization.data(withJSONObject: paneTree), encoding: .utf8) ?? ""
+        XCTAssertFalse(paneTreeJson.contains("Downloading") || paneTreeJson.contains("Starting…"), "Raw dictation must not start under --no-activate")
+
+        // 2. TSP composer mic button click path: inject composer, click tsp:cterm.dictation.mic, verify no active recording pill appears.
+        let tspPayloads = [
+            #"q;{"q":"hello","v":[1],"app":"omp","features":["edit","hold"]}"#,
+            #"o;{"id":"s:guard","mode":"inline","title":"omp","font":"sans"}"#,
+            #"f;{"sf":"s:guard","s":1,"ops":[["add","main","s:guard",null,{"id":"main","k":"col"}],["add","dock","s:guard",null,{"id":"dock","k":"col","c":[{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[{"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[{"id":"input","k":"editor","p":{"text":"","cursor":0,"hold":["space"]}}]},{"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[{"id":"model","k":"row","p":{"role":"omp.composer.model"},"c":[{"id":"model/n","k":"text","p":{"text":"Gemini 4 Neon"}}]}]}]}]}],["focus","input"]]}"#,
+        ]
+        let inject = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "inject_tsp", "payloads": tspPayloads])
+        XCTAssertEqual(inject["ok"] as? Bool, true)
+        _ = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 3000])
+
+        let clickRes = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "click",
+            "target": "tsp",
+            "node_id": "cterm.dictation.mic",
+        ])
+        XCTAssertEqual(clickRes["ok"] as? Bool, true, "Clicking native mic button must hit mounted tsp:cterm.dictation.mic: \(clickRes)")
+
+        let tspTree = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "view_tree", "target": "tsp", "max_depth": 12])
+        XCTAssertEqual(tspTree["ok"] as? Bool, true)
+        let tspTreeJson = String(data: try JSONSerialization.data(withJSONObject: tspTree), encoding: .utf8) ?? ""
+        XCTAssertTrue(tspTreeJson.contains("tsp:cterm.dictation.mic"), "Native mic button must be mounted")
+        XCTAssertFalse(tspTreeJson.contains("tsp:cterm.dictation.stop"), "Dictation must not enter recording under --no-activate")
+
         let ping = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "ping"])
         XCTAssertEqual(ping["ok"] as? Bool, true)
 
         let audit = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "audit", "target": "window"])
         XCTAssertEqual(audit["ok"] as? Bool, true)
-        XCTAssertEqual(audit["clean"] as? Bool, true, "Window layout audit failed after ⌘⇧.: \(audit)")
+        XCTAssertEqual(audit["clean"] as? Bool, true, "Window layout audit failed after dictation guard checks: \(audit)")
     }
 
     private nonisolated static func readJSONLine(from fd: Int32) throws -> [String: Any] {
