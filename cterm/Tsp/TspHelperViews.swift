@@ -260,7 +260,7 @@ final class TspMainItemSlot: NSView {
 
     /// Replaces the item with a spacer of its current height.
     func detachContent() {
-        guard isContentAttached else { return }
+        guard isContentAttached, bounds.height > 0 else { return }
         placeholderHeight.constant = bounds.height
         placeholderHeight.isActive = true
         content.removeFromSuperview()

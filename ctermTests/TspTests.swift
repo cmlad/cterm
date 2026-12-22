@@ -4309,5 +4309,125 @@ f;{"sf":"s:1","s":1,"ops":[
         if holdEvents.count == 2 { XCTAssertEqual(holdEvents[1].1, false) }
     }
 
+    @MainActor
+    func testDockBlobUpdateKeepsMainItemsCachedAndVisibleSlotsMounted() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","font":"sans"}"#.utf8))
+
+        // Build a long transcript so far-off slots are detached while bottom slots stay mounted.
+        var mainChildren: [String] = []
+        for i in 0..<30 {
+            let body = Array(repeating: "Turn \(i) body text line with enough words to wrap across multiple lines.", count: 5).joined(separator: " ")
+            mainChildren.append(#"{"id":"m\#(i)","k":"col","p":{"role":"omp.assistant"},"c":[{"id":"m\#(i)/t","k":"text","p":{"text":"\#(body)"}}]}"#)
+        }
+        // Include one main item with a blob ref to verify blob-referencing items still rebuild on blob arrival.
+        mainChildren.append(#"{"id":"m_img","k":"col","p":{"role":"omp.user"},"c":[{"id":"m_img/i","k":"image","p":{"blob":"b_main","alt":"inline"}}]}"#)
+
+        let frame1 = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col","c":[\#(mainChildren.joined(separator: ","))]}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"editor","p":{"text":"","placeholder":"Ask"}}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame1.utf8))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 800, height: 500),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TspSurfaceView(session: session)
+        window.contentView = view
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 500)
+        view.renderNow()
+
+        let textSlotBefore = try XCTUnwrap(view.mainItemCache["m29"]?.slot)
+        let imgSlotBefore = try XCTUnwrap(view.mainItemCache["m_img"]?.slot)
+        XCTAssertTrue(textSlotBefore.isContentAttached)
+        XCTAssertFalse(try XCTUnwrap(view.mainItemCache["m0"]?.slot).isContentAttached, "Far-off top item should be detached")
+
+        // Simulate dropping an image into the composer: blob frame arrives + dock grows with thumbnail.
+        let pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII="
+        session.handleApcPayload(Data(#"b;{"id":"b_dock","mime":"image/png","data":"\#(pngBase64)"}"#.utf8))
+        let frame2 = #"""
+        f;{"sf":"s:1","s":2,"ops":[
+          ["add","dock/thumb","dock",0,{"id":"dock/thumb","k":"image","p":{"blob":"b_dock","alt":"dropped","w":80,"h":80}}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame2.utf8))
+        view.renderNow()
+
+        XCTAssertTrue(view.mainItemCache["m29"]?.slot === textSlotBefore, "Non-blob main items must not be torn down when a composer image blob arrives")
+        XCTAssertTrue(view.mainItemCache["m_img"]?.slot !== imgSlotBefore, "Blob-referencing main items must still rebuild when blobVersion changes")
+
+        // Every slot overlapping the visible viewport must be attached.
+        let clip = view.mainScrollView.contentView.bounds
+        let visibleSlots = view.mainStack.arrangedSubviews.compactMap { $0 as? TspMainItemSlot }.filter { slot in
+            let frame = view.mainStack.convert(slot.frame, to: view.mainContentView)
+            return frame.intersects(clip)
+        }
+        XCTAssertFalse(visibleSlots.isEmpty, "Viewport must contain visible transcript items")
+        for slot in visibleSlots {
+            XCTAssertTrue(slot.isContentAttached, "Visible slot must remain attached after image drop")
+            XCTAssertGreaterThan(slot.bounds.height, 0)
+        }
+    }
+
+    @MainActor
+    func testReturningFromOccludedTabAfterResizeKeepsVisibleSlotsMounted() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","font":"sans"}"#.utf8))
+
+        var mainChildren: [String] = []
+        for i in 0..<30 {
+            let body = Array(repeating: "Paragraph \(i) with wrapping body text across lines for reflow.", count: 6).joined(separator: " ")
+            mainChildren.append(#"{"id":"p\#(i)","k":"col","p":{"role":"omp.assistant"},"c":[{"id":"p\#(i)/t","k":"text","p":{"text":"\#(body)"}}]}"#)
+        }
+        let frame1 = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col","c":[\#(mainChildren.joined(separator: ","))]}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"editor","p":{"text":"","placeholder":"Ask"}}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame1.utf8))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 900, height: 500),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TspSurfaceView(session: session)
+        window.contentView = view
+        view.frame = NSRect(x: 0, y: 0, width: 900, height: 500)
+        view.renderNow()
+
+        // Switch away from tab, resize window while occluded (no TSP updates), then return to tab.
+        view.setOccluded(true)
+        view.frame = NSRect(x: 0, y: 0, width: 460, height: 500)
+        view.layoutSubtreeIfNeeded()
+        view.setOccluded(false)
+
+        let clip = view.mainScrollView.contentView.bounds
+        let visibleSlots = view.mainStack.arrangedSubviews.compactMap { $0 as? TspMainItemSlot }.filter { slot in
+            let frame = view.mainStack.convert(slot.frame, to: view.mainContentView)
+            return frame.intersects(clip)
+        }
+        XCTAssertFalse(visibleSlots.isEmpty, "Viewport must contain visible transcript items after returning to tab")
+        for slot in visibleSlots {
+            XCTAssertTrue(slot.isContentAttached, "Every visible slot must be attached immediately on tab return")
+            XCTAssertGreaterThan(slot.bounds.height, 0)
+        }
+    }
+
 }
 

@@ -43,11 +43,14 @@ final class TspSurfaceView: NSView {
 
     /// Incremental cache of top-level `main` child views keyed by node ID (§5.1); `slot` is the
     /// `mainStack` arranged view holding `view`.
-    var mainItemCache: [String: (view: NSView, slot: TspMainItemSlot, subtreeVersion: UInt64, foldVersion: UInt64, blobVersion: UInt64, hasLiveClock: Bool)] = [:]
+    var mainItemCache: [String: (view: NSView, slot: TspMainItemSlot, subtreeVersion: UInt64, foldVersion: UInt64, blobVersion: UInt64, hasBlobRef: Bool, hasLiveClock: Bool)] = [:]
     /// Clip origin of the last `updateMainItemMounting` pass; scrolling re-evaluates once it moves a
     /// quarter viewport from here.
     var lastMountPassClipY: CGFloat?
     var isUpdatingMainItemMounting = false
+    var isRenderingMainLayout = false
+    var mainMountCheckScheduled = false
+    var lastLayoutBoundsSize: NSSize = .zero
     /// Between `willStartLiveScroll` and `didEndLiveScroll` of `mainScrollView` (trackpad gesture
     /// including momentum).
     var isMainLiveScrolling = false
@@ -558,6 +561,13 @@ final class TspSurfaceView: NSView {
                 scheduleVisibilityCatchUpRender(staggerIndex: catchUpStaggerIndex)
             }
         } else if !isHidden, session.activeSurface != nil {
+            if mainFollowsBottom, session.activeSurface?.drawsInline == true {
+                let clip = mainScrollView.contentView
+                if mainContentView.frame.height - (clip.bounds.origin.y + clip.bounds.height) > 1 {
+                    scrollMainToBottom()
+                }
+            }
+            updateMainItemMounting(force: true)
             let needsClock = hasLiveClockNodes || dockHasLiveClockNodes
                 || (!isUsingNativeEditor && session.activeSurface?.document.focusedId != nil)
             updateClockTimer(needed: needsClock)
@@ -1196,6 +1206,24 @@ final class TspSurfaceView: NSView {
             lastComposerNarrow = narrow
             invalidateDockForChromeUpdate()
         }
+        if bounds.width > 0, bounds.height > 0, bounds.size != lastLayoutBoundsSize {
+            lastLayoutBoundsSize = bounds.size
+            if !isHidden, !isViewOccluded, !isRenderingMainLayout, !mainItemCache.isEmpty, !mainMountCheckScheduled {
+                mainMountCheckScheduled = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.mainMountCheckScheduled = false
+                    guard !self.isHidden, !self.isViewOccluded else { return }
+                    if self.mainFollowsBottom, self.session.activeSurface?.drawsInline == true {
+                        let clip = self.mainScrollView.contentView
+                        if self.mainContentView.frame.height - (clip.bounds.origin.y + clip.bounds.height) > 1 {
+                            self.scrollMainToBottom()
+                        }
+                    }
+                    self.updateMainItemMounting(force: true)
+                }
+            }
+        }
     }
 
     var isComposerNarrow: Bool {
@@ -1660,60 +1688,70 @@ final class TspSurfaceView: NSView {
         let consumedTransients = doc.pendingScroll != nil || doc.pendingReveal != nil
         let needsLayoutPass = mainChanged || dockChanged || layerChanged || surfaceChanged || consumedTransients
 
-        if needsLayoutPass {
-            if !mainChanged && !layerChanged && !surfaceChanged && !consumedTransients && dockChanged {
-                let prevDockHeight = dockContainer.frame.height
-                dockContainer.layoutSubtreeIfNeeded()
-                var editorHeightChanged = false
-                if nativeEditorBox.superview != nil {
-                    editorHeightChanged = updateNativeEditorHeightAndPlaceholder()
-                }
-                if editorHeightChanged || abs(dockContainer.frame.height - prevDockHeight) > 0.5 || needsLayout {
-                    layoutSubtreeIfNeeded()
-                }
-            } else {
-                layoutSubtreeIfNeeded()
-                var editorHeightChanged = false
-                if nativeEditorBox.superview != nil {
-                    editorHeightChanged = updateNativeEditorHeightAndPlaceholder()
-                }
-                // Second pass only when layout still needs settling (e.g. newly wrapped NSTextField or editor height change).
-                if editorHeightChanged || surfaceChanged || dockChanged || layerChanged || mainContentView.needsLayout || mainStack.needsLayout {
-                    layoutSubtreeIfNeeded()
-                }
-            }
-        }
+        do {
+            isRenderingMainLayout = true
+            defer { isRenderingMainLayout = false }
 
-        // 4. Honor `reveal`, `scroll`, or sticky-bottom scrolling (inline chat only; screen surfaces start at top).
-        if let pendingScroll = doc.pendingScroll {
-            doc.pendingScroll = nil
-            applyScrollAmount(pendingScroll.amount)
-        } else if let pendingReveal = doc.pendingReveal {
-            doc.pendingReveal = nil
-            if let targetView = mainItemCache[pendingReveal.id]?.view {
-                attachMainItem(id: pendingReveal.id)
-                mainContentView.allowProgrammaticScrollToVisible = true
-                defer { mainContentView.allowProgrammaticScrollToVisible = false }
-                targetView.scrollToVisible(targetView.bounds)
+            if needsLayoutPass {
+                if !mainChanged && !layerChanged && !surfaceChanged && !consumedTransients && dockChanged {
+                    let prevDockHeight = dockContainer.frame.height
+                    dockContainer.layoutSubtreeIfNeeded()
+                    var editorHeightChanged = false
+                    if nativeEditorBox.superview != nil {
+                        editorHeightChanged = updateNativeEditorHeightAndPlaceholder()
+                    }
+                    if editorHeightChanged || abs(dockContainer.frame.height - prevDockHeight) > 0.5 || needsLayout {
+                        layoutSubtreeIfNeeded()
+                    }
+                } else {
+                    layoutSubtreeIfNeeded()
+                    var editorHeightChanged = false
+                    if nativeEditorBox.superview != nil {
+                        editorHeightChanged = updateNativeEditorHeightAndPlaceholder()
+                    }
+                    // Second pass only when layout still needs settling (e.g. newly wrapped NSTextField or editor height change).
+                    if editorHeightChanged || surfaceChanged || dockChanged || layerChanged || mainContentView.needsLayout || mainStack.needsLayout {
+                        layoutSubtreeIfNeeded()
+                    }
+                }
             }
-        } else if !surface.drawsInline {
-            if surfaceChanged {
-                scrollMainToTop()
-            }
-        } else if needsLayoutPass {
-            if surfaceChanged || (wasNearBottom && !foldChanged) {
-                scrollMainToBottom()
-            } else {
+
+            // 4. Honor `reveal`, `scroll`, or sticky-bottom scrolling (inline chat only; screen surfaces start at top).
+            if let pendingScroll = doc.pendingScroll {
+                doc.pendingScroll = nil
+                applyScrollAmount(pendingScroll.amount)
                 let clip = mainScrollView.contentView
-                let maxY = max(0, mainContentView.frame.height - clip.bounds.height)
-                let clampedY = min(max(0, savedScrollOrigin.y), maxY)
-                if abs(clip.bounds.origin.y - clampedY) > 0.5 {
-                    clip.scroll(to: NSPoint(x: savedScrollOrigin.x, y: clampedY))
-                    mainScrollView.reflectScrolledClipView(clip)
+                mainFollowsBottom = mainContentView.frame.height - (clip.bounds.origin.y + clip.bounds.height) <= 1
+            } else if let pendingReveal = doc.pendingReveal {
+                doc.pendingReveal = nil
+                if let targetView = mainItemCache[pendingReveal.id]?.view {
+                    attachMainItem(id: pendingReveal.id)
+                    mainContentView.allowProgrammaticScrollToVisible = true
+                    defer { mainContentView.allowProgrammaticScrollToVisible = false }
+                    targetView.scrollToVisible(targetView.bounds)
+                }
+                let clip = mainScrollView.contentView
+                mainFollowsBottom = mainContentView.frame.height - (clip.bounds.origin.y + clip.bounds.height) <= 1
+            } else if !surface.drawsInline {
+                if surfaceChanged {
+                    scrollMainToTop()
+                }
+            } else if needsLayoutPass {
+                if surfaceChanged || (wasNearBottom && !foldChanged) {
+                    scrollMainToBottom()
+                } else {
+                    let clip = mainScrollView.contentView
+                    let maxY = max(0, mainContentView.frame.height - clip.bounds.height)
+                    let clampedY = min(max(0, savedScrollOrigin.y), maxY)
+                    if abs(clip.bounds.origin.y - clampedY) > 0.5 {
+                        clip.scroll(to: NSPoint(x: savedScrollOrigin.x, y: clampedY))
+                        mainScrollView.reflectScrolledClipView(clip)
+                    }
+                    mainFollowsBottom = mainContentView.frame.height - (clip.bounds.origin.y + clip.bounds.height) <= 1
                 }
             }
         }
-        if mainChanged || surfaceChanged || consumedTransients {
+        if needsLayoutPass {
             updateMainItemMounting(force: true)
         }
 
@@ -1776,6 +1814,7 @@ final class TspSurfaceView: NSView {
         let y = clip.bounds.origin.y
         guard abs(y - lastObservedMainClipOriginY) > 0.01 else { return }
         lastObservedMainClipOriginY = y
+        guard !isRenderingMainLayout else { return }
         mainFollowsBottom = mainContentView.frame.height - (y + clip.bounds.height) <= 1
         updateMainItemMounting(force: false)
     }
@@ -1786,33 +1825,49 @@ final class TspSurfaceView: NSView {
     /// visible item stays put on screen, or the bottom pin holds.
     func updateMainItemMounting(force: Bool) {
         guard !isUpdatingMainItemMounting else { return }
-        let clip = mainScrollView.contentView.bounds
-        guard clip.height > 0 else { return }
-        if !force, let last = lastMountPassClipY, abs(clip.minY - last) < clip.height / 4 { return }
-        lastMountPassClipY = clip.minY
+        let initialClip = mainScrollView.contentView.bounds
+        guard initialClip.height > 0 else { return }
+        if !force, let last = lastMountPassClipY, abs(initialClip.minY - last) < initialClip.height / 4 { return }
         let slots = mainStack.arrangedSubviews.compactMap { $0 as? TspMainItemSlot }
         guard !slots.isEmpty else { return }
         isUpdatingMainItemMounting = true
         defer { isUpdatingMainItemMounting = false }
 
         let keepAll = mainIsFullScreenPicker
-        let attachRange = (clip.minY - clip.height)...(clip.maxY + clip.height)
-        let keepRange = (clip.minY - 2 * clip.height)...(clip.maxY + 2 * clip.height)
         let responder = window?.firstResponder as? NSView
-        var toAttach: [TspMainItemSlot] = []
-        for slot in slots {
-            let frame = mainStack.convert(slot.frame, to: mainContentView)
-            let span = frame.minY...max(frame.minY, frame.maxY)
-            if keepAll || span.overlaps(attachRange) {
-                if !slot.isContentAttached { toAttach.append(slot) }
-            } else if slot.isContentAttached, !span.overlaps(keepRange),
-                      !(responder.map { $0.isDescendant(of: slot.content) } ?? false) {
-                slot.detachContent()
+
+        // Attach items near the viewport first and re-check if re-anchoring/bottom-pinning moved
+        // the clip into a region that still has detached slots.
+        for _ in 0..<4 {
+            let clip = mainScrollView.contentView.bounds
+            guard clip.height > 0 else { break }
+            let attachRange = (clip.minY - clip.height)...(clip.maxY + clip.height)
+            var toAttach: [TspMainItemSlot] = []
+            for slot in slots {
+                let frame = mainStack.convert(slot.frame, to: mainContentView)
+                let span = frame.minY...max(frame.minY, frame.maxY)
+                if (keepAll || span.overlaps(attachRange)), !slot.isContentAttached {
+                    toAttach.append(slot)
+                }
+            }
+            if toAttach.isEmpty { break }
+            withMainScrollAnchor(slots: slots) {
+                toAttach.forEach { $0.attachContent() }
             }
         }
-        guard !toAttach.isEmpty else { return }
-        withMainScrollAnchor(slots: slots) {
-            toAttach.forEach { $0.attachContent() }
+
+        // Detach only once the viewport has settled so far-off slots never take a mid-reanchor frame.
+        let settledClip = mainScrollView.contentView.bounds
+        lastMountPassClipY = settledClip.minY
+        guard !keepAll, settledClip.height > 0 else { return }
+        let keepRange = (settledClip.minY - 2 * settledClip.height)...(settledClip.maxY + 2 * settledClip.height)
+        for slot in slots where slot.isContentAttached {
+            let frame = mainStack.convert(slot.frame, to: mainContentView)
+            let span = frame.minY...max(frame.minY, frame.maxY)
+            if !span.overlaps(keepRange),
+               !(responder.map { $0.isDescendant(of: slot.content) } ?? false) {
+                slot.detachContent()
+            }
         }
     }
 
@@ -1836,8 +1891,14 @@ final class TspSurfaceView: NSView {
         let anchor = slots.first { mainStack.convert($0.frame, to: mainContentView).maxY > top }
         let offset = anchor.map { docMinY($0) - top }
         let followsBottom = mainFollowsBottom
+        let prevRendering = isRenderingMainLayout
+        isRenderingMainLayout = true
+        defer { isRenderingMainLayout = prevRendering }
         mutate()
         mainScrollView.layoutSubtreeIfNeeded()
+        if mainContentView.needsLayout || mainStack.needsLayout {
+            mainScrollView.layoutSubtreeIfNeeded()
+        }
         if followsBottom, session.activeSurface?.drawsInline == true {
             scrollMainToBottom()
         } else if let anchor, let offset {
@@ -2255,11 +2316,12 @@ final class TspSurfaceView: NSView {
             if let cached = mainItemCache[childId],
                cached.subtreeVersion == node.subtreeVersion,
                cached.foldVersion == session.localFoldVersion,
-               cached.blobVersion == session.blobVersion {
+               (!cached.hasBlobRef || cached.blobVersion == session.blobVersion) {
                 view = cached.slot
                 containsClock = cached.hasLiveClock
             } else {
                 containsClock = subtreeHasLiveClock(node, in: doc)
+                let hasBlobRef = subtreeHasBlobRef(node, in: doc)
                 mainLiveClockUpdaters[childId] = []
                 currentMainRootChildId = childId
                 let content = buildView(for: node, in: doc, surface: surface, sans: sans, nowMs: nowMs)
@@ -2275,6 +2337,7 @@ final class TspSurfaceView: NSView {
                     subtreeVersion: node.subtreeVersion,
                     foldVersion: session.localFoldVersion,
                     blobVersion: session.blobVersion,
+                    hasBlobRef: hasBlobRef,
                     hasLiveClock: containsClock
                 )
                 didMutate = true
@@ -2705,6 +2768,16 @@ final class TspSurfaceView: NSView {
         if node.kind == "section" || node.kind == "tool" { return true }
         for cid in node.children {
             if let child = doc.node(cid), subtreeHasFoldable(child, in: doc) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func subtreeHasBlobRef(_ node: TspNode, in doc: TspDocument) -> Bool {
+        if let blobId = node.props["blob"]?.stringValue, !blobId.isEmpty { return true }
+        for cid in node.children {
+            if let child = doc.node(cid), subtreeHasBlobRef(child, in: doc) {
                 return true
             }
         }
