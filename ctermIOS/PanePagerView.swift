@@ -1,9 +1,11 @@
 import SwiftUI
+import UIKit
 
 struct PanePagerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var session: IosWorkspaceSession
+    @State private var swipeOffset: CGFloat = 0
 
     init(host: MuxPeerHost, initialTabID: MuxTabID, initialPaneID: MuxPaneID?) {
         self._session = State(initialValue: IosWorkspaceSession(
@@ -27,26 +29,55 @@ struct PanePagerView: View {
         session.activePane?.displayTitle ?? session.host.name
     }
 
+    private var canMutatePanes: Bool {
+        session.isReady && !session.isMutatingStructure && !session.isDisplaced
+    }
+
+    static func paneBubbleLabel(for title: String) -> String {
+        let cleaned = String(title.unicodeScalars.filter { scalar in
+            TspPalette.nerdSymbolNames[scalar.value] == nil
+        }).trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = cleaned.isEmpty ? title.trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
+        let prefix = String(source.prefix(5)).trimmingCharacters(in: .whitespaces)
+        return prefix.isEmpty ? "Term" : prefix
+    }
+
     var body: some View {
         ZStack {
             TspIosPalette.canvasBg.ignoresSafeArea()
 
             VStack(spacing: 0) {
-                if paneIDs.count > 1 {
-                    paneIndicatorBar
-                        .highPriorityGesture(paneSwipeGesture)
-                }
+                compactHeaderBar
 
                 ZStack {
                     if let pane = session.activePane {
                         paneContent(for: pane)
                             .id(pane.id)
-                            .gesture(paneSwipeGesture)
+                            .offset(x: swipeOffset)
                     } else if session.errorMessage == nil && !session.isDisplaced {
                         ProgressView("Attaching to \(session.host.name)…")
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                .background(
+                    PaneSwipeGestureInstaller(
+                        isEnabled: paneIDs.count > 1,
+                        canSwipePrev: activeIndex > 0,
+                        canSwipeNext: activeIndex < paneIDs.count - 1,
+                        onDragChanged: { offset in
+                            swipeOffset = offset
+                        },
+                        onSwipeCommit: { delta in
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                swipeOffset = 0
+                            }
+                            if delta != 0 {
+                                session.selectAdjacentPane(delta: delta)
+                            }
+                        }
+                    )
+                )
             }
 
             if let banner = session.inputRejectedBanner {
@@ -58,7 +89,7 @@ struct PanePagerView: View {
                         .padding(.vertical, 6)
                         .background(TspIosPalette.error.opacity(0.9))
                         .clipShape(Capsule())
-                        .padding(.top, 8)
+                        .padding(.top, 40)
                     Spacer()
                 }
                 .transition(.opacity)
@@ -70,32 +101,8 @@ struct PanePagerView: View {
                 errorOverlay(err)
             }
         }
-        .navigationTitle(navTitle)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                TspIosPalette.richText(
-                    navTitle,
-                    font: TspIosPalette.systemFont(size: 17, weight: .semibold),
-                    color: .primary
-                )
-                .lineLimit(1)
-                .truncationMode(.tail)
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    session.createTab()
-                } label: {
-                    if session.isCreatingTab {
-                        ProgressView()
-                    } else {
-                        Image(systemName: "plus")
-                    }
-                }
-                .disabled(!session.isReady || session.isCreatingTab || session.isDisplaced)
-                .accessibilityLabel("New Tab")
-            }
-        }
+        .navigationBarBackButtonHidden(true)
+        .toolbar(.hidden, for: .navigationBar)
         .onAppear {
             session.connect()
         }
@@ -108,6 +115,137 @@ struct PanePagerView: View {
         .onChange(of: session.tabDismissedByServer) { _, dismissed in
             if dismissed {
                 dismiss()
+            }
+        }
+    }
+
+    private var compactHeaderBar: some View {
+        HStack(spacing: 6) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(TspIosPalette.fg)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Back")
+
+            headerCenterContent
+                .frame(maxWidth: .infinity)
+
+            Menu {
+                Button {
+                    session.splitActivePane()
+                } label: {
+                    Label("Split Pane", systemImage: "rectangle.split.2x1")
+                }
+                .disabled(!canMutatePanes || session.activePaneID == nil)
+
+                Button(role: .destructive) {
+                    session.closeActivePane()
+                } label: {
+                    Label("Close Pane", systemImage: "xmark.rectangle")
+                }
+                .disabled(!canMutatePanes || session.activePaneID == nil)
+
+                Divider()
+
+                Button {
+                    session.selectAdjacentTab(delta: -1)
+                } label: {
+                    Label("Previous Tab", systemImage: "chevron.left.square")
+                }
+                .disabled(!session.isReady || session.isDisplaced || !session.canSelectPreviousTab)
+
+                Button {
+                    session.selectAdjacentTab(delta: 1)
+                } label: {
+                    Label("Next Tab", systemImage: "chevron.right.square")
+                }
+                .disabled(!session.isReady || session.isDisplaced || !session.canSelectNextTab)
+
+                Button {
+                    session.createTab()
+                } label: {
+                    Label("New Tab", systemImage: "plus.rectangle.on.rectangle")
+                }
+                .disabled(!canMutatePanes)
+            } label: {
+                Group {
+                    if session.isMutatingStructure {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(TspIosPalette.fg)
+                    }
+                }
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+            }
+            .disabled(!canMutatePanes)
+            .accessibilityLabel("Options")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(TspIosPalette.cardBg)
+        .overlay(alignment: .bottom) {
+            Divider().background(TspIosPalette.border)
+        }
+    }
+
+    @ViewBuilder
+    private var headerCenterContent: some View {
+        if paneIDs.count > 1 {
+            ViewThatFits(in: .horizontal) {
+                paneBubblesRow
+                ScrollView(.horizontal, showsIndicators: false) {
+                    paneBubblesRow
+                }
+            }
+        } else {
+            TspIosPalette.richText(
+                navTitle,
+                font: TspIosPalette.systemFont(size: 13, weight: .semibold),
+                color: TspIosPalette.fg
+            )
+            .lineLimit(1)
+            .truncationMode(.tail)
+        }
+    }
+
+    private var paneBubblesRow: some View {
+        HStack(spacing: 5) {
+            ForEach(paneIDs, id: \.self) { paneID in
+                let isActive = paneID == session.activePaneID
+                let title = session.panes[paneID]?.displayTitle ?? "Terminal"
+                let label = Self.paneBubbleLabel(for: title)
+                Button {
+                    session.selectPane(paneID)
+                } label: {
+                    Text(label)
+                        .font(.system(size: 11, weight: isActive ? .semibold : .medium, design: .monospaced))
+                        .foregroundStyle(isActive ? TspIosPalette.fg : TspIosPalette.muted)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(isActive ? TspIosPalette.selectedBg : TspIosPalette.pillBg)
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule().stroke(
+                                isActive ? TspIosPalette.borderAccent : TspIosPalette.border,
+                                lineWidth: 1
+                            )
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityAddTraits(isActive ? .isSelected : [])
             }
         }
     }
@@ -152,56 +290,6 @@ struct PanePagerView: View {
         }
     }
 
-    private var paneIndicatorBar: some View {
-        HStack(spacing: 12) {
-            Button {
-                session.selectAdjacentPane(delta: -1)
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.caption.weight(.semibold))
-                    .padding(6)
-            }
-            .disabled(activeIndex <= 0)
-
-            Spacer()
-
-            Text("Pane \(activeIndex + 1) of \(paneIDs.count)")
-                .font(.caption.monospacedDigit().weight(.medium))
-                .foregroundStyle(TspIosPalette.muted)
-
-            Spacer()
-
-            Button {
-                session.selectAdjacentPane(delta: 1)
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .padding(6)
-            }
-            .disabled(activeIndex >= paneIDs.count - 1)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(TspIosPalette.cardBg)
-        .overlay(alignment: .bottom) {
-            Divider().background(TspIosPalette.border)
-        }
-    }
-
-    private var paneSwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 36, coordinateSpace: .local)
-            .onEnded { value in
-                guard paneIDs.count > 1 else { return }
-                let dx = value.translation.width
-                let dy = value.translation.height
-                guard abs(dx) > 55, abs(dx) > abs(dy) * 1.8 else { return }
-                if dx < 0 {
-                    session.selectAdjacentPane(delta: 1)
-                } else {
-                    session.selectAdjacentPane(delta: -1)
-                }
-            }
-    }
 
     private var displacedOverlay: some View {
         VStack(spacing: 14) {
@@ -255,5 +343,184 @@ struct PanePagerView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(TspIosPalette.border, lineWidth: 1))
         .padding(24)
+    }
+}
+
+/// Installs a UIKit horizontal `UIPanGestureRecognizer` on the enclosing view controller's view
+/// so left/right pane swipes work reliably over both `GhosttyTerminalUIView` and `TspIosSurfaceView`'s
+/// vertical `ScrollView`, while yielding to horizontally scrollable subviews (code blocks, tables).
+private struct PaneSwipeGestureInstaller: UIViewRepresentable {
+    let isEnabled: Bool
+    let canSwipePrev: Bool
+    let canSwipeNext: Bool
+    let onDragChanged: (CGFloat) -> Void
+    let onSwipeCommit: (Int) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> InstallerView {
+        let view = InstallerView()
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ uiView: InstallerView, context: Context) {
+        let c = context.coordinator
+        c.isEnabled = isEnabled
+        c.canSwipePrev = canSwipePrev
+        c.canSwipeNext = canSwipeNext
+        c.onDragChanged = onDragChanged
+        c.onSwipeCommit = onSwipeCommit
+        uiView.coordinator = c
+        uiView.attachIfNeeded()
+    }
+
+    static func dismantleUIView(_ uiView: InstallerView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class InstallerView: UIView {
+        weak var coordinator: Coordinator?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                attachIfNeeded()
+            } else {
+                coordinator?.detach()
+            }
+        }
+
+        func attachIfNeeded() {
+            guard window != nil, let coordinator else { return }
+            guard let hostView = nearestViewControllerView() else { return }
+            coordinator.attach(to: hostView)
+        }
+
+        private func nearestViewControllerView() -> UIView? {
+            var current: UIView? = superview
+            while let view = current {
+                if view.next is UIViewController {
+                    return view
+                }
+                current = view.superview
+            }
+            return nil
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var isEnabled = false
+        var canSwipePrev = false
+        var canSwipeNext = false
+        var onDragChanged: ((CGFloat) -> Void)?
+        var onSwipeCommit: ((Int) -> Void)?
+
+        private weak var attachedView: UIView?
+        private var panRecognizer: UIPanGestureRecognizer?
+
+        func attach(to hostView: UIView) {
+            if attachedView === hostView, panRecognizer != nil { return }
+            detach()
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.delegate = self
+            pan.cancelsTouchesInView = false
+            hostView.addGestureRecognizer(pan)
+            attachedView = hostView
+            panRecognizer = pan
+        }
+
+        func detach() {
+            if let pan = panRecognizer, let host = attachedView {
+                host.removeGestureRecognizer(pan)
+            }
+            panRecognizer = nil
+            attachedView = nil
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard isEnabled,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let host = attachedView else {
+                return false
+            }
+            // Do not hijack drags in the top header bar (e.g. scrolling many pane bubbles).
+            let location = pan.location(in: host)
+            if location.y < host.safeAreaInsets.top + 38 {
+                return false
+            }
+            let velocity = pan.velocity(in: host)
+            guard abs(velocity.x) > abs(velocity.y) * 1.2, abs(velocity.x) > 10 else {
+                return false
+            }
+            // Yield to any horizontal UIScrollView under the touch that can scroll in this direction.
+            if let hit = host.hitTest(location, with: nil),
+               hasScrollableHorizontalAncestor(from: hit, velocityX: velocity.x) {
+                return false
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            // Allow simultaneous recognition so vertical ScrollViews don't block horizontal pane swipes.
+            true
+        }
+
+        private func hasScrollableHorizontalAncestor(from view: UIView, velocityX: CGFloat) -> Bool {
+            var current: UIView? = view
+            while let v = current {
+                if let sv = v as? UIScrollView,
+                   sv.isScrollEnabled,
+                   sv.contentSize.width > sv.bounds.width + 1 {
+                    let minX = -sv.adjustedContentInset.left
+                    let maxX = sv.contentSize.width - sv.bounds.width + sv.adjustedContentInset.right
+                    if velocityX > 0 && sv.contentOffset.x > minX + 1 {
+                        return true
+                    }
+                    if velocityX < 0 && sv.contentOffset.x < maxX - 1 {
+                        return true
+                    }
+                }
+                if v === attachedView { break }
+                current = v.superview
+            }
+            return false
+        }
+
+        @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+            guard let host = attachedView else { return }
+            let dx = pan.translation(in: host).x
+            let vx = pan.velocity(in: host).x
+
+            switch pan.state {
+            case .began, .changed:
+                let clamped: CGFloat
+                if (dx > 0 && !canSwipePrev) || (dx < 0 && !canSwipeNext) {
+                    clamped = dx * 0.2
+                } else {
+                    clamped = max(-140, min(140, dx * 0.55))
+                }
+                onDragChanged?(clamped)
+            case .ended:
+                var delta = 0
+                if (dx < -45 || (dx < -18 && vx < -250)) && canSwipeNext {
+                    delta = 1
+                } else if (dx > 45 || (dx > 18 && vx > 250)) && canSwipePrev {
+                    delta = -1
+                }
+                onSwipeCommit?(delta)
+            case .cancelled, .failed:
+                onSwipeCommit?(0)
+            default:
+                break
+            }
+        }
     }
 }

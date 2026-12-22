@@ -11,9 +11,23 @@ final class IosWorkspaceSession {
     private(set) var selectedTabID: MuxTabID
     private(set) var activePaneID: MuxPaneID?
     private(set) var tabDismissedByServer = false
+    private enum PendingStructuralMutation {
+        case createTab(commitID: UUID, tabID: MuxTabID, paneID: MuxPaneID)
+        case splitPane(commitID: UUID, newPaneID: MuxPaneID)
+        case closePane(commitID: UUID, paneID: MuxPaneID)
+
+        var commitID: UUID {
+            switch self {
+            case .createTab(let id, _, _), .splitPane(let id, _), .closePane(let id, _):
+                return id
+            }
+        }
+    }
+
     private(set) var isReady = false
     private(set) var isDisplaced = false
     private(set) var isCreatingTab = false
+    private(set) var isMutatingStructure = false
     private(set) var errorMessage: String?
     private(set) var inputRejectedBanner: String?
 
@@ -21,7 +35,7 @@ final class IosWorkspaceSession {
     @ObservationIgnored private var lastMeasuredSize: MuxPaneSize?
     @ObservationIgnored private var tspTransfers: [String: Data] = [:]
     @ObservationIgnored private var inputBannerTask: Task<Void, Never>?
-    @ObservationIgnored private var pendingTabCreation: (commitID: UUID, tabID: MuxTabID, paneID: MuxPaneID)?
+    @ObservationIgnored private var pendingMutation: PendingStructuralMutation?
 
     init(
         host: MuxPeerHost,
@@ -58,6 +72,29 @@ final class IosWorkspaceSession {
         return nil
     }
 
+    var currentWindowTabs: [MuxTabManifest] {
+        for window in manifest.windows {
+            if window.tabs.contains(where: { $0.id == selectedTabID }) {
+                return window.tabs
+            }
+        }
+        return []
+    }
+
+    var currentTabIndex: Int? {
+        currentWindowTabs.firstIndex(where: { $0.id == selectedTabID })
+    }
+
+    var canSelectPreviousTab: Bool {
+        guard let idx = currentTabIndex else { return false }
+        return idx > 0
+    }
+
+    var canSelectNextTab: Bool {
+        guard let idx = currentTabIndex else { return false }
+        return idx < currentWindowTabs.count - 1
+    }
+
     var currentTabPaneIDs: [MuxPaneID] {
         currentTab?.root.paneIDs ?? []
     }
@@ -79,8 +116,9 @@ final class IosWorkspaceSession {
     func detachAndClose() {
         inputBannerTask?.cancel()
         inputBannerTask = nil
-        pendingTabCreation = nil
+        pendingMutation = nil
         isCreatingTab = false
+        isMutatingStructure = false
         client.disconnectPermanently()
     }
 
@@ -134,8 +172,41 @@ final class IosWorkspaceSession {
         }
     }
 
+    func selectAdjacentTab(delta: Int) {
+        let tabs = currentWindowTabs
+        guard let idx = currentTabIndex else { return }
+        let nextIdx = idx + delta
+        guard nextIdx >= 0, nextIdx < tabs.count, nextIdx != idx else { return }
+        selectTab(tabs[nextIdx])
+    }
+
+    func selectTab(_ nextTab: MuxTabManifest) {
+        guard nextTab.id != selectedTabID else { return }
+        let previousID = activePaneID
+        if let previousID, let previousPane = panes[previousID] {
+            if client.canSendOperations {
+                client.focus(previousID, focused: false)
+                client.visibility(previousID, visible: false)
+            }
+            previousPane.tspSession.setVisible(false)
+        }
+
+        selectedTabID = nextTab.id
+        let tabPaneIDs = nextTab.root.paneIDs
+        let nextPaneID = tabPaneIDs.contains(nextTab.focusedPaneID)
+            ? nextTab.focusedPaneID
+            : tabPaneIDs.first
+        activePaneID = nextPaneID
+        for (paneID, pane) in panes {
+            pane.tspSession.setVisible(paneID == nextPaneID)
+        }
+        if let nextPaneID, client.canSendOperations {
+            publishActivePaneState(nextPaneID)
+        }
+    }
+
     func createTab() {
-        guard client.canSendOperations, !isCreatingTab else { return }
+        guard client.canSendOperations, !isMutatingStructure else { return }
 
         let newPaneID = MuxPaneID()
         let newTabID = MuxTabID()
@@ -184,13 +255,74 @@ final class IosWorkspaceSession {
             inheritWorkingDirectoryFrom: activePaneID,
             initialSize: lastMeasuredSize ?? .initial
         )
-        pendingTabCreation = (commitID: commitID, tabID: newTabID, paneID: newPaneID)
+        pendingMutation = .createTab(commitID: commitID, tabID: newTabID, paneID: newPaneID)
         isCreatingTab = true
+        isMutatingStructure = true
         client.commit(MuxStructuralCommit(
             id: commitID,
             manifest: nextManifest,
             launches: [launch],
             destroy: []
+        ))
+    }
+
+    func splitActivePane() {
+        guard client.canSendOperations, !isMutatingStructure else { return }
+
+        var nextManifest = manifest
+        var foundLocation: (windowIdx: Int, tabIdx: Int)?
+        for (wIdx, window) in nextManifest.windows.enumerated() {
+            if let tIdx = window.tabs.firstIndex(where: { $0.id == selectedTabID }) {
+                foundLocation = (wIdx, tIdx)
+                break
+            }
+        }
+        guard let loc = foundLocation else { return }
+
+        let targetPaneID = activePaneID ?? nextManifest.windows[loc.windowIdx].tabs[loc.tabIdx].focusedPaneID
+        guard nextManifest.windows[loc.windowIdx].tabs[loc.tabIdx].root.paneIDs.contains(targetPaneID) else { return }
+
+        let newPaneID = MuxPaneID()
+        let replacement: MuxPaneNode = .split(
+            axis: .sideBySide,
+            firstFraction: 0.5,
+            first: .pane(targetPaneID),
+            second: .pane(newPaneID)
+        )
+        nextManifest.windows[loc.windowIdx].tabs[loc.tabIdx].root =
+            nextManifest.windows[loc.windowIdx].tabs[loc.tabIdx].root.replacing(targetPaneID, with: replacement)
+        nextManifest.windows[loc.windowIdx].tabs[loc.tabIdx].focusedPaneID = newPaneID
+        nextManifest.windows[loc.windowIdx].tabs[loc.tabIdx].zoomedPaneID = nil
+
+        let commitID = UUID()
+        let launch = MuxPaneLaunch(
+            paneID: newPaneID,
+            inheritWorkingDirectoryFrom: targetPaneID,
+            initialSize: lastMeasuredSize ?? .initial
+        )
+        pendingMutation = .splitPane(commitID: commitID, newPaneID: newPaneID)
+        isMutatingStructure = true
+        client.commit(MuxStructuralCommit(
+            id: commitID,
+            manifest: nextManifest,
+            launches: [launch],
+            destroy: []
+        ))
+    }
+
+    func closeActivePane() {
+        guard client.canSendOperations, !isMutatingStructure, let paneID = activePaneID else { return }
+        guard currentTabPaneIDs.contains(paneID) else { return }
+
+        let nextManifest = manifest.removing(paneIDs: [paneID])
+        let commitID = UUID()
+        pendingMutation = .closePane(commitID: commitID, paneID: paneID)
+        isMutatingStructure = true
+        client.commit(MuxStructuralCommit(
+            id: commitID,
+            manifest: nextManifest,
+            launches: [],
+            destroy: [paneID]
         ))
     }
 
@@ -311,8 +443,9 @@ final class IosWorkspaceSession {
 extension IosWorkspaceSession: MuxClientDelegate {
     func muxClient(_ client: MuxClient, attached manifest: MuxWorkspaceManifest) {
         tspTransfers.removeAll()
-        pendingTabCreation = nil
+        pendingMutation = nil
         isCreatingTab = false
+        isMutatingStructure = false
         isReady = false
         isDisplaced = false
         errorMessage = nil
@@ -334,16 +467,34 @@ extension IosWorkspaceSession: MuxClientDelegate {
         case .workspaceSync(let synced, _, _):
             reconcileWorkspace(synced)
         case .structuralResult(let commitID, let authoritative, let error, _):
-            if let pending = pendingTabCreation, pending.commitID == commitID {
-                pendingTabCreation = nil
+            var paneToSelectAfterReconcile: MuxPaneID?
+            if let pending = pendingMutation, pending.commitID == commitID {
+                pendingMutation = nil
                 isCreatingTab = false
-                if let error {
-                    showInputRejectedBanner("Couldn't create tab: \(error.message)")
-                } else {
-                    selectedTabID = pending.tabID
+                isMutatingStructure = false
+                switch pending {
+                case .createTab(_, let tabID, _):
+                    if let error {
+                        showInputRejectedBanner("Couldn't create tab: \(error.message)")
+                    } else {
+                        selectedTabID = tabID
+                    }
+                case .splitPane(_, let newPaneID):
+                    if let error {
+                        showInputRejectedBanner("Couldn't split pane: \(error.message)")
+                    } else {
+                        paneToSelectAfterReconcile = newPaneID
+                    }
+                case .closePane:
+                    if let error {
+                        showInputRejectedBanner("Couldn't close pane: \(error.message)")
+                    }
                 }
             }
             reconcileWorkspace(authoritative)
+            if let paneToSelectAfterReconcile {
+                selectPane(paneToSelectAfterReconcile)
+            }
         case .paneBootstrapBegin(let paneID, let generation):
             panes[paneID]?.beginBootstrap(generation: generation)
         case .paneReset(let paneID, let generation):
@@ -392,24 +543,27 @@ extension IosWorkspaceSession: MuxClientDelegate {
     }
 
     func muxClient(_ client: MuxClient, failed error: Error) {
-        pendingTabCreation = nil
+        pendingMutation = nil
         isCreatingTab = false
+        isMutatingStructure = false
         isReady = false
         errorMessage = error.localizedDescription
     }
 
     func muxClientWasDisplaced(_ client: MuxClient) {
         tspTransfers.removeAll()
-        pendingTabCreation = nil
+        pendingMutation = nil
         isCreatingTab = false
+        isMutatingStructure = false
         isReady = false
         isDisplaced = true
     }
 
     func muxClientTransportClosed(_ client: MuxClient) {
         tspTransfers.removeAll()
-        pendingTabCreation = nil
+        pendingMutation = nil
         isCreatingTab = false
+        isMutatingStructure = false
         isReady = false
     }
 }

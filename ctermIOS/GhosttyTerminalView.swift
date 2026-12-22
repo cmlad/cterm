@@ -372,6 +372,10 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
 
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
         let translation = gesture.translation(in: self)
+        let velocity = gesture.velocity(in: self)
+        if isFirstResponder && (translation.y > 0 || (gesture.state == .began && velocity.y > 0)) {
+            resignFirstResponder()
+        }
         gesture.setTranslation(.zero, in: self)
         scrollAccumulator += translation.y
         let rows = Int32(scrollAccumulator / cellHeight)

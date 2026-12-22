@@ -50,8 +50,12 @@ struct TspIosSurfaceView: View {
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 10)
                             }
+                            .scrollDismissesKeyboard(.immediately)
                             .simultaneousGesture(
-                                DragGesture().onChanged { value in
+                                DragGesture(minimumDistance: 4).onChanged { value in
+                                    if value.translation.height > 4 && abs(value.translation.height) > abs(value.translation.width) {
+                                        Self.dismissKeyboard()
+                                    }
                                     if value.translation.height > 12 {
                                         pinnedToBottom = false
                                     }
@@ -375,6 +379,15 @@ struct TspIosSurfaceView: View {
 
     private func hasBusyIndicator(in doc: TspDocument) -> Bool {
         doc.nodes.values.contains { !$0.isHidden && ($0.kind == "spinner" || $0.kind == "shimmer") }
+    }
+
+    private static func dismissKeyboard() {
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
     }
 }
 

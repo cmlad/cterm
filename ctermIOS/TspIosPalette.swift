@@ -216,3 +216,107 @@ enum TspIosPalette {
         return AttributedString(attr)
     }
 }
+
+/// Host tint colors matching macOS `TabBarPalette` (same FNV-1a host hash and OKLCH hue rotation)
+/// so every host has the exact same color identity on iOS and macOS.
+enum HostTintPalette {
+    static let tintCount = 8
+
+    static func tint(forHost host: String) -> Int {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in host.lowercased().utf8 {
+            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+        }
+        return Int(hash % UInt64(tintCount))
+    }
+
+    static func barBackground(forHost host: String) -> Color {
+        tinted[tint(forHost: host)][0]
+    }
+
+    static func badgeBackground(forHost host: String) -> Color {
+        tinted[tint(forHost: host)][1]
+    }
+
+    static func border(forHost host: String) -> Color {
+        tinted[tint(forHost: host)][2]
+    }
+
+    static func accent(forHost host: String) -> Color {
+        tinted[tint(forHost: host)][3]
+    }
+
+    /// Tint 0 red anchors matching `TabBarPalette.red` (bar, activeTab/badge, contentSeparator/border)
+    /// plus a brighter foreground icon accent at the same OKLCH hue.
+    private static let red: [(Int, Int, Int)] = [
+        (0x24, 0x0c, 0x0c),
+        (0x4d, 0x1c, 0x1c),
+        (0x5c, 0x24, 0x24),
+        (0xd9, 0x5c, 0x5c),
+    ]
+
+    private static let tinted: [[Color]] = (0..<tintCount).map { tint in
+        let rotation = Double(tint) * 2 * .pi / Double(tintCount)
+        return red.map { hueRotated($0, by: rotation) }
+    }
+
+    private static func hueRotated(_ srgb: (Int, Int, Int), by rotation: Double) -> Color {
+        let (l, a, b) = oklab(fromLinear: (linear(srgb.0), linear(srgb.1), linear(srgb.2)))
+        let chroma = (a * a + b * b).squareRoot()
+        let hue = atan2(b, a) + rotation
+        func atChroma(_ c: Double) -> (Double, Double, Double) {
+            linearRGB(fromOklab: (l, c * cos(hue), c * sin(hue)))
+        }
+        func inGamut(_ rgb: (Double, Double, Double)) -> Bool {
+            [rgb.0, rgb.1, rgb.2].allSatisfy { $0 >= -1e-6 && $0 <= 1 + 1e-6 }
+        }
+        var rgb = atChroma(chroma)
+        if !inGamut(rgb) {
+            var low = 0.0, high = chroma
+            for _ in 0..<24 {
+                let mid = (low + high) / 2
+                if inGamut(atChroma(mid)) { low = mid } else { high = mid }
+            }
+            rgb = atChroma(low)
+        }
+        return Color(
+            .sRGB,
+            red: gamma(rgb.0),
+            green: gamma(rgb.1),
+            blue: gamma(rgb.2),
+            opacity: 1.0
+        )
+    }
+
+    private static func linear(_ component: Int) -> Double {
+        let c = Double(component) / 255.0
+        return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    private static func gamma(_ c: Double) -> Double {
+        let clamped = min(max(c, 0), 1)
+        return clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * pow(clamped, 1 / 2.4) - 0.055
+    }
+
+    private static func oklab(fromLinear rgb: (Double, Double, Double)) -> (Double, Double, Double) {
+        let l = cbrt(0.4122214708 * rgb.0 + 0.5363325363 * rgb.1 + 0.0514459929 * rgb.2)
+        let m = cbrt(0.2119034982 * rgb.0 + 0.6806995451 * rgb.1 + 0.1073969566 * rgb.2)
+        let s = cbrt(0.0883024619 * rgb.0 + 0.2817188376 * rgb.1 + 0.6299787005 * rgb.2)
+        return (
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+        )
+    }
+
+    private static func linearRGB(fromOklab lab: (Double, Double, Double)) -> (Double, Double, Double) {
+        let l = pow(lab.0 + 0.3963377774 * lab.1 + 0.2158037573 * lab.2, 3)
+        let m = pow(lab.0 - 0.1055613458 * lab.1 - 0.0638541728 * lab.2, 3)
+        let s = pow(lab.0 - 0.0894841775 * lab.1 - 1.2914855480 * lab.2, 3)
+        return (
+            4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+        )
+    }
+}

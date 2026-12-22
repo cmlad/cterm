@@ -1703,6 +1703,124 @@ final class IosAppTests: XCTestCase {
     }
 
     @MainActor
+    func testPaneBubbleLabelHostSortingAndHostTintParity() {
+        XCTAssertEqual(PanePagerView.paneBubbleLabel(for: "Terminal"), "Termi")
+        XCTAssertEqual(PanePagerView.paneBubbleLabel(for: "zsh"), "zsh")
+        XCTAssertEqual(PanePagerView.paneBubbleLabel(for: "\u{F0EB} omp — cterm"), "omp —")
+        XCTAssertEqual(PanePagerView.paneBubbleLabel(for: "   "), "Term")
+
+        let servers = [
+            SwarmServer(id: "3", name: "zeta", addrs: []),
+            SwarmServer(id: "1", name: "Alpha", addrs: []),
+            SwarmServer(id: "2", name: "beta", addrs: []),
+        ]
+        XCTAssertEqual(HostsListView.sortedServers(servers).map(\.name), ["Alpha", "beta", "zeta"])
+
+        // Deterministic case-insensitive FNV-1a tint matching macOS TabBarPalette.
+        XCTAssertEqual(HostTintPalette.tint(forHost: "Mac Studio"), HostTintPalette.tint(forHost: "mac studio"))
+        XCTAssertTrue((0..<HostTintPalette.tintCount).contains(HostTintPalette.tint(forHost: "gpu-01")))
+    }
+
+    @MainActor
+    func testWorkspaceSplitClosePaneAndAdjacentTabSwitching() async throws {
+        let serverEnd = try SocketPairHarness()
+        let host = MuxPeerHost(id: "peer-split", name: "Test Mac", addrs: [], sshHost: nil)
+        let windowID = MuxWindowID(rawValue: UUID())
+        let tab1 = MuxTabID(rawValue: UUID())
+        let tab2 = MuxTabID(rawValue: UUID())
+        let pane1 = MuxPaneID(rawValue: UUID())
+        let pane2 = MuxPaneID(rawValue: UUID())
+        let manifest = MuxWorkspaceManifest(
+            windows: [
+                MuxWindowManifest(
+                    id: windowID,
+                    frame: MuxRect(x: 0, y: 0, width: 800, height: 600),
+                    tabs: [
+                        MuxTabManifest(id: tab1, customTitle: "One", root: .pane(pane1), focusedPaneID: pane1, zoomedPaneID: nil),
+                        MuxTabManifest(id: tab2, customTitle: "Two", root: .pane(pane2), focusedPaneID: pane2, zoomedPaneID: nil),
+                    ],
+                    selectedTabID: tab1
+                ),
+            ],
+            activeWindowID: windowID
+        )
+
+        let client = MuxClient(peer: host)
+        client.peerDialer = { _ in serverEnd.clientDialResult() }
+        let session = IosWorkspaceSession(host: host, initialTabID: tab1, initialPaneID: pane1, client: client)
+        session.connect()
+
+        _ = try await serverEnd.readControl()
+        try serverEnd.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: UUID(), build: "test", capabilities: nil))
+        _ = try await serverEnd.readControl()
+        try serverEnd.sendControl(.attachManifest(manifest, revision: 1))
+        try serverEnd.sendControl(.attachReady)
+        try await waitUntil { session.isReady }
+
+        // Drain initial focus/visibility messages.
+        try await serverEnd.drainMessages(count: 8)
+
+        // Tab navigation boundaries.
+        XCTAssertFalse(session.canSelectPreviousTab)
+        XCTAssertTrue(session.canSelectNextTab)
+        session.selectAdjacentTab(delta: 1)
+        XCTAssertEqual(session.selectedTabID, tab2)
+        XCTAssertEqual(session.activePaneID, pane2)
+        XCTAssertTrue(session.canSelectPreviousTab)
+        XCTAssertFalse(session.canSelectNextTab)
+
+        session.selectAdjacentTab(delta: -1)
+        XCTAssertEqual(session.selectedTabID, tab1)
+        XCTAssertEqual(session.activePaneID, pane1)
+
+        func nextStructuralCommit() async throws -> MuxStructuralCommit {
+            for _ in 0..<24 {
+                let msg = try await serverEnd.readControl()
+                if case .structuralCommit(let commit) = msg {
+                    return commit
+                }
+            }
+            XCTFail("Timed out waiting for structuralCommit")
+            throw CancellationError()
+        }
+
+        // Split active pane.
+        session.splitActivePane()
+        XCTAssertTrue(session.isMutatingStructure)
+        let splitCommit = try await nextStructuralCommit()
+        XCTAssertEqual(splitCommit.launches.count, 1)
+        let newPaneID = splitCommit.launches[0].paneID
+        XCTAssertEqual(splitCommit.manifest.windows[0].tabs[0].root.paneIDs, [pane1, newPaneID])
+
+        try serverEnd.sendControl(.structuralResult(
+            id: splitCommit.id,
+            manifest: splitCommit.manifest,
+            error: nil,
+            revision: 2
+        ))
+        try await waitUntil { !session.isMutatingStructure && session.activePaneID == newPaneID }
+        XCTAssertEqual(session.currentTabPaneIDs, [pane1, newPaneID])
+
+        // Close active pane (newPaneID) -> falls back to pane1.
+        session.closeActivePane()
+        XCTAssertTrue(session.isMutatingStructure)
+        let closeCommit = try await nextStructuralCommit()
+        XCTAssertEqual(closeCommit.destroy, [newPaneID])
+        XCTAssertEqual(closeCommit.manifest.windows[0].tabs[0].root.paneIDs, [pane1])
+
+        try serverEnd.sendControl(.structuralResult(
+            id: closeCommit.id,
+            manifest: closeCommit.manifest,
+            error: nil,
+            revision: 3
+        ))
+        try await waitUntil { !session.isMutatingStructure && session.activePaneID == pane1 }
+        XCTAssertEqual(session.currentTabPaneIDs, [pane1])
+
+        session.detachAndClose()
+    }
+
+    @MainActor
     func testTabsListViewEmptyStateRendersHorizontalNewTabButton() async throws {
         let host = MuxPeerHost(id: "peer-empty", name: "Mac Studio", addrs: [], sshHost: nil)
         let controller = TabsLoadController(

@@ -87,6 +87,14 @@ struct HostsListView: View {
         ))
     }
 
+    static func sortedServers(_ servers: [SwarmServer]) -> [SwarmServer] {
+        servers.sorted { lhs, rhs in
+            let cmp = lhs.name.localizedStandardCompare(rhs.name)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return lhs.id < rhs.id
+        }
+    }
+
     var body: some View {
         List {
             if let errorBanner = controller.errorBanner, !errorBanner.isEmpty {
@@ -111,16 +119,25 @@ struct HostsListView: View {
                 )
             } else {
                 Section("Hosts") {
-                    ForEach(controller.status.servers) { server in
+                    ForEach(Self.sortedServers(controller.status.servers)) { server in
                         NavigationLink {
                             TabsListView(host: server.peerHost)
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "desktopcomputer")
-                                    .foregroundStyle(TspIosPalette.accent)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(HostTintPalette.accent(forHost: server.name))
+                                    .frame(width: 30, height: 30)
+                                    .background(HostTintPalette.badgeBackground(forHost: server.name))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(HostTintPalette.border(forHost: server.name), lineWidth: 1)
+                                    )
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(server.name)
                                         .font(.body.weight(.medium))
+                                        .foregroundStyle(TspIosPalette.fg)
                                     Text(CtermNetBridge.fingerprintPrefix(nodeID: server.id))
                                         .font(.caption.monospaced())
                                         .foregroundStyle(.secondary)
@@ -128,6 +145,7 @@ struct HostsListView: View {
                             }
                             .padding(.vertical, 2)
                         }
+                        .listRowBackground(HostTintPalette.barBackground(forHost: server.name))
                     }
                 }
             }
