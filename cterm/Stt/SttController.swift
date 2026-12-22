@@ -63,6 +63,7 @@ final class SttController {
 
     private var activeSession: ActiveSession?
     private var errorClearWorkItem: DispatchWorkItem?
+    private var pendingErrorClear: (() -> Void)?
 
     init(noActivate: Bool) {
         self.noActivate = noActivate
@@ -180,8 +181,7 @@ final class SttController {
     }
 
     func shutdown() {
-        errorClearWorkItem?.cancel()
-        errorClearWorkItem = nil
+        clearPendingErrorIfNeeded()
         cancel()
         worker.shutdown()
     }
@@ -192,14 +192,21 @@ final class SttController {
         activeSession?.sessionID == sessionID
     }
 
+    private func clearPendingErrorIfNeeded() {
+        errorClearWorkItem?.cancel()
+        errorClearWorkItem = nil
+        let clear = pendingErrorClear
+        pendingErrorClear = nil
+        clear?()
+    }
+
     private func launchSession(
         sessionID sid: UInt64,
         target: Target,
         callbacks: TargetCallbacks,
         holdToken: UInt64?
     ) {
-        errorClearWorkItem?.cancel()
-        errorClearWorkItem = nil
+        clearPendingErrorIfNeeded()
 
         let session = ActiveSession(
             sessionID: sid,
@@ -499,13 +506,15 @@ final class SttController {
             launchPending: true
         )
 
-        errorClearWorkItem?.cancel()
-        let clear = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            if self.activeSession == nil, session.callbacks.validateLiveTarget() {
+        clearPendingErrorIfNeeded()
+        pendingErrorClear = {
+            if session.callbacks.validateLiveTarget() {
                 session.callbacks.onStateChanged(.idle)
             }
-            self.errorClearWorkItem = nil
+        }
+        let clear = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.clearPendingErrorIfNeeded()
         }
         errorClearWorkItem = clear
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: clear)

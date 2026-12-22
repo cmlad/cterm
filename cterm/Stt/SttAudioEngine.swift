@@ -248,7 +248,9 @@ nonisolated final class SttAudioEngine: @unchecked Sendable {
                 config.silero_vad.min_silence_duration = 0.5
                 config.silero_vad.min_speech_duration = 0.25
                 config.silero_vad.window_size = Int32(SttUtteranceTimeline.defaultWindowSamples)
-                config.silero_vad.max_speech_duration = 20.0
+                // Keep Silero's internal threshold bump above SttUtteranceTimeline's 20 s hard rollover
+                // so the timeline is the sole unambiguous owner of the 20 s split (no pre-roll sliver race).
+                config.silero_vad.max_speech_duration = 25.0
                 config.sample_rate = Int32(SttUtteranceTimeline.sampleRate)
                 config.num_threads = 1
                 config.provider = providerCStr
