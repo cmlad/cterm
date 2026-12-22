@@ -69,9 +69,17 @@ final class TspFlowView: NSView {
         rawValue: NSLayoutConstraint.Priority.fittingSizeCompression.rawValue + 10
     )
 
+    private struct Item {
+        let view: NSView
+        let naturalSize: NSSize
+        let widthFraction: CGFloat?
+        var measuredWidth: CGFloat = 0
+        var measuredHeight: CGFloat = 0
+    }
+
     let hSpacing: CGFloat
     let vSpacing: CGFloat
-    private var items: [(view: NSView, naturalSize: NSSize)] = []
+    private var items: [Item] = []
     private var lastLayoutWidth: CGFloat = 0
     private var computedHeight: CGFloat = 0
 
@@ -109,7 +117,7 @@ final class TspFlowView: NSView {
         }
     }
 
-    func addItem(_ view: NSView) {
+    func addItem(_ view: NSView, widthFraction: CGFloat? = nil) {
         Self.raiseFittingPriorities(in: view)
         let fit = view.fittingSize
         let natural = NSSize(width: max(ceil(fit.width), 1), height: max(ceil(fit.height), 1))
@@ -117,7 +125,19 @@ final class TspFlowView: NSView {
         view.translatesAutoresizingMaskIntoConstraints = true
         view.autoresizingMask = []
         addSubview(view)
-        items.append((view, natural))
+        items.append(Item(view: view, naturalSize: natural, widthFraction: widthFraction))
+    }
+
+    private static func measuredHeight(of view: NSView, atWidth width: CGFloat) -> CGFloat {
+        let wasTranslating = view.translatesAutoresizingMaskIntoConstraints
+        view.translatesAutoresizingMaskIntoConstraints = false
+        let widthConstraint = view.widthAnchor.constraint(equalToConstant: width)
+        widthConstraint.priority = .required
+        widthConstraint.isActive = true
+        let height = max(ceil(view.fittingSize.height), 1)
+        widthConstraint.isActive = false
+        view.translatesAutoresizingMaskIntoConstraints = wasTranslating
+        return height
     }
 
     private func layoutItems(forWidth width: CGFloat, applyFrames: Bool) -> CGFloat {
@@ -140,16 +160,29 @@ final class TspFlowView: NSView {
             line.removeAll(keepingCapacity: true)
         }
 
-        for entry in items {
-            let itemW = min(entry.naturalSize.width, availWidth)
-            let itemH = entry.naturalSize.height
+        for i in items.indices {
+            let itemW: CGFloat
+            let itemH: CGFloat
+            if let fraction = items[i].widthFraction, fraction > 0 {
+                let gapsPerRow = max(0, (1 / fraction) - 1)
+                let targetW = floor((availWidth - hSpacing * gapsPerRow) * fraction)
+                itemW = min(availWidth, max(items[i].naturalSize.width, targetW))
+                if abs(itemW - items[i].measuredWidth) > 0.5 || items[i].measuredHeight <= 0 {
+                    items[i].measuredWidth = itemW
+                    items[i].measuredHeight = Self.measuredHeight(of: items[i].view, atWidth: itemW)
+                }
+                itemH = items[i].measuredHeight
+            } else {
+                itemW = min(items[i].naturalSize.width, availWidth)
+                itemH = items[i].naturalSize.height
+            }
             if x > 0 && x + itemW > availWidth + 0.5 {
                 flushLine()
                 y += lineHeight + vSpacing
                 x = 0
                 lineHeight = 0
             }
-            line.append((entry.view, x, itemW, itemH))
+            line.append((items[i].view, x, itemW, itemH))
             lineHeight = max(lineHeight, itemH)
             x += itemW + hSpacing
         }

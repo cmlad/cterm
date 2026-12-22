@@ -253,7 +253,11 @@ extension TspSurfaceView {
             let hGap = gapPoints(node.props["gap"]?.stringValue)
             let flow = TspFlowView(hSpacing: hGap, vSpacing: 4)
             for child in visibleChildren {
-                flow.addItem(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs))
+                let cv = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+                // Text paste previews have no intrinsic width; give each half the row so `TspFlowView`
+                // never freezes them at the narrow "+N lines" / "#1" width.
+                let fraction: CGFloat? = isTextPasteChip(child, in: doc) ? 0.5 : nil
+                flow.addItem(cv, widthFraction: fraction)
             }
             return flow
         }
@@ -332,8 +336,7 @@ extension TspSurfaceView {
                     let existingComp = cv.contentCompressionResistancePriority(for: .horizontal).rawValue
                     cv.setContentCompressionResistancePriority(.init(min(existingComp, 200)), for: .horizontal)
                 }
-                if node.role == "omp.composer.chips", child.role == "omp.composer.chip",
-                   !child.children.contains(where: { doc.node($0)?.kind == "image" }) {
+                if isTextPasteChip(child, in: doc) {
                     // Text paste previews have no intrinsic width; without a floor they collapse to
                     // a few glyphs. Aim for half the row, yielding when several chips share it.
                     let half = cv.widthAnchor.constraint(equalTo: stack.widthAnchor, multiplier: 0.5)
@@ -379,6 +382,12 @@ extension TspSurfaceView {
             return wrapper
         }
         return stack
+    }
+
+    /// Whether `node` is a text-paste composer chip (an `omp.composer.chip` with no image child).
+    private func isTextPasteChip(_ node: TspNode, in doc: TspDocument) -> Bool {
+        node.role == "omp.composer.chip"
+            && !node.children.contains(where: { doc.node($0)?.kind == "image" })
     }
 
     func plainText(of node: TspNode) -> String {

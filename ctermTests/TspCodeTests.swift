@@ -54,6 +54,69 @@ final class TspCodeTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(card.frame.width, 250, "paste preview chip must not collapse to a sliver")
     }
 
+    func testWrappingComposerPasteChipsTakeHalfRowSideBySideAndResize() {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"chips","k":"row","p":{"role":"omp.composer.chips","gap":"sm","wrap":true},"c":[
+                {"id":"chip1","k":"card","p":{"role":"omp.composer.chip","head":[{"t":"#1","s":"strong"}]},"c":[
+                  {"id":"chip1/p","k":"text","p":{"spans":[{"t":"#11434567890 alert details\nAlerts: 12 active on cluster\n\nSummary of incident root cause","s":"muted"}],"wrap":"none","lines":4}},
+                  {"id":"chip1/n","k":"text","p":{"spans":[{"t":"+12 lines","s":"dim"}],"wrap":"none"}}
+                ]},
+                {"id":"chip2","k":"card","p":{"role":"omp.composer.chip","head":[{"t":"#2","s":"strong"}]},"c":[
+                  {"id":"chip2/p","k":"text","p":{"spans":[{"t":"Short two-line paste\nwithout footer count","s":"muted"}],"wrap":"none","lines":4}}
+                ]},
+                {"id":"chip3","k":"card","p":{"role":"omp.composer.chip","head":[{"t":"#3","s":"strong"}]},"c":[
+                  {"id":"chip3/p","k":"text","p":{"spans":[{"t":"Third paste chip wraps to row 2\nline two","s":"muted"}],"wrap":"none","lines":4}},
+                  {"id":"chip3/n","k":"text","p":{"spans":[{"t":"+4 lines","s":"dim"}],"wrap":"none"}}
+                ]}
+              ]},
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"#1","cursor":2}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        guard let flow = all(TspFlowView.self, in: view).first,
+              let chip1 = all(NSView.self, in: view).first(where: { $0.identifier?.rawValue == "tsp:chip1" }),
+              let chip2 = all(NSView.self, in: view).first(where: { $0.identifier?.rawValue == "tsp:chip2" }),
+              let chip3 = all(NSView.self, in: view).first(where: { $0.identifier?.rawValue == "tsp:chip3" }) else {
+            return XCTFail("wrapping paste chips missing")
+        }
+
+        let expectedHalf = floor((flow.bounds.width - flow.hSpacing) * 0.5)
+        XCTAssertGreaterThanOrEqual(flow.bounds.width, 700)
+        XCTAssertEqual(chip1.frame.width, expectedHalf, accuracy: 1, "chip1 must take half the wrapping chips row")
+        XCTAssertEqual(chip2.frame.width, expectedHalf, accuracy: 1, "chip2 without +N lines footer must also take half the row")
+        XCTAssertEqual(chip3.frame.width, expectedHalf, accuracy: 1, "chip3 must take half the row")
+        XCTAssertLessThan(chip2.frame.minY, chip1.frame.maxY, "two paste chips share the first row")
+        XCTAssertLessThanOrEqual(chip2.frame.maxY, chip1.frame.maxY + 0.5, "shorter chip stays inside the first row")
+        XCTAssertGreaterThanOrEqual(chip2.frame.minX, chip1.frame.maxX, "side-by-side paste chips must not overlap")
+        XCTAssertLessThanOrEqual(chip2.frame.maxX, flow.bounds.width + 0.5, "second chip must stay within row width")
+        XCTAssertGreaterThanOrEqual(chip3.frame.minY, chip1.frame.maxY, "third paste chip wraps to the second row")
+
+        // Resizing the surface must resize the chips proportionally rather than freezing initial width.
+        view.frame = NSRect(x: 0, y: 0, width: 500, height: 600)
+        view.layoutSubtreeIfNeeded()
+        let resizedHalf = floor((flow.bounds.width - flow.hSpacing) * 0.5)
+        XCTAssertLessThan(resizedHalf, expectedHalf - 100)
+        XCTAssertEqual(chip1.frame.width, resizedHalf, accuracy: 1, "chip1 must track resized row width")
+        XCTAssertLessThanOrEqual(chip2.frame.maxX, flow.bounds.width + 0.5)
+    }
+
     // MARK: JSON
 
     func testJsonRowsFoldPastOpenAndKeepShortContainersWhole() {

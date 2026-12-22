@@ -661,6 +661,42 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tsp_image_lightbox_open", view: view, window: window)
     }
 
+    /// Wrapping composer text-paste chips must take half the row rather than collapsing to the
+    /// narrow "+N lines" footer width.
+    func testWrappingComposerPasteChipsSnapshot() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:paste","mode":"inline","title":"omp"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:paste","s":1,"ops":[
+          ["add","main","s:paste",null,{"id":"main","k":"col"}],
+          ["add","dock","s:paste",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"chips","k":"row","p":{"role":"omp.composer.chips","gap":"sm","wrap":true},"c":[
+                {"id":"chip1","k":"card","p":{"role":"omp.composer.chip","head":[{"t":"#1","s":"strong"}]},"c":[
+                  {"id":"chip1/p","k":"text","p":{"spans":[{"t":"#11434567890 incident alert\nAlerts: 12 active on cluster\n\nSummary of alert root cause","s":"muted"}],"wrap":"none","lines":4}},
+                  {"id":"chip1/n","k":"text","p":{"spans":[{"t":"+12 lines","s":"dim"}],"wrap":"none"}}
+                ]}
+              ]},
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"#1","cursor":2}}
+              ]}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        view.workingDirectoryProvider = { "/Users/chris/src/infra" }
+        let window = makeOffscreenWindow(width: 820, height: 340, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_wrapping_paste_chips", view: view, window: window)
+    }
+
     /// A reply interrupted by a follow-up prompt has no usage row; its gaps to the surrounding
     /// prompt cards must still match.
     func testUsagelessAssistantTurnHasEqualMargins() throws {
