@@ -51,6 +51,14 @@ struct TspIosNodeView: View {
             )
         } else if node.role == "omp.composer.context" {
             TspIosContextMeterView(node: node, compact: true)
+        } else if node.role == "omp.turn.usage" || node.role == "omp.user.tools" {
+            TspIosTurnMetaRowView(
+                node: node,
+                document: document,
+                surfaceID: surfaceID,
+                session: session,
+                isBusy: isBusy
+            )
         } else {
             renderByKind(node)
         }
@@ -95,6 +103,8 @@ struct TspIosNodeView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
+            } else if node.role == "omp.working" {
+                renderWorkingRow(node, spacing: spacing)
             } else {
                 HStack(alignment: .center, spacing: spacing) {
                     if isJustifyEnd { Spacer(minLength: 0) }
@@ -153,7 +163,6 @@ struct TspIosNodeView: View {
                     )
                     .padding(.horizontal, 10)
                     .padding(.top, 3)
-                    .opacity(0.75)
                 }
             }
 
@@ -203,7 +212,7 @@ struct TspIosNodeView: View {
             TspIosIconView(node: node)
 
         case "kbd":
-            TspIosKbdView(node: node)
+            EmptyView()
 
         case "effort":
             TspIosEffortGlyphView(node: node)
@@ -358,6 +367,43 @@ struct TspIosNodeView: View {
         }
     }
 
+    private func cleanedWorkingChildren(for node: TspNode) -> [TspNode] {
+        let rawChildren = node.children.compactMap { document.node($0) }.filter { child in
+            Self.hasVisibleContent(child, in: document, inDock: false)
+        }
+        // Drop leading, trailing, or consecutive `omp.working.sep` dots when `omp.working.stop`
+        // or an empty shimmer label is omitted on mobile.
+        var cleaned: [TspNode] = []
+        for child in rawChildren {
+            let isSep = child.role == "omp.working.sep"
+            if isSep {
+                guard let last = cleaned.last, last.role != "omp.working.sep" else { continue }
+            }
+            cleaned.append(child)
+        }
+        while cleaned.last?.role == "omp.working.sep" {
+            cleaned.removeLast()
+        }
+        return cleaned
+    }
+
+    @ViewBuilder
+    private func renderWorkingRow(_ node: TspNode, spacing: CGFloat) -> some View {
+        let cleaned = cleanedWorkingChildren(for: node)
+        HStack(alignment: .center, spacing: spacing) {
+            ForEach(cleaned, id: \.id) { child in
+                TspIosNodeView(
+                    nodeID: child.id,
+                    subtreeVersion: child.subtreeVersion,
+                    document: document,
+                    surfaceID: surfaceID,
+                    session: session,
+                    isBusy: isBusy
+                )
+            }
+        }
+    }
+
     @ViewBuilder
     private func renderChildren(_ node: TspNode) -> some View {
         let isHorizontal = node.kind == "row"
@@ -380,14 +426,15 @@ struct TspIosNodeView: View {
     }
 
     /// Mirrors macOS `TspSurfaceView.hasVisibleContent` so empty layout containers, collapsed
-    /// placeholders, and bare vertical spacers never leave black voids in the transcript.
+    /// placeholders, desktop keyboard-shortcut badges, and bare vertical spacers never leave voids.
     static func hasVisibleContent(_ node: TspNode, in doc: TspDocument, inDock: Bool) -> Bool {
         guard !node.isHidden,
-              node.role != "omp.editor-gap" else { return false }
+              node.role != "omp.editor-gap",
+              node.role != "omp.working.stop" else { return false }
         if !inDock && node.role == "omp.composer.context" {
             return false
         }
-        if node.kind == "spacer" {
+        if node.kind == "spacer" || node.kind == "kbd" {
             return false
         }
         if node.role == "omp.welcome"
@@ -629,10 +676,6 @@ private struct TspIosComposerCardView: View {
             }
 
             VStack(alignment: .leading, spacing: 0) {
-                if let contextNode {
-                    TspIosContextHairlineView(node: contextNode)
-                }
-
                 if !modeNodes.isEmpty {
                     HStack(spacing: 6) {
                         ForEach(modeNodes, id: \.id) { modeNode in
@@ -1353,20 +1396,67 @@ private struct TspIosIconView: View {
     }
 }
 
-private struct TspIosKbdView: View {
+/// Shared metadata/action footer for both user prompts (`omp.user.tools`) and assistant turns
+/// (`omp.turn.usage`), matching macOS `TspSurfaceView.buildTurnMetaRow` (`dim`, `12pt` text, `11.5pt` icons).
+private struct TspIosTurnMetaRowView: View {
     let node: TspNode
+    let document: TspDocument
+    let surfaceID: String
+    let session: TspSession
+    let isBusy: Bool
 
     var body: some View {
-        let keys = node.props["keys"]?.arrayValue?.compactMap(\.stringValue) ?? []
-        let text = keys.isEmpty ? (node.props["text"]?.textValue ?? "") : keys.joined(separator: " ")
-        if !text.isEmpty {
-            Text(text)
-                .font(TspIosPalette.monoFont(size: 11, weight: .regular))
-                .foregroundStyle(TspIosPalette.muted)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(TspIosPalette.pillBg)
-                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+        let metaColor = TspIosPalette.dim
+        let children = node.children.compactMap { document.node($0) }.filter {
+            TspIosNodeView.hasVisibleContent($0, in: document, inDock: false)
+        }
+        HStack(alignment: .center, spacing: 6) {
+            ForEach(children, id: \.id) { child in
+                let clickAction = child.props["actions"]?["click"]?.stringValue ?? child.props["action"]?.stringValue
+                if child.kind == "text" {
+                    let text = child.props["text"]?.textValue ?? ""
+                    if !text.isEmpty {
+                        if let clickAction, !clickAction.isEmpty {
+                            Button {
+                                session.sendAction(surfaceId: surfaceID, nodeId: child.id, rawAction: clickAction)
+                            } label: {
+                                TspIosPalette.richText(text, font: TspIosPalette.bodyFont(size: 12), color: metaColor)
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            TspIosPalette.richText(text, font: TspIosPalette.bodyFont(size: 12), color: metaColor)
+                                .lineLimit(1)
+                        }
+                    }
+                } else if child.kind == "icon" {
+                    if let name = child.props["name"]?.stringValue,
+                       let sym = TspPalette.symbolName(forIcon: name) {
+                        let iconImg = Image(systemName: sym)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(metaColor)
+                        if let clickAction, !clickAction.isEmpty {
+                            Button {
+                                session.sendAction(surfaceId: surfaceID, nodeId: child.id, rawAction: clickAction)
+                            } label: {
+                                iconImg
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            iconImg
+                        }
+                    }
+                } else {
+                    TspIosNodeView(
+                        nodeID: child.id,
+                        subtreeVersion: child.subtreeVersion,
+                        document: document,
+                        surfaceID: surfaceID,
+                        session: session,
+                        isBusy: isBusy
+                    )
+                }
+            }
         }
     }
 }
@@ -1403,20 +1493,48 @@ private struct TspIosMeterView: View {
 private struct TspIosActivityAtomView: View {
     let node: TspNode
 
+    private var textValue: String {
+        if let text = node.props["text"]?.textValue, !text.isEmpty {
+            return text
+        }
+        if let label = node.props["label"]?.textValue, !label.isEmpty {
+            return label
+        }
+        if let spans = node.props["spans"]?.arrayValue, !spans.isEmpty {
+            return spans.compactMap { $0["t"]?.stringValue }.joined()
+        }
+        if node.kind == "elapsed", let sinceMs = node.props["since"]?.numberValue {
+            let secs = max(0, Int((Date().timeIntervalSince1970 * 1000 - sinceMs) / 1000))
+            if secs >= 60 {
+                return "\(secs / 60)m\(String(format: "%02d", secs % 60))s"
+            }
+            return "\(secs)s"
+        }
+        return ""
+    }
+
     var body: some View {
         HStack(spacing: 5) {
-            if node.kind == "spinner" || node.kind == "shimmer" {
+            if node.kind == "spinner" {
                 ProgressView()
                     .controlSize(.mini)
-                    .tint(TspIosPalette.muted)
+                    .tint(TspIosPalette.accent)
             }
-            if let text = node.props["text"]?.textValue ?? node.props["label"]?.textValue, !text.isEmpty {
-                TspIosPalette.richText(
-                    text,
-                    font: node.kind == "elapsed" ? TspIosPalette.digitFont(size: 12) : TspIosPalette.bodyFont(size: 12.5),
-                    color: TspIosPalette.color(forTone: node.props["tone"]?.stringValue ?? "muted")
-                )
-                .lineLimit(1)
+            if !textValue.isEmpty {
+                let font = node.kind == "elapsed"
+                    ? TspIosPalette.digitFont(size: 12)
+                    : TspIosPalette.bodyFont(size: 13)
+                let color: Color = {
+                    if node.kind == "shimmer" {
+                        return TspIosPalette.accent.opacity(0.92)
+                    }
+                    if node.kind == "elapsed" {
+                        return TspIosPalette.dim
+                    }
+                    return TspIosPalette.color(forTone: node.props["tone"]?.stringValue ?? "muted")
+                }()
+                TspIosPalette.richText(textValue, font: font, color: color)
+                    .lineLimit(1)
             }
         }
     }
