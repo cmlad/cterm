@@ -509,6 +509,17 @@ final class RemoteAccess {
             if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
             throw RemoteAccessError("Allow cTerm under System Settings › General › Login Items › Allow in the Background, then turn this on again.")
         }
+        let target = "gui/\(getuid())/\(Self.agentLabel)"
+        await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            process.arguments = ["kickstart", target]
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try? process.run()
+            process.waitUntilExit()
+        }.value
         #endif
 
         let deadline = Date().addingTimeInterval(10.0)
