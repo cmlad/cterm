@@ -1420,6 +1420,59 @@ final class IosAppTests: XCTestCase {
     }
 
     @MainActor
+    func testReconnectBootstrapPreservesActiveTspSurfaceUntilAtomicCommit() throws {
+        let paneID = MuxPaneID()
+        let pane = IosPaneModel(id: paneID)
+
+        // Initial bootstrap populates TSP surface with "before".
+        pane.beginBootstrap(generation: 1)
+        pane.applyBootstrapReset(generation: 1)
+        pane.applyBootstrapGrid(generation: 1, size: .initial)
+        let openPayload = Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session","listen":true}"#.utf8)
+        let beforeFrame = Data(#"f;{"sf":"s:1","s":1,"ops":[["add","m","s:1",null,{"id":"m","k":"text","p":{"text":"before"}}]]}"#.utf8)
+        pane.handleTspApplied(
+            MuxTspApplied(paneID: paneID, surfaceID: "s:1", incarnation: 1, producerSequence: 0, updateSequence: 1, offset: 0, final: true, transient: false, payload: openPayload, reset: true, removedBlobIDs: nil),
+            payload: openPayload
+        )
+        pane.handleTspApplied(
+            MuxTspApplied(paneID: paneID, surfaceID: "s:1", incarnation: 1, producerSequence: 1, updateSequence: 2, offset: 0, final: true, transient: false, payload: beforeFrame, reset: nil, removedBlobIDs: nil),
+            payload: beforeFrame
+        )
+        pane.finishBootstrapTransport(generation: 1)
+
+        XCTAssertEqual(pane.tspSession.activeSurface?.document.node("m")?.props["text"]?.stringValue, "before")
+        let revBeforeReconnect = pane.tspRevision
+        let termRevBeforeReconnect = pane.terminalRevision
+
+        // Reconnect starts generation 2: surface and previous content must remain visible (never nil/blank)
+        // through reset, checkpoint, and partial TSP chunks until finishBootstrapTransport commits atomically.
+        pane.beginBootstrap(generation: 2)
+        pane.applyBootstrapReset(generation: 2)
+        pane.applyBootstrapGrid(generation: 2, size: .initial)
+        pane.applyCheckpoint(generation: 2, data: Data("hello".utf8))
+        pane.handleTspApplied(
+            MuxTspApplied(paneID: paneID, surfaceID: "s:1", incarnation: 2, producerSequence: 0, updateSequence: 3, offset: 0, final: true, transient: false, payload: openPayload, reset: true, removedBlobIDs: nil),
+            payload: openPayload
+        )
+        XCTAssertNotNil(pane.tspSession.activeSurface, "Active TSP surface must not drop to nil mid-bootstrap")
+        XCTAssertEqual(pane.tspSession.activeSurface?.document.node("m")?.props["text"]?.stringValue, "before")
+        XCTAssertEqual(pane.tspRevision, revBeforeReconnect)
+        XCTAssertEqual(pane.terminalRevision, termRevBeforeReconnect)
+
+        let afterFrame = Data(#"f;{"sf":"s:1","s":1,"ops":[["add","m","s:1",null,{"id":"m","k":"text","p":{"text":"after"}}]]}"#.utf8)
+        pane.handleTspApplied(
+            MuxTspApplied(paneID: paneID, surfaceID: "s:1", incarnation: 2, producerSequence: 1, updateSequence: 4, offset: 0, final: true, transient: false, payload: afterFrame, reset: nil, removedBlobIDs: nil),
+            payload: afterFrame
+        )
+        pane.finishBootstrapTransport(generation: 2)
+
+        XCTAssertEqual(pane.tspSession.activeSurface?.incarnation, 2)
+        XCTAssertEqual(pane.tspSession.activeSurface?.document.node("m")?.props["text"]?.stringValue, "after")
+        XCTAssertGreaterThan(pane.tspRevision, revBeforeReconnect)
+        XCTAssertGreaterThan(pane.terminalRevision, termRevBeforeReconnect)
+    }
+
+    @MainActor
     func testLayoutRegionsFilterSpacersAndEditorGap() throws {
         let session = TspSession(role: .mirror) { _ in }
         session.handleAppliedPayload(TspAppliedUpdate(

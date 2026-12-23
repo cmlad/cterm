@@ -16,6 +16,13 @@ final class IosPaneModel: Identifiable {
     private(set) var isBootstrapped = false
 
     @ObservationIgnored private var bootstrapGeneration: UInt64 = 0
+    @ObservationIgnored private var isBootstrapping = false
+    @ObservationIgnored private var isApplyingAtomicBootstrap = false
+    @ObservationIgnored private var pendingBootstrapReset = false
+    @ObservationIgnored private var pendingBootstrapGrid: MuxPaneSize?
+    @ObservationIgnored private var pendingBootstrapCheckpoints: [Data] = []
+    @ObservationIgnored private var pendingBootstrapTspUpdates: [(MuxTspApplied, Data)] = []
+    @ObservationIgnored private var pendingBootstrapExitStatus: Int32?
     @ObservationIgnored nonisolated(unsafe) private(set) var terminal: GhosttyTerminal?
     @ObservationIgnored nonisolated(unsafe) private(set) var renderState: GhosttyRenderState?
     @ObservationIgnored let tspSession: TspSession
@@ -53,7 +60,8 @@ final class IosPaneModel: Identifiable {
         }
 
         self.tspSession.onUpdate = { [weak self] in
-            self?.tspRevision &+= 1
+            guard let self, !self.isApplyingAtomicBootstrap else { return }
+            self.tspRevision &+= 1
         }
         self.tspSession.onTitleChange = { [weak self] newTitle in
             if let newTitle, !newTitle.isEmpty {
@@ -91,58 +99,104 @@ final class IosPaneModel: Identifiable {
 
     func beginBootstrap(generation: UInt64) {
         bootstrapGeneration = generation
+        isBootstrapping = true
         isBootstrapped = false
-        exitedStatus = nil
-        tspSession.handleFullReset()
-        tspRevision &+= 1
+        pendingBootstrapReset = false
+        pendingBootstrapGrid = nil
+        pendingBootstrapCheckpoints.removeAll(keepingCapacity: false)
+        pendingBootstrapTspUpdates.removeAll(keepingCapacity: false)
+        pendingBootstrapExitStatus = nil
     }
 
     func applyBootstrapReset(generation: UInt64) {
         guard generation == bootstrapGeneration else { return }
-        guard let terminal else {
+        guard terminal != nil else {
             onFatalError?("Terminal emulator unavailable during bootstrap reset.")
             return
         }
-        ghostty_terminal_reset(terminal)
+        pendingBootstrapReset = true
     }
 
     func applyBootstrapGrid(generation: UInt64, size: MuxPaneSize) {
         guard generation == bootstrapGeneration else { return }
-        guard let terminal else {
+        guard terminal != nil else {
             onFatalError?("Terminal emulator unavailable during bootstrap grid.")
             return
         }
-        self.size = size
-        let rc = ghostty_terminal_resize(
-            terminal,
-            max(1, size.columns),
-            max(1, size.rows),
-            UInt32(max(1, size.cellWidthPixels)),
-            UInt32(max(1, size.cellHeightPixels))
-        )
-        if rc != GHOSTTY_SUCCESS {
-            onFatalError?("Terminal resize failed during bootstrap (\(rc.rawValue)).")
-        }
+        pendingBootstrapGrid = size
     }
 
     func applyCheckpoint(generation: UInt64, data: Data) {
         guard generation == bootstrapGeneration else { return }
-        guard let terminal else {
+        guard terminal != nil else {
             onFatalError?("Terminal emulator unavailable during checkpoint replay.")
             return
         }
         if !data.isEmpty {
-            data.withUnsafeBytes { raw in
-                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-                ghostty_terminal_vt_write(terminal, base, raw.count)
-            }
+            pendingBootstrapCheckpoints.append(data)
         }
     }
 
     func finishBootstrapTransport(generation: UInt64) {
         guard generation == bootstrapGeneration else { return }
+        guard let terminal else {
+            onFatalError?("Terminal emulator unavailable during bootstrap completion.")
+            return
+        }
+
+        let hadReset = pendingBootstrapReset
+        let gridSize = pendingBootstrapGrid
+        let checkpoints = pendingBootstrapCheckpoints
+        let tspUpdates = pendingBootstrapTspUpdates
+        let exitStatus = pendingBootstrapExitStatus
+
+        isBootstrapping = false
+        pendingBootstrapReset = false
+        pendingBootstrapGrid = nil
+        pendingBootstrapCheckpoints.removeAll(keepingCapacity: false)
+        pendingBootstrapTspUpdates.removeAll(keepingCapacity: false)
+        pendingBootstrapExitStatus = nil
+
+        if hadReset {
+            ghostty_terminal_reset(terminal)
+        }
+        if let gridSize {
+            self.size = gridSize
+            let rc = ghostty_terminal_resize(
+                terminal,
+                max(1, gridSize.columns),
+                max(1, gridSize.rows),
+                UInt32(max(1, gridSize.cellWidthPixels)),
+                UInt32(max(1, gridSize.cellHeightPixels))
+            )
+            if rc != GHOSTTY_SUCCESS {
+                onFatalError?("Terminal resize failed during bootstrap (\(rc.rawValue)).")
+                return
+            }
+        }
+        for chunk in checkpoints where !chunk.isEmpty {
+            chunk.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                ghostty_terminal_vt_write(terminal, base, raw.count)
+            }
+        }
+
+        isApplyingAtomicBootstrap = true
+        tspSession.handleFullReset()
+        for (update, payload) in tspUpdates {
+            applyTspUpdate(update, payload: payload)
+        }
+        if let exitStatus {
+            exitedStatus = exitStatus
+            tspSession.handleProcessExit()
+        } else {
+            exitedStatus = nil
+        }
+        isApplyingAtomicBootstrap = false
+
         isBootstrapped = true
         terminalRevision &+= 1
+        tspRevision &+= 1
         onBootstrapReady?(generation)
     }
 
@@ -183,12 +237,25 @@ final class IosPaneModel: Identifiable {
     }
 
     func applyExit(status: Int32) {
+        if isBootstrapping {
+            pendingBootstrapExitStatus = status
+            return
+        }
         exitedStatus = status
         tspSession.handleProcessExit()
         tspRevision &+= 1
     }
 
     func handleTspApplied(_ update: MuxTspApplied, payload: Data) {
+        if isBootstrapping {
+            pendingBootstrapTspUpdates.append((update, payload))
+            return
+        }
+        applyTspUpdate(update, payload: payload)
+        tspRevision &+= 1
+    }
+
+    private func applyTspUpdate(_ update: MuxTspApplied, payload: Data) {
         let applied = TspAppliedUpdate(
             payload: payload,
             surfaceID: update.surfaceID,
@@ -200,7 +267,6 @@ final class IosPaneModel: Identifiable {
             removedBlobIDs: update.removedBlobIDs ?? []
         )
         tspSession.handleAppliedPayload(applied)
-        tspRevision &+= 1
     }
 
     // MARK: - Viewport & Input
