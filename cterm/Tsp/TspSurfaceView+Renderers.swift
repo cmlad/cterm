@@ -1939,27 +1939,51 @@ extension TspSurfaceView {
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 6
+        row.spacing = 4
         row.setHuggingPriority(.required, for: .vertical)
         let metaColor = TspPalette.dim
 
-
         for cid in node.children {
             guard let child = doc.node(cid), !child.isHidden else { continue }
+            let itemView: NSView
             if child.kind == "text" {
                 let text = plainText(of: child)
                 guard !text.isEmpty else { continue }
+                let isSeparator = text == "·" || text == "•"
                 let lbl = makeLabel(NSAttributedString(string: text, attributes: [
                     .font: TspPalette.bodyFont(sans: sans, size: 12),
                     .foregroundColor: metaColor,
-                ]), selectable: true, wraps: false)
-                row.addArrangedSubview(attachActionsIfNeeded(lbl, node: child, surface: surface))
+                ]), selectable: !isSeparator, wraps: false)
+                itemView = attachActionsIfNeeded(lbl, node: child, surface: surface)
             } else if child.kind == "icon" {
                 let iconView = buildIcon(child, overrideColor: metaColor, pointSize: 11.5)
-                row.addArrangedSubview(attachActionsIfNeeded(iconView, node: child, surface: surface))
+                let hasActions = !(child.props["actions"]?.objectValue?.isEmpty ?? true)
+                if hasActions {
+                    // Pad interactive icon hitboxes (20×18) while keeping the glyph left-aligned
+                    // with the turn body above so clicks near the edge don't fall into the text label.
+                    let pad = FlippedView()
+                    pad.translatesAutoresizingMaskIntoConstraints = false
+                    pad.addSubview(iconView)
+                    NSLayoutConstraint.activate([
+                        pad.widthAnchor.constraint(greaterThanOrEqualToConstant: 20),
+                        pad.heightAnchor.constraint(greaterThanOrEqualToConstant: 18),
+                        iconView.leadingAnchor.constraint(equalTo: pad.leadingAnchor),
+                        iconView.trailingAnchor.constraint(lessThanOrEqualTo: pad.trailingAnchor),
+                        iconView.centerYAnchor.constraint(equalTo: pad.centerYAnchor),
+                        iconView.topAnchor.constraint(greaterThanOrEqualTo: pad.topAnchor),
+                        iconView.bottomAnchor.constraint(lessThanOrEqualTo: pad.bottomAnchor),
+                    ])
+                    itemView = attachActionsIfNeeded(pad, node: child, surface: surface)
+                } else {
+                    itemView = iconView
+                }
             } else {
-                row.addArrangedSubview(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs))
+                itemView = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
             }
+            if itemView.identifier == nil {
+                itemView.identifier = NSUserInterfaceItemIdentifier("tsp:\(child.id)")
+            }
+            row.addArrangedSubview(itemView)
         }
         return row
     }
@@ -4386,11 +4410,13 @@ extension TspSurfaceView {
         case "copy":
             let copyText = node.props["text"]?.stringValue ?? node.props["href"]?.stringValue ?? ""
             if !copyText.isEmpty {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(copyText, forType: .string)
+                copyTextToPasteboard(copyText)
             }
             markCopyIconChecked(nodeId: node.id, inside: sourceView)
         case "copy-message", "copy-answer", "btw-copy":
+            if let fallback = localCopyText(for: actionName, node: node, in: surface.document) {
+                copyTextToPasteboard(fallback)
+            }
             markCopyIconChecked(nodeId: node.id, inside: sourceView)
             let mods = event.map(Self.modifierNames) ?? []
             session.sendAction(surfaceId: surface.id, nodeId: node.id, rawAction: actionName, mods: mods)
@@ -4409,6 +4435,74 @@ extension TspSurfaceView {
             session.sendAction(surfaceId: surface.id, nodeId: node.id, rawAction: actionName, mods: mods)
         }
     }
+    /// Extracts the plain/markdown text for `copy-answer`, `copy-message`, or `btw-copy` directly
+    /// from the TSP document so the clipboard is populated synchronously on click (even over high-RTT
+    /// remote links or when the backend doesn't reply), while still letting `omp` overwrite with
+    /// rich text or resolved wire refs when it processes the forwarded action.
+    func localCopyText(for actionName: String, node: TspNode, in doc: TspDocument) -> String? {
+        if let direct = node.props["text"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !direct.isEmpty {
+            return direct
+        }
+        func findAncestor(matching predicate: (TspNode) -> Bool) -> TspNode? {
+            var cur: TspNode? = node
+            while let candidate = cur {
+                if predicate(candidate) { return candidate }
+                cur = candidate.parentId.flatMap { doc.node($0) }
+            }
+            return nil
+        }
+        let container: TspNode?
+        switch actionName {
+        case "copy-answer":
+            container = findAncestor { $0.role == "omp.assistant" }
+        case "copy-message":
+            container = findAncestor { $0.role == "omp.user" || $0.props["tone"]?.stringValue == "user" }
+        case "btw-copy":
+            container = findAncestor { $0.kind == "card" || ($0.role?.hasPrefix("omp.btw") == true) }
+        default:
+            container = nil
+        }
+        guard let container else { return nil }
+
+        var parts: [String] = []
+        func collect(from current: TspNode) {
+            for cid in current.children {
+                guard let child = doc.node(cid), !child.isHidden else { continue }
+                if let role = child.role,
+                   role == "omp.turn.usage"
+                    || role == "omp.user.tools"
+                    || role == "omp.user.images"
+                    || role == "omp.error.actions"
+                    || role.hasPrefix("omp.thinking")
+                    || role.hasPrefix("omp.tool") {
+                    continue
+                }
+                switch child.kind {
+                case "md":
+                    let text = (child.props["text"]?.stringValue ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty { parts.append(text) }
+                case "text":
+                    let text = plainText(of: child)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty { parts.append(text) }
+                case "code":
+                    let text = (child.props["text"]?.stringValue ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty { parts.append(text) }
+                case "col", "row", "card":
+                    collect(from: child)
+                default:
+                    continue
+                }
+            }
+        }
+        collect(from: container)
+        let joined = parts.joined(separator: "\n\n")
+        return joined.isEmpty ? nil : joined
+    }
+
     static func modifierNames(_ event: NSEvent) -> [String] {
         var mods: [String] = []
         let flags = event.modifierFlags

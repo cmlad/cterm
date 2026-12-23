@@ -81,6 +81,19 @@ enum TspIosPalette {
         Font(UIFont.monospacedDigitSystemFont(ofSize: size, weight: weight))
     }
 
+    /// Replaces Nerd Font PUA dollar/subscription glyphs (`U+F067A`, `U+F155`) that `omp` emits
+    /// in cost/usage chips with a plain ASCII `$` so they render cleanly in standard system fonts.
+    static func normalizeCurrencyGlyphs(_ raw: String) -> String {
+        guard raw.unicodeScalars.contains(where: { $0.value == 0xF067A || $0.value == 0xF155 }) else {
+            return raw
+        }
+        return raw
+            .replacingOccurrences(of: "\u{F067A} ", with: "$")
+            .replacingOccurrences(of: "\u{F067A}", with: "$")
+            .replacingOccurrences(of: "\u{F155} ", with: "$")
+            .replacingOccurrences(of: "\u{F155}", with: "$")
+    }
+
     /// Renders text while replacing Nerd Font PUA codepoints (`TspPalette.nerdSymbolNames`) with
     /// native SF Symbols so omp icons never appear as `[?]` tofu boxes on iOS.
     static func richText(
@@ -88,12 +101,13 @@ enum TspIosPalette {
         font: Font = bodyFont(),
         color: Color = fg
     ) -> Text {
-        guard raw.unicodeScalars.contains(where: { TspPalette.nerdSymbolNames[$0.value] != nil }) else {
-            return Text(raw).font(font).foregroundStyle(color)
+        let normalized = normalizeCurrencyGlyphs(raw)
+        guard normalized.unicodeScalars.contains(where: { TspPalette.nerdSymbolNames[$0.value] != nil }) else {
+            return Text(normalized).font(font).foregroundStyle(color)
         }
         var result = Text("")
         var buffer = ""
-        for ch in raw {
+        for ch in normalized {
             let scalars = ch.unicodeScalars
             if scalars.count == 1, let v = scalars.first?.value, let sym = TspPalette.nerdSymbolNames[v] {
                 if !buffer.isEmpty {

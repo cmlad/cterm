@@ -4429,5 +4429,100 @@ f;{"sf":"s:1","s":1,"ops":[
         }
     }
 
+    @MainActor
+    func testTurnCopyAnswerCopiesImmediatelyAndWhitespaceSelectionDoesNotClobberPasteboard() throws {
+        _ = NSApplication.shared
+        var events: [String] = []
+        let session = TspSession(role: .authoritative) { data in
+            events.append(String(decoding: data, as: UTF8.self))
+        }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","chat":true,"font":"mono","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col","c":[
+            {"id":"main/1","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"main/1/1","k":"md","p":{"text":"User prompt text"}},
+              {"id":"main/1/tools","k":"row","p":{"role":"omp.user.tools"},"c":[
+                {"id":"main/1/tools/copy","k":"icon","p":{"name":"copy","actions":{"click":"copy-message"}}},
+                {"id":"main/1/tools/dot","k":"text","p":{"text":"·"}},
+                {"id":"main/1/tools/time","k":"text","p":{"text":"18:54"}}
+              ]}
+            ]},
+            {"id":"main/2","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"main/2/think","k":"section","p":{"role":"omp.thinking"},"c":[
+                {"id":"main/2/think/b","k":"md","p":{"text":"secret thought"}}
+              ]},
+              {"id":"main/2/tool","k":"tool","p":{"title":"read foo.swift","status":"done"}},
+              {"id":"main/2/t0","k":"md","p":{"text":"First answer paragraph."}},
+              {"id":"main/2/t1","k":"md","p":{"text":"Second answer paragraph."}},
+              {"id":"main/2/turn-usage","k":"row","p":{"role":"omp.turn.usage"},"c":[
+                {"id":"main/2/turn-usage/copy","k":"icon","p":{"name":"copy","actions":{"click":"copy-answer"}}},
+                {"id":"main/2/turn-usage/dot","k":"text","p":{"text":"·"}},
+                {"id":"main/2/turn-usage/text","k":"text","p":{"text":"1.2s · 4k tok"}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#.utf8))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 900, height: 500),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TspSurfaceView(session: session)
+        window.contentView = view
+        view.frame = NSRect(x: 0, y: 0, width: 900, height: 500)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func findView(id rawId: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == rawId { return root }
+            for sub in root.subviews {
+                if let found = findView(id: rawId, in: sub) { return found }
+            }
+            return nil
+        }
+
+        // 1. Copy button hitbox is padded (>= 20x18) and dot separator is non-selectable.
+        let copyBox = try XCTUnwrap(findView(id: "tsp:main/2/turn-usage/copy", in: view) as? TspInteractiveBox)
+        XCTAssertGreaterThanOrEqual(copyBox.bounds.width, 20)
+        XCTAssertGreaterThanOrEqual(copyBox.bounds.height, 18)
+        let dotLabel = try XCTUnwrap(findView(id: "tsp:main/2/turn-usage/dot", in: view) as? TspSelectableLabel)
+        XCTAssertFalse(dotLabel.isSelectable)
+
+        // 2. Clicking copy-answer populates pasteboard immediately from the document AND emits action.
+        let pb = NSPasteboard.general
+        let prev = pb.string(forType: .string)
+        defer {
+            pb.clearContents()
+            if let prev { pb.setString(prev, forType: .string) }
+        }
+        pb.clearContents()
+        pb.setString("SENTINEL", forType: .string)
+
+        let surface = try XCTUnwrap(session.activeSurface)
+        let answerCopyNode = try XCTUnwrap(surface.document.node("main/2/turn-usage/copy"))
+        view.performAction("copy-answer", node: answerCopyNode, surface: surface, event: nil, sourceView: copyBox)
+        XCTAssertEqual(pb.string(forType: .string), "First answer paragraph.\n\nSecond answer paragraph.")
+        XCTAssertTrue(events.contains { $0.contains(#""act":"copy-answer""#) && $0.contains(#""id":"main/2/turn-usage/copy""#) })
+
+        // 3. Whitespace-only selection in a selectable label must never clobber the pasteboard.
+        let answerLabel = try XCTUnwrap(findView(id: "tsp:main/2/t0", in: view) as? TspSelectableLabel)
+        let editor = NSTextView()
+        editor.string = "Hello \n\t world"
+        editor.delegate = answerLabel
+        editor.setSelectedRange(NSRange(location: 5, length: 4)) // " \n\t "
+        view.handleFieldEditorSelectionChanged(editor)
+        XCTAssertEqual(pb.string(forType: .string), "First answer paragraph.\n\nSecond answer paragraph.")
+
+        // 4. Clicking copy-message populates pasteboard immediately from the user prompt card.
+        let userCopyNode = try XCTUnwrap(surface.document.node("main/1/tools/copy"))
+        view.performAction("copy-message", node: userCopyNode, surface: surface, event: nil, sourceView: nil)
+        XCTAssertEqual(pb.string(forType: .string), "User prompt text")
+    }
+
 }
 

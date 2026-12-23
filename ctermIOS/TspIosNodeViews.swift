@@ -791,7 +791,9 @@ private struct TspIosComposerCardView: View {
                 }
 
                 if let usageNode {
-                    let usageText = TspIosNodeView.plainText(of: usageNode).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let usageText = TspIosPalette.normalizeCurrencyGlyphs(
+                        TspIosNodeView.plainText(of: usageNode).trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
                     if !usageText.isEmpty {
                         Text(usageText)
                             .font(TspIosPalette.digitFont(size: 12, weight: .regular))

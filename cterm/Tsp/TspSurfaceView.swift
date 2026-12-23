@@ -456,7 +456,8 @@ final class TspSurfaceView: NSView {
         let nsString = textView.string as NSString
         guard range.location + range.length <= nsString.length else { return }
         let selected = TspTextFormatter.removingJoiners(nsString.substring(with: range))
-        guard !selected.isEmpty, selected != lastCopiedSelection else { return }
+        guard !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              selected != lastCopiedSelection else { return }
         lastCopiedSelection = selected
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(selected, forType: .string)
@@ -522,6 +523,12 @@ final class TspSurfaceView: NSView {
             window.makeFirstResponder(nativeEditorView)
         }
         return true
+    }
+
+    func copyTextToPasteboard(_ text: String, pasteboard: NSPasteboard = .general) {
+        lastCopiedSelection = ""
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
     }
 
     func restoreAppropriateFirstResponder() {

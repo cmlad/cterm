@@ -1390,6 +1390,13 @@ final class IosAppTests: XCTestCase {
         for scalar: UInt32 in [0xF0EB, 0xF03E, 0xF15C, 0xF008, 0xF023, 0xF126] {
             XCTAssertNotNil(TspPalette.nerdSymbolNames[scalar], "Missing SF Symbol for PUA scalar \(String(scalar, radix: 16))")
         }
+        // Nerd Font PUA dollar/subscription glyphs normalize to plain ASCII `$`.
+        XCTAssertEqual(TspIosPalette.normalizeCurrencyGlyphs("\u{F067A} 1.74"), "$1.74")
+        XCTAssertEqual(TspIosPalette.normalizeCurrencyGlyphs("\u{F155} 0.18"), "$0.18")
+        XCTAssertEqual(TspIosPalette.normalizeCurrencyGlyphs("\u{F067A}"), "$")
+        XCTAssertEqual(TspIosPalette.normalizeCurrencyGlyphs("\u{F155}"), "$")
+        XCTAssertEqual(TspIosPalette.normalizeCurrencyGlyphs("$1.74"), "$1.74")
+
         // Shared syntax highlighter works on iOS.
         let highlighted = TspIosPalette.highlightedCode("let x = 42 // hello", lang: "swift")
         XCTAssertEqual(String(highlighted.characters), "let x = 42 // hello")
