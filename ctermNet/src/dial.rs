@@ -134,67 +134,132 @@ async fn connect_with_endpoint(
     }
     let client = ControlClient::from_swarm(&state, &local)
         .map_err(|err| DialError::Unreachable(format!("relay control init: {err:#}")))?;
-    // Verify with relay before dialing so offline/kicked peers fail closed with Denied immediately.
-    let _ = client
-        .freshness_check(&state, Some(host), remaining(Duration::from_secs(10)))
-        .await
-        .map_err(|err| match err {
-            ControlError::Revoked(msg) => DialError::Denied(format!("revoked: {msg}")),
-            ControlError::PeerRevoked(id) => {
-                DialError::Denied(format!("host {id} is not an active swarm member"))
-            }
-            ControlError::Conflict { .. }
-            | ControlError::OfferGone
-            | ControlError::Transport(_) => {
-                DialError::Unreachable(format!("relay freshness check failed: {err}"))
-            }
-        })?;
-
     let relay = state
         .relay()?
         .ok_or_else(|| DialError::Unreachable("no relay configured".into()))?;
+    let is_shared_endpoint = shared_endpoint.is_some();
     let endpoint = match shared_endpoint {
         Some(ep) => ep,
         None => endpoint::bind(&state, &[], Relay::Configured).await?,
     };
     let addr = EndpointAddr::new(host).with_relay_url(relay);
-    let connect_budget = deadline.saturating_duration_since(Instant::now());
-    if connect_budget.is_zero() {
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
         return Err(DialError::Unreachable(format!("{host}: no answer within {timeout:?}")));
     }
-    let conn = match tokio::time::timeout(connect_budget, endpoint.connect(addr, MUX_ALPN)).await {
-        Ok(Ok(conn)) => conn,
-        Ok(Err(err)) => {
-            return Err(relay_denial(&endpoint)
-                .unwrap_or(DialError::Unreachable(format!("{host}: {err}"))));
-        }
-        Err(_) => {
-            return Err(relay_denial(&endpoint).unwrap_or_else(|| {
-                DialError::Unreachable(format!("{host}: no answer within {timeout:?}"))
-            }));
-        }
-    };
 
-    // Relay-ordered outbound admission AFTER QUIC handshake and immediately BEFORE open_bi(),
-    // so a kick that committed during the handshake denies before any application stream opens.
-    let (_verified, sent_at) = match client
-        .freshness_check(&state, Some(host), remaining(Duration::from_secs(10)))
-        .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm freshness check denied");
-            return Err(match err {
-                ControlError::Revoked(msg) => DialError::Denied(format!("revoked: {msg}")),
-                ControlError::PeerRevoked(id) => {
-                    DialError::Denied(format!("host {id} is not an active swarm member"))
+    // Run relay freshness verification concurrently with the QUIC handshake so high-RTT links
+    // don't pay serial TCP+TLS control round trips before dialing, while still failing closed
+    // before `open_bi()` (and immediately aborting dials to kicked/offline peers).
+    let (conn, sent_at) = {
+        let freshness_budget = remaining(Duration::from_secs(10));
+        let mut freshness_fut = Some(Box::pin(client.freshness_check(&state, Some(host), freshness_budget)));
+        let mut connect_fut = Some(Box::pin(endpoint.connect(addr.clone(), MUX_ALPN)));
+        let mut verified_sent_at: Option<Instant> = None;
+        let mut connected: Option<Result<Connection, DialError>> = None;
+        let mut nudged_shared_endpoint = false;
+        let mut stale_nudge_at: Option<tokio::time::Instant> = None;
+        let deadline_at = tokio::time::Instant::from_std(deadline);
+
+        loop {
+        if let (Some(sent_at), Some(Ok(conn))) = (verified_sent_at, connected.as_ref()) {
+            let conn = conn.clone();
+            break (conn, sent_at);
+        }
+        tokio::select! {
+            res = async { freshness_fut.as_mut().expect("checked").await }, if freshness_fut.is_some() => {
+                freshness_fut = None;
+                match res {
+                    Ok((_verified, sent_at)) => {
+                        verified_sent_at = Some(sent_at);
+                        if let Some(conn_result) = connected.take() {
+                            match conn_result {
+                                Ok(conn) => break (conn, sent_at),
+                                Err(err) => {
+                                    if is_shared_endpoint
+                                        && !nudged_shared_endpoint
+                                        && deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(1)
+                                    {
+                                        nudged_shared_endpoint = true;
+                                        endpoint.network_change().await;
+                                        connect_fut = Some(Box::pin(endpoint.connect(addr.clone(), MUX_ALPN)));
+                                    } else {
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                        } else if is_shared_endpoint && !nudged_shared_endpoint {
+                            // Freshness succeeded (relay IP is reachable on the current network);
+                            // if the shared endpoint's relay socket is stale after a network
+                            // switch, nudge it instead of waiting out the full dial timeout.
+                            stale_nudge_at = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(Ok(conn)) = connected.take() {
+                            conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm freshness check denied");
+                        }
+                        return Err(map_freshness_error(err));
+                    }
                 }
-                ControlError::Conflict { .. }
-                | ControlError::OfferGone
-                | ControlError::Transport(_) => {
-                    DialError::Unreachable(format!("relay freshness check failed: {err}"))
+            }
+            res = async { connect_fut.as_mut().expect("checked").await }, if connect_fut.is_some() => {
+                connect_fut = None;
+                stale_nudge_at = None;
+                match res {
+                    Ok(conn) => {
+                        if let Some(sent_at) = verified_sent_at {
+                            break (conn, sent_at);
+                        }
+                        connected = Some(Ok(conn));
+                    }
+                    Err(err) => {
+                        if let Some(denied) = relay_denial(&endpoint) {
+                            return Err(denied);
+                        }
+                        let dial_err = DialError::Unreachable(format!("{host}: {err}"));
+                        if verified_sent_at.is_some() {
+                            if is_shared_endpoint
+                                && !nudged_shared_endpoint
+                                && deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(1)
+                            {
+                                nudged_shared_endpoint = true;
+                                endpoint.network_change().await;
+                                connect_fut = Some(Box::pin(endpoint.connect(addr.clone(), MUX_ALPN)));
+                            } else {
+                                return Err(dial_err);
+                            }
+                        } else {
+                            // Let in-flight freshness check finish so a kicked peer still returns Denied.
+                            connected = Some(Err(dial_err));
+                        }
+                    }
                 }
-            });
+            }
+            _ = async { tokio::time::sleep_until(stale_nudge_at.expect("checked")).await }, if stale_nudge_at.is_some() => {
+                stale_nudge_at = None;
+                if is_shared_endpoint && !nudged_shared_endpoint {
+                    nudged_shared_endpoint = true;
+                    let ep = endpoint.clone();
+                    tokio::spawn(async move {
+                        ep.network_change().await;
+                    });
+                }
+            }
+            _ = tokio::time::sleep_until(deadline_at) => {
+                if let Some(Ok(conn)) = connected.take() {
+                    conn.close(0u32.into(), b"dial timed out");
+                }
+                if is_shared_endpoint && !nudged_shared_endpoint {
+                    let ep = endpoint.clone();
+                    tokio::spawn(async move {
+                        ep.network_change().await;
+                    });
+                }
+                return Err(relay_denial(&endpoint).unwrap_or_else(|| {
+                    DialError::Unreachable(format!("{host}: no answer within {timeout:?}"))
+                }));
+            }
+        }
         }
     };
     if Instant::now() >= sent_at + lease.ttl {
@@ -238,6 +303,20 @@ async fn connect_with_endpoint(
         .map_err(|err| closed_error(&conn).unwrap_or(DialError::Unreachable(err.to_string())))?;
     watch_path(state, conn.clone(), path_tx);
     Ok(MuxStream { endpoint, conn, send, recv, _lease: lease_handle, lease_revoked })
+}
+
+fn map_freshness_error(err: ControlError) -> DialError {
+    match err {
+        ControlError::Revoked(msg) => DialError::Denied(format!("revoked: {msg}")),
+        ControlError::PeerRevoked(id) => {
+            DialError::Denied(format!("host {id} is not an active swarm member"))
+        }
+        ControlError::Conflict { .. }
+        | ControlError::OfferGone
+        | ControlError::Transport(_) => {
+            DialError::Unreachable(format!("relay freshness check failed: {err}"))
+        }
+    }
 }
 
 /// The refusal behind a connection the host closed, if it was one.

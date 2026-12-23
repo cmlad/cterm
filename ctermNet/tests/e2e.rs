@@ -715,15 +715,25 @@ async fn spawn_reply_drop_proxy(
                 };
                 let s2c = async {
                     let mut buf = [0u8; 4096];
+                    let mut first_reply_client_bytes: Option<usize> = None;
                     loop {
                         match sr.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                // Once the client has sent its TLS Finished + HTTP request,
-                                // withhold the HTTP response and stall until the client times out.
-                                if client_sent_r.load(Ordering::SeqCst) >= client_bytes_threshold {
-                                    dropped_tx.notify_one();
-                                    std::future::pending::<()>().await;
+                                // Connection #1 carries both the challenge request and the
+                                // follow-up signed request over keep-alive. Forward the challenge
+                                // response, then withhold the signed request's response once the
+                                // client has transmitted the follow-up request.
+                                let sent = client_sent_r.load(Ordering::SeqCst);
+                                if sent >= client_bytes_threshold {
+                                    match first_reply_client_bytes {
+                                        None => first_reply_client_bytes = Some(sent),
+                                        Some(prev) if sent >= prev + 100 => {
+                                            dropped_tx.notify_one();
+                                            std::future::pending::<()>().await;
+                                        }
+                                        Some(_) => {}
+                                    }
                                 }
                                 if cw.write_all(&buf[..n]).await.is_err() {
                                     break;
@@ -752,12 +762,12 @@ async fn swarm_offer_silent_submit_and_fenced_commit_reply_drop_recover() {
         world.relay_listen.port() + cterm_net::control::CONTROL_PORT_OFFSET,
     );
 
-    // 1. Withheld submit reply: connection #1 is /v1/join/challenge, connection #2 is
-    //    /v1/join/request. The proxy forwards the request to the relay (transitioning Open ->
-    //    Pending) and stalls the HTTP response. pair::join must time out the first attempt
-    //    within SUBMIT_ATTEMPT_TIMEOUT, retry idempotently, and complete admission.
+    // 1. Withheld submit reply: connection #1 carries /v1/join/challenge + /v1/join/request
+    //    over keep-alive. The proxy forwards both requests to the relay (transitioning Open ->
+    //    Pending) and stalls the /v1/join/request HTTP response. pair::join must time out the
+    //    first attempt within SUBMIT_ATTEMPT_TIMEOUT, retry idempotently, and complete admission.
     let (submit_proxy_url, submit_dropped, submit_proxy_task) =
-        spawn_reply_drop_proxy(real_ctrl_addr, 2, 500).await;
+        spawn_reply_drop_proxy(real_ctrl_addr, 1, 500).await;
     let joiner1 = Arc::new(StateDir::open(world.dir.path().join("joiner1")).unwrap());
     let mut code1 = pair::offer(&mac1, "mac1", pair::OFFER_TTL).await.unwrap();
     code1.relay = submit_proxy_url.to_string();
@@ -784,13 +794,13 @@ async fn swarm_offer_silent_submit_and_fenced_commit_reply_drop_recover() {
     assert_eq!(wait1.await.unwrap(), Some((id(&joiner1), "joiner1".to_string())));
     submit_proxy_task.abort();
 
-    // 2. Dropped fenced commit reply after durable write: connection #1 is /v1/auth/challenge,
-    //    connection #2 is POST /v1/swarm/commit?offer_hash=...&offer_joiner=...
+    // 2. Dropped fenced commit reply after durable write: connection #1 carries /v1/auth/challenge
+    //    + POST /v1/swarm/commit?offer_hash=...&offer_joiner=... over keep-alive.
     //    The relay durably commits epoch 3, then the proxy drops the 200 OK response.
     //    commit_join_admission returns Transport error while pairing-outcome.json is preserved,
     //    and reconcile_offer confirms admission without minting epoch 4.
     let (commit_proxy_url, commit_dropped, commit_proxy_task) =
-        spawn_reply_drop_proxy(real_ctrl_addr, 2, 500).await;
+        spawn_reply_drop_proxy(real_ctrl_addr, 1, 500).await;
     let joiner2 = Arc::new(StateDir::open(world.dir.path().join("joiner2")).unwrap());
     let code2 = pair::offer(&mac1, "mac1", pair::OFFER_TTL).await.unwrap();
     let joiner2_client =

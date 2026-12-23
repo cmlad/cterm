@@ -274,23 +274,34 @@ fn build_client_tls(ca_der: &[u8]) -> Result<Arc<rustls::ClientConfig>> {
 // Minimal HTTP/1.1 framing using `httparse`
 // ---------------------------------------------------------------------------
 
-async fn read_head_bytes<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+async fn read_head_bytes_allow_eof<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
         if let Some(pos) = find_header_end(&buf) {
             let leftover = buf.split_off(pos);
-            return Ok((buf, leftover));
+            return Ok(Some((buf, leftover)));
         }
         if buf.len() >= MAX_HTTP_HEAD_BYTES {
             bail!("HTTP header exceeds {MAX_HTTP_HEAD_BYTES} bytes");
         }
         let n = reader.read(&mut chunk).await?;
         if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
             bail!("unexpected EOF reading HTTP headers");
         }
         buf.extend_from_slice(&chunk[..n]);
     }
+}
+
+async fn read_head_bytes<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+    read_head_bytes_allow_eof(reader)
+        .await?
+        .ok_or_else(|| anyhow!("unexpected EOF reading HTTP headers"))
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -321,6 +332,7 @@ struct ParsedResponse {
     status: u16,
     body: Vec<u8>,
     leftover: Vec<u8>,
+    keep_alive: bool,
 }
 
 async fn read_http_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<ParsedResponse> {
@@ -333,19 +345,24 @@ async fn read_http_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Pars
     }
     let status = resp.code.ok_or_else(|| anyhow!("missing HTTP status code"))?;
     let mut content_length = 0usize;
+    let mut keep_alive = false;
     for h in resp.headers.iter() {
         if h.name.eq_ignore_ascii_case("content-length") {
             content_length = String::from_utf8_lossy(h.value)
                 .trim()
                 .parse()
                 .context("invalid Content-Length")?;
+        } else if h.name.eq_ignore_ascii_case("connection") {
+            keep_alive = String::from_utf8_lossy(h.value)
+                .trim()
+                .eq_ignore_ascii_case("keep-alive");
         }
     }
     if status == 101 {
-        return Ok(ParsedResponse { status, body: Vec::new(), leftover });
+        return Ok(ParsedResponse { status, body: Vec::new(), leftover, keep_alive: false });
     }
     let body = read_exact_body(reader, leftover, content_length).await?;
-    Ok(ParsedResponse { status, body, leftover: Vec::new() })
+    Ok(ParsedResponse { status, body, leftover: Vec::new(), keep_alive })
 }
 
 /// Cancel-safe NDJSON line reader: preserves partial bytes in `buf` if the future is dropped
@@ -456,18 +473,21 @@ impl ControlClient {
         Ok(tls)
     }
 
-    async fn fetch_challenge_by(&self, deadline: Instant) -> Result<Vec<u8>, ControlError> {
+    async fn fetch_challenge_by(
+        &self,
+        deadline: Instant,
+    ) -> Result<(Vec<u8>, Option<tokio_rustls::client::TlsStream<TcpStream>>), ControlError> {
         let mut tls = self.connect_tls_by(deadline).await?;
         let req_body = serde_json::to_vec(&ChallengeReq { id: self.key.public().to_string() })
             .context("serializing challenge request")?;
         let req = format!(
-            "POST /v1/auth/challenge HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST /v1/auth/challenge HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
             self.host,
             self.port,
             req_body.len()
         );
         let rem = remaining_timeout(deadline, "challenge request")?;
-        tokio::time::timeout(rem, async {
+        let resp = tokio::time::timeout(rem, async {
             tls.write_all(req.as_bytes()).await?;
             tls.write_all(&req_body).await?;
             tls.flush().await?;
@@ -475,15 +495,15 @@ impl ControlClient {
         })
         .await
         .map_err(|_| ControlError::Transport(anyhow!("challenge request timed out")))?
-        .map_err(ControlError::Transport)
-        .and_then(|resp| match resp.status {
+        .map_err(ControlError::Transport)?;
+        match resp.status {
             200 => {
                 let parsed: ChallengeResp = serde_json::from_slice(&resp.body)
                     .context("parsing challenge response")?;
                 let bytes = HEXLOWER
                     .decode(parsed.challenge.as_bytes())
                     .context("decoding challenge hex")?;
-                Ok(bytes)
+                Ok((bytes, resp.keep_alive.then_some(tls)))
             }
             403 => Err(ControlError::Revoked(
                 String::from_utf8_lossy(&resp.body).trim().to_string(),
@@ -492,11 +512,12 @@ impl ControlClient {
                 "challenge failed with HTTP {code}: {}",
                 String::from_utf8_lossy(&resp.body).trim()
             ))),
-        })
+        }
     }
 
     async fn signed_request_by(
         &self,
+        reused_tls: Option<tokio_rustls::client::TlsStream<TcpStream>>,
         challenge: &[u8],
         method: &str,
         path_and_query: &str,
@@ -507,7 +528,10 @@ impl ControlClient {
         let sig = self
             .key
             .sign(&auth_sign_message(challenge, method, path_and_query, body));
-        let mut tls = self.connect_tls_by(deadline).await?;
+        let mut tls = match reused_tls {
+            Some(tls) => tls,
+            None => self.connect_tls_by(deadline).await?,
+        };
         let req = format!(
             "{method} {path_and_query} HTTP/1.1\r\nHost: {}:{}\r\nX-Cterm-Id: {}\r\nX-Cterm-Challenge: {}\r\nX-Cterm-Sig: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.host,
@@ -541,9 +565,9 @@ impl ControlClient {
         deadline: Instant,
         before_send: impl FnOnce() -> Result<()>,
     ) -> Result<(u16, Vec<u8>), ControlError> {
-        let challenge = self.fetch_challenge_by(deadline).await?;
+        let (challenge, reused_tls) = self.fetch_challenge_by(deadline).await?;
         let (status, resp_body) = self
-            .signed_request_by(&challenge, method, path_and_query, body, deadline, before_send)
+            .signed_request_by(reused_tls, &challenge, method, path_and_query, body, deadline, before_send)
             .await?;
         if status == 403 {
             return Err(ControlError::Revoked(
@@ -558,7 +582,7 @@ impl ControlClient {
         inviter: EndpointId,
         secret: &str,
         deadline: Instant,
-    ) -> Result<Option<Vec<u8>>, ControlError> {
+    ) -> Result<Option<(Vec<u8>, Option<tokio_rustls::client::TlsStream<TcpStream>>)>, ControlError> {
         let mut tls = self.connect_tls_by(deadline).await?;
         let secret_hash = blake3::hash(secret.as_bytes());
         let proof = join_challenge_proof(&secret_hash, &self.key.public()).to_hex().to_string();
@@ -569,13 +593,13 @@ impl ControlClient {
         })
         .context("serializing join challenge request")?;
         let req = format!(
-            "POST /v1/join/challenge HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST /v1/join/challenge HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
             self.host,
             self.port,
             req_body.len()
         );
         let rem = remaining_timeout(deadline, "join challenge request")?;
-        tokio::time::timeout(rem, async {
+        let resp = tokio::time::timeout(rem, async {
             tls.write_all(req.as_bytes()).await?;
             tls.write_all(&req_body).await?;
             tls.flush().await?;
@@ -583,22 +607,22 @@ impl ControlClient {
         })
         .await
         .map_err(|_| ControlError::Transport(anyhow!("join challenge request timed out")))?
-        .map_err(ControlError::Transport)
-        .and_then(|resp| match resp.status {
+        .map_err(ControlError::Transport)?;
+        match resp.status {
             200 => {
                 let parsed: ChallengeResp = serde_json::from_slice(&resp.body)
                     .context("parsing join challenge response")?;
                 let bytes = HEXLOWER
                     .decode(parsed.challenge.as_bytes())
                     .context("decoding join challenge hex")?;
-                Ok(Some(bytes))
+                Ok(Some((bytes, resp.keep_alive.then_some(tls))))
             }
             404 => Ok(None),
             code => Err(ControlError::Transport(anyhow!(
                 "join challenge failed with HTTP {code}: {}",
                 String::from_utf8_lossy(&resp.body).trim()
             ))),
-        })
+        }
     }
 
     async fn join_authed_request_by(
@@ -610,11 +634,13 @@ impl ControlClient {
         body: &[u8],
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>, ControlError> {
-        let Some(challenge) = self.fetch_join_challenge_by(inviter, secret, deadline).await? else {
+        let Some((challenge, reused_tls)) =
+            self.fetch_join_challenge_by(inviter, secret, deadline).await?
+        else {
             return Ok(None);
         };
         let (status, resp_body) = self
-            .signed_request_by(&challenge, method, path_and_query, body, deadline, || Ok(()))
+            .signed_request_by(reused_tls, &challenge, method, path_and_query, body, deadline, || Ok(()))
             .await?;
         match status {
             200 => Ok(Some(resp_body)),
@@ -1089,11 +1115,14 @@ impl ControlClient {
     ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Vec<u8>), ControlError> {
         let deadline = Instant::now() + timeout;
         let path_and_query = format!("/v1/swarm/watch?since={since}");
-        let challenge = self.fetch_challenge_by(deadline).await?;
+        let (challenge, reused_tls) = self.fetch_challenge_by(deadline).await?;
         let sig = self
             .key
             .sign(&auth_sign_message(&challenge, "GET", &path_and_query, b""));
-        let mut tls = self.connect_tls_by(deadline).await?;
+        let mut tls = match reused_tls {
+            Some(tls) => tls,
+            None => self.connect_tls_by(deadline).await?,
+        };
         let req = format!(
             "GET {path_and_query} HTTP/1.1\r\nHost: {}:{}\r\nConnection: Upgrade\r\nUpgrade: {WATCH_UPGRADE_PROTO}\r\nX-Cterm-Id: {}\r\nX-Cterm-Challenge: {}\r\nX-Cterm-Sig: {}\r\n\r\n",
             self.host,
@@ -2323,20 +2352,31 @@ pub mod server {
         Ok((bound, shutdown_tx, task))
     }
 
-    async fn write_json_response<W: AsyncWrite + Unpin>(
+    async fn write_json_response_with_connection<W: AsyncWrite + Unpin>(
         writer: &mut W,
         status: u16,
         reason: &str,
         body: &[u8],
+        keep_alive: bool,
     ) -> Result<()> {
+        let conn = if keep_alive { "keep-alive" } else { "close" };
         let head = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
             body.len()
         );
         writer.write_all(head.as_bytes()).await?;
         writer.write_all(body).await?;
         writer.flush().await?;
         Ok(())
+    }
+
+    async fn write_json_response<W: AsyncWrite + Unpin>(
+        writer: &mut W,
+        status: u16,
+        reason: &str,
+        body: &[u8],
+    ) -> Result<()> {
+        write_json_response_with_connection(writer, status, reason, body, false).await
     }
 
     fn parse_hash_hex(hex_str: &str) -> Option<blake3::Hash> {
@@ -2369,127 +2409,149 @@ pub mod server {
         join_wait_sem: Arc<tokio::sync::Semaphore>,
         offer_wait_sem: Arc<tokio::sync::Semaphore>,
     ) -> Result<()> {
-        let intake_deadline = Instant::now() + PREAUTH_IO_TIMEOUT;
-        let head_rem = intake_deadline.saturating_duration_since(Instant::now());
-        let (head, leftover) = tokio::time::timeout(head_rem, read_head_bytes(&mut tls))
-            .await
-            .map_err(|_| anyhow!("HTTP header read timed out"))??;
-        let mut header_slots = [httparse::EMPTY_HEADER; 32];
-        let mut req = httparse::Request::new(&mut header_slots);
-        match req.parse(&head).context("parsing HTTP request")? {
-            httparse::Status::Complete(_) => {}
-            httparse::Status::Partial => bail!("incomplete HTTP request headers"),
-        }
-        let method = req.method.ok_or_else(|| anyhow!("missing HTTP method"))?.to_string();
-        let path_and_query = req.path.ok_or_else(|| anyhow!("missing HTTP path"))?.to_string();
-        let mut headers = HashMap::new();
-        for h in req.headers.iter() {
-            headers.insert(
-                h.name.to_ascii_lowercase(),
-                String::from_utf8_lossy(h.value).trim().to_string(),
-            );
-        }
-        let content_length: usize = headers
-            .get("content-length")
-            .map(|v| v.parse())
-            .transpose()
-            .context("invalid Content-Length")?
-            .unwrap_or(0);
-
-        let (path, query) = path_and_query.split_once('?').unwrap_or((&path_and_query, ""));
-
-        // Unauthenticated challenge issuance (still checks active membership).
-        if method == "POST" && path == "/v1/auth/challenge" {
-            let body_rem = intake_deadline.saturating_duration_since(Instant::now());
-            let body = tokio::time::timeout(body_rem, read_exact_body(&mut tls, leftover, content_length))
-                .await
-                .map_err(|_| anyhow!("HTTP body read timed out"))??;
-            let req_obj: ChallengeReq = match serde_json::from_slice(&body) {
-                Ok(r) => r,
-                Err(_) => {
-                    return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad json\"}").await;
-                }
+        // Allow at most one follow-up request on the same TLS stream after a successful
+        // challenge response (`Connection: keep-alive`), avoiding a second TCP+TLS handshake
+        // per authenticated control request.
+        let mut preauth_permit = Some(preauth_permit);
+        for allow_followup in [true, false] {
+            let intake_deadline = Instant::now() + PREAUTH_IO_TIMEOUT;
+            let head_rem = intake_deadline.saturating_duration_since(Instant::now());
+            let Some((head, leftover)) =
+                tokio::time::timeout(head_rem, read_head_bytes_allow_eof(&mut tls))
+                    .await
+                    .map_err(|_| anyhow!("HTTP header read timed out"))??
+            else {
+                return Ok(());
             };
-            let Ok(id) = req_obj.id.parse::<EndpointId>() else {
-                return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad id\"}").await;
-            };
-            if !store.is_initialized().await.unwrap_or(false) {
-                // Retryable 503 during Stage 2->3 migration cutover before relay genesis is activated.
-                return write_json_response(
-                    &mut tls,
-                    503,
-                    "Service Unavailable",
-                    b"{\"error\":\"swarm not yet initialized on relay\"}",
-                )
-                .await;
+            let mut header_slots = [httparse::EMPTY_HEADER; 32];
+            let mut req = httparse::Request::new(&mut header_slots);
+            match req.parse(&head).context("parsing HTTP request")? {
+                httparse::Status::Complete(_) => {}
+                httparse::Status::Partial => bail!("incomplete HTTP request headers"),
             }
-            if !store.is_active_member(&id).await.unwrap_or(false) {
-                return write_json_response(&mut tls, 403, "Forbidden", b"{\"error\":\"not an active member\"}").await;
+            let method = req.method.ok_or_else(|| anyhow!("missing HTTP method"))?.to_string();
+            let path_and_query = req.path.ok_or_else(|| anyhow!("missing HTTP path"))?.to_string();
+            let mut headers = HashMap::new();
+            for h in req.headers.iter() {
+                headers.insert(
+                    h.name.to_ascii_lowercase(),
+                    String::from_utf8_lossy(h.value).trim().to_string(),
+                );
             }
-            let challenge = match store.issue_challenge(id) {
-                Ok(c) => c,
-                Err(_) => {
+            let content_length: usize = headers
+                .get("content-length")
+                .map(|v| v.parse())
+                .transpose()
+                .context("invalid Content-Length")?
+                .unwrap_or(0);
+            let wants_keep_alive = allow_followup
+                && leftover.len() <= content_length
+                && headers
+                    .get("connection")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("keep-alive"));
+
+            let (path, query) = path_and_query.split_once('?').unwrap_or((&path_and_query, ""));
+
+            // Unauthenticated challenge issuance (still checks active membership).
+            if method == "POST" && path == "/v1/auth/challenge" {
+                let body_rem = intake_deadline.saturating_duration_since(Instant::now());
+                let body = tokio::time::timeout(body_rem, read_exact_body(&mut tls, leftover, content_length))
+                    .await
+                    .map_err(|_| anyhow!("HTTP body read timed out"))??;
+                let req_obj: ChallengeReq = match serde_json::from_slice(&body) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad json\"}").await;
+                    }
+                };
+                let Ok(id) = req_obj.id.parse::<EndpointId>() else {
+                    return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad id\"}").await;
+                };
+                if !store.is_initialized().await.unwrap_or(false) {
+                    // Retryable 503 during Stage 2->3 migration cutover before relay genesis is activated.
                     return write_json_response(
                         &mut tls,
-                        429,
-                        "Too Many Requests",
-                        b"{\"error\":\"too many pending challenges\"}",
+                        503,
+                        "Service Unavailable",
+                        b"{\"error\":\"swarm not yet initialized on relay\"}",
                     )
                     .await;
                 }
-            };
-            let resp = serde_json::to_vec(&ChallengeResp { challenge })?;
-            return write_json_response(&mut tls, 200, "OK", &resp).await;
-        }
-
-        // Unauthenticated join challenge issuance (gated on an active offer for `inviter`).
-        if method == "POST" && path == "/v1/join/challenge" {
-            let body_rem = intake_deadline.saturating_duration_since(Instant::now());
-            let body = tokio::time::timeout(body_rem, read_exact_body(&mut tls, leftover, content_length))
-                .await
-                .map_err(|_| anyhow!("HTTP body read timed out"))??;
-            let req_obj: JoinChallengeReq = match serde_json::from_slice(&body) {
-                Ok(r) => r,
-                Err(_) => {
-                    return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad json\"}").await;
+                if !store.is_active_member(&id).await.unwrap_or(false) {
+                    return write_json_response(&mut tls, 403, "Forbidden", b"{\"error\":\"not an active member\"}").await;
                 }
-            };
-            let Ok(id) = req_obj.id.parse::<EndpointId>() else {
-                return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad id\"}").await;
-            };
-            let Ok(inviter) = req_obj.inviter.parse::<EndpointId>() else {
-                return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad inviter\"}").await;
-            };
-            let Some(proof) = parse_hash_hex(&req_obj.proof) else {
-                return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad proof\"}").await;
-            };
-            if !store.is_initialized().await.unwrap_or(false) {
-                return write_json_response(
-                    &mut tls,
-                    503,
-                    "Service Unavailable",
-                    b"{\"error\":\"swarm not yet initialized on relay\"}",
-                )
-                .await;
+                let challenge = match store.issue_challenge(id) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        return write_json_response(
+                            &mut tls,
+                            429,
+                            "Too Many Requests",
+                            b"{\"error\":\"too many pending challenges\"}",
+                        )
+                        .await;
+                    }
+                };
+                let resp = serde_json::to_vec(&ChallengeResp { challenge })?;
+                write_json_response_with_connection(&mut tls, 200, "OK", &resp, wants_keep_alive).await?;
+                if wants_keep_alive {
+                    continue;
+                }
+                return Ok(());
             }
-            let Some(offer_seq) = store.has_active_offer_matching(&inviter, &id, &proof) else {
-                return write_json_response(&mut tls, 404, "Not Found", b"{\"error\":\"no active join offer\"}").await;
-            };
-            let challenge = match store.issue_join_challenge(id, inviter, offer_seq) {
-                Ok(c) => c,
-                Err(_) => {
+
+            // Unauthenticated join challenge issuance (gated on an active offer for `inviter`).
+            if method == "POST" && path == "/v1/join/challenge" {
+                let body_rem = intake_deadline.saturating_duration_since(Instant::now());
+                let body = tokio::time::timeout(body_rem, read_exact_body(&mut tls, leftover, content_length))
+                    .await
+                    .map_err(|_| anyhow!("HTTP body read timed out"))??;
+                let req_obj: JoinChallengeReq = match serde_json::from_slice(&body) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad json\"}").await;
+                    }
+                };
+                let Ok(id) = req_obj.id.parse::<EndpointId>() else {
+                    return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad id\"}").await;
+                };
+                let Ok(inviter) = req_obj.inviter.parse::<EndpointId>() else {
+                    return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad inviter\"}").await;
+                };
+                let Some(proof) = parse_hash_hex(&req_obj.proof) else {
+                    return write_json_response(&mut tls, 400, "Bad Request", b"{\"error\":\"bad proof\"}").await;
+                };
+                if !store.is_initialized().await.unwrap_or(false) {
                     return write_json_response(
                         &mut tls,
-                        429,
-                        "Too Many Requests",
-                        b"{\"error\":\"too many pending join challenges\"}",
+                        503,
+                        "Service Unavailable",
+                        b"{\"error\":\"swarm not yet initialized on relay\"}",
                     )
                     .await;
                 }
-            };
-            let resp = serde_json::to_vec(&ChallengeResp { challenge })?;
-            return write_json_response(&mut tls, 200, "OK", &resp).await;
-        }
+                let Some(offer_seq) = store.has_active_offer_matching(&inviter, &id, &proof) else {
+                    return write_json_response(&mut tls, 404, "Not Found", b"{\"error\":\"no active join offer\"}").await;
+                };
+                let challenge = match store.issue_join_challenge(id, inviter, offer_seq) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        return write_json_response(
+                            &mut tls,
+                            429,
+                            "Too Many Requests",
+                            b"{\"error\":\"too many pending join challenges\"}",
+                        )
+                        .await;
+                    }
+                };
+                let resp = serde_json::to_vec(&ChallengeResp { challenge })?;
+                write_json_response_with_connection(&mut tls, 200, "OK", &resp, wants_keep_alive).await?;
+                if wants_keep_alive {
+                    continue;
+                }
+                return Ok(());
+            }
 
         // Pre-membership join endpoints (signed with single-use join challenge).
         if method == "POST" && (path == "/v1/join/request" || path == "/v1/join/wait") {
@@ -2527,7 +2589,7 @@ pub mod server {
                 )
                 .await;
             };
-            drop(preauth_permit);
+            drop(preauth_permit.take());
 
             return if path == "/v1/join/request" {
                 let req_obj: JoinSubmitReq = match serde_json::from_slice(&body) {
@@ -2616,9 +2678,8 @@ pub mod server {
             }
         };
         // Release pre-auth concurrency slot once caller is authenticated.
-        drop(preauth_permit);
-
-        match (method.as_str(), path) {
+        drop(preauth_permit.take());
+        return match (method.as_str(), path) {
             ("POST", "/v1/swarm/commit") => {
                 let entry: SignedEntry = match serde_json::from_slice(&body) {
                     Ok(e) => e,
@@ -2781,7 +2842,9 @@ pub mod server {
                 handle_watch(tls, leftover, store, caller, since, watch_permit).await
             }
             _ => write_json_response(&mut tls, 404, "Not Found", b"{\"error\":\"not found\"}").await,
+        };
         }
+        Ok(())
     }
 
     fn parse_query_param(query: &str, key: &str) -> Option<String> {
@@ -3892,11 +3955,12 @@ mod tests {
         // Obtain 6 challenges legitimately for Offer A, and try to spend them against Offer B
         // with wrong secrets. Each must be rejected with 401 and must NEVER burn Offer B.
         for i in 0..6 {
-            let ch = attacker_client
+            let (ch, reused_tls) = attacker_client
                 .fetch_join_challenge_by(admin_a.public(), secret_a, deadline)
                 .await
                 .unwrap()
                 .expect("challenge for Offer A should succeed");
+            assert!(reused_tls.is_some(), "relay should keep TLS alive after challenge");
             let body = serde_json::to_vec(&JoinSubmitReq {
                 inviter: admin_b.public().to_string(),
                 secret: format!("wrong-{i}"),
@@ -3905,7 +3969,7 @@ mod tests {
             })
             .unwrap();
             let (status, _) = attacker_client
-                .signed_request_by(&ch, "POST", "/v1/join/request", &body, deadline, || Ok(()))
+                .signed_request_by(reused_tls, &ch, "POST", "/v1/join/request", &body, deadline, || Ok(()))
                 .await
                 .unwrap();
             assert_eq!(status, 401, "challenge for Offer A must not apply to Offer B");
@@ -3916,11 +3980,12 @@ mod tests {
         );
 
         // Challenge issued for Offer A seq=1 must also be rejected (401) once Offer A is replaced by seq=2.
-        let ch_seq1 = attacker_client
+        let (ch_seq1, reused_tls_seq1) = attacker_client
             .fetch_join_challenge_by(admin_a.public(), secret_a, deadline)
             .await
             .unwrap()
             .unwrap();
+        assert!(reused_tls_seq1.is_some(), "relay should keep TLS alive after challenge");
         store
             .register_offer(admin_a.public(), blake3::hash(b"secret-offer-a-v2"), Duration::from_secs(60), 2)
             .await
@@ -3933,7 +3998,7 @@ mod tests {
         })
         .unwrap();
         let (status, _) = attacker_client
-            .signed_request_by(&ch_seq1, "POST", "/v1/join/request", &body_a, deadline, || Ok(()))
+            .signed_request_by(reused_tls_seq1, &ch_seq1, "POST", "/v1/join/request", &body_a, deadline, || Ok(()))
             .await
             .unwrap();
         assert_eq!(status, 401, "challenge for seq=1 must not apply to replacement seq=2");
