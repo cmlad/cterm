@@ -74,9 +74,19 @@ final class MuxClient {
         if case .ssh(let host) = transport { return host }
         return nil
     }
+    var peerHost: MuxPeerHost? {
+        if case .peer(let host) = transport { return host }
+        return nil
+    }
     private var instance: UUID?
     /// Build tag of the daemon actually serving this client; `nil` for daemons that predate reporting it.
     private(set) var serverBuild: String?
+    #if os(macOS)
+    /// Remote OS reported by the SSH probe (e.g. `"Linux"`, `"Darwin"`).
+    private(set) var remoteSshOS: String?
+    /// Installed `cterm-net` version reported by the SSH probe, if present.
+    private(set) var remoteSshNetVersion: String?
+    #endif
     private(set) var serverSupportsMultiClient = false
     private(set) var replacedServerInstance = false
     private var token = UUID()
@@ -285,28 +295,61 @@ final class MuxClient {
         }
     }
 
-    /// Stops the remote daemon serving this connection (ending every pane it owns) and reconnects,
-    /// which starts the cterm-mux build installed on the host.
+    /// Upgrades (if outdated) and restarts the remote `cterm-mux` daemon serving this connection
+    /// (ending every pane it owns) and reconnects so the window attaches to the new build.
     func restartRemoteDaemon() async throws {
-        if case .peer(let host) = transport {
-            throw NSError(domain: "cterm.mux", code: Int(ENOTSUP), userInfo: [
-                NSLocalizedDescriptionKey: "Restarting the server is not available over remote access; restart it in a window on \(host.name) itself.",
-            ])
-        }
-        guard case .ssh(let host) = transport else {
+        switch transport {
+        case .ssh(let host):
+            intentionallyDisconnected = true
+            disconnectTransport()
+            state = .disconnected
+            delegate?.muxClientTransportClosed(self)
+            defer {
+                intentionallyDisconnected = false
+                retryConnect()
+            }
+            try await MuxSshBootstrap.stopRemoteDaemon(host: host)
+        case .peer(let host):
+            intentionallyDisconnected = true
+            disconnectTransport()
+            state = .disconnected
+            delegate?.muxClientTransportClosed(self)
+            defer {
+                intentionallyDisconnected = false
+                retryConnect()
+            }
+            try await RemoteAccess.shared.upgradeAndRestartPeerMux(host)
+        case .unixSocket:
             throw NSError(domain: "cterm.mux", code: Int(ENOTCONN), userInfo: [
                 NSLocalizedDescriptionKey: "Not connected to a remote multiplexer.",
             ])
         }
-        intentionallyDisconnected = true
-        disconnectTransport()
-        state = .disconnected
-        delegate?.muxClientTransportClosed(self)
-        defer {
+    }
+
+    /// Upgrades (if outdated) and restarts `cterm-net` on the remote Linux host serving this
+    /// connection. For mesh connections, drops and reconnects once the remote daemon restarts
+    /// so running terminals resume seamlessly.
+    func restartRemoteNetServer() async throws {
+        switch transport {
+        case .peer(let host):
+            try await RemoteAccess.shared.upgradeAndRestartPeerNet(host)
+            intentionallyDisconnected = true
+            disconnectTransport()
+            state = .disconnected
+            delegate?.muxClientTransportClosed(self)
+            try? await Task.sleep(for: .milliseconds(400))
             intentionallyDisconnected = false
             retryConnect()
+        case .ssh(let host):
+            try await RemoteAccess.shared.upgradeAndRestartSshNet(sshHost: host)
+            if let bundled = RemoteAccess.shared.bundledNetVersion, !bundled.isEmpty {
+                remoteSshNetVersion = bundled
+            }
+        case .unixSocket:
+            throw NSError(domain: "cterm.mux", code: Int(ENOTCONN), userInfo: [
+                NSLocalizedDescriptionKey: "Not connected to a remote multiplexer.",
+            ])
         }
-        try await MuxSshBootstrap.stopRemoteDaemon(host: host)
     }
     #endif
 
@@ -334,6 +377,8 @@ final class MuxClient {
                     if connection.pid > 0 { _ = kill(connection.pid, SIGTERM) }
                     return
                 }
+                self.remoteSshOS = connection.remoteOS
+                self.remoteSshNetVersion = connection.remoteNetVersion
                 self.adoptConnectedSocket(
                     connection.socketFD,
                     sshPID: connection.pid,

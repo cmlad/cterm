@@ -46,6 +46,14 @@ nonisolated struct PendingJoin: Codable, Equatable, Sendable {
     let serves: Bool
 }
 
+nonisolated struct RemotePeerInfo: Codable, Equatable, Sendable {
+    let os: String
+    let arch: String
+    let net_version: String
+    let mux_version: String?
+    let can_upgrade: Bool
+}
+
 /// Remote access from this Mac: swarm membership, letting swarm peers in (hosting),
 /// immediate join offers with fingerprint confirmation, and setting up the relay and
 /// Linux servers over SSH. All cryptographic verification lives in `cterm-net`.
@@ -257,6 +265,16 @@ final class RemoteAccess {
                 self.bundledNetVersion = version
             }
         }
+    }
+
+    @discardableResult
+    func ensureBundledNetVersion() async -> String? {
+        if let existing = bundledNetVersion, !existing.isEmpty { return existing }
+        if let version = try? await net(["version"]), !version.isEmpty {
+            bundledNetVersion = version
+            return version
+        }
+        return nil
     }
 
     var canRestartNetServer: Bool {
@@ -712,7 +730,192 @@ final class RemoteAccess {
     // MARK: - Swarm Peers
 
     var pairedHosts: [MuxPeerHost] {
-        latestSwarmStatus?.peerHosts ?? []
+        let saved = savedPeerSshHosts()
+        return (latestSwarmStatus?.peerHosts ?? []).map { host in
+            var enriched = host
+            if enriched.sshHost == nil {
+                enriched.sshHost = saved[host.id]
+            }
+            return enriched
+        }
+    }
+
+    func isLinuxMember(id: String) -> Bool {
+        latestSwarmStatus?.members?.first(where: { $0.id == id })
+            .map { $0.role != "admin" && $0.serves } ?? false
+    }
+
+    private func savedPeerSshHosts() -> [String: String] {
+        guard let registry = try? MuxHostStore.load(stateDirectory: MuxPeerTransport.stateDirectory) else {
+            return [:]
+        }
+        var map: [String: String] = [:]
+        for host in registry.pairedHosts {
+            if let ssh = host.sshHost, !ssh.isEmpty {
+                map[host.id] = ssh
+            }
+        }
+        return map
+    }
+
+    func savedSshHost(for peerID: String) -> String? {
+        savedPeerSshHosts()[peerID]
+    }
+
+    func rememberPeerSshHost(_ sshHost: String, for peerID: String, name: String) {
+        do {
+            var registry = try MuxHostStore.load(stateDirectory: MuxPeerTransport.stateDirectory)
+            if let idx = registry.pairedHosts.firstIndex(where: { $0.id == peerID }) {
+                registry.pairedHosts[idx].sshHost = sshHost
+            } else {
+                registry.pairedHosts.append(MuxPeerHost(id: peerID, name: name, addrs: [], sshHost: sshHost))
+            }
+            try MuxHostStore.save(registry, stateDirectory: MuxPeerTransport.stateDirectory)
+        } catch {
+            NSLog("cterm: could not persist SSH host for peer %@: %@", peerID, error.localizedDescription)
+        }
+    }
+
+    // MARK: - In-Band Mesh Upgrades (with SSH fallback for legacy cterm-net)
+
+    func fetchPeerInfo(peerID: String) async throws -> RemotePeerInfo {
+        try Self.requireNodeID(peerID)
+        let out = try await net(["peer-info", peerID])
+        guard let info = try? JSONDecoder().decode(RemotePeerInfo.self, from: Data(out.utf8)) else {
+            throw RemoteAccessError("Unexpected reply from cterm-net peer-info: \(out)")
+        }
+        return info
+    }
+
+    nonisolated static func isAdminUnsupportedError(_ error: Error) -> Bool {
+        let msg = error.localizedDescription.lowercased()
+        return msg.contains("application protocol")
+            || msg.contains("unsupported alpn")
+            || msg.contains("no alpn")
+            || msg.contains("alpn")
+    }
+
+    private nonisolated static func resolveLocalLinuxNetBinary(arch: String, resourcesURL: URL?) throws -> URL {
+        let normalized: String
+        switch arch {
+        case "x86_64", "amd64": normalized = "x86_64"
+        case "aarch64", "arm64": normalized = "arm64"
+        default: throw RemoteAccessError("cterm-net is only built for Linux x86_64 and arm64 (got \(arch)).")
+        }
+        if let binary = resourcesURL?.appendingPathComponent("cterm-net-linux-\(normalized)"),
+           FileManager.default.isReadableFile(atPath: binary.path) {
+            return binary
+        }
+        let cwdCandidate = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".build/net/cterm-net-linux-\(normalized)")
+        if FileManager.default.isReadableFile(atPath: cwdCandidate.path) {
+            return cwdCandidate
+        }
+        throw RemoteAccessError("This cTerm build has no cterm-net for Linux \(normalized). Run Scripts/build-net.sh and rebuild.")
+    }
+
+    /// Upgrades (if outdated) and restarts `cterm-mux` on a mesh peer.
+    /// Uses in-band `cterm/admin/1` over mesh; falls back to SSH for Linux peers running an
+    /// older `cterm-net` that predates `cterm/admin/1`.
+    func upgradeAndRestartPeerMux(_ peer: MuxPeerHost) async throws {
+        do {
+            let info = try await fetchPeerInfo(peerID: peer.id)
+            guard info.can_upgrade else {
+                throw RemoteAccessError("Restarting the terminal server is not available on \(peer.name); restart it in a local window on \(peer.name) itself.")
+            }
+            if info.mux_version != MuxProtocolVersion.daemonBuildTag {
+                let resourcesURL = Bundle.main.resourceURL
+                let binary = try MuxSshBootstrap.resolveLocalLinuxMuxBinary(
+                    host: peer.name,
+                    arch: info.arch,
+                    remoteVersion: info.mux_version ?? "",
+                    resourcesURL: resourcesURL
+                )
+                _ = try await net(["peer-install", peer.id, "mux", binary.path])
+            }
+            _ = try await net(["peer-restart", peer.id, "mux"])
+        } catch let meshError {
+            guard isLinuxMember(id: peer.id), Self.isAdminUnsupportedError(meshError) else {
+                throw meshError
+            }
+            let sshHost = peer.sshHost ?? savedSshHost(for: peer.id) ?? peer.name
+            do {
+                try await upgradeAndRestartSshMux(sshHost: sshHost)
+            } catch let sshError {
+                throw RemoteAccessError(
+                    "Could not upgrade cterm-mux on \(peer.name) over mesh (its cterm-net predates in-band upgrades: \(meshError.localizedDescription)), and SSH fallback to \(sshHost) failed: \(sshError.localizedDescription)"
+                )
+            }
+        }
+    }
+
+    /// Upgrades (if outdated) and restarts `cterm-net` on a mesh peer.
+    /// Uses in-band `cterm/admin/1` over mesh; falls back to SSH for Linux peers running an
+    /// older `cterm-net` that predates `cterm/admin/1`.
+    func upgradeAndRestartPeerNet(_ peer: MuxPeerHost) async throws {
+        do {
+            let info = try await fetchPeerInfo(peerID: peer.id)
+            guard info.can_upgrade else {
+                throw RemoteAccessError("Restarting the net server is not available on \(peer.name); restart it in a local window on \(peer.name) itself.")
+            }
+            let localVersion = try await net(["version"])
+            if info.net_version != localVersion {
+                let binary = try Self.resolveLocalLinuxNetBinary(arch: info.arch, resourcesURL: Bundle.main.resourceURL)
+                _ = try await net(["peer-install", peer.id, "net", binary.path])
+            }
+            _ = try await net(["peer-restart", peer.id, "net"])
+        } catch let meshError {
+            guard isLinuxMember(id: peer.id), Self.isAdminUnsupportedError(meshError) else {
+                throw meshError
+            }
+            let sshHost = peer.sshHost ?? savedSshHost(for: peer.id) ?? peer.name
+            do {
+                try await upgradeAndRestartSshNet(sshHost: sshHost)
+            } catch let sshError {
+                throw RemoteAccessError(
+                    "Could not upgrade cterm-net on \(peer.name) over mesh (its cterm-net predates in-band upgrades: \(meshError.localizedDescription)), and SSH fallback to \(sshHost) failed: \(sshError.localizedDescription)"
+                )
+            }
+        }
+    }
+
+    private func upgradeAndRestartSshMux(sshHost rawHost: String) async throws {
+        let host = try MuxHostValidation.validateSshHost(rawHost)
+        let probe = try await Self.ssh(host, #"uname -s; uname -m; command -v gunzip >/dev/null 2>&1 && echo gz || echo raw; "$HOME/.local/bin/cterm-mux" version 2>/dev/null || echo none"#)
+        let lines = probe.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard lines.count >= 4, lines[0] == "Linux" else {
+            throw RemoteAccessError("\(host) is not a Linux host.")
+        }
+        let hasGunzip = lines[2] == "gz"
+        let resourcesURL = Bundle.main.resourceURL
+        try await Task.detached {
+            try MuxSshBootstrap.ensureLinuxMuxInstalled(
+                host: host,
+                remoteArch: lines[1],
+                remoteVersion: lines[3],
+                remoteHasGunzip: hasGunzip,
+                resourcesURL: resourcesURL,
+                onStatus: { _ in }
+            )
+        }.value
+        try await MuxSshBootstrap.stopRemoteDaemon(host: host)
+    }
+
+    /// Upgrades (if outdated) and restarts `cterm-net.service` on a Linux host over SSH.
+    func upgradeAndRestartSshNet(sshHost rawHost: String) async throws {
+        let host = try MuxHostValidation.validateSshHost(rawHost)
+        try await installNet(on: host, onStatus: { _ in }, installMux: false)
+        let restartScript = """
+        \(MuxSshRemoteScripts.linuxSystemdUserPreamble(unavailable: "echo 'systemd user services are not available on this host' >&2; exit 3"))
+        systemctl --user restart cterm-net.service
+        sleep 1
+        if ! systemctl --user is-active --quiet cterm-net.service; then
+            journalctl --user -u cterm-net.service -n 5 --no-pager >&2 2>/dev/null || true
+            echo 'cterm-net.service did not stay running' >&2
+            exit 4
+        fi
+        """
+        _ = try await Self.ssh(host, "/bin/sh -s", stdin: restartScript)
     }
 
     // MARK: - Over SSH: Relay Setup & Adding Linux Servers
@@ -827,6 +1030,7 @@ final class RemoteAccess {
             }
             throw RemoteAccessError("\(host) (\(fp)) was already admitted to the mesh, but remote setup failed (\(error.localizedDescription)). You can retry safely or revoke it via Kick in Members.")
         }
+        rememberPeerSshHost(host, for: hostID, name: host)
         return MuxPeerHost(id: hostID, name: host, addrs: [], sshHost: host)
     }
 

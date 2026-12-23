@@ -248,6 +248,8 @@ final class MuxWorkspaceSession: MuxClientDelegate {
     func detachAndClose() {
         guard !isDetaching else { return }
         isDetaching = true
+        peerInfoTask?.cancel()
+        peerInfoTask = nil
         cancelPendingCommitRetry()
         invalidateMuxClipboardRequests()
         let finalManifest = (isSingleWindow || muxClient.serverSupportsMultiClient)
@@ -817,29 +819,108 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         }
     }
 
-    /// The attached daemon runs a different build than this cTerm ships; restarting it updates it.
+    private(set) var remotePeerInfo: RemotePeerInfo?
+    private(set) var remotePeerAdminUnsupported = false
+    private var peerInfoTask: Task<Void, Never>?
+
+    /// The attached `cterm-mux` runs a different build than this cTerm ships; restarting it updates it.
     var serverOutdated: Bool {
         muxAttachReady && muxClient.serverBuild != MuxProtocolVersion.daemonBuildTag
+    }
+
+    /// Whether `File > Restart Terminal Server on <host>` is supported for this remote session.
+    var canRestartRemoteMux: Bool {
+        guard muxAttachReady, remoteHost != nil else { return false }
+        if muxClient.sshHost != nil { return true }
+        if let peer = muxClient.peerHost {
+            return remotePeerInfo?.can_upgrade ?? RemoteAccess.shared.isLinuxMember(id: peer.id)
+        }
+        return false
+    }
+
+    /// Whether `File > Restart Net Server on <host>` is supported for this remote session.
+    var canRestartRemoteNetServer: Bool {
+        guard muxAttachReady, remoteHost != nil else { return false }
+        if muxClient.sshHost != nil {
+            return muxClient.remoteSshOS == "Linux" && muxClient.remoteSshNetVersion != nil
+        }
+        if let peer = muxClient.peerHost {
+            return remotePeerInfo?.can_upgrade ?? RemoteAccess.shared.isLinuxMember(id: peer.id)
+        }
+        return false
+    }
+
+    /// The remote host's `cterm-net` runs a different build than this cTerm ships.
+    var netServerOutdated: Bool {
+        guard muxAttachReady, canRestartRemoteNetServer else { return false }
+        guard let bundled = RemoteAccess.shared.bundledNetVersion, !bundled.isEmpty else {
+            RemoteAccess.shared.loadBundledNetVersion()
+            return false
+        }
+        if muxClient.peerHost != nil {
+            if remotePeerAdminUnsupported { return true }
+            if let info = remotePeerInfo { return info.net_version != bundled }
+            return false
+        }
+        if let sshNetVersion = muxClient.remoteSshNetVersion {
+            return sshNetVersion != bundled
+        }
+        return false
+    }
+
+    var anyServerOutdated: Bool {
+        serverOutdated || netServerOutdated
+    }
+
+    func refreshRemoteNetInfo() {
+        peerInfoTask?.cancel()
+        peerInfoTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await RemoteAccess.shared.ensureBundledNetVersion()
+            guard !Task.isCancelled else { return }
+            if let peer = self.muxClient.peerHost {
+                do {
+                    let info = try await RemoteAccess.shared.fetchPeerInfo(peerID: peer.id)
+                    guard !Task.isCancelled else { return }
+                    self.remotePeerInfo = info
+                    self.remotePeerAdminUnsupported = false
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    self.remotePeerInfo = nil
+                    self.remotePeerAdminUnsupported = RemoteAccess.shared.isLinuxMember(id: peer.id)
+                        && RemoteAccess.isAdminUnsupportedError(error)
+                }
+            }
+            for controller in self.windowControllers.values where !controller.isQuickOmp {
+                controller.refreshServerLabel()
+            }
+        }
     }
 
     /// Tab-bar server label; `toolTip` is set when a remote server needs a restart to update.
     var serverLabel: (text: String, toolTip: String?)? {
         guard let remoteHost else { return nil }
-        guard serverOutdated else { return (remoteHost, nil) }
-        return (
-            remoteHost,
-            """
-            \(remoteHost) is running \(muxClient.serverBuild ?? "an older cterm-mux"); \
-            this cTerm ships \(MuxProtocolVersion.daemonBuildTag). cTerm never restarts a running \
-            server on its own. Use File > Restart Terminal Server on \(remoteHost) to update; that ends its sessions.
-            """
-        )
+        guard anyServerOutdated else { return (remoteHost, nil) }
+        var parts: [String] = []
+        if serverOutdated {
+            parts.append(
+                "\(remoteHost) is running \(muxClient.serverBuild ?? "an older cterm-mux") (this cTerm ships \(MuxProtocolVersion.daemonBuildTag)). Use File > Restart Terminal Server on \(remoteHost) to update; that ends its sessions."
+            )
+        }
+        if netServerOutdated {
+            let running = remotePeerInfo?.net_version ?? muxClient.remoteSshNetVersion ?? "an older cterm-net"
+            parts.append(
+                "\(remoteHost) is running \(running) (this cTerm ships \(RemoteAccess.shared.bundledNetVersion ?? "a newer cterm-net")). Use File > Restart Net Server on \(remoteHost) to update; terminals keep running."
+            )
+        }
+        return (remoteHost, parts.joined(separator: "\n"))
     }
 
     func muxClientReady(_ client: MuxClient) {
         muxAttachReady = true
         hasCompletedAttach = true
         onAttachReady?()
+        refreshRemoteNetInfo()
         // A quick omp window that survived a reconnect stays hidden until its hotkey.
         for controller in windowControllers.values where !controller.isQuickOmp {
             controller.refreshServerLabel()

@@ -18,7 +18,7 @@ nonisolated enum MuxSshBootstrap {
             try Task.checkCancellation()
             onStatus("Connecting to \(host)…")
 
-            let probeCmd = #"/bin/sh -c 'uname -s; uname -m; command -v gunzip >/dev/null 2>&1 && echo gz || echo raw; "$HOME/.local/bin/cterm-mux" version 2>/dev/null || true'"#
+            let probeCmd = #"/bin/sh -c 'uname -s; uname -m; command -v gunzip >/dev/null 2>&1 && echo gz || echo raw; "$HOME/.local/bin/cterm-mux" version 2>/dev/null || echo none; "$HOME/.local/bin/cterm-net" version 2>/dev/null || echo none'"#
             let probe = try runSshCommand(host: host, command: probeCmd, stdinData: nil)
             try Task.checkCancellation()
             guard probe.status == 0 else {
@@ -41,7 +41,10 @@ nonisolated enum MuxSshBootstrap {
             let remoteOS = lines[0]
             let remoteArch = lines[1]
             let remoteHasGunzip = lines[2] == "gz"
-            let remoteVersion = lines.count >= 4 ? lines[3] : ""
+            let rawMuxVersion = lines.count >= 4 ? lines[3] : ""
+            let remoteVersion = rawMuxVersion == "none" ? "" : rawMuxVersion
+            let rawNetVersion = lines.count >= 5 ? lines[4] : ""
+            let remoteNetVersion = (rawNetVersion.isEmpty || rawNetVersion == "none") ? nil : rawNetVersion
 
             if remoteVersion != MuxProtocolVersion.daemonBuildTag {
                 let localBinaryURL = try resolveLocalBinary(
@@ -83,7 +86,13 @@ nonisolated enum MuxSshBootstrap {
             guard rc == 0, sockFD >= 0, pid > 0 else {
                 throw MuxSshError.sshFailed("Failed to launch ssh proxy: \(String(cString: strerror(rc)))")
             }
-            return MuxProxyConnection(socketFD: sockFD, stderrFD: errFD, pid: pid)
+            return MuxProxyConnection(
+                socketFD: sockFD,
+                stderrFD: errFD,
+                pid: pid,
+                remoteOS: remoteOS,
+                remoteNetVersion: remoteNetVersion
+            )
         }.value
     }
 
@@ -151,6 +160,22 @@ nonisolated enum MuxSshBootstrap {
                 )
             }
         }.value
+    }
+
+    static func resolveLocalLinuxMuxBinary(
+        host: String,
+        arch: String,
+        remoteVersion: String,
+        resourcesURL: URL?
+    ) throws -> URL {
+        try resolveLocalBinary(
+            host: host,
+            remoteOS: "Linux",
+            remoteArch: arch,
+            remoteVersion: remoteVersion,
+            resourcesURL: resourcesURL,
+            macHelperURL: nil
+        )
     }
 
     private static func resolveLocalBinary(

@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use cterm_net::{
+    admin::{self, AdminTarget},
     control::{ControlClient, ControlError, LeaseConfig, LeaseEvent, RevokeReason, spawn_lease_watcher},
     dial::{self, DialError},
     pair::{self, OFFER_TTL, PairingCode},
@@ -25,6 +26,10 @@ const USAGE: &str = "usage: cterm-net [--state-dir DIR] <command>
   id                               print this machine's node id
   serve [--mux PATH]               accept swarm members (runs `cterm-mux proxy` per connection)
   dial [--addr IP:PORT]... <id>    connect stdin/stdout to a swarm host's mux
+  peer-info <id>                   query a swarm host's OS, arch, and cterm-{net,mux} versions
+  peer-install <id> <mux|net> <path>
+                                   atomically install a Linux binary on a swarm host (admin only)
+  peer-restart <id> <mux|net>      restart cterm-mux or cterm-net on a swarm host (admin only)
   offer [--label L]                print a v=2 join code and wait, printing pending/paired events
   offer-cancel [--secret S]        invalidate an offer; reports admissions already submitted
   offer-reconcile                  settle an interrupted approval and print its outcome
@@ -150,6 +155,55 @@ async fn run() -> Result<ExitCode> {
                     })
                 }
             });
+        }
+        "peer-info" => {
+            let host: EndpointId = args.pos(1, "host id")?.parse().context("host id")?;
+            return Ok(match admin::peer_info(args.state()?, host, Duration::from_secs(15)).await {
+                Ok(info) => {
+                    println!("{}", serde_json::to_string(&info)?);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("cterm-net: {err}");
+                    ExitCode::from(match err {
+                        DialError::Denied(_) => 2,
+                        DialError::Unreachable(_) => 3,
+                    })
+                }
+            });
+        }
+        "peer-install" => {
+            let host: EndpointId = args.pos(1, "host id")?.parse().context("host id")?;
+            let target = AdminTarget::parse(args.pos(2, "target (mux|net)")?)?;
+            let path = PathBuf::from(args.pos(3, "binary path")?);
+            return Ok(
+                match admin::peer_install(args.state()?, host, target, &path, Duration::from_secs(120)).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("cterm-net: {err}");
+                        ExitCode::from(match err {
+                            DialError::Denied(_) => 2,
+                            DialError::Unreachable(_) => 3,
+                        })
+                    }
+                },
+            );
+        }
+        "peer-restart" => {
+            let host: EndpointId = args.pos(1, "host id")?.parse().context("host id")?;
+            let target = AdminTarget::parse(args.pos(2, "target (mux|net)")?)?;
+            return Ok(
+                match admin::peer_restart(args.state()?, host, target, Duration::from_secs(30)).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("cterm-net: {err}");
+                        ExitCode::from(match err {
+                            DialError::Denied(_) => 2,
+                            DialError::Unreachable(_) => 3,
+                        })
+                    }
+                },
+            );
         }
         "offer" => {
             let state = args.state()?;

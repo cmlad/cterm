@@ -10,6 +10,9 @@ use crate::state::StateDir;
 
 /// ALPN of a mux connection: one bidirectional stream carrying the mux protocol.
 pub const MUX_ALPN: &[u8] = b"cterm/mux/1";
+/// ALPN of an admin connection: one bidirectional stream carrying a single admin RPC
+/// (host info, binary install, or daemon restart), restricted to swarm Admins.
+pub const ADMIN_ALPN: &[u8] = b"cterm/admin/1";
 
 /// Transport policy for the bound endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

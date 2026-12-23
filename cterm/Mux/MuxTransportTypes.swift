@@ -26,6 +26,8 @@ nonisolated struct MuxProxyConnection: Sendable {
     let socketFD: Int32
     let stderrFD: Int32
     let pid: pid_t
+    var remoteOS: String? = nil
+    var remoteNetVersion: String? = nil
 }
 
 nonisolated enum MuxHostValidation {

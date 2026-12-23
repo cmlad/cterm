@@ -445,8 +445,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
-    /// Restarts the local `cterm-net serve` daemon so it runs the installed app's build.
+    /// File-menu net server restart: the key window's remote server when it has one, else the local server.
     @IBAction func restartNetServer(_ sender: Any?) {
+        if let session = keyTerminalWindowController?.session, let host = session.remoteHost {
+            guard session.canRestartRemoteNetServer else { return }
+            if !noActivate {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Restart the Net Server on \(host)?"
+                alert.informativeText = "Active mesh connections to \(host) will briefly disconnect and reconnect while cterm-net updates and restarts. Running terminals on \(host) are not affected."
+                alert.addButton(withTitle: "Restart")
+                alert.addButton(withTitle: "Cancel")
+                NSApp.activate(ignoringOtherApps: true)
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+            }
+            Task { @MainActor [noActivate] in
+                do {
+                    try await session.muxClient.restartRemoteNetServer()
+                    session.refreshRemoteNetInfo()
+                } catch {
+                    if noActivate {
+                        NSLog("cterm(no-activate): restart net server on %@ failed: %@", host, error.localizedDescription)
+                        return
+                    }
+                    let alert = NSAlert.forError(error, title: "Could Not Restart the Net Server on \(host)")
+                    alert.runModal()
+                }
+            }
+            return
+        }
         guard RemoteAccess.shared.canRestartNetServer else { return }
         if !noActivate {
             let alert = NSAlert()
@@ -624,7 +651,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 menuItem.title = session.serverOutdated
                     ? "Restart Terminal Server on \(host) for Update…"
                     : "Restart Terminal Server on \(host)…"
-                return session.muxAttachReady
+                return session.canRestartRemoteMux
             }
             menuItem.title = localSession?.serverOutdated == true
                 ? "Restart Terminal Server for Update…"
@@ -632,6 +659,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return localSession?.muxClient.isDefaultLocal == true
         }
         if menuItem.action == #selector(restartNetServer(_:)) {
+            if let session = keyTerminalWindowController?.session, let host = session.remoteHost {
+                menuItem.title = session.netServerOutdated
+                    ? "Restart Net Server on \(host) for Update…"
+                    : "Restart Net Server on \(host)…"
+                return session.canRestartRemoteNetServer
+            }
             menuItem.title = RemoteAccess.shared.isNetServerOutdated
                 ? "Restart Net Server for Update…"
                 : "Restart Net Server…"

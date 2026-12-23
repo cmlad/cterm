@@ -16,15 +16,16 @@ use iroh::{Endpoint, EndpointId, endpoint::Connection};
 use tokio::{net::UnixListener, process::Command};
 
 use crate::{
+    admin,
     control::{
         ControlClient, LeaseConfig, LeaseEvent, LeaseWatcherHandle, RevokeReason,
         spawn_lease_watcher,
     },
     dial,
-    endpoint::{self, MUX_ALPN, Relay},
+    endpoint::{self, ADMIN_ALPN, MUX_ALPN, Relay},
     sleep::{DEFAULT_KEEP_AWAKE, SleepInhibitor},
     state::{StateDir, write_private},
-    swarm::{VerifiedSwarm, load_state_swarm},
+    swarm::{Role, VerifiedSwarm, load_state_swarm},
 };
 
 /// Application close code: the device is not authorized or was revoked.
@@ -40,7 +41,7 @@ struct SessionGateState {
 }
 
 #[derive(Clone)]
-struct SessionGate {
+pub(crate) struct SessionGate {
     self_id: EndpointId,
     inner: Arc<Mutex<SessionGateState>>,
 }
@@ -59,7 +60,7 @@ impl SessionGate {
         }
     }
 
-    fn register(&self, remote: EndpointId, conn: Connection) -> ConnGuard {
+    pub(crate) fn register(&self, remote: EndpointId, conn: Connection) -> ConnGuard {
         let mut g = self.inner.lock().expect("session gate lock");
         let id = g.next_id;
         g.next_id += 1;
@@ -73,6 +74,27 @@ impl SessionGate {
         remote: EndpointId,
         sent_at: Instant,
         ttl: Duration,
+    ) -> bool {
+        self.merge_and_admit_with_role(verified, remote, sent_at, ttl, false)
+    }
+
+    pub(crate) fn merge_and_admit_admin(
+        &self,
+        verified: VerifiedSwarm,
+        remote: EndpointId,
+        sent_at: Instant,
+        ttl: Duration,
+    ) -> bool {
+        self.merge_and_admit_with_role(verified, remote, sent_at, ttl, true)
+    }
+
+    fn merge_and_admit_with_role(
+        &self,
+        verified: VerifiedSwarm,
+        remote: EndpointId,
+        sent_at: Instant,
+        ttl: Duration,
+        require_admin: bool,
     ) -> bool {
         let mut g = self.inner.lock().expect("session gate lock");
         let should_replace = match g.latest.as_ref() {
@@ -89,9 +111,12 @@ impl SessionGate {
             return false;
         };
         let self_serves = latest.members.get(&self.self_id).is_some_and(|m| m.serves);
-        self_serves
-            && latest.is_member(&remote)
-            && sent_at + ttl > Instant::now()
+        let peer_allowed = if require_admin {
+            latest.members.get(&remote).is_some_and(|m| m.role == Role::Admin)
+        } else {
+            latest.is_member(&remote)
+        };
+        self_serves && peer_allowed && sent_at + ttl > Instant::now()
     }
 
     /// Returns `true` when the lease transitioned from invalid back to valid.
@@ -145,7 +170,7 @@ impl SessionGate {
     }
 }
 
-struct ConnGuard {
+pub(crate) struct ConnGuard {
     gate: SessionGate,
     id: u64,
 }
@@ -202,7 +227,7 @@ impl Host {
         relay: Relay,
         lease: LeaseConfig,
     ) -> Result<Self> {
-        let endpoint = endpoint::bind(&state, &[MUX_ALPN], relay).await?;
+        let endpoint = endpoint::bind(&state, &[MUX_ALPN, ADMIN_ALPN], relay).await?;
         let self_id = endpoint.id();
 
         let (dial_proxy_listener, dial_proxy_cleanup) = bind_dial_proxy_socket(&state)?;
@@ -282,6 +307,7 @@ impl Host {
                 let remote = conn.remote_id();
                 let result = match conn.alpn() {
                     MUX_ALPN => serve_mux(&state, &gate, &sleep, lease, conn, &mux_exe).await,
+                    ADMIN_ALPN => admin::serve_admin(&state, &gate, lease, conn, &mux_exe).await,
                     _ => Ok(()),
                 };
                 if let Err(err) = result {

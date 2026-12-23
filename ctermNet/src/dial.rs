@@ -23,7 +23,7 @@ use crate::{
         ControlClient, ControlError, LeaseConfig, LeaseEvent, LeaseWatcherHandle,
         spawn_lease_watcher,
     },
-    endpoint::{self, MUX_ALPN, Relay},
+    endpoint::{self, ADMIN_ALPN, MUX_ALPN, Relay},
     serve::{CLOSE_MUX_FAILED, CLOSE_NOT_AUTHORIZED},
     state::StateDir,
     swarm::load_state_swarm,
@@ -85,7 +85,17 @@ pub async fn connect_with_lease_config(
     timeout: Duration,
     lease: LeaseConfig,
 ) -> Result<MuxStream, DialError> {
-    connect_with_endpoint(None, state, host, extra, timeout, lease, None).await
+    connect_with_endpoint(None, state, host, extra, timeout, lease, None, MUX_ALPN).await
+}
+
+/// Connects to `host` on an explicit ALPN (e.g. `ADMIN_ALPN`).
+pub async fn connect_alpn(
+    state: Arc<StateDir>,
+    host: EndpointId,
+    timeout: Duration,
+    alpn: &'static [u8],
+) -> Result<MuxStream, DialError> {
+    connect_with_endpoint(None, state, host, &[], timeout, LeaseConfig::default(), None, alpn).await
 }
 
 /// Connects to `host` reusing an existing `Endpoint` (e.g. `cterm-net serve`'s endpoint) so
@@ -99,7 +109,7 @@ pub async fn connect_on_endpoint(
     lease: LeaseConfig,
     path_tx: Option<mpsc::UnboundedSender<&'static str>>,
 ) -> Result<MuxStream, DialError> {
-    connect_with_endpoint(Some(endpoint), state, host, extra, timeout, lease, path_tx).await
+    connect_with_endpoint(Some(endpoint), state, host, extra, timeout, lease, path_tx, MUX_ALPN).await
 }
 
 async fn connect_with_endpoint(
@@ -110,6 +120,7 @@ async fn connect_with_endpoint(
     timeout: Duration,
     lease: LeaseConfig,
     path_tx: Option<mpsc::UnboundedSender<&'static str>>,
+    alpn: &'static [u8],
 ) -> Result<MuxStream, DialError> {
     let deadline = Instant::now() + timeout;
     let remaining = |cap: Duration| -> Duration {
@@ -153,7 +164,7 @@ async fn connect_with_endpoint(
     let (conn, sent_at) = {
         let freshness_budget = remaining(Duration::from_secs(10));
         let mut freshness_fut = Some(Box::pin(client.freshness_check(&state, Some(host), freshness_budget)));
-        let mut connect_fut = Some(Box::pin(endpoint.connect(addr.clone(), MUX_ALPN)));
+        let mut connect_fut = Some(Box::pin(endpoint.connect(addr.clone(), alpn)));
         let mut verified_sent_at: Option<Instant> = None;
         let mut connected: Option<Result<Connection, DialError>> = None;
         let mut nudged_shared_endpoint = false;
@@ -181,7 +192,7 @@ async fn connect_with_endpoint(
                                     {
                                         nudged_shared_endpoint = true;
                                         endpoint.network_change().await;
-                                        connect_fut = Some(Box::pin(endpoint.connect(addr.clone(), MUX_ALPN)));
+                                        connect_fut = Some(Box::pin(endpoint.connect(addr.clone(), alpn)));
                                     } else {
                                         return Err(err);
                                     }
@@ -224,7 +235,7 @@ async fn connect_with_endpoint(
                             {
                                 nudged_shared_endpoint = true;
                                 endpoint.network_change().await;
-                                connect_fut = Some(Box::pin(endpoint.connect(addr.clone(), MUX_ALPN)));
+                                connect_fut = Some(Box::pin(endpoint.connect(addr.clone(), alpn)));
                             } else {
                                 return Err(dial_err);
                             }
@@ -406,6 +417,8 @@ struct ProxyDialRequest {
     host: String,
     addrs: Vec<SocketAddr>,
     timeout_ms: u64,
+    #[serde(default)]
+    alpn: Option<String>,
 }
 
 async fn write_proxy_frame<W: AsyncWrite + Unpin>(
@@ -481,14 +494,24 @@ pub(crate) async fn serve_dial_proxy_stream(
     let timeout = Duration::from_millis(req.timeout_ms.clamp(100, 120_000));
     let (path_tx, mut path_rx) = mpsc::unbounded_channel::<&'static str>();
 
-    let mux_stream = match connect_on_endpoint(
-        endpoint,
+    let alpn: &'static [u8] = match req.alpn.as_deref() {
+        None | Some("cterm/mux/1") => MUX_ALPN,
+        Some("cterm/admin/1") => ADMIN_ALPN,
+        Some(other) => {
+            let msg = format!("unsupported ALPN: {other}");
+            let _ = write_proxy_frame(&mut write_half, PROXY_TAG_ERR_UNREACHABLE, msg.as_bytes()).await;
+            return;
+        }
+    };
+    let mux_stream = match connect_with_endpoint(
+        Some(endpoint),
         state,
         host,
         &req.addrs,
         timeout,
         lease,
         Some(path_tx),
+        alpn,
     )
     .await
     {
@@ -589,6 +612,7 @@ pub async fn dial_stdio_via_proxy(
         host: host.to_string(),
         addrs: extra.to_vec(),
         timeout_ms: timeout.as_millis() as u64,
+        alpn: None,
     };
     let mut req_line = match serde_json::to_string(&req) {
         Ok(s) => s,
@@ -662,4 +686,120 @@ pub async fn dial_stdio_via_proxy(
 
     up.abort();
     Some(outcome)
+}
+
+/// Runs a single request/response exchange on `alpn` through the local `cterm-net serve`
+/// dial proxy when it is running the same `cterm-net` build (so it understands `alpn`).
+/// Returns `None` when the local proxy is unavailable or older, so the caller can bind its
+/// own endpoint.
+pub(crate) async fn exchange_via_proxy(
+    state: &StateDir,
+    host: EndpointId,
+    alpn: &'static [u8],
+    timeout: Duration,
+    request_header: &[u8],
+    payload_file: Option<&std::path::Path>,
+) -> Option<Result<Vec<u8>, DialError>> {
+    let ready = std::fs::read_to_string(state.path("serve-ready")).ok()?;
+    if ready.trim() != crate::build_version() {
+        return None;
+    }
+    let sock_path = state.dial_proxy_socket_path();
+    let stream = match tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(&sock_path)).await {
+        Ok(Ok(stream)) => stream,
+        _ => return None,
+    };
+
+    let (mut read_half, mut write_half) = stream.into_split();
+    let alpn_str = std::str::from_utf8(alpn).ok()?.to_string();
+    let req = ProxyDialRequest {
+        host: host.to_string(),
+        addrs: Vec::new(),
+        timeout_ms: timeout.as_millis() as u64,
+        alpn: Some(alpn_str),
+    };
+    let mut req_line = match serde_json::to_string(&req) {
+        Ok(s) => s,
+        Err(err) => return Some(Err(DialError::Unreachable(format!("encoding dial request: {err}")))),
+    };
+    req_line.push('\n');
+    if write_half.write_all(req_line.as_bytes()).await.is_err() || write_half.flush().await.is_err() {
+        return None;
+    }
+
+    // Wait for PROXY_TAG_READY or early error.
+    loop {
+        match read_proxy_frame(&mut read_half).await {
+            Ok(Some((PROXY_TAG_READY, _))) => break,
+            Ok(Some((PROXY_TAG_PATH, _))) => {}
+            Ok(Some((PROXY_TAG_ERR_DENIED, payload))) => {
+                return Some(Err(DialError::Denied(
+                    String::from_utf8_lossy(&payload).into_owned(),
+                )));
+            }
+            Ok(Some((PROXY_TAG_ERR_UNREACHABLE, payload))) => {
+                return Some(Err(DialError::Unreachable(
+                    String::from_utf8_lossy(&payload).into_owned(),
+                )));
+            }
+            Ok(Some((PROXY_TAG_EOF, _))) | Ok(None) => {
+                return Some(Err(DialError::Unreachable(
+                    "local dial proxy closed before connecting".into(),
+                )));
+            }
+            Err(err) => {
+                return Some(Err(DialError::Unreachable(format!("local dial proxy error: {err}"))));
+            }
+            Ok(Some(_)) => {}
+        }
+    }
+
+    if let Err(err) = write_half.write_all(request_header).await {
+        return Some(Err(DialError::Unreachable(format!("writing admin request: {err}"))));
+    }
+    if let Some(path) = payload_file {
+        let mut file = match tokio::fs::File::open(path).await {
+            Ok(f) => f,
+            Err(err) => {
+                return Some(Err(DialError::Unreachable(format!(
+                    "opening {}: {err}",
+                    path.display()
+                ))));
+            }
+        };
+        if let Err(err) = tokio::io::copy(&mut file, &mut write_half).await {
+            return Some(Err(DialError::Unreachable(format!("streaming binary payload: {err}"))));
+        }
+    }
+    if let Err(err) = write_half.shutdown().await {
+        return Some(Err(DialError::Unreachable(format!("finishing admin request: {err}"))));
+    }
+
+    let mut response = Vec::new();
+    loop {
+        match read_proxy_frame(&mut read_half).await {
+            Ok(Some((PROXY_TAG_DATA, payload))) => {
+                if response.len() + payload.len() > 1024 * 1024 {
+                    return Some(Err(DialError::Unreachable("admin response too large".into())));
+                }
+                response.extend_from_slice(&payload);
+            }
+            Ok(Some((PROXY_TAG_PATH, _))) => {}
+            Ok(Some((PROXY_TAG_ERR_DENIED, payload))) => {
+                return Some(Err(DialError::Denied(
+                    String::from_utf8_lossy(&payload).into_owned(),
+                )));
+            }
+            Ok(Some((PROXY_TAG_ERR_UNREACHABLE, payload))) => {
+                return Some(Err(DialError::Unreachable(
+                    String::from_utf8_lossy(&payload).into_owned(),
+                )));
+            }
+            Ok(Some((PROXY_TAG_EOF, _))) | Ok(None) => return Some(Ok(response)),
+            Err(err) => {
+                return Some(Err(DialError::Unreachable(format!("dial proxy lost: {err}"))));
+            }
+            Ok(Some(_)) => {}
+        }
+    }
 }
