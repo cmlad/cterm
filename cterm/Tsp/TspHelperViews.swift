@@ -995,10 +995,6 @@ enum TspSvgRenderer {
     }
 }
 
-extension NSAttributedString.Key {
-    /// Marks a link run (value: its target) that `TspSelectableLabel` underlines only while hovered.
-    static let tspHoverUnderline = NSAttributedString.Key("tspHoverUnderline")
-}
 
 /// TextKit 2 paints `.link` runs in the system link color whatever the text view's
 /// `linkTextAttributes` say; as the field editor's layout delegate this leaves a run its own styling.

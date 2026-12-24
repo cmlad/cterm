@@ -4,6 +4,7 @@ typealias TspColor = NSColor
 typealias TspFont = NSFont
 typealias TspFontWeight = NSFont.Weight
 typealias TspFontDescriptor = NSFontDescriptor
+typealias TspImage = NSImage
 #elseif canImport(UIKit)
 import CoreText
 import UIKit
@@ -11,7 +12,19 @@ typealias TspColor = UIColor
 typealias TspFont = UIFont
 typealias TspFontWeight = UIFont.Weight
 typealias TspFontDescriptor = UIFontDescriptor
+typealias TspImage = UIImage
 #endif
+
+extension NSAttributedString.Key {
+    /// Marks a link run (value: its target) that `TspSelectableLabel` underlines only while hovered.
+    static let tspHoverUnderline = NSAttributedString.Key("tspHoverUnderline")
+    /// Cross-platform tooltip metadata key (aliases AppKit `.toolTip` on macOS).
+    #if canImport(AppKit)
+    static let tspToolTip = NSAttributedString.Key.toolTip
+    #else
+    static let tspToolTip = NSAttributedString.Key("tspToolTip")
+    #endif
+}
 
 // MARK: - Theme & Semantic Token Palette
 
@@ -438,5 +451,92 @@ enum TspPalette {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = lineSpacing
         return style
+    }
+
+    static func italicFont(_ font: TspFont) -> TspFont {
+        #if canImport(AppKit)
+        return NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+        #else
+        var traits = font.fontDescriptor.symbolicTraits
+        traits.insert(.traitItalic)
+        if let desc = font.fontDescriptor.withSymbolicTraits(traits) {
+            return UIFont(descriptor: desc, size: font.pointSize)
+        }
+        return font
+        #endif
+    }
+
+    static func isFixedPitch(_ font: TspFont) -> Bool {
+        #if canImport(AppKit)
+        return font.isFixedPitch
+        #else
+        return font.fontDescriptor.symbolicTraits.contains(.traitMonoSpace)
+        #endif
+    }
+
+    static func symbolImage(
+        named name: String,
+        pointSize: CGFloat,
+        weight: TspFontWeight = .regular,
+        color: TspColor
+    ) -> TspImage? {
+        #if canImport(AppKit)
+        guard let raw = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+        let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+            .applying(.init(paletteColors: [color]))
+        return raw.withSymbolConfiguration(cfg) ?? raw
+        #else
+        let uiWeight: UIImage.SymbolWeight = {
+            if weight >= .bold { return .bold }
+            if weight >= .semibold { return .semibold }
+            if weight >= .medium { return .medium }
+            if weight >= .regular { return .regular }
+            return .light
+        }()
+        let cfg = UIImage.SymbolConfiguration(pointSize: pointSize, weight: uiWeight)
+        guard let raw = UIImage(systemName: name, withConfiguration: cfg) else { return nil }
+        return raw.withTintColor(color, renderingMode: .alwaysOriginal)
+        #endif
+    }
+
+    static func renderPillImage(
+        size: CGSize,
+        cornerRadius: CGFloat,
+        fill: TspColor,
+        stroke: TspColor? = nil,
+        drawContent: @escaping (CGRect) -> Void
+    ) -> TspImage {
+        #if canImport(AppKit)
+        return NSImage(size: size, flipped: false) { rect in
+            let inset = stroke != nil ? rect.insetBy(dx: 0.5, dy: 0.5) : rect
+            let shape = NSBezierPath(roundedRect: inset, xRadius: cornerRadius, yRadius: cornerRadius)
+            fill.setFill()
+            shape.fill()
+            if let stroke {
+                stroke.setStroke()
+                shape.lineWidth = 1
+                shape.stroke()
+            }
+            drawContent(rect)
+            return true
+        }
+        #else
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { _ in
+            let rect = CGRect(origin: .zero, size: size)
+            let inset = stroke != nil ? rect.insetBy(dx: 0.5, dy: 0.5) : rect
+            let shape = UIBezierPath(roundedRect: inset, cornerRadius: cornerRadius)
+            fill.setFill()
+            shape.fill()
+            if let stroke {
+                stroke.setStroke()
+                shape.lineWidth = 1
+                shape.stroke()
+            }
+            drawContent(rect)
+        }
+        #endif
     }
 }

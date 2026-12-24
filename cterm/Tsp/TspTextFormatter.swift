@@ -1,4 +1,8 @@
+#if canImport(AppKit)
 import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - Rich Text, Markdown & ANSI SGR Formatting
 
@@ -7,7 +11,7 @@ enum TspTextFormatter {
         forSpans spans: [TspValue],
         sans: Bool,
         baseSize: CGFloat = 13,
-        baseColor: NSColor = TspPalette.fg
+        baseColor: TspColor = TspPalette.fg
     ) -> NSAttributedString {
         let out = NSMutableAttributedString()
         for (spanIndex, spanVal) in spans.enumerated() {
@@ -24,7 +28,7 @@ enum TspTextFormatter {
             var isMono = false
             var isCode = false
             var isIcon = false
-            var bg: NSColor?
+            var bg: TspColor?
 
             for tok in tokens {
                 if tok.hasSuffix("Bg") { continue } // fill tokens are background hints (§8.3)
@@ -44,12 +48,12 @@ enum TspTextFormatter {
                 }
             }
 
-            let weight: NSFont.Weight = (isStrong && isSkillLabel) ? .semibold : .light
+            let weight: TspFontWeight = (isStrong && isSkillLabel) ? .semibold : .light
             var font = isMono
                 ? TspPalette.monoFont(size: max(10.5, baseSize - 0.5))
                 : TspPalette.bodyFont(sans: sans, size: baseSize, weight: weight)
             if isItalic {
-                font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+                font = TspPalette.italicFont(font)
             }
 
             var attrs: [NSAttributedString.Key: Any] = [
@@ -72,7 +76,7 @@ enum TspTextFormatter {
             if isIcon, let last = out.string.last, !last.isWhitespace {
                 rendered = " " + rendered
             }
-            let explicitIconColor: NSColor? = (fg != baseColor) ? fg : nil
+            let explicitIconColor: TspColor? = (fg != baseColor) ? fg : nil
             out.append(Self.attributedStringReplacingAttachmentGlyphs(
                 rendered,
                 attributes: attrs,
@@ -107,8 +111,8 @@ enum TspTextFormatter {
     static func attributedStringReplacingAttachmentGlyphs(
         _ text: String,
         attributes: [NSAttributedString.Key: Any],
-        font: NSFont,
-        iconColor: NSColor? = nil
+        font: TspFont,
+        iconColor: TspColor? = nil
     ) -> NSAttributedString {
         guard text.unicodeScalars.contains(where: { nerdSymbolNames[$0.value] != nil }) else {
             return NSAttributedString(string: text, attributes: attributes)
@@ -125,16 +129,13 @@ enum TspTextFormatter {
                 if plainStart < i {
                     out.append(NSAttributedString(string: String(text[plainStart..<i]), attributes: attributes))
                 }
-                if let rawSym = NSImage(systemSymbolName: symName, accessibilityDescription: nil) {
-                    let pt = max(11, font.pointSize - 0.5)
-                    let cfg = NSImage.SymbolConfiguration(pointSize: pt, weight: isSkill ? .medium : .regular)
-                        .applying(.init(paletteColors: [tint]))
-                    let img = rawSym.withSymbolConfiguration(cfg) ?? rawSym
+                let pt = max(11, font.pointSize - 0.5)
+                if let img = TspPalette.symbolImage(named: symName, pointSize: pt, weight: isSkill ? .medium : .regular, color: tint) {
                     let att = NSTextAttachment()
                     att.image = img
                     let h = pt + 1
                     let w = img.size.height > 0 ? (img.size.width / img.size.height) * h : h
-                    att.bounds = NSRect(x: 0, y: font.descender + 0.5, width: w, height: h)
+                    att.bounds = CGRect(x: 0, y: font.descender + 0.5, width: w, height: h)
                     let attStr = NSMutableAttributedString(attachment: att)
                     if let bg = attributes[.backgroundColor] {
                         attStr.addAttribute(.backgroundColor, value: bg, range: NSRange(location: 0, length: attStr.length))
@@ -657,7 +658,7 @@ enum TspTextFormatter {
         forMarkdown markdown: String,
         sans: Bool,
         baseSize: CGFloat = 13,
-        baseColor: NSColor = TspPalette.fg,
+        baseColor: TspColor = TspPalette.fg,
         list initialList: MarkdownListContext = MarkdownListContext()
     ) -> NSAttributedString {
         let out = NSMutableAttributedString()
@@ -863,13 +864,13 @@ enum TspTextFormatter {
         _ text: String,
         sans: Bool,
         size: CGFloat,
-        weight: NSFont.Weight,
-        color: NSColor
+        weight: TspFontWeight,
+        color: TspColor
     ) -> NSAttributedString {
         let baseFont = (weight == .semibold || weight == .bold)
             ? TspPalette.headingFont(sans: sans, size: size)
             : TspPalette.bodyFont(sans: sans, size: size)
-        let italicFont = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
+        let italicFont = TspPalette.italicFont(baseFont)
         let isBold = weight == .semibold || weight == .bold
         let codeFont = TspPalette.monoFont(size: max(10.5, size - 0.5), weight: isBold ? .semibold : .light)
         let out = NSMutableAttributedString()
@@ -964,10 +965,10 @@ enum TspTextFormatter {
                             String(text[next..<close]), sans: sans, size: size, weight: weight, color: color
                         ))
                         inner.enumerateAttribute(.font, in: NSRange(location: 0, length: inner.length)) { value, range, _ in
-                            guard let font = value as? NSFont, font != codeFont else { return }
+                            guard let font = value as? TspFont, font != codeFont else { return }
                             let slanted = font == baseFont
                                 ? italicFont
-                                : NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+                                : TspPalette.italicFont(font)
                             inner.addAttribute(.font, value: slanted, range: range)
                         }
                         out.append(inner)
@@ -1137,14 +1138,14 @@ enum TspTextFormatter {
     }
 
     /// Only touched from rendering on the main thread.
-    nonisolated(unsafe) private static var footnotePillCache: [String: NSImage] = [:]
+    nonisolated(unsafe) private static var footnotePillCache: [String: TspImage] = [:]
 
     /// Small superscript pill (`.sf-fnref`: rounded, muted figure on a faint fill) for footnote `label`.
     static func footnotePill(_ label: String, size: CGFloat) -> NSAttributedString {
         let pillFont = TspPalette.bodyFont(size: max(8.5, size - 3.5), weight: .medium)
         let height = ceil(pillFont.pointSize + 3)
         let key = "\(label)|\(height)"
-        let image: NSImage
+        let image: TspImage
         if let cached = footnotePillCache[key] {
             image = cached
         } else {
@@ -1154,24 +1155,25 @@ enum TspTextFormatter {
             ]
             let textSize = (label as NSString).size(withAttributes: textAttrs)
             let width = max(height, ceil(textSize.width) + 8)
-            image = NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
-                NSColor(white: 1, alpha: 0.10).setFill()
-                NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2).fill()
+            image = TspPalette.renderPillImage(
+                size: CGSize(width: width, height: height),
+                cornerRadius: height / 2,
+                fill: TspColor(white: 1, alpha: 0.10)
+            ) { rect in
                 (label as NSString).draw(
-                    at: NSPoint(x: (rect.width - textSize.width) / 2, y: (rect.height - textSize.height) / 2),
+                    at: CGPoint(x: (rect.width - textSize.width) / 2, y: (rect.height - textSize.height) / 2),
                     withAttributes: textAttrs
                 )
-                return true
             }
             footnotePillCache[key] = image
         }
         let attachment = NSTextAttachment()
         attachment.image = image
         // Raised toward the cap height without growing the line box (`vertical-align: super`).
-        attachment.bounds = NSRect(x: 0, y: round(size * 0.12), width: image.size.width, height: image.size.height)
+        attachment.bounds = CGRect(x: 0, y: round(size * 0.12), width: image.size.width, height: image.size.height)
         let out = NSMutableAttributedString(string: "\u{200A}")
         out.append(NSAttributedString(attachment: attachment))
-        out.addAttribute(.toolTip, value: "Source \(label)", range: NSRange(location: 0, length: out.length))
+        out.addAttribute(.tspToolTip, value: "Source \(label)", range: NSRange(location: 0, length: out.length))
         return out
     }
 
@@ -1179,7 +1181,7 @@ enum TspTextFormatter {
     static func attributedString(forAnsi text: String, size: CGFloat = 11) -> NSAttributedString {
         let out = NSMutableAttributedString()
         var fg = TspPalette.fg
-        var bg: NSColor?
+        var bg: TspColor?
         var bold = false
         var dim = false
         var italic = false
@@ -1192,7 +1194,7 @@ enum TspTextFormatter {
         func flush() {
             guard !run.isEmpty else { return }
             var font = TspPalette.monoFont(size: size, weight: bold ? .semibold : .regular)
-            if italic { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
+            if italic { font = TspPalette.italicFont(font) }
             var attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
                 .foregroundColor: dim ? fg.withAlphaComponent(0.6) : fg,
@@ -1239,11 +1241,11 @@ enum TspTextFormatter {
                                         if isFg { fg = color } else { bg = color }
                                         idx += 2
                                     } else if idx + 4 < codes.count, codes[idx + 1] == 2 {
-                                        let color = NSColor(
-                                            srgbRed: CGFloat(codes[idx + 2]) / 255,
-                                            green: CGFloat(codes[idx + 3]) / 255,
-                                            blue: CGFloat(codes[idx + 4]) / 255,
-                                            alpha: 1
+                                        let color = TspPalette.srgb(
+                                            CGFloat(codes[idx + 2]) / 255,
+                                            CGFloat(codes[idx + 3]) / 255,
+                                            CGFloat(codes[idx + 4]) / 255,
+                                            1
                                         )
                                         if isFg { fg = color } else { bg = color }
                                         idx += 4
@@ -1268,44 +1270,44 @@ enum TspTextFormatter {
         return out
     }
 
-    private static func ansiBasicColor(_ idx: Int, bright: Bool) -> NSColor {
-        let normal: [NSColor] = [
-            NSColor(srgbRed: 0.12, green: 0.14, blue: 0.17, alpha: 1),
+    private static func ansiBasicColor(_ idx: Int, bright: Bool) -> TspColor {
+        let normal: [TspColor] = [
+            TspPalette.srgb(0.12, 0.14, 0.17, 1),
             TspPalette.error,
             TspPalette.success,
             TspPalette.warning,
             TspPalette.accent,
-            NSColor(srgbRed: 0.80, green: 0.50, blue: 1.0, alpha: 1),
-            NSColor(srgbRed: 0.25, green: 0.88, blue: 0.90, alpha: 1),
+            TspPalette.srgb(0.80, 0.50, 1.0, 1),
+            TspPalette.srgb(0.25, 0.88, 0.90, 1),
             TspPalette.fg,
         ]
-        let hi: [NSColor] = [
+        let hi: [TspColor] = [
             TspPalette.dim,
-            NSColor(srgbRed: 1.0, green: 0.45, blue: 0.50, alpha: 1),
-            NSColor(srgbRed: 0.35, green: 1.0, blue: 0.68, alpha: 1),
-            NSColor(srgbRed: 1.0, green: 0.85, blue: 0.45, alpha: 1),
-            NSColor(srgbRed: 0.40, green: 0.82, blue: 1.0, alpha: 1),
-            NSColor(srgbRed: 0.90, green: 0.68, blue: 1.0, alpha: 1),
-            NSColor(srgbRed: 0.50, green: 0.96, blue: 0.98, alpha: 1),
+            TspPalette.srgb(1.0, 0.45, 0.50, 1),
+            TspPalette.srgb(0.35, 1.0, 0.68, 1),
+            TspPalette.srgb(1.0, 0.85, 0.45, 1),
+            TspPalette.srgb(0.40, 0.82, 1.0, 1),
+            TspPalette.srgb(0.90, 0.68, 1.0, 1),
+            TspPalette.srgb(0.50, 0.96, 0.98, 1),
             .white,
         ]
         let clamped = max(0, min(7, idx))
         return bright ? hi[clamped] : normal[clamped]
     }
 
-    private static func ansi256Color(_ n: Int) -> NSColor {
+    private static func ansi256Color(_ n: Int) -> TspColor {
         if n < 8 { return ansiBasicColor(n, bright: false) }
         if n < 16 { return ansiBasicColor(n - 8, bright: true) }
         if n >= 232 {
             let v = CGFloat(8 + (n - 232) * 10) / 255
-            return NSColor(srgbRed: v, green: v, blue: v, alpha: 1)
+            return TspPalette.srgb(v, v, v, 1)
         }
         let c = n - 16
         let r = c / 36
         let g = (c % 36) / 6
         let b = c % 6
         let step: (Int) -> CGFloat = { $0 == 0 ? 0 : CGFloat(55 + $0 * 40) / 255 }
-        return NSColor(srgbRed: step(r), green: step(g), blue: step(b), alpha: 1)
+        return TspPalette.srgb(step(r), step(g), step(b), 1)
     }
 
     /// Duration text: `short` reads `12.3s` (tenths truncated), `4m 05s`, `2h 10m`;
@@ -2093,7 +2095,7 @@ extension TspTextFormatter {
         _ s: Substring,
         to out: NSMutableAttributedString,
         attributes: [NSAttributedString.Key: Any],
-        font: NSFont,
+        font: TspFont,
         size: CGFloat,
         sans: Bool
     ) {
@@ -2161,7 +2163,7 @@ extension TspTextFormatter {
             .paragraphStyle: TspPalette.bodyParagraphStyle(),
         ])
         let range = NSRange(location: 0, length: out.length)
-        out.addAttribute(.toolTip, value: location.path, range: range)
+        out.addAttribute(.tspToolTip, value: location.path, range: range)
         out.addAttribute(.link, value: locationURL(location, cwd: markdownContext.cwd) ?? copyLinkURL, range: range)
         return out
     }
@@ -2292,7 +2294,7 @@ extension TspTextFormatter {
     }
 
     /// A fleet chip's status glyph and color.
-    static func fleetStatusStyle(_ status: String?) -> (glyph: String, color: NSColor) {
+    static func fleetStatusStyle(_ status: String?) -> (glyph: String, color: TspColor) {
         switch status {
         case "failed": return ("✗", TspPalette.error)
         case "queued": return ("○", TspPalette.dim)
@@ -2312,15 +2314,15 @@ extension TspTextFormatter {
         return components.url
     }
 
-    private static func hexColor(_ text: String) -> NSColor? {
+    private static func hexColor(_ text: String) -> TspColor? {
         var hex = text.hasPrefix("#") ? String(text.dropFirst()) : text
         if hex.count == 3 { hex = hex.map { "\($0)\($0)" }.joined() }
         guard hex.count == 6, let value = UInt32(hex, radix: 16) else { return nil }
-        return NSColor(
-            srgbRed: CGFloat((value >> 16) & 0xFF) / 255,
-            green: CGFloat((value >> 8) & 0xFF) / 255,
-            blue: CGFloat(value & 0xFF) / 255,
-            alpha: 1
+        return TspPalette.srgb(
+            CGFloat((value >> 16) & 0xFF) / 255,
+            CGFloat((value >> 8) & 0xFF) / 255,
+            CGFloat(value & 0xFF) / 255,
+            1
         )
     }
 
@@ -2352,19 +2354,20 @@ extension TspTextFormatter {
         let height = ceil(textSize.height + 3)
         let width = ceil(textSize.width + 12)
         let fill = (tint ?? TspPalette.fg).withAlphaComponent(0.13)
-        let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
-            fill.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).fill()
-            text.draw(at: NSPoint(x: 6, y: (rect.height - textSize.height) / 2))
-            return true
+        let image = TspPalette.renderPillImage(
+            size: CGSize(width: width, height: height),
+            cornerRadius: 5,
+            fill: fill
+        ) { rect in
+            text.draw(at: CGPoint(x: 6, y: (rect.height - textSize.height) / 2))
         }
         let attachment = NSTextAttachment()
         attachment.image = image
         let font = TspPalette.bodyFont(sans: sans, size: size)
-        attachment.bounds = NSRect(x: 0, y: round((font.capHeight - height) / 2), width: width, height: height)
+        attachment.bounds = CGRect(x: 0, y: round((font.capHeight - height) / 2), width: width, height: height)
         let chip = NSMutableAttributedString(attachment: attachment)
         let range = NSRange(location: 0, length: chip.length)
-        chip.addAttribute(.toolTip, value: label, range: range)
+        chip.addAttribute(.tspToolTip, value: label, range: range)
         let action: URL?
         if let fleetId {
             action = markdownActionURL("fleet", [("id", fleetId), ("node", context.nodeId), ("surface", context.surfaceId)])
@@ -2377,7 +2380,7 @@ extension TspTextFormatter {
             chip.addAttribute(.link, value: action, range: range)
         }
         if let tip = mark["hovercard"]?.stringValue ?? mark["hovercard"]?["text"]?.stringValue {
-            chip.addAttribute(.toolTip, value: tip, range: range)
+            chip.addAttribute(.tspToolTip, value: tip, range: range)
         }
         return chip
     }
@@ -2395,13 +2398,13 @@ extension TspTextFormatter {
     }
 
     /// Only touched from rendering on the main thread.
-    nonisolated(unsafe) private static var inferencePillCache: [CGFloat: NSImage] = [:]
+    nonisolated(unsafe) private static var inferencePillCache: [CGFloat: TspImage] = [:]
 
     /// A small warning-tone pill (an icon, then "inference") for an `[INFERENCE]` tag.
     static func inferencePill(size: CGFloat) -> NSAttributedString {
         let pillFont = TspPalette.bodyFont(size: max(9, size - 2.5), weight: .medium)
         let height = ceil(pillFont.pointSize + 6)
-        let image: NSImage
+        let image: TspImage
         if let cached = inferencePillCache[height] {
             image = cached
         } else {
@@ -2410,33 +2413,34 @@ extension TspTextFormatter {
             let label = "inference" as NSString
             let textSize = label.size(withAttributes: textAttrs)
             let iconSide = ceil(pillFont.pointSize)
-            let icon = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)?
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: pillFont.pointSize - 1, weight: .medium)
-                    .applying(.init(paletteColors: [tone])))
+            let icon = TspPalette.symbolImage(
+                named: "exclamationmark.triangle",
+                pointSize: pillFont.pointSize - 1,
+                weight: .medium,
+                color: tone
+            )
             let width = ceil(6 + iconSide + 3 + textSize.width + 7)
-            image = NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
-                let shape = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: rect.height / 2, yRadius: rect.height / 2)
-                tone.withAlphaComponent(0.14).setFill()
-                shape.fill()
-                tone.withAlphaComponent(0.35).setStroke()
-                shape.lineWidth = 1
-                shape.stroke()
+            image = TspPalette.renderPillImage(
+                size: CGSize(width: width, height: height),
+                cornerRadius: height / 2,
+                fill: tone.withAlphaComponent(0.14),
+                stroke: tone.withAlphaComponent(0.35)
+            ) { rect in
                 if let icon {
                     let iconHeight = min(iconSide, icon.size.height)
                     let iconWidth = icon.size.height > 0 ? icon.size.width / icon.size.height * iconHeight : iconHeight
-                    icon.draw(in: NSRect(x: 6, y: (rect.height - iconHeight) / 2, width: iconWidth, height: iconHeight))
+                    icon.draw(in: CGRect(x: 6, y: (rect.height - iconHeight) / 2, width: iconWidth, height: iconHeight))
                 }
-                label.draw(at: NSPoint(x: 6 + iconSide + 3, y: (rect.height - textSize.height) / 2), withAttributes: textAttrs)
-                return true
+                label.draw(at: CGPoint(x: 6 + iconSide + 3, y: (rect.height - textSize.height) / 2), withAttributes: textAttrs)
             }
             inferencePillCache[height] = image
         }
         let attachment = NSTextAttachment()
         attachment.image = image
         let font = TspPalette.bodyFont(size: size)
-        attachment.bounds = NSRect(x: 0, y: round((font.capHeight - height) / 2), width: image.size.width, height: height)
+        attachment.bounds = CGRect(x: 0, y: round((font.capHeight - height) / 2), width: image.size.width, height: height)
         let out = NSMutableAttributedString(attachment: attachment)
-        out.addAttribute(.toolTip, value: "[INFERENCE]", range: NSRange(location: 0, length: out.length))
+        out.addAttribute(.tspToolTip, value: "[INFERENCE]", range: NSRange(location: 0, length: out.length))
         return out
     }
 }

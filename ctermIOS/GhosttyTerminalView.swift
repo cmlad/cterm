@@ -29,6 +29,8 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
 
     private let baseFont = TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: 12, weight: .regular))
     private let boldFont = TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: 12, weight: .bold))
+    private let italicFont = TspPalette.italicFont(TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: 12, weight: .regular)))
+    private let boldItalicFont = TspPalette.italicFont(TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: 12, weight: .bold)))
     private var cellWidth: CGFloat = 8
     private var cellHeight: CGFloat = 17
     private var fontAscent: CGFloat = 13
@@ -232,6 +234,10 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
             var text: String
             var isAscii: Bool
             var isBold: Bool
+            var isItalic: Bool
+            var isFaint: Bool
+            var isUnderline: Bool
+            var isStrikethrough: Bool
             var fgKey: UInt32
             var fgColor: UIColor
         }
@@ -298,11 +304,21 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
 
                                 var hasStyle = false
                                 var style = GhosttyStyle()
+                                ghostty_style_default(&style)
                                 var isBold = false
+                                var isItalic = false
+                                var isFaint = false
+                                var isUnderline = false
+                                var isStrikethrough = false
                                 if ghostty_render_state_row_cells_get(rowCells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING, &hasStyle) == GHOSTTY_SUCCESS,
                                    hasStyle,
                                    ghostty_render_state_row_cells_get(rowCells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style) == GHOSTTY_SUCCESS {
                                     isBold = style.bold
+                                    isItalic = style.italic
+                                    isFaint = style.faint
+                                    isUnderline = style.underline != 0
+                                    isStrikethrough = style.strikethrough
+                                    if style.invisible { continue }
                                 }
 
                                 // Batch contiguous single-column ASCII runs sharing style and color.
@@ -312,6 +328,10 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
                                    runs[lastIdx].isAscii,
                                    runs[lastIdx].startCol + runs[lastIdx].text.count == colIdx,
                                    runs[lastIdx].isBold == isBold,
+                                   runs[lastIdx].isItalic == isItalic,
+                                   runs[lastIdx].isFaint == isFaint,
+                                   runs[lastIdx].isUnderline == isUnderline,
+                                   runs[lastIdx].isStrikethrough == isStrikethrough,
                                    runs[lastIdx].fgKey == fgKey {
                                     runs[lastIdx].text.append(str)
                                 } else {
@@ -320,8 +340,12 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
                                         text: str,
                                         isAscii: isAscii,
                                         isBold: isBold,
+                                        isItalic: isItalic,
+                                        isFaint: isFaint,
+                                        isUnderline: isUnderline,
+                                        isStrikethrough: isStrikethrough,
                                         fgKey: fgKey,
-                                        fgColor: fgColor
+                                        fgColor: isFaint ? fgColor.withAlphaComponent(0.6) : fgColor
                                     ))
                                 }
                             }
@@ -336,9 +360,19 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
                     ctx.translateBy(x: 0, y: rowY + fontAscent)
                     ctx.scaleBy(x: 1, y: -1)
                     for run in runs {
-                        let font = run.isBold ? boldFont : baseFont
+                        let font: UIFont = switch (run.isBold, run.isItalic) {
+                        case (true, true): boldItalicFont
+                        case (true, false): boldFont
+                        case (false, true): italicFont
+                        case (false, false): baseFont
+                        }
                         let ctFont = font as CTFont
                         let utf16 = Array(run.text.utf16)
+                        // Reset textMatrix before every run: CTLineDraw advances textPosition (textMatrix.tx),
+                        // and CTFontDrawGlyphs adds positions[] on top of textMatrix, which otherwise double-shifts
+                        // any ASCII run drawn after a non-ASCII glyph (e.g. PS1 symbols before `~/path`).
+                        ctx.textMatrix = .identity
+                        var drewGlyphs = false
                         if run.isAscii, !utf16.isEmpty {
                             var glyphs = [CGGlyph](repeating: 0, count: utf16.count)
                             if CTFontGetGlyphsForCharacters(ctFont, utf16, &glyphs, utf16.count) {
@@ -349,16 +383,29 @@ final class GhosttyTerminalUIView: UIView, UIKeyInput {
                                 )
                                 ctx.setFillColor(run.fgColor.cgColor)
                                 CTFontDrawGlyphs(ctFont, glyphs, positions, utf16.count, ctx)
-                                continue
+                                drewGlyphs = true
                             }
                         }
-                        let attr = NSAttributedString(string: run.text, attributes: [
-                            .font: font,
-                            .foregroundColor: run.fgColor,
-                        ])
-                        let line = CTLineCreateWithAttributedString(attr)
-                        ctx.textPosition = CGPoint(x: CGFloat(run.startCol) * cellWidth, y: 0)
-                        CTLineDraw(line, ctx)
+                        if !drewGlyphs {
+                            let attr = NSAttributedString(string: run.text, attributes: [
+                                .font: font,
+                                .foregroundColor: run.fgColor,
+                            ])
+                            let line = CTLineCreateWithAttributedString(attr)
+                            ctx.textPosition = CGPoint(x: CGFloat(run.startCol) * cellWidth, y: 0)
+                            CTLineDraw(line, ctx)
+                        }
+                        if run.isUnderline || run.isStrikethrough {
+                            let runX = CGFloat(run.startCol) * cellWidth
+                            let runW = CGFloat(max(1, run.isAscii ? utf16.count : 1)) * cellWidth
+                            ctx.setFillColor(run.fgColor.cgColor)
+                            if run.isUnderline {
+                                ctx.fill(CGRect(x: runX, y: -2, width: runW, height: 1))
+                            }
+                            if run.isStrikethrough {
+                                ctx.fill(CGRect(x: runX, y: fontAscent * 0.35, width: runW, height: 1))
+                            }
+                        }
                     }
                     ctx.restoreGState()
                 }

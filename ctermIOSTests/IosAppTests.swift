@@ -1972,6 +1972,322 @@ final class IosAppTests: XCTestCase {
         }
         XCTAssertGreaterThan(labelPixels, 20, "New Tab button should render visible label/icon content")
     }
+
+    @MainActor
+    func testTerminalAsciiAfterNonAsciiGlyphsDoesNotDoubleShift() throws {
+        let pane = IosPaneModel(
+            id: MuxPaneID(rawValue: UUID()),
+            initialSize: MuxPaneSize(rows: 4, columns: 60, cellWidthPixels: 8, cellHeightPixels: 17, cellWidthPoints: 8, cellHeightPoints: 17)
+        )
+        // Reproduces PS1: `swarmbox 19:05:12 main ≠ ↑ + ~/` where non-ASCII `≠` and `↑` precede ASCII `+` and `~/`.
+        pane.applyLiveDisplay(Data("swarmbox 19:05:12 main \u{2260} \u{2191} + ~/\r\n$ ".utf8))
+
+        let view = GhosttyTerminalUIView(frame: CGRect(x: 0, y: 0, width: 480, height: 80))
+        view.configure(pane: pane, onResize: { _ in })
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: view.bounds.size, format: format).image { ctx in
+            view.draw(view.bounds)
+            _ = ctx
+        }
+        guard let cgImage = image.cgImage, let providerData = cgImage.dataProvider?.data else {
+            XCTFail("Failed to rasterize GhosttyTerminalUIView")
+            return
+        }
+        let width = cgImage.width
+        let height = cgImage.height
+        let bytesPerRow = cgImage.bytesPerRow
+        let ptr = CFDataGetBytePtr(providerData)!
+
+        func litPixels(xRange: Range<Int>, yRange: Range<Int>) -> Int {
+            var count = 0
+            for y in yRange where y >= 0 && y < height {
+                for x in xRange where x >= 0 && x < width {
+                    let i = y * bytesPerRow + x * 4
+                    if ptr[i] > 60 || ptr[i + 1] > 60 || ptr[i + 2] > 60 {
+                        count += 1
+                    }
+                }
+            }
+            return count
+        }
+
+        // `+ ~/` sits at columns 27..30 (~x 216..248 at 8pt/col). Before the fix, CTLineDraw's textPosition
+        // shifted `+ ~/` past col 50 (~x 400..480) leaving cols 27..32 empty.
+        let expectedAreaLit = litPixels(xRange: 210..<260, yRange: 0..<20)
+        let doubleShiftedRightEdgeLit = litPixels(xRange: 380..<475, yRange: 0..<20)
+        XCTAssertGreaterThan(expectedAreaLit, 10, "Expected `+ ~/` glyphs near cols 27..31")
+        XCTAssertEqual(doubleShiftedRightEdgeLit, 0, "ASCII glyphs after non-ASCII PS1 symbols must not double-shift to the right edge")
+    }
+
+    @MainActor
+    func testIosMarkdownBlockParityTablesHeadingsCalloutsDirectivesSvg() {
+        let md = """
+        ## Phase 2: started
+
+        | Area | Copied | State |
+        |---|:---:|---:|
+        | `jail/data` | 185 TiB | Finished |
+
+        :::note
+        Check `rsync --dry-run` before finishing.
+        :::
+
+        :::details Full log
+        Inside fold
+        :::
+
+        ```svg
+        <svg viewBox="0 0 200 100"><rect width="200" height="100" fill="var(--c1)"/></svg>
+        ```
+
+        ```mermaid
+        flowchart LR
+          A --> B
+        ```
+        """
+        let blocks = TspTextFormatter.parseMarkdownBlocks(md)
+        XCTAssertTrue(blocks.contains(where: {
+            if case let .prose(p, _) = $0 { return p.contains("## Phase 2") }
+            return false
+        }), "Expected heading prose block")
+        XCTAssertTrue(blocks.contains(where: {
+            if case let .table(headers, alignments, rows, _) = $0 {
+                return headers == ["Area", "Copied", "State"]
+                    && alignments == [.left, .center, .right]
+                    && rows.count == 1
+            }
+            return false
+        }), "Expected GFM table block with alignments")
+        XCTAssertTrue(blocks.contains(where: {
+            if case let .callout(kind, _, body, _) = $0 {
+                return kind == "note" && body.contains("rsync --dry-run")
+            }
+            return false
+        }), "Expected :::note callout block")
+        XCTAssertTrue(blocks.contains(where: {
+            if case let .directive(.details(summary, body), _) = $0 {
+                return summary == "Full log" && body.contains("Inside fold")
+            }
+            return false
+        }), "Expected :::details directive block")
+        XCTAssertTrue(blocks.contains(where: {
+            if case let .code(lang, code, _) = $0 {
+                return TspIosSvgHelper.isSvg(lang: lang, text: code)
+            }
+            return false
+        }), "Expected SVG code block")
+        XCTAssertTrue(blocks.contains(where: {
+            if case let .code(lang, code, _) = $0 {
+                return TspIosSvgHelper.isMermaid(lang: lang, text: code)
+            }
+            return false
+        }), "Expected Mermaid code block")
+
+        let resolvedSvg = TspIosSvgHelper.resolveThemeVariables(
+            in: #"<svg viewBox="0 0 320 160"><rect fill="var(--c1)" stroke="currentColor"/></svg>"#
+        )
+        XCTAssertTrue(resolvedSvg.contains(#"xmlns="http://www.w3.org/2000/svg""#))
+        XCTAssertTrue(resolvedSvg.contains("#6b9df2"))
+        XCTAssertFalse(resolvedSvg.contains("var(--c1)"))
+        XCTAssertFalse(resolvedSvg.contains("currentColor"))
+        XCTAssertEqual(TspIosSvgHelper.parseIntrinsicSize(from: resolvedSvg), CGSize(width: 320, height: 160))
+
+        // Verify ANSI SGR strips escape codes and produces clean text.
+        let ansiAttr = TspTextFormatter.attributedString(forAnsi: "\u{1B}[32mOK\u{1B}[0m done")
+        XCTAssertEqual(ansiAttr.string, "OK done")
+    }
+
+    @MainActor
+    func testWorkingRowCleanupAndElapsedFormatting() throws {
+        var nowMs: Double = 100_000
+        let session = TspSession(role: .mirror, nowMsProvider: { nowMs }, writePty: { _ in })
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s1","mode":"inline","listen":true}"#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: nil, updateSequence: 1, transient: false
+        ))
+        let frame = #"""
+        f;{"sf":"s1","s":1,"ops":[
+          ["add","dock","s1",null,{"id":"dock","k":"col","c":[
+            {"id":"w1","k":"row","p":{"role":"omp.working"},"c":[
+              {"id":"w1/s","k":"spinner","p":{"tone":"accent"}},
+              {"id":"w1/a","k":"elapsed","p":{"age":65000}},
+              {"id":"w1/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+              {"id":"w1/l","k":"shimmer","p":{"spans":[{"t":"Working..."}],"role":"omp.working.label"}}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(frame.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: 1, updateSequence: 2, transient: false
+        ))
+        let doc = try XCTUnwrap(session.activeSurface?.document)
+        let wFull = try XCTUnwrap(doc.node("w1"))
+        let age = try XCTUnwrap(doc.node("w1/a"))
+        let lbl = try XCTUnwrap(doc.node("w1/l"))
+
+        // 1. Working row with spinner + age + sep + label keeps all 4 and formats age.
+        XCTAssertEqual(TspIosElapsedView.formattedText(for: age, nowMs: nowMs), "1m 05s")
+        XCTAssertEqual(TspIosNodeView.cleanedWorkingChildren(for: wFull, in: doc).map(\.id), ["w1/s", "w1/a", "w1/sep", "w1/l"])
+
+        // 2. When elapsed is absent, leading `·` directly after spinner must be dropped (no `⠋ · Working...`).
+        wFull.children = ["w1/s", "w1/sep", "w1/l"]
+        XCTAssertEqual(TspIosNodeView.cleanedWorkingChildren(for: wFull, in: doc).map(\.id), ["w1/s", "w1/l"])
+
+        // 3. When label is empty, both `sep` and `label` are dropped.
+        lbl.props["spans"] = .array([])
+        wFull.children = ["w1/s", "w1/a", "w1/sep", "w1/l"]
+        XCTAssertEqual(TspIosNodeView.cleanedWorkingChildren(for: wFull, in: doc).map(\.id), ["w1/s", "w1/a"])
+
+        // 4. Stopped elapsed timer stays frozen.
+        nowMs += 50_000
+        let stopped = TspNode(id: "e/stop", kind: "elapsed", props: ["stopped": .number(12_300), "format": .string("clock")], parentId: nil, version: 1, nowMs: nowMs)
+        XCTAssertEqual(TspIosElapsedView.formattedText(for: stopped, nowMs: nowMs + 50_000), "0:12")
+    }
+
+    @MainActor
+    func testScrollBottomClampingNeverOvershootsIntoBlankViewport() {
+        // Content shorter than viewport clamps to -topInset (never negative/overshot).
+        XCTAssertEqual(
+            TspIosSurfaceView.clampedBottomOffsetY(contentHeight: 120, boundsHeight: 500, topInset: 0, bottomInset: 0),
+            0,
+            accuracy: 0.001
+        )
+        // Content taller than viewport clamps exactly to contentHeight - boundsHeight + bottomInset.
+        XCTAssertEqual(
+            TspIosSurfaceView.clampedBottomOffsetY(contentHeight: 1400, boundsHeight: 500, topInset: 0, bottomInset: 10),
+            910,
+            accuracy: 0.001
+        )
+    }
+
+    @MainActor
+    func testChecklistPhaseExtraction() {
+        let node = TspNode(
+            id: "cl",
+            kind: "checklist",
+            props: [
+                "phases": .array([
+                    .object([
+                        "title": .string("Phase 1"),
+                        "items": .array([
+                            .object(["label": .string("Audit"), "status": .string("done")]),
+                            .object(["label": .string("Fix"), "status": .string("active"), "note": .string("In progress")]),
+                        ]),
+                    ]),
+                ]),
+            ],
+            parentId: nil,
+            version: 1,
+            nowMs: 0
+        )
+        let phases = TspIosFullChecklistView.extractPhases(from: node)
+        XCTAssertEqual(phases.count, 1)
+        XCTAssertEqual(phases[0].title, "Phase 1")
+        XCTAssertEqual(phases[0].items.count, 2)
+        XCTAssertEqual(phases[0].items[0].status, "done")
+        XCTAssertEqual(phases[0].items[1].note, "In progress")
+    }
+
+    @MainActor
+    func testTspIosSurfaceViewRendersRichMarkdownThinkingAndWorkingWithoutBlanking() throws {
+        let pane = IosPaneModel(id: MuxPaneID(rawValue: UUID()))
+        let md = """
+        ## Phase 2: started
+
+        | Area | Copied | State |
+        |---|---|---|
+        | `jail/data` | 185 TiB | Finished |
+
+        :::note
+        All shards verified cleanly.
+        :::
+        """
+        let mdJSON = try String(data: JSONSerialization.data(withJSONObject: md, options: [.fragmentsAllowed]), encoding: .utf8)!
+        pane.handleTspApplied(
+            MuxTspApplied(
+                paneID: pane.id, surfaceID: "s1", incarnation: 1, producerSequence: nil,
+                updateSequence: 1, offset: 0, final: true, transient: false,
+                payload: Data(#"o;{"id":"s1","mode":"inline","listen":true,"title":"omp"}"#.utf8),
+                reset: nil, removedBlobIDs: nil
+            ),
+            payload: Data(#"o;{"id":"s1","mode":"inline","listen":true,"title":"omp"}"#.utf8)
+        )
+        let frameStr = #"""
+        f;{"sf":"s1","s":1,"ops":[
+          ["add","main","s1",null,{"id":"main","k":"col","c":[
+            {"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"m1","k":"md","p":{"text":\#(mdJSON)}},
+              {"id":"th","k":"section","p":{"role":"omp.thinking.live","collapsible":true,"collapsed":true},"c":[
+                {"id":"th/h","k":"row","p":{"key":"head","gap":"sm"},"c":[
+                  {"id":"th/s","k":"spinner","p":{"tone":"muted"}},
+                  {"id":"th/t","k":"text","p":{"spans":[{"t":"Thinking…","s":"muted"}]}},
+                  {"id":"th/e","k":"elapsed","p":{"age":14000}}
+                ]},
+                {"id":"th/b","k":"md","p":{"text":"Checking shard status"}}
+              ]}
+            ]}
+          ]}],
+          ["add","dock","s1",null,{"id":"dock","k":"col","c":[
+            {"id":"w","k":"row","p":{"role":"omp.working","gap":"sm"},"c":[
+              {"id":"w/s","k":"spinner","p":{"tone":"accent"}},
+              {"id":"w/e","k":"elapsed","p":{"age":65000}},
+              {"id":"w/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+              {"id":"w/l","k":"shimmer","p":{"spans":[{"t":"Working..."}],"role":"omp.working.label"}}
+            ]}
+          ]}]
+        ]}
+        """#
+        pane.handleTspApplied(
+            MuxTspApplied(
+                paneID: pane.id, surfaceID: "s1", incarnation: 1, producerSequence: 1,
+                updateSequence: 2, offset: 0, final: true, transient: false,
+                payload: Data(frameStr.utf8), reset: nil, removedBlobIDs: nil
+            ),
+            payload: Data(frameStr.utf8)
+        )
+
+        let host = UIHostingController(rootView: TspIosSurfaceView(
+            pane: pane,
+            tspRevision: pane.tspRevision,
+            isActivePane: true,
+            onResize: { _ in }
+        ))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 700))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        let renderer = UIGraphicsImageRenderer(bounds: host.view.bounds)
+        let snapshot = renderer.image { _ in
+            host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+        }
+        guard let cg = snapshot.cgImage, let data = cg.dataProvider?.data else {
+            XCTFail("Failed to snapshot TspIosSurfaceView")
+            return
+        }
+        let w = cg.width
+        let h = cg.height
+        let bpr = cg.bytesPerRow
+        let ptr = CFDataGetBytePtr(data)!
+        // Top 75% is the transcript scroll viewport above the dock; verify it rendered visible content (not blank black).
+        var lit = 0
+        for y in 0..<(h * 3 / 4) {
+            for x in 0..<w {
+                let i = y * bpr + x * 4
+                if ptr[i] > 40 || ptr[i + 1] > 40 || ptr[i + 2] > 40 {
+                    lit += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(lit, 500, "Transcript viewport must render visible markdown/table/callout content (not blank black)")
+        window.isHidden = true
+    }
 }
 
 // MARK: - Test Helpers
