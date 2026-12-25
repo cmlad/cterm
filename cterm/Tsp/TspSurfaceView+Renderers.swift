@@ -1940,6 +1940,7 @@ extension TspSurfaceView {
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 4
+        row.setHuggingPriority(.required, for: .horizontal)
         row.setHuggingPriority(.required, for: .vertical)
         let metaColor = TspPalette.dim
 
@@ -1964,9 +1965,15 @@ extension TspSurfaceView {
                     let pad = FlippedView()
                     pad.translatesAutoresizingMaskIntoConstraints = false
                     pad.addSubview(iconView)
+                    let idealW = pad.widthAnchor.constraint(equalToConstant: 20)
+                    idealW.priority = .defaultHigh
+                    let idealH = pad.heightAnchor.constraint(equalToConstant: 18)
+                    idealH.priority = .defaultHigh
                     NSLayoutConstraint.activate([
                         pad.widthAnchor.constraint(greaterThanOrEqualToConstant: 20),
                         pad.heightAnchor.constraint(greaterThanOrEqualToConstant: 18),
+                        idealW,
+                        idealH,
                         iconView.leadingAnchor.constraint(equalTo: pad.leadingAnchor),
                         iconView.trailingAnchor.constraint(lessThanOrEqualTo: pad.trailingAnchor),
                         iconView.centerYAnchor.constraint(equalTo: pad.centerYAnchor),

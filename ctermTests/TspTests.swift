@@ -4528,12 +4528,24 @@ f;{"sf":"s:1","s":1,"ops":[
             return nil
         }
 
-        // 1. Copy button hitbox is padded (>= 20x18) and dot separator is non-selectable.
+        // 1. Copy button hitbox is padded (20x18, not stretched across the row) and metadata stays left-aligned next to it.
         let copyBox = try XCTUnwrap(findView(id: "tsp:main/2/turn-usage/copy", in: view) as? TspInteractiveBox)
         XCTAssertGreaterThanOrEqual(copyBox.bounds.width, 20)
+        XCTAssertLessThanOrEqual(copyBox.bounds.width, 24)
         XCTAssertGreaterThanOrEqual(copyBox.bounds.height, 18)
+        XCTAssertLessThanOrEqual(copyBox.bounds.height, 22)
         let dotLabel = try XCTUnwrap(findView(id: "tsp:main/2/turn-usage/dot", in: view) as? TspSelectableLabel)
         XCTAssertFalse(dotLabel.isSelectable)
+        let copyRect = copyBox.convert(copyBox.bounds, to: view)
+        let dotRect = dotLabel.convert(dotLabel.bounds, to: view)
+        XCTAssertLessThanOrEqual(dotRect.minX - copyRect.maxX, 8, "turn usage metadata must stay left-aligned beside copy button")
+
+        let userCopyBox = try XCTUnwrap(findView(id: "tsp:main/1/tools/copy", in: view) as? TspInteractiveBox)
+        let userDotLabel = try XCTUnwrap(findView(id: "tsp:main/1/tools/dot", in: view) as? TspSelectableLabel)
+        XCTAssertLessThanOrEqual(userCopyBox.bounds.width, 24)
+        let userCopyRect = userCopyBox.convert(userCopyBox.bounds, to: view)
+        let userDotRect = userDotLabel.convert(userDotLabel.bounds, to: view)
+        XCTAssertLessThanOrEqual(userDotRect.minX - userCopyRect.maxX, 8, "user prompt tools must stay left-aligned beside copy button")
 
         // 2. Clicking copy-answer populates pasteboard immediately from the document AND emits action.
         let pb = NSPasteboard.general
