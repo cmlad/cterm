@@ -1715,6 +1715,48 @@ final class TspTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testInlineSymbolVerticalAlignmentInvariantAcrossLineSpacing() throws {
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 220, height: 120))
+        editor.textContainerInset = NSSize(width: 8, height: 8)
+        let baseFont = TspPalette.unscaledBodyFont(size: 14)
+
+        func baselineOffsetFromCenter(for text: String, iconIndex: Int) throws -> CGFloat {
+            editor.syncFromProgram(
+                surfaceId: "s:chip",
+                nodeId: "input",
+                text: text,
+                cursorUtf16: (text as NSString).length,
+                decor: [],
+                ghost: ""
+            )
+            let lm = try XCTUnwrap(editor.layoutManager)
+            let drawRect = try XCTUnwrap(editor.inlineSymbolDrawRect(forCharacterAt: iconIndex))
+            let glyphIdx = lm.glyphIndexForCharacter(at: iconIndex)
+            let lineRect = lm.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: nil)
+            let baseline = editor.textContainerOrigin.y + lineRect.minY + lm.location(forGlyphAt: glyphIdx).y
+            return baseline - drawRect.midY
+        }
+
+        // Single-line (last line, no lineSpacing)
+        let singleOffset = try baselineOffsetFromCenter(for: "dfad \u{F03E} #1 it go", iconIndex: 5)
+        // Hard newline below (non-last line includes lineSpacing = 4)
+        let multiLineTopOffset = try baselineOffsetFromCenter(for: "asd f \u{F03E} #1 it go\nasdfdasfasdf", iconIndex: 6)
+        // Soft-wrapped line (first line includes lineSpacing = 4, second line does not)
+        let wrappedText = "asd f \u{F03E} #1 it goes long enough to wrap onto the next line \u{F03E} #2"
+        let firstIdx = (wrappedText as NSString).range(of: "\u{F03E}").location
+        let lastIdx = (wrappedText as NSString).range(of: "\u{F03E}", options: .backwards).location
+        let wrappedFirstOffset = try baselineOffsetFromCenter(for: wrappedText, iconIndex: firstIdx)
+        let wrappedLastOffset = try baselineOffsetFromCenter(for: wrappedText, iconIndex: lastIdx)
+        // Skill icon on a non-last line
+        let skillOffset = try baselineOffsetFromCenter(for: "\u{F0EB} feature\nsecond line", iconIndex: 0)
+
+        let expected = baseFont.capHeight / 2
+        XCTAssertEqual(singleOffset, expected, accuracy: 0.01)
+        XCTAssertEqual(multiLineTopOffset, singleOffset, accuracy: 0.01, "Non-last line chip must not shift down due to lineSpacing")
+        XCTAssertEqual(wrappedFirstOffset, wrappedLastOffset, accuracy: 0.01, "Wrapped first-line chip must align identically to last-line chip")
+        XCTAssertEqual(skillOffset, expected, accuracy: 0.01)
+    }
 
     @MainActor
     func testBareExitCommandRewritesToSlashExitOnEnter() throws {

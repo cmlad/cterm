@@ -1818,10 +1818,17 @@ final class UiSnapshotTests: XCTestCase {
                 [],
                 "nd more"
             ),
+            (
+                "asd f \u{F03E} #1 it goes on\nasdfdasfasdf \u{F03E} #2 last line",
+                [],
+                ""
+            ),
         ]
 
         for c in cases {
-            let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 540, height: 38))
+            let isMultiLine = c.text.contains("\n")
+            let height: CGFloat = isMultiLine ? 62 : 38
+            let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 540, height: height))
             editor.translatesAutoresizingMaskIntoConstraints = false
             editor.drawsBackground = true
             editor.backgroundColor = TspPalette.cardBg
@@ -1836,12 +1843,12 @@ final class UiSnapshotTests: XCTestCase {
             )
             NSLayoutConstraint.activate([
                 editor.widthAnchor.constraint(equalToConstant: 540),
-                editor.heightAnchor.constraint(equalToConstant: 38),
+                editor.heightAnchor.constraint(equalToConstant: height),
             ])
             stack.addArrangedSubview(editor)
         }
 
-        let window = makeOffscreenWindow(width: 564, height: 162, contentView: stack)
+        let window = makeOffscreenWindow(width: 564, height: 236, contentView: stack)
         try renderAndAudit(name: "editor-ghost-baseline", view: stack, window: window)
     }
 

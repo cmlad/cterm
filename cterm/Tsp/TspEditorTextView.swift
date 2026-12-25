@@ -686,15 +686,49 @@ final class TspEditorTextView: NSTextView {
         NSImage.SymbolConfiguration(pointSize: inlineSymbolHeight(isSkill: isSkill), weight: isSkill ? .medium : .regular)
     }
 
-    /// Drawn icon width plus `inlineSymbolPadding` on each side.
-    private static func inlineSymbolAdvance(forUtf16 u: unichar) -> CGFloat? {
+    private static func inlineSymbolSize(forUtf16 u: unichar) -> NSSize? {
         guard let symName = TspTextFormatter.inlineSymbolName(forUtf16: u),
               let rawSym = NSImage(systemSymbolName: symName, accessibilityDescription: nil) else { return nil }
         let isSkill = (u == 0xF0EB)
         let img = rawSym.withSymbolConfiguration(inlineSymbolConfiguration(isSkill: isSkill)) ?? rawSym
         let h = inlineSymbolHeight(isSkill: isSkill)
         let w = img.size.height > 0 ? (img.size.width / img.size.height) * h : h
-        return w + inlineSymbolPadding * 2
+        return NSSize(width: w, height: h)
+    }
+
+    /// Drawn icon width plus `inlineSymbolPadding` on each side.
+    private static func inlineSymbolAdvance(forUtf16 u: unichar) -> CGFloat? {
+        guard let size = inlineSymbolSize(forUtf16: u) else { return nil }
+        return size.width + inlineSymbolPadding * 2
+    }
+
+    /// Computes the draw rect for an inline PUA icon anchored to its line's typographic baseline
+    /// (`capHeight / 2` above baseline) rather than `lineFragmentRect.midY`, which includes
+    /// `paragraphStyle.lineSpacing` on non-last lines and shifts icons downward once text wraps.
+    func inlineSymbolDrawRect(
+        forCharacterAt idx: Int,
+        baseFont: NSFont = TspPalette.unscaledBodyFont(size: 14)
+    ) -> NSRect? {
+        guard let lm = layoutManager, let tc = textContainer else { return nil }
+        let ns = string as NSString
+        guard idx >= 0, idx < ns.length else { return nil }
+        guard let size = Self.inlineSymbolSize(forUtf16: ns.character(at: idx)) else { return nil }
+        let charRange = NSRange(location: idx, length: 1)
+        lm.ensureLayout(forCharacterRange: charRange)
+        let glyphRange = lm.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
+        guard glyphRange.length > 0 else { return nil }
+        let origin = textContainerOrigin
+        let glyphRect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
+        let glyphIdx = glyphRange.location
+        let lineRect = lm.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: nil)
+        let lineBaseline = origin.y + lineRect.minY + lm.location(forGlyphAt: glyphIdx).y
+        let centerY = lineBaseline - baseFont.capHeight / 2
+        return NSRect(
+            x: origin.x + glyphRect.midX - size.width / 2,
+            y: centerY - size.height / 2,
+            width: size.width,
+            height: size.height
+        )
     }
 
     /// Kerns each hidden PUA icon glyph so its advance fits the SF Symbol `draw(_:)` paints over it;
@@ -719,34 +753,21 @@ final class TspEditorTextView: NSTextView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard let lm = layoutManager, let tc = textContainer else { return }
         let ns = string as NSString
-        let origin = textContainerOrigin
 
         if ns.length > 0 {
+            let baseFont = TspPalette.unscaledBodyFont(size: 14)
             for idx in 0..<ns.length {
                 let u = ns.character(at: idx)
                 guard let symName = TspTextFormatter.inlineSymbolName(forUtf16: u) else { continue }
-                let glyphRange = lm.glyphRange(forCharacterRange: NSRange(location: idx, length: 1), actualCharacterRange: nil)
-                guard glyphRange.length > 0 else { continue }
-                var rect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
-                rect.origin.x += origin.x
-                rect.origin.y += origin.y
-                guard rect.intersects(dirtyRect) else { continue }
+                guard let drawRect = inlineSymbolDrawRect(forCharacterAt: idx, baseFont: baseFont) else { continue }
+                guard drawRect.intersects(dirtyRect) else { continue }
                 guard let rawSym = NSImage(systemSymbolName: symName, accessibilityDescription: nil) else { continue }
                 let isSkill = (u == 0xF0EB)
                 let tint = decorColor(at: idx) ?? (isSkill ? TspPalette.skill : TspPalette.accent)
                 let cfg = Self.inlineSymbolConfiguration(isSkill: isSkill)
                     .applying(.init(paletteColors: [tint]))
                 let img = rawSym.withSymbolConfiguration(cfg) ?? rawSym
-                let h = Self.inlineSymbolHeight(isSkill: isSkill)
-                let w = img.size.height > 0 ? (img.size.width / img.size.height) * h : h
-                let drawRect = NSRect(
-                    x: rect.midX - w / 2,
-                    y: rect.midY - h / 2,
-                    width: w,
-                    height: h
-                )
                 img.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
             }
         }
