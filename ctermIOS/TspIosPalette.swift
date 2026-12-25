@@ -65,20 +65,50 @@ enum TspIosPalette {
         Color(uiColor: TspPalette.iconTint(forIcon: name, tone: tone, isSelected: isSelected))
     }
 
+    private struct FontCacheKey: Hashable {
+        let kind: UInt8
+        let sizeTenths: Int
+        let weightRaw: CGFloat
+    }
+
+    @MainActor private static var fontCache: [FontCacheKey: Font] = [:]
+
+    @MainActor
+    private static func cachedFont(kind: UInt8, size: CGFloat, weight: UIFont.Weight, make: () -> UIFont) -> Font {
+        let key = FontCacheKey(kind: kind, sizeTenths: Int((size * 10).rounded()), weightRaw: weight.rawValue)
+        if let hit = fontCache[key] { return hit }
+        let built = Font(make())
+        if fontCache.count > 128 { fontCache.removeAll(keepingCapacity: true) }
+        fontCache[key] = built
+        return built
+    }
+
+    @MainActor
     static func bodyFont(size: CGFloat = 15, weight: UIFont.Weight = .regular) -> Font {
-        Font(TspPalette.unscaledBodyFont(size: size, weight: weight))
+        cachedFont(kind: 0, size: size, weight: weight) {
+            TspPalette.unscaledBodyFont(size: size, weight: weight)
+        }
     }
 
+    @MainActor
     static func systemFont(size: CGFloat = 17, weight: UIFont.Weight = .regular) -> Font {
-        Font(TspPalette.withNerdFallback(UIFont.systemFont(ofSize: size, weight: weight)))
+        cachedFont(kind: 1, size: size, weight: weight) {
+            TspPalette.withNerdFallback(UIFont.systemFont(ofSize: size, weight: weight))
+        }
     }
 
+    @MainActor
     static func monoFont(size: CGFloat = 13, weight: UIFont.Weight = .regular) -> Font {
-        Font(TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: size, weight: weight)))
+        cachedFont(kind: 2, size: size, weight: weight) {
+            TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: size, weight: weight))
+        }
     }
 
+    @MainActor
     static func digitFont(size: CGFloat = 13, weight: UIFont.Weight = .regular) -> Font {
-        Font(UIFont.monospacedDigitSystemFont(ofSize: size, weight: weight))
+        cachedFont(kind: 3, size: size, weight: weight) {
+            UIFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+        }
     }
 
     /// Replaces Nerd Font PUA dollar/subscription glyphs (`U+F067A`, `U+F155`) that `omp` emits
@@ -208,13 +238,34 @@ enum TspIosPalette {
         return Text(raw).font(baseFont).foregroundStyle(color)
     }
 
+    private final class HighlightBox: NSObject {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+
+    @MainActor
+    private static let highlightCache: NSCache<NSString, HighlightBox> = {
+        let cache = NSCache<NSString, HighlightBox>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 8 * 1024 * 1024
+        return cache
+    }()
+
     /// Syntax-highlights source code using the shared `TspSyntaxHighlighter` into a SwiftUI `AttributedString`.
+    @MainActor
     static func highlightedCode(
         _ codeText: String,
         lang: String?,
         path: String? = nil,
         fontSize: CGFloat = 12.5
     ) -> AttributedString {
+        let shouldCache = codeText.utf8.count <= 65_536
+        let key: NSString? = shouldCache
+            ? "\(lang ?? "")\u{1}\(path ?? "")\u{1}\(Int((fontSize * 10).rounded()))\u{1}\(codeText)" as NSString
+            : nil
+        if let key, let cached = highlightCache.object(forKey: key) {
+            return cached.value
+        }
         let font = TspPalette.withNerdFallback(UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular))
         let attr = NSMutableAttributedString(
             string: codeText,
@@ -227,7 +278,11 @@ enum TspIosPalette {
             let spans = TspSyntaxHighlighter.spans(for: codeText, language: language)
             TspSyntaxHighlighter.apply(spans, to: attr)
         }
-        return AttributedString(attr)
+        let built = AttributedString(attr)
+        if let key {
+            highlightCache.setObject(HighlightBox(built), forKey: key, cost: max(1, codeText.utf8.count))
+        }
+        return built
     }
 }
 

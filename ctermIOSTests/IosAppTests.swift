@@ -1879,16 +1879,21 @@ final class IosAppTests: XCTestCase {
     @MainActor
     func testTabsListViewEmptyStateRendersHorizontalNewTabButton() async throws {
         let host = MuxPeerHost(id: "peer-empty", name: "Mac Studio", addrs: [], sshHost: nil)
-        let controller = TabsLoadController(
-            host: host,
-            loader: { [] }
-        )
-        await controller.load()
-        XCTAssertTrue(controller.hasLoadedOnce)
-        XCTAssertTrue(controller.tabs.isEmpty)
+        let serverEnd = try SocketPairHarness()
+        let client = MuxClient(peer: host)
+        client.peerDialer = { _ in serverEnd.clientDialResult() }
+        let session = IosWorkspaceSession(host: host, client: client)
+        session.connect()
+        _ = try await serverEnd.readControl()
+        try serverEnd.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: UUID(), build: "test", capabilities: nil))
+        _ = try await serverEnd.readControl()
+        try serverEnd.sendControl(.attachManifest(.empty, revision: 1))
+        try serverEnd.sendControl(.attachReady)
+        try await waitUntil { session.isReady }
+        XCTAssertTrue(session.allTabs.isEmpty)
 
         let root = NavigationStack {
-            TabsListView(host: host, controller: controller)
+            TabsListView(host: host, session: session)
         }
         .preferredColorScheme(.dark)
 
@@ -2287,6 +2292,370 @@ final class IosAppTests: XCTestCase {
         }
         XCTAssertGreaterThan(lit, 500, "Transcript viewport must render visible markdown/table/callout content (not blank black)")
         window.isHidden = true
+    }
+
+    @MainActor
+    func testLongConversationVirtualizesCellsAndBypassesMainOnDockKeystrokes() throws {
+        let pane = IosPaneModel(id: MuxPaneID(rawValue: UUID()))
+        let openPayload = Data(#"o;{"id":"s1","mode":"inline","listen":true,"title":"omp"}"#.utf8)
+        pane.handleTspApplied(
+            MuxTspApplied(
+                paneID: pane.id, surfaceID: "s1", incarnation: 1, producerSequence: nil,
+                updateSequence: 1, offset: 0, final: true, transient: false,
+                payload: openPayload, reset: nil, removedBlobIDs: nil
+            ),
+            payload: openPayload
+        )
+
+        // Build a 200-turn conversation with headings, markdown tables, code blocks, and callouts.
+        var mainChildren: [[String: Any]] = []
+        mainChildren.reserveCapacity(200)
+        for i in 0..<200 {
+            let md = """
+            ## Turn \(i)
+
+            | Metric | Value |
+            |---|---|
+            | Shards | \(i * 10) |
+
+            :::note
+            Status update for turn \(i) with `path/file\(i).swift:42`.
+            :::
+            """
+            mainChildren.append([
+                "id": "turn/\(i)",
+                "k": "col",
+                "p": ["role": i.isMultiple(of: 2) ? "omp.user" : "omp.assistant"],
+                "c": [
+                    ["id": "turn/\(i)/md", "k": "md", "p": ["text": md]],
+                ],
+            ])
+        }
+        let frameObj: [String: Any] = [
+            "sf": "s1",
+            "s": 1,
+            "ops": [
+                ["add", "main", "s1", NSNull(), ["id": "main", "k": "col", "c": mainChildren]],
+                ["add", "dock", "s1", NSNull(), ["id": "dock", "k": "col", "c": [
+                    ["id": "ed", "k": "editor", "p": ["text": "", "placeholder": "Message omp…"]],
+                ]]],
+            ],
+        ]
+        let frameJSON = try JSONSerialization.data(withJSONObject: frameObj)
+        var framePayload = Data("f;".utf8)
+        framePayload.append(frameJSON)
+        pane.handleTspApplied(
+            MuxTspApplied(
+                paneID: pane.id, surfaceID: "s1", incarnation: 1, producerSequence: 1,
+                updateSequence: 2, offset: 0, final: true, transient: false,
+                payload: framePayload, reset: nil, removedBlobIDs: nil
+            ),
+            payload: framePayload
+        )
+
+        let surface = try XCTUnwrap(pane.tspSession.activeSurface)
+        let doc = surface.document
+        let cache = TspIosMainRegionCache()
+        let mainVersion1 = doc.mainNode?.subtreeVersion ?? 0
+        let snap1 = cache.resolve(
+            surfaceID: surface.id,
+            mainVersion: mainVersion1,
+            foldVersion: pane.tspSession.localFoldVersion,
+            doc: doc,
+            session: pane.tspSession
+        )
+        XCTAssertEqual(snap1.rows.count, 200)
+        XCTAssertEqual(cache.recomputeCount, 1)
+        XCTAssertFalse(TspIosSurfaceView.hasBusyIndicatorFast(in: doc))
+
+        // Mount full surface in a 393x700 window and verify UITableView virtualization & zero UITextView in cells.
+        let host = UIHostingController(rootView: TspIosSurfaceView(
+            pane: pane,
+            tspRevision: pane.tspRevision,
+            isActivePane: true,
+            onResize: { _ in }
+        ))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 700))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        func findTableView(in view: UIView) -> TspIosTranscriptUITableView? {
+            if let tv = view as? TspIosTranscriptUITableView { return tv }
+            for sub in view.subviews {
+                if let hit = findTableView(in: sub) { return hit }
+            }
+            return nil
+        }
+        func countDescendants<T: UIView>(ofType: T.Type, in view: UIView) -> Int {
+            var total = (view is T) ? 1 : 0
+            for sub in view.subviews {
+                total += countDescendants(ofType: T.self, in: sub)
+            }
+            return total
+        }
+
+        let tableView = try XCTUnwrap(findTableView(in: host.view), "Expected native virtualized TspIosTranscriptUITableView")
+        XCTAssertEqual(tableView.numberOfRows(inSection: 0), 200)
+        XCTAssertGreaterThan(tableView.visibleCells.count, 0)
+        XCTAssertLessThan(tableView.visibleCells.count, 25, "Only viewport cells should be mounted, not all 200 turns")
+        XCTAssertEqual(countDescendants(ofType: UITextView.self, in: tableView), 0, "Transcript cells must use lightweight UILabels, not UITextViews")
+
+        // Simulate 50 rapid keystrokes in dock `editor`: `main` subtreeVersion must NOT change and cache must stay at 1 recompute.
+        let start = CFAbsoluteTimeGetCurrent()
+        var typed = ""
+        for k in 0..<50 {
+            typed.append("a")
+            let patchObj: [String: Any] = [
+                "sf": "s1",
+                "s": k + 2,
+                "ops": [
+                    ["set", "ed", ["text": typed, "cursor": typed.count]],
+                ],
+            ]
+            let pJSON = try JSONSerialization.data(withJSONObject: patchObj)
+            var pData = Data("f;".utf8)
+            pData.append(pJSON)
+            pane.handleTspApplied(
+                MuxTspApplied(
+                    paneID: pane.id, surfaceID: "s1", incarnation: 1, producerSequence: k + 2,
+                    updateSequence: UInt64(k + 3), offset: 0, final: true, transient: false,
+                    payload: pData, reset: nil, removedBlobIDs: nil
+                ),
+                payload: pData
+            )
+            let snap = cache.resolve(
+                surfaceID: surface.id,
+                mainVersion: doc.mainNode?.subtreeVersion ?? 0,
+                foldVersion: pane.tspSession.localFoldVersion,
+                doc: doc,
+                session: pane.tspSession
+            )
+            XCTAssertEqual(snap.rows.count, 200)
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertEqual(cache.recomputeCount, 1, "Dock-only keystrokes must never recompute main transcript region")
+        XCTAssertLessThan(elapsed, 0.5, "50 composer keystrokes on a 200-turn convo should complete rapidly")
+
+        window.isHidden = true
+    }
+
+    @MainActor
+    func testOmpSessionTitleExtractionAndComposerPlaceholderDedup() throws {
+        let pane = IosPaneModel(id: MuxPaneID(rawValue: UUID()))
+        let open = Data(#"o;{"id":"s1","mode":"inline","listen":true,"title":"omp"}"#.utf8)
+        pane.handleTspApplied(
+            MuxTspApplied(
+                paneID: pane.id, surfaceID: "s1", incarnation: 1, producerSequence: nil,
+                updateSequence: 1, offset: 0, final: true, transient: false,
+                payload: open, reset: nil, removedBlobIDs: nil
+            ),
+            payload: open
+        )
+        let frame = Data(#"""
+        f;{"sf":"s1","s":1,"ops":[
+          ["add","dock","s1",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"editor","p":{"placeholder":"\udb81\udde0 REVIEW: Implement design review with agent swarms","text":""}}
+          ]}]
+        ]}
+        """#.utf8)
+        pane.handleTspApplied(
+            MuxTspApplied(
+                paneID: pane.id, surfaceID: "s1", incarnation: 1, producerSequence: 1,
+                updateSequence: 2, offset: 0, final: true, transient: false,
+                payload: frame, reset: nil, removedBlobIDs: nil
+            ),
+            payload: frame
+        )
+        XCTAssertEqual(pane.displayTitle, "REVIEW: Implement design review with agent swarms")
+
+        let doc = try XCTUnwrap(pane.tspSession.activeSurface?.document)
+        let editorNode = try XCTUnwrap(doc.node("ed"))
+        let composer = TspIosComposerView(
+            surfaceID: "s1",
+            node: editorNode,
+            session: pane.tspSession,
+            isBusy: false,
+            embedded: true
+        )
+        XCTAssertEqual(composer.placeholder, "Message omp…")
+    }
+
+    @MainActor
+    func testHudSegLabelAndTurnMetaRowOrphanDotCleanup() throws {
+        let session = TspSession(role: .mirror, nowMsProvider: { 1000 }, writePty: { _ in })
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s1","mode":"inline","listen":true}"#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: nil, updateSequence: 1, transient: false
+        ))
+        let frame = Data(#"""
+        f;{"sf":"s1","s":1,"ops":[
+          ["add","main","s1",null,{"id":"main","k":"col","c":[
+            {"id":"u_tools","k":"row","p":{"role":"omp.user.tools"},"c":[
+              {"id":"u/copy","k":"icon","p":{"name":"copy","actions":{"click":"copy"}}},
+              {"id":"u/edit","k":"icon","p":{"name":"edit","actions":{"click":"edit"}}},
+              {"id":"u/sep","k":"text","p":{"text":"·"}},
+              {"id":"u/kbd","k":"kbd","p":{"keys":"⌥R"}}
+            ]},
+            {"id":"a_usage","k":"row","p":{"role":"omp.turn.usage"},"c":[
+              {"id":"a/copy","k":"icon","p":{"name":"copy"}},
+              {"id":"a/sep1","k":"text","p":{"text":"·"}},
+              {"id":"a/t","k":"text","p":{"text":"13.2s"}},
+              {"id":"a/sep2","k":"text","p":{"text":"·"}},
+              {"id":"a/tok","k":"text","p":{"text":"96K tok"}}
+            ]}
+          ]}],
+          ["add","dock","s1",null,{"id":"dock","k":"col","c":[
+            {"id":"seg_idle","k":"row","p":{"role":"omp.hud.seg"},"c":[
+              {"id":"seg_idle/i","k":"icon","p":{"name":"users"}}
+            ]},
+            {"id":"seg_busy","k":"row","p":{"role":"omp.hud.seg"},"c":[
+              {"id":"seg_busy/i","k":"icon","p":{"name":"users"}},
+              {"id":"seg_busy/c","k":"text","p":{"text":"2"}}
+            ]}
+          ]}]
+        ]}
+        """#.utf8)
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: frame, surfaceID: "s1", incarnation: 1, producerSequence: 1, updateSequence: 2, transient: false
+        ))
+        let doc = try XCTUnwrap(session.activeSurface?.document)
+
+        // Trailing `·` before hidden desktop `kbd` must be dropped from user prompt tools.
+        let userTools = try XCTUnwrap(doc.node("u_tools"))
+        XCTAssertEqual(TspIosTurnMetaRowView.cleanedChildren(for: userTools, in: doc).map(\.id), ["u/copy", "u/edit"])
+
+        // Separators between real items in assistant turn usage remain intact.
+        let assistantUsage = try XCTUnwrap(doc.node("a_usage"))
+        XCTAssertEqual(
+            TspIosTurnMetaRowView.cleanedChildren(for: assistantUsage, in: doc).map(\.id),
+            ["a/copy", "a/sep1", "a/t", "a/sep2", "a/tok"]
+        )
+
+        // HUD pills show readable labels matching macOS buildHudSeg.
+        let segIdle = try XCTUnwrap(doc.node("seg_idle"))
+        let segBusy = try XCTUnwrap(doc.node("seg_busy"))
+        XCTAssertEqual(TspIosHudSegView.resolvedLabel(for: segIdle, in: doc), "Agents")
+        XCTAssertEqual(TspIosHudSegView.resolvedLabel(for: segBusy, in: doc), "2 agents running")
+    }
+
+    @MainActor
+    func testNestedBulletListRendersAllLinesWithoutClipping() throws {
+        let md = """
+        ### Full Test Verification
+        - **Rust workspace** (`cargo test --workspace --quiet`): **1,071 passed**, 0 failed, 34 ignored across 34 suites.
+        - **Go modules** (`go test -count=1 ./...`):
+          - `go/falfs-object-gateway` — **passed**
+          - `go/falfs-meta-client` — **passed**
+          - `go/falfs-proxy` — **passed**
+        """
+        let attr = TspTextFormatter.attributedString(forMarkdown: md, sans: true, baseSize: 14)
+        let view = TspIosRichTextView()
+        view.applyAttributedString(attr)
+        let measured = view.measure(maxWidth: 365)
+        XCTAssertGreaterThan(measured.height, 140, "Multi-item nested list must measure full height without clipping trailing bullets")
+
+        view.frame = CGRect(origin: .zero, size: measured)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: measured, format: format).image { _ in
+            view.draw(view.bounds)
+        }
+        guard let cg = image.cgImage, let data = cg.dataProvider?.data else {
+            XCTFail("Failed to rasterize TspIosRichTextView")
+            return
+        }
+        let ptr = CFDataGetBytePtr(data)!
+        let bpr = cg.bytesPerRow
+        // Verify pixels exist on the final nested bullet line (bottom 22px, right of the bullet glyph at x > 60).
+        var bottomTextPixels = 0
+        for y in max(0, cg.height - 22)..<cg.height {
+            for x in 60..<cg.width {
+                let i = y * bpr + x * 4
+                if ptr[i + 3] > 30 {
+                    bottomTextPixels += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(bottomTextPixels, 20, "Final nested bullet text must render visibly, never an empty bullet")
+    }
+
+    @MainActor
+    func testHostScopedWorkspaceSessionContinuouslySyncsAllTabsForInstantSwitching() async throws {
+        let host = MuxPeerHost(id: "peer-sync", name: "Swarmbox", addrs: [], sshHost: nil)
+        let serverEnd = try SocketPairHarness()
+
+        let tab1 = MuxTabID()
+        let tab2 = MuxTabID()
+        let pane1 = MuxPaneID()
+        let pane2 = MuxPaneID()
+        let manifest = MuxWorkspaceManifest(
+            windows: [
+                MuxWindowManifest(
+                    id: MuxWindowID(),
+                    frame: MuxRect(x: 0, y: 0, width: 900, height: 600),
+                    tabs: [
+                        MuxTabManifest(id: tab1, customTitle: nil, root: .pane(pane1), focusedPaneID: pane1, zoomedPaneID: nil),
+                        MuxTabManifest(id: tab2, customTitle: "Deploy", root: .pane(pane2), focusedPaneID: pane2, zoomedPaneID: nil),
+                    ],
+                    selectedTabID: tab1,
+                    isQuickOmp: nil
+                ),
+            ],
+            activeWindowID: nil
+        )
+
+        let client = MuxClient(peer: host)
+        client.peerDialer = { _ in serverEnd.clientDialResult() }
+        let session = IosWorkspaceSession(host: host, client: client)
+        session.connect()
+
+        _ = try await serverEnd.readControl()
+        try serverEnd.sendControl(.serverHello(major: MuxProtocolVersion.major, instance: UUID(), build: "test", capabilities: nil))
+        _ = try await serverEnd.readControl()
+        try serverEnd.sendControl(.attachManifest(manifest, revision: 1))
+        // Bootstrap BOTH panes upfront while still in host browse mode (TabsListView).
+        for (pid, text) in [(pane1, "TAB_ONE_CONTENT\r\n"), (pane2, "TAB_TWO_CONTENT\r\n")] {
+            try serverEnd.sendControl(.paneBootstrapBegin(paneID: pid, generation: 1))
+            try serverEnd.sendControl(.paneReset(paneID: pid, generation: 1))
+            try serverEnd.sendControl(.paneBootstrapGrid(paneID: pid, generation: 1, size: .initial))
+            try serverEnd.sendPaneBytes(tag: .paneCheckpoint, paneID: pid, generation: 1, bytes: Data(text.utf8))
+            try serverEnd.sendControl(.paneBootstrapEnd(paneID: pid, generation: 1))
+        }
+        try serverEnd.sendControl(.attachReady)
+        try await waitUntil {
+            session.isReady && session.panes[pane1]?.isBootstrapped == true && session.panes[pane2]?.isBootstrapped == true
+        }
+
+        // Neither tab was dismissed in browse mode; both tabs are ready before tapping either one.
+        XCTAssertFalse(session.tabDismissedByServer)
+        XCTAssertEqual(session.allTabs.count, 2)
+        XCTAssertEqual(session.tabDisplayTitle(for: session.allTabs[1]), "Deploy")
+
+        // Open tab 1 -> instant content, then return to tabs list (clearActiveFocus) -> open tab 2 -> instant content.
+        session.selectTab(session.allTabs[0])
+        XCTAssertEqual(session.activePaneID, pane1)
+        XCTAssertTrue(session.activePane?.readViewportText().contains("TAB_ONE_CONTENT") == true)
+        XCTAssertTrue(session.canSelectNextTab)
+        XCTAssertFalse(session.canSelectPreviousTab)
+
+        session.clearActiveFocus()
+        XCTAssertTrue(session.isConnected)
+        XCTAssertTrue(session.isReady)
+
+        session.selectTab(session.allTabs[1])
+        XCTAssertEqual(session.activePaneID, pane2)
+        XCTAssertEqual(session.activeTabDisplayTitle, "Deploy")
+        XCTAssertTrue(session.activePane?.readViewportText().contains("TAB_TWO_CONTENT") == true)
+        XCTAssertTrue(session.canSelectPreviousTab)
+        XCTAssertFalse(session.canSelectNextTab)
+
+        // Prev tab button switches back to tab 1 immediately with preserved content.
+        session.selectAdjacentTab(delta: -1)
+        XCTAssertEqual(session.activePaneID, pane1)
+        XCTAssertTrue(session.activePane?.readViewportText().contains("TAB_ONE_CONTENT") == true)
     }
 }
 

@@ -13,6 +13,7 @@ final class TspIosWidgetState {
     var phaseFolds: [String: Bool] = [:]
     var thinkingStepOpen: [String: Bool] = [:]
     var expandedMarkText: String?
+    var selectableTextSheet: String?
     var copiedFeedbackText: String?
 
     private var copiedTask: Task<Void, Never>?
@@ -71,9 +72,7 @@ struct TspIosMarkdownContentView: View {
     let widgetState: TspIosWidgetState?
 
     var body: some View {
-        let blocks = TspTextFormatter.withMarkdownContext(context) {
-            TspTextFormatter.parseMarkdownBlocks(text)
-        }
+        let blocks = TspIosMarkdownCache.parsedBlocks(for: text, context: context)
         if blocks.isEmpty {
             EmptyView()
         } else {
@@ -130,14 +129,30 @@ struct TspIosMarkdownContentView: View {
     private func blockView(_ block: TspTextFormatter.MarkdownBlock) -> some View {
         switch block {
         case let .prose(prose, list):
-            let attr = TspTextFormatter.withMarkdownContext(context) {
-                let built = TspTextFormatter.attributedString(forMarkdown: prose, sans: true, baseSize: 14, list: list)
-                return thinking ? Self.restyledForThinking(built) : built
-            }
+            let attr = TspIosMarkdownCache.proseAttributedString(
+                prose: prose,
+                list: list,
+                thinking: thinking,
+                context: context,
+                restyleForThinking: Self.restyledForThinking
+            )
             TspIosAttributedText(
                 attributedString: attr,
                 onLinkTap: handleLink
             )
+            .contextMenu {
+                Button {
+                    UIPasteboard.general.string = TspTextFormatter.removingJoiners(attr.string)
+                    widgetState?.flashCopied("Copied")
+                } label: {
+                    Label("Copy Text", systemImage: "doc.on.doc")
+                }
+                Button {
+                    widgetState?.selectableTextSheet = TspTextFormatter.removingJoiners(attr.string)
+                } label: {
+                    Label("Select Text", systemImage: "text.cursor")
+                }
+            }
 
         case let .blockquote(quoteText, indent):
             blockquoteView(quoteText)
@@ -835,10 +850,106 @@ struct TspIosStaticCodeBlockView: View {
     }
 }
 
-// MARK: - Rich Attributed Text (`UITextView` backed for exact `NSAttributedString` fidelity)
+// MARK: - Bounded Markdown Parse & AttributedString Cache
 
-/// Renders `NSAttributedString` (including `NSTextAttachment` pills/SF Symbols, custom fonts,
-/// links, footnotes, and selectable text) cleanly inside SwiftUI with exact multi-line sizing.
+@MainActor
+enum TspIosMarkdownCache {
+    private final class BlocksBox: NSObject {
+        let blocks: [TspTextFormatter.MarkdownBlock]
+        init(_ blocks: [TspTextFormatter.MarkdownBlock]) { self.blocks = blocks }
+    }
+
+    private final class AttrBox: NSObject {
+        let attr: NSAttributedString
+        let hasLinks: Bool
+        init(_ attr: NSAttributedString) {
+            self.attr = attr
+            var found = false
+            attr.enumerateAttribute(.link, in: NSRange(location: 0, length: attr.length), options: []) { val, _, stop in
+                if val != nil {
+                    found = true
+                    stop.pointee = true
+                }
+            }
+            self.hasLinks = found
+        }
+    }
+
+    private static let blocksCache: NSCache<NSString, BlocksBox> = {
+        let c = NSCache<NSString, BlocksBox>()
+        c.countLimit = 384
+        c.totalCostLimit = 8 * 1024 * 1024
+        return c
+    }()
+
+    private static let proseCache: NSCache<NSString, AttrBox> = {
+        let c = NSCache<NSString, AttrBox>()
+        c.countLimit = 512
+        c.totalCostLimit = 12 * 1024 * 1024
+        return c
+    }()
+
+    static func parsedBlocks(
+        for text: String,
+        context: TspTextFormatter.MarkdownContext
+    ) -> [TspTextFormatter.MarkdownBlock] {
+        // Skip caching when marks are attached (marks carry per-node references); cache all standard markdown.
+        let cacheable = context.marks.isEmpty && text.utf8.count <= 65_536
+        let key: NSString? = cacheable ? "\(context.cwd ?? "")\u{1}\(text)" as NSString : nil
+        if let key, let hit = blocksCache.object(forKey: key) {
+            return hit.blocks
+        }
+        let parsed = TspTextFormatter.withMarkdownContext(context) {
+            TspTextFormatter.parseMarkdownBlocks(text)
+        }
+        if let key {
+            blocksCache.setObject(BlocksBox(parsed), forKey: key, cost: max(1, text.utf8.count))
+        }
+        return parsed
+    }
+
+    static func proseAttributedString(
+        prose: String,
+        list: TspTextFormatter.MarkdownListContext,
+        thinking: Bool,
+        context: TspTextFormatter.MarkdownContext,
+        restyleForThinking: (NSAttributedString) -> NSAttributedString
+    ) -> NSAttributedString {
+        let cacheable = context.marks.isEmpty && prose.utf8.count <= 65_536
+        let key: NSString? = cacheable
+            ? "\(list.hashValue)\u{1}\(thinking ? 1 : 0)\u{1}\(context.cwd ?? "")\u{1}\(prose)" as NSString
+            : nil
+        if let key, let hit = proseCache.object(forKey: key) {
+            return hit.attr
+        }
+        let built = TspTextFormatter.withMarkdownContext(context) {
+            let raw = TspTextFormatter.attributedString(forMarkdown: prose, sans: true, baseSize: 14, list: list)
+            return thinking ? restyleForThinking(raw) : raw
+        }
+        if let key {
+            proseCache.setObject(AttrBox(built), forKey: key, cost: max(1, prose.utf8.count))
+        }
+        return built
+    }
+
+    static func containsLinks(_ attr: NSAttributedString) -> Bool {
+        var found = false
+        attr.enumerateAttribute(.link, in: NSRange(location: 0, length: attr.length), options: []) { val, _, stop in
+            if val != nil {
+                found = true
+                stop.pointee = true
+            }
+        }
+        return found
+    }
+}
+
+// MARK: - Rich Attributed Text (`NSLayoutManager`-backed `UIView` for 120Hz scrolling + exact TextKit1 fidelity)
+
+/// Renders `NSAttributedString` (including `NSTextAttachment` pills/SF Symbols, `NSTextTab` list
+/// indents, custom fonts, links, footnotes, and paragraph spacing) via a lightweight `UIView`
+/// backed by TextKit 1 `NSLayoutManager` (matching macOS `NSTextView` pixel-for-pixel without
+/// `UITextView` overhead or `UILabel` tab-stop/height-clipping bugs).
 struct TspIosAttributedText: UIViewRepresentable {
     let attributedString: NSAttributedString
     var selectable: Bool = true
@@ -849,26 +960,27 @@ struct TspIosAttributedText: UIViewRepresentable {
         Coordinator(onLinkTap: onLinkTap)
     }
 
-    func makeUIView(context: Context) -> TspIosReadOnlyTextView {
-        let tv = TspIosReadOnlyTextView()
-        tv.isEditable = false
-        tv.isScrollEnabled = false
-        tv.isSelectable = selectable
-        tv.backgroundColor = .clear
-        tv.textContainerInset = .zero
-        tv.textContainer.lineFragmentPadding = 0
-        tv.textContainer.lineBreakMode = .byWordWrapping
-        tv.dataDetectorTypes = []
-        tv.linkTextAttributes = [:]
-        tv.delegate = context.coordinator
-        tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        tv.setContentHuggingPriority(.required, for: .vertical)
-        return tv
+    func makeUIView(context: Context) -> TspIosRichTextView {
+        let view = TspIosRichTextView()
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
+        view.linkTapRecognizer = tap
+        return view
     }
 
-    func updateUIView(_ uiView: TspIosReadOnlyTextView, context: Context) {
+    func updateUIView(_ uiView: TspIosRichTextView, context: Context) {
         context.coordinator.onLinkTap = onLinkTap
-        uiView.isSelectable = selectable
+        context.coordinator.textView = uiView
+
+        // Fast-path identity check: cached NSAttributedStrings return the exact same object instance.
+        if uiView.sourceAttributedString === attributedString && uiView.appliedAlignment == alignment {
+            let hasLinks = onLinkTap != nil && uiView.containsLinks
+            uiView.isUserInteractionEnabled = hasLinks
+            uiView.linkTapRecognizer?.isEnabled = hasLinks
+            return
+        }
+
         let prepared: NSAttributedString
         if let alignment {
             let copy = NSMutableAttributedString(attributedString: attributedString)
@@ -887,60 +999,163 @@ struct TspIosAttributedText: UIViewRepresentable {
         } else {
             prepared = attributedString
         }
-        if !uiView.attributedText.isEqual(to: prepared) {
-            uiView.attributedText = prepared
-            uiView.invalidateIntrinsicContentSize()
-        }
+
+        uiView.sourceAttributedString = attributedString
+        uiView.appliedAlignment = alignment
+        let hasLinks = uiView.applyAttributedString(prepared)
+        let interactive = onLinkTap != nil && hasLinks
+        uiView.isUserInteractionEnabled = interactive
+        uiView.linkTapRecognizer?.isEnabled = interactive
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: TspIosReadOnlyTextView, context: Context) -> CGSize? {
-        let width: CGFloat
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: TspIosRichTextView, context: Context) -> CGSize? {
         if let proposed = proposal.width, proposed.isFinite, proposed > 0 {
-            width = proposed
-        } else {
-            // Unconstrained horizontal measurement (e.g. inside horizontally scrollable table cell).
-            let fit = uiView.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
-            return CGSize(width: ceil(fit.width), height: ceil(max(1, fit.height)))
+            return uiView.measure(maxWidth: proposed)
         }
-        let fit = uiView.sizeThatFits(CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
-        return CGSize(width: min(width, ceil(fit.width)), height: ceil(max(1, fit.height)))
+        // Unconstrained horizontal measurement (e.g. inside horizontally scrollable table cell).
+        return uiView.measure(maxWidth: nil)
     }
 
-    final class Coordinator: NSObject, UITextViewDelegate {
+    final class Coordinator: NSObject {
         var onLinkTap: ((URL, String?) -> Bool)?
+        weak var textView: TspIosRichTextView?
 
         init(onLinkTap: ((URL, String?) -> Bool)?) {
             self.onLinkTap = onLinkTap
         }
 
-        func textView(
-            _ textView: UITextView,
-            primaryActionFor textItem: UITextItem,
-            defaultAction: UIAction
-        ) -> UIAction? {
-            guard case let .link(url) = textItem.content else {
-                return defaultAction
+        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended,
+                  let textView,
+                  let onLinkTap else { return }
+            let location = recognizer.location(in: textView)
+            if let (url, tip) = textView.link(at: location) {
+                _ = onLinkTap(url, tip)
             }
-            let tip: String? = {
-                let loc = textItem.range.location
-                guard loc >= 0, loc < textView.attributedText.length else { return nil }
-                return textView.attributedText.attribute(.tspToolTip, at: loc, effectiveRange: nil) as? String
-            }()
-            if let onLinkTap {
-                return UIAction { _ in
-                    _ = onLinkTap(url, tip)
-                }
-            }
-            return defaultAction
         }
     }
 }
 
-final class TspIosReadOnlyTextView: UITextView {
-    override func copy(_ sender: Any?) {
-        super.copy(sender)
-        if let s = UIPasteboard.general.string, s.contains(TspTextFormatter.wordJoiner) {
-            UIPasteboard.general.string = TspTextFormatter.removingJoiners(s)
+final class TspIosRichTextView: UIView {
+    weak var sourceAttributedString: NSAttributedString?
+    var appliedAlignment: NSTextAlignment?
+    var linkTapRecognizer: UITapGestureRecognizer?
+    private(set) var containsLinks = false
+
+    private let textStorage = NSTextStorage()
+    private let layoutManager = NSLayoutManager()
+    private let textContainer = NSTextContainer(size: .zero)
+    private var cachedSizes: [Int: CGSize] = [:]
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        contentMode = .redraw
+        textContainer.lineFragmentPadding = 0
+        textContainer.maximumNumberOfLines = 0
+        textContainer.lineBreakMode = .byWordWrapping
+        layoutManager.addTextContainer(textContainer)
+        textStorage.addLayoutManager(layoutManager)
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// Updates the underlying `NSTextStorage` if content changed and returns whether links exist.
+    @discardableResult
+    func applyAttributedString(_ attr: NSAttributedString) -> Bool {
+        if textStorage.length == attr.length,
+           textStorage.string == attr.string,
+           textStorage.isEqual(to: attr) {
+            return containsLinks
+        }
+        textStorage.setAttributedString(attr)
+        cachedSizes.removeAll(keepingCapacity: true)
+        containsLinks = TspIosMarkdownCache.containsLinks(attr)
+        invalidateIntrinsicContentSize()
+        setNeedsDisplay()
+        return containsLinks
+    }
+
+    func measure(maxWidth: CGFloat?) -> CGSize {
+        let bucket = maxWidth.map { Int($0.rounded()) } ?? -1
+        if let hit = cachedSizes[bucket] {
+            return hit
+        }
+        guard textStorage.length > 0 else {
+            return CGSize(width: 0, height: 1)
+        }
+        let targetWidth = maxWidth ?? 100_000
+        textContainer.size = CGSize(width: max(1, targetWidth), height: .greatestFiniteMagnitude)
+        layoutManager.ensureLayout(for: textContainer)
+        let used = layoutManager.usedRect(for: textContainer)
+        let width = maxWidth.map { min($0, ceil(used.width)) } ?? ceil(used.width)
+        let height = ceil(max(1, used.height))
+        let result = CGSize(width: width, height: height)
+        if cachedSizes.count > 8 { cachedSizes.removeAll(keepingCapacity: true) }
+        cachedSizes[bucket] = result
+        return result
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard textStorage.length > 0 else { return }
+        let targetWidth = max(1, bounds.width)
+        if abs(textContainer.size.width - targetWidth) > 0.5 || textContainer.size.height < bounds.height {
+            textContainer.size = CGSize(width: targetWidth, height: max(bounds.height, 100_000))
+            layoutManager.ensureLayout(for: textContainer)
+        }
+        let range = layoutManager.glyphRange(for: textContainer)
+        guard range.length > 0 else { return }
+        layoutManager.drawBackground(forGlyphRange: range, at: .zero)
+        layoutManager.drawGlyphs(forGlyphRange: range, at: .zero)
+    }
+
+    func link(at point: CGPoint) -> (URL, String?)? {
+        guard textStorage.length > 0 else { return nil }
+        let targetWidth = max(1, bounds.width)
+        if abs(textContainer.size.width - targetWidth) > 0.5 {
+            textContainer.size = CGSize(width: targetWidth, height: max(bounds.height, 100_000))
+            layoutManager.ensureLayout(for: textContainer)
+        }
+        let glyphIndex = layoutManager.glyphIndex(for: point, in: textContainer)
+        guard glyphIndex < layoutManager.numberOfGlyphs else { return nil }
+        let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1), in: textContainer)
+        guard glyphRect.insetBy(dx: -8, dy: -8).contains(point) else { return nil }
+        let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
+        guard charIndex < textStorage.length else { return nil }
+        let rawLink = textStorage.attribute(.link, at: charIndex, effectiveRange: nil)
+        let url: URL? = (rawLink as? URL) ?? (rawLink as? String).flatMap(URL.init(string:))
+        guard let url else { return nil }
+        let tip = textStorage.attribute(.tspToolTip, at: charIndex, effectiveRange: nil) as? String
+        return (url, tip)
+    }
+}
+
+/// Selectable `UITextView` presented on demand when the user taps "Select Text" on a markdown block.
+struct TspIosSelectableTextSheetView: UIViewRepresentable {
+    let text: String
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isScrollEnabled = true
+        tv.backgroundColor = TspPalette.canvasBg
+        tv.textColor = TspPalette.fg
+        tv.font = TspPalette.unscaledBodyFont(size: 14, weight: .regular)
+        tv.textContainerInset = UIEdgeInsets(top: 14, left: 14, bottom: 24, right: 14)
+        tv.text = text
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        if uiView.text != text {
+            uiView.text = text
         }
     }
 }

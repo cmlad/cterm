@@ -8,12 +8,18 @@ final class IosPaneModel: Identifiable {
     let id: MuxPaneID
     private(set) var size: MuxPaneSize
     private(set) var title: String?
+    private(set) var ompSessionTitle: String?
     private(set) var executableBasename: String?
     private(set) var exitedStatus: Int32?
     var isExited: Bool { exitedStatus != nil }
     private(set) var terminalRevision: UInt64 = 0
     private(set) var tspRevision: UInt64 = 0
+    private(set) var hasActiveTspSurface = false
     private(set) var isBootstrapped = false
+
+    @ObservationIgnored let mainRegionCache = TspIosMainRegionCache()
+    @ObservationIgnored var transcriptHeightCache: [String: CGFloat] = [:]
+    @ObservationIgnored var transcriptHeightCacheWidth: CGFloat = 0
 
     @ObservationIgnored private var bootstrapGeneration: UInt64 = 0
     @ObservationIgnored private var isBootstrapping = false
@@ -61,6 +67,7 @@ final class IosPaneModel: Identifiable {
 
         self.tspSession.onUpdate = { [weak self] in
             guard let self, !self.isApplyingAtomicBootstrap else { return }
+            self.syncActiveTspSurfaceFlag()
             self.tspRevision &+= 1
         }
         self.tspSession.onTitleChange = { [weak self] newTitle in
@@ -86,6 +93,13 @@ final class IosPaneModel: Identifiable {
     }
 
     var displayTitle: String {
+        if let sessionTitle = ompSessionTitle, !sessionTitle.isEmpty {
+            return sessionTitle
+        }
+        let cleanedTitle = Self.cleanedSessionTitle(title)
+        if let cleanedTitle, !cleanedTitle.isEmpty, cleanedTitle.lowercased() != "omp" {
+            return cleanedTitle
+        }
         if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return title
         }
@@ -93,6 +107,65 @@ final class IosPaneModel: Identifiable {
             return exe
         }
         return "Terminal"
+    }
+
+    /// Strips decorative Nerd Font / Private Use Area glyphs and trims whitespace from a session title
+    /// or composer placeholder.
+    static func cleanedSessionTitle(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let stripped = String(raw.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            let isPrivateUse = (0xE000...0xF8FF).contains(v)
+                || (0xF0000...0xFFFFD).contains(v)
+                || (0x100000...0x10FFFD).contains(v)
+            return !isPrivateUse && TspPalette.nerdSymbolNames[v] == nil
+        }).trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? nil : stripped
+    }
+
+    /// Returns `true` for generic input cues that shouldn't be promoted to a tab title.
+    static func isGenericComposerPlaceholder(_ cleaned: String) -> Bool {
+        let lower = cleaned.lowercased()
+        return lower.isEmpty
+            || lower == "omp"
+            || lower.hasPrefix("message omp")
+            || lower.hasPrefix("ask ")
+            || lower == "ask…"
+            || lower == "ask..."
+            || lower == "search…"
+            || lower == "search..."
+            || lower.hasPrefix("type a message")
+            || lower.hasPrefix("send a message")
+    }
+
+    /// Extracts the omp session title from the active TSP surface (non-generic `surface.title` or
+    /// the dock composer `editor`'s `placeholder`, which omp populates with the session title).
+    static func extractOmpSessionTitle(from surface: TspSurface?) -> String? {
+        guard let surface else { return nil }
+        if let surfaceTitle = cleanedSessionTitle(surface.title),
+           surfaceTitle.lowercased() != "omp",
+           !isGenericComposerPlaceholder(surfaceTitle) {
+            return surfaceTitle
+        }
+        guard let dock = surface.document.dockNode else { return nil }
+        var queue: [TspNode] = [dock]
+        var idx = 0
+        while idx < queue.count {
+            let current = queue[idx]
+            idx += 1
+            if current.kind == "editor" || current.kind == "input" {
+                if let cleaned = cleanedSessionTitle(current.props["placeholder"]?.textValue),
+                   !isGenericComposerPlaceholder(cleaned) {
+                    return cleaned
+                }
+            }
+            for cid in current.children {
+                if let child = surface.document.node(cid), !child.isHidden {
+                    queue.append(child)
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - Bootstrap
@@ -194,10 +267,23 @@ final class IosPaneModel: Identifiable {
         }
         isApplyingAtomicBootstrap = false
 
+        syncActiveTspSurfaceFlag()
         isBootstrapped = true
         terminalRevision &+= 1
         tspRevision &+= 1
         onBootstrapReady?(generation)
+    }
+
+    private func syncActiveTspSurfaceFlag() {
+        let surface = tspSession.activeSurface
+        let active = surface != nil
+        if hasActiveTspSurface != active {
+            hasActiveTspSurface = active
+        }
+        let nextSessionTitle = Self.extractOmpSessionTitle(from: surface)
+        if ompSessionTitle != nextSessionTitle {
+            ompSessionTitle = nextSessionTitle
+        }
     }
 
     // MARK: - Live Updates
@@ -251,8 +337,12 @@ final class IosPaneModel: Identifiable {
             pendingBootstrapTspUpdates.append((update, payload))
             return
         }
+        let revBefore = tspRevision
         applyTspUpdate(update, payload: payload)
-        tspRevision &+= 1
+        syncActiveTspSurfaceFlag()
+        if tspRevision == revBefore {
+            tspRevision &+= 1
+        }
     }
 
     private func applyTspUpdate(_ update: MuxTspApplied, payload: Data) {

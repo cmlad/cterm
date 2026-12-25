@@ -66,6 +66,15 @@ struct TspIosNodeView: View {
                 isBusy: isBusy,
                 widgetState: widgetState
             )
+        } else if role == "omp.hud.seg" {
+            TspIosHudSegView(
+                node: node,
+                document: document,
+                surfaceID: surfaceID,
+                session: session,
+                isBusy: isBusy,
+                widgetState: widgetState
+            )
         } else if role == "omp.hud.jobs" && node.kind == "col" {
             TspIosHudJobsView(
                 node: node,
@@ -1491,7 +1500,7 @@ private struct TspIosIconView: View {
 
 /// Shared metadata/action footer for both user prompts (`omp.user.tools`) and assistant turns
 /// (`omp.turn.usage`), matching macOS `TspSurfaceView.buildTurnMetaRow` (`dim`, `12pt` text, `11.5pt` icons).
-private struct TspIosTurnMetaRowView: View {
+struct TspIosTurnMetaRowView: View {
     let node: TspNode
     let document: TspDocument
     let surfaceID: String
@@ -1499,11 +1508,42 @@ private struct TspIosTurnMetaRowView: View {
     let isBusy: Bool
     var widgetState: TspIosWidgetState? = nil
 
+    private static func isSeparator(_ child: TspNode) -> Bool {
+        guard child.kind == "text" else { return false }
+        let t = (child.props["text"]?.textValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return t == "·" || t == "•" || t == "⋅"
+    }
+
+    /// Filters visible children and drops orphan leading, trailing, or consecutive `·` separators
+    /// (for instance when a desktop-only `kbd` shortcut badge after `·` is hidden on iOS).
+    static func cleanedChildren(for node: TspNode, in document: TspDocument) -> [TspNode] {
+        let visible = node.children.compactMap { document.node($0) }.filter { child in
+            guard TspIosNodeView.hasVisibleContent(child, in: document, inDock: false) else { return false }
+            if child.kind == "text" {
+                let text = (child.props["text"]?.textValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return !text.isEmpty
+            }
+            return true
+        }
+        var result: [TspNode] = []
+        result.reserveCapacity(visible.count)
+        for child in visible {
+            if isSeparator(child) {
+                if result.isEmpty || isSeparator(result[result.count - 1]) {
+                    continue
+                }
+            }
+            result.append(child)
+        }
+        while let last = result.last, isSeparator(last) {
+            result.removeLast()
+        }
+        return result
+    }
+
     var body: some View {
         let metaColor = TspIosPalette.dim
-        let children = node.children.compactMap { document.node($0) }.filter {
-            TspIosNodeView.hasVisibleContent($0, in: document, inDock: false)
-        }
+        let children = Self.cleanedChildren(for: node, in: document)
         HStack(alignment: .center, spacing: 6) {
             ForEach(children, id: \.id) { child in
                 let clickAction = child.props["actions"]?["click"]?.stringValue ?? child.props["action"]?.stringValue

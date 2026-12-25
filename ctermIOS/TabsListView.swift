@@ -115,31 +115,36 @@ struct TabsListView: View {
     let host: MuxPeerHost
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var controller: TabsLoadController
-    @State private var selectedTab: HostTabSummary?
+    @State private var workspaceSession: IosWorkspaceSession
+    @State private var isShowingPane = false
+    @State private var pendingOpenCreatedTab = false
 
-    init(host: MuxPeerHost, controller: TabsLoadController? = nil) {
+    init(host: MuxPeerHost, session: IosWorkspaceSession? = nil) {
         self.host = host
-        self._controller = State(initialValue: controller ?? TabsLoadController(host: host))
+        self._workspaceSession = State(initialValue: session ?? IosWorkspaceSession(host: host))
+    }
+
+    private var tabs: [MuxTabManifest] {
+        workspaceSession.allTabs
     }
 
     var body: some View {
         Group {
-            if !controller.isLoading && !controller.hasLoadedOnce && controller.errorMessage == nil {
+            if workspaceSession.isDisplaced {
                 ScrollView {
                     ContentUnavailableView {
-                        Label("Not Connected", systemImage: "arrow.clockwise")
+                        Label("Disconnected", systemImage: "person.2.slash")
                     } description: {
-                        Text("Connection to \(host.name) was paused before tabs loaded.")
+                        Text("Another session took over \(host.name).")
                     } actions: {
-                        Button("Load Tabs") {
-                            controller.triggerLoad()
+                        Button("Reconnect") {
+                            workspaceSession.reattach()
                         }
                         .buttonStyle(.borderedProminent)
                     }
                     .containerRelativeFrame([.horizontal, .vertical])
                 }
-            } else if !controller.isLoading && controller.tabs.isEmpty && controller.errorMessage == nil {
+            } else if workspaceSession.isReady && tabs.isEmpty && workspaceSession.errorMessage == nil {
                 ScrollView {
                     ContentUnavailableView {
                         Label("No Open Tabs", systemImage: "macwindow")
@@ -152,48 +157,49 @@ struct TabsListView: View {
                             Label("New Tab", systemImage: "plus")
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(controller.isCreatingTab)
+                        .disabled(workspaceSession.isMutatingStructure)
                     }
                     .containerRelativeFrame([.horizontal, .vertical])
                 }
             } else {
                 List {
-                    if let errorMessage = controller.errorMessage, !errorMessage.isEmpty {
+                    if let errorMessage = workspaceSession.errorMessage, !errorMessage.isEmpty {
                         Section {
                             VStack(alignment: .leading, spacing: 8) {
                                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                                     .font(.footnote)
                                     .foregroundStyle(TspIosPalette.error)
                                 Button("Retry") {
-                                    controller.triggerLoad()
+                                    workspaceSession.reconnect()
                                 }
                                 .font(.footnote.weight(.semibold))
                             }
                         }
                     }
 
-                    if controller.isLoading && controller.tabs.isEmpty {
+                    if !workspaceSession.isReady && tabs.isEmpty && workspaceSession.errorMessage == nil {
                         HStack(spacing: 10) {
                             ProgressView()
                             Text("Connecting to \(host.name)…")
                                 .foregroundStyle(.secondary)
                         }
-                    } else if !controller.tabs.isEmpty {
+                    } else if !tabs.isEmpty {
                         Section("Tabs") {
-                            ForEach(controller.tabs) { tab in
+                            ForEach(tabs, id: \.id) { tab in
+                                let paneCount = tab.root.paneIDs.count
                                 Button {
-                                    controller.cancel()
-                                    selectedTab = tab
+                                    workspaceSession.selectTab(tab)
+                                    isShowingPane = true
                                 } label: {
                                     HStack {
                                         VStack(alignment: .leading, spacing: 2) {
                                             TspIosPalette.richText(
-                                                tab.title,
+                                                workspaceSession.tabDisplayTitle(for: tab),
                                                 font: TspIosPalette.systemFont(size: 17, weight: .medium),
                                                 color: .primary
                                             )
                                             .lineLimit(1)
-                                            Text(tab.paneIDs.count == 1 ? "1 pane" : "\(tab.paneIDs.count) panes")
+                                            Text(paneCount == 1 ? "1 pane" : "\(paneCount) panes")
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
@@ -217,48 +223,44 @@ struct TabsListView: View {
                 Button {
                     createNewTab()
                 } label: {
-                    if controller.isCreatingTab {
+                    if workspaceSession.isCreatingTab {
                         ProgressView()
                     } else {
                         Image(systemName: "plus")
                     }
                 }
-                .disabled(controller.isCreatingTab)
+                .disabled(!workspaceSession.isReady || workspaceSession.isMutatingStructure || workspaceSession.isDisplaced)
                 .accessibilityLabel("New Tab")
             }
         }
-        .navigationDestination(item: $selectedTab) { tab in
-            PanePagerView(
-                host: host,
-                initialTabID: tab.id,
-                initialPaneID: tab.focusedPaneID
-            )
-        }
-        .refreshable {
-            await controller.load()
+        .navigationDestination(isPresented: $isShowingPane) {
+            PanePagerView(session: workspaceSession)
         }
         .onAppear {
-            if selectedTab == nil {
-                controller.triggerLoad()
-            }
+            workspaceSession.connect()
         }
         .onDisappear {
-            controller.cancel()
+            // Only tear down the host-scoped connection when leaving the host back to HostsListView,
+            // never when pushing into PanePagerView (keeps all tabs/panes continuously synced!).
+            if !isShowingPane {
+                workspaceSession.detachAndClose()
+            }
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background {
-                controller.cancel()
-            } else if newPhase == .active && selectedTab == nil {
-                controller.resumeIfNeeded()
+            workspaceSession.handleScenePhase(newPhase)
+        }
+        .onChange(of: workspaceSession.isCreatingTab) { wasCreating, isCreating in
+            if wasCreating && !isCreating && pendingOpenCreatedTab {
+                pendingOpenCreatedTab = false
+                if workspaceSession.hasExplicitTabSelection && workspaceSession.currentTab != nil {
+                    isShowingPane = true
+                }
             }
         }
     }
 
     private func createNewTab() {
-        Task {
-            if let created = await controller.createTab() {
-                selectedTab = created
-            }
-        }
+        pendingOpenCreatedTab = true
+        workspaceSession.createTab()
     }
 }

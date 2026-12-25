@@ -13,7 +13,7 @@ struct TspIosSurfaceView: View {
     @State private var lastCellW: Double = 8
     @State private var lastCellH: Double = 17
     @State private var widgetState = TspIosWidgetState()
-    @State private var scrollController = TspIosScrollPinController()
+    @State private var transcriptController = TspIosTranscriptController()
 
     var body: some View {
         let _ = tspRevision
@@ -25,128 +25,99 @@ struct TspIosSurfaceView: View {
             let foldVersion = pane.tspSession.localFoldVersion
             let blobVersion = pane.tspSession.blobVersion
             let mainVersion = doc.mainNode?.subtreeVersion ?? tspRevision
-            let isBusy = hasBusyIndicator(in: doc)
-            let layout = Self.layoutRegions(in: doc)
+            let mainSnapshot = pane.mainRegionCache.resolve(
+                surfaceID: presentedSurfaceID,
+                mainVersion: mainVersion,
+                foldVersion: foldVersion,
+                doc: doc,
+                session: pane.tspSession
+            )
+            let dockLayout = Self.dockAndLayerRegions(in: doc)
+            let layout = RootLayout(
+                scrollIDs: mainSnapshot.scrollIDs,
+                dockIDs: dockLayout.dockIDs,
+                inlineOverlayIDs: dockLayout.inlineOverlayIDs,
+                overlayIDs: dockLayout.overlayIDs,
+                toastIDs: dockLayout.toastIDs
+            )
+            let isBusy = Self.hasBusyIndicatorFast(in: doc)
             let transientTarget = Self.resolveTransientScroll(in: doc, layout: layout)
 
             ZStack(alignment: .bottom) {
                 TspIosPalette.canvasBg.ignoresSafeArea()
 
                 VStack(spacing: 0) {
-                    ScrollViewReader { proxy in
-                        ZStack(alignment: .bottomTrailing) {
-                            ScrollView(.vertical) {
-                                // Use eager `VStack` with `Equatable` row wrappers instead of `LazyVStack`:
-                                // `LazyVStack` + repeated `proxy.scrollTo` while streaming/working frequently
-                                // diverges estimated heights and unmounts visible rows (blank black viewport).
-                                VStack(alignment: .leading, spacing: 0) {
-                                    ForEach(Array(layout.scrollIDs.enumerated()), id: \.element) { idx, childID in
-                                        let gap = Self.bottomSpacing(
-                                            at: idx,
-                                            in: layout.scrollIDs,
-                                            doc: doc,
-                                            session: pane.tspSession
-                                        )
-                                        let childSubtreeVersion = doc.node(childID)?.subtreeVersion ?? 0
-                                        EquatableView(content: TspIosMainItemRow(
-                                            nodeID: childID,
-                                            subtreeVersion: childSubtreeVersion,
-                                            foldVersion: foldVersion,
-                                            blobVersion: blobVersion,
-                                            bottomGap: gap,
-                                            document: doc,
-                                            surfaceID: surface.id,
-                                            session: pane.tspSession,
-                                            widgetState: widgetState
-                                        ))
-                                        .id(childID)
-                                    }
-                                    Color.clear
-                                        .frame(height: 1)
-                                        .id("__tsp_bottom_anchor__")
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(
-                                    TspIosScrollIntrospector(
-                                        controller: scrollController,
-                                        pinnedToBottom: $pinnedToBottom,
-                                        mainVersion: mainVersion,
-                                        foldVersion: foldVersion,
-                                        blobVersion: blobVersion
-                                    )
-                                )
-                            }
-                            .scrollDismissesKeyboard(.immediately)
-                            .simultaneousGesture(
-                                DragGesture(minimumDistance: 6).onChanged { value in
-                                    if value.translation.height > 6 && abs(value.translation.height) > abs(value.translation.width) {
-                                        Self.dismissKeyboard()
-                                    }
-                                }
-                            )
-                            .background(
-                                PresentationAckHook(
-                                    isActivePane: isActivePane,
+                    ZStack(alignment: .bottomTrailing) {
+                        TspIosTranscriptTableView(
+                            pane: pane,
+                            rows: mainSnapshot.rows,
+                            surfaceID: presentedSurfaceID,
+                            mainVersion: mainVersion,
+                            foldVersion: foldVersion,
+                            blobVersion: blobVersion,
+                            document: doc,
+                            session: pane.tspSession,
+                            widgetState: widgetState,
+                            controller: transcriptController,
+                            pinnedToBottom: $pinnedToBottom
+                        )
+                        .background(
+                            PresentationAckHook(
+                                isActivePane: isActivePane,
+                                surfaceID: presentedSurfaceID,
+                                incarnation: presentedIncarnation,
+                                sequence: presentedSequence
+                            ) {
+                                guard isActivePane else { return }
+                                _ = Self.executePresentationAndAck(
+                                    session: pane.tspSession,
                                     surfaceID: presentedSurfaceID,
                                     incarnation: presentedIncarnation,
-                                    sequence: presentedSequence
-                                ) {
-                                    guard isActivePane else { return }
-                                    let consumed = Self.executePresentationAndAck(
-                                        session: pane.tspSession,
-                                        surfaceID: presentedSurfaceID,
-                                        incarnation: presentedIncarnation,
-                                        sequence: presentedSequence,
-                                        transientTarget: transientTarget,
-                                        pinnedToBottom: pinnedToBottom,
-                                        cols: lastReportedCols,
-                                        cellW: lastCellW,
-                                        cellH: lastCellH,
-                                        performScroll: { action in
-                                            switch action {
-                                            case .reveal(let id):
-                                                withAnimation(.easeOut(duration: 0.15)) {
-                                                    proxy.scrollTo(id, anchor: .center)
-                                                }
-                                            case .top(let id):
-                                                pinnedToBottom = false
-                                                proxy.scrollTo(id, anchor: .top)
-                                            case .bottom:
-                                                pinnedToBottom = true
-                                                scrollController.scrollToBottomIfNeeded(
-                                                    mainVersion: mainVersion,
-                                                    foldVersion: foldVersion,
-                                                    blobVersion: blobVersion,
-                                                    force: transientTarget == .bottom
-                                                )
-                                            case .node(let id):
-                                                proxy.scrollTo(id, anchor: .center)
-                                            }
+                                    sequence: presentedSequence,
+                                    transientTarget: transientTarget,
+                                    pinnedToBottom: pinnedToBottom,
+                                    cols: lastReportedCols,
+                                    cellW: lastCellW,
+                                    cellH: lastCellH,
+                                    performScroll: { action in
+                                        switch action {
+                                        case .reveal(let id):
+                                            transcriptController.scrollToNode(id: id, position: .middle, animated: true)
+                                        case .top(let id):
+                                            pinnedToBottom = false
+                                            transcriptController.scrollToNode(id: id, position: .top, animated: false)
+                                        case .bottom:
+                                            pinnedToBottom = true
+                                            transcriptController.scrollToBottomIfNeeded(
+                                                mainVersion: mainVersion,
+                                                foldVersion: foldVersion,
+                                                blobVersion: blobVersion,
+                                                force: transientTarget == .bottom
+                                            )
+                                        case .node(let id):
+                                            transcriptController.scrollToNode(id: id, position: .middle, animated: false)
                                         }
-                                    )
-                                    _ = consumed
-                                }
-                            )
-
-                            if !pinnedToBottom {
-                                Button {
-                                    pinnedToBottom = true
-                                    scrollController.scrollToBottom(animated: true)
-                                } label: {
-                                    Label("Latest", systemImage: "arrow.down")
-                                        .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(TspIosPalette.overlayBg)
-                                        .foregroundStyle(TspIosPalette.fg)
-                                        .clipShape(Capsule())
-                                        .overlay(Capsule().stroke(TspIosPalette.border, lineWidth: 1))
-                                }
-                                .buttonStyle(.plain)
-                                .padding(12)
+                                    }
+                                )
                             }
+                        )
+
+                        if !pinnedToBottom {
+                            Button {
+                                pinnedToBottom = true
+                                transcriptController.scrollToBottom(animated: true)
+                            } label: {
+                                Label("Latest", systemImage: "arrow.down")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(TspIosPalette.overlayBg)
+                                    .foregroundStyle(TspIosPalette.fg)
+                                    .clipShape(Capsule())
+                                    .overlay(Capsule().stroke(TspIosPalette.border, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(12)
                         }
                     }
 
@@ -248,31 +219,51 @@ struct TspIosSurfaceView: View {
                 )
             ) {
                 NavigationStack {
-                    ScrollView {
-                        Text(widgetState.expandedMarkText ?? "")
-                            .font(TspIosPalette.monoFont(size: 12.5))
-                            .foregroundStyle(TspIosPalette.fg)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
-                    }
-                    .background(TspIosPalette.canvasBg)
-                    .navigationTitle("Expanded Text")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("Copy") {
-                                if let text = widgetState.expandedMarkText {
-                                    UIPasteboard.general.string = text
+                    TspIosSelectableTextSheetView(text: widgetState.expandedMarkText ?? "")
+                        .ignoresSafeArea(edges: .bottom)
+                        .navigationTitle("Expanded Text")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("Copy") {
+                                    if let text = widgetState.expandedMarkText {
+                                        UIPasteboard.general.string = text
+                                    }
+                                }
+                            }
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("Done") {
+                                    widgetState.expandedMarkText = nil
                                 }
                             }
                         }
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("Done") {
-                                widgetState.expandedMarkText = nil
+                }
+            }
+            .sheet(
+                isPresented: Binding(
+                    get: { widgetState.selectableTextSheet != nil },
+                    set: { if !$0 { widgetState.selectableTextSheet = nil } }
+                )
+            ) {
+                NavigationStack {
+                    TspIosSelectableTextSheetView(text: widgetState.selectableTextSheet ?? "")
+                        .ignoresSafeArea(edges: .bottom)
+                        .navigationTitle("Select Text")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("Copy All") {
+                                    if let text = widgetState.selectableTextSheet {
+                                        UIPasteboard.general.string = text
+                                    }
+                                }
+                            }
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("Done") {
+                                    widgetState.selectableTextSheet = nil
+                                }
                             }
                         }
-                    }
                 }
             }
             .onGeometryChange(for: CGSize.self) { proxy in
@@ -360,8 +351,6 @@ struct TspIosSurfaceView: View {
               surface.id == surfaceID,
               surface.incarnation == incarnation,
               surface.highestAppliedUpdateSequence == sequence else {
-            // A newer frame or surface superseded this callback; do not execute stale scrolls,
-            // clear newer transient requests, or acknowledge a superseded sequence.
             return false
         }
         let consumed: Bool
@@ -404,16 +393,10 @@ struct TspIosSurfaceView: View {
         return consumed
     }
 
-    static func layoutRegions(in doc: TspDocument) -> RootLayout {
+    static func dockAndLayerRegions(in doc: TspDocument) -> RootLayout {
         var layout = RootLayout()
         let hasRegions = doc.mainNode != nil || doc.dockNode != nil || doc.layerNode != nil
         if hasRegions {
-            if let main = doc.mainNode, !main.isHidden {
-                layout.scrollIDs = main.children.filter { id in
-                    guard let n = doc.node(id) else { return false }
-                    return TspIosNodeView.hasVisibleContent(n, in: doc, inDock: false)
-                }
-            }
             if let dock = doc.dockNode, !dock.isHidden {
                 layout.dockIDs = dock.children.filter { id in
                     guard let n = doc.node(id) else { return false }
@@ -434,8 +417,6 @@ struct TspIosSurfaceView: View {
             }
             return layout
         }
-
-        // Fallback for non-standard documents without main/dock/layer region nodes.
         for childID in doc.root.children {
             guard let child = doc.node(childID), !child.isHidden else { continue }
             let layer = child.props["layer"]?.stringValue
@@ -446,7 +427,34 @@ struct TspIosSurfaceView: View {
                 layout.overlayIDs.append(childID)
             } else if role == "dock" || child.kind == "editor" || child.kind == "input" {
                 layout.dockIDs.append(childID)
-            } else if TspIosNodeView.hasVisibleContent(child, in: doc, inDock: false) {
+            }
+        }
+        return layout
+    }
+
+    static func layoutRegions(in doc: TspDocument) -> RootLayout {
+        var layout = dockAndLayerRegions(in: doc)
+        let hasRegions = doc.mainNode != nil || doc.dockNode != nil || doc.layerNode != nil
+        if hasRegions {
+            if let main = doc.mainNode, !main.isHidden {
+                layout.scrollIDs = main.children.filter { id in
+                    guard let n = doc.node(id) else { return false }
+                    return TspIosNodeView.hasVisibleContent(n, in: doc, inDock: false)
+                }
+            }
+            return layout
+        }
+
+        for childID in doc.root.children {
+            guard let child = doc.node(childID), !child.isHidden else { continue }
+            let layer = child.props["layer"]?.stringValue
+            let role = child.role
+            if child.kind == "toast" || layer == "toast"
+                || child.kind == "overlay" || child.kind == "picker" || layer == "modal" || layer == "overlay"
+                || role == "dock" || child.kind == "editor" || child.kind == "input" {
+                continue
+            }
+            if TspIosNodeView.hasVisibleContent(child, in: doc, inDock: false) {
                 layout.scrollIDs.append(childID)
             }
         }
@@ -509,108 +517,132 @@ struct TspIosSurfaceView: View {
         max(-topInset, contentHeight - boundsHeight + bottomInset)
     }
 
-    private func hasBusyIndicator(in doc: TspDocument) -> Bool {
-        doc.nodes.values.contains { !$0.isHidden && ($0.kind == "spinner" || $0.kind == "shimmer") }
-    }
-
-    private static func dismissKeyboard() {
-        UIApplication.shared.sendAction(
-            #selector(UIResponder.resignFirstResponder),
-            to: nil,
-            from: nil,
-            for: nil
-        )
+    /// O(dock + active tail) busy check — avoids scanning 10,000+ historical nodes on every keystroke.
+    static func hasBusyIndicatorFast(in doc: TspDocument) -> Bool {
+        func subtreeHasBusy(_ nodeID: String, depth: Int) -> Bool {
+            guard depth < 12, let node = doc.node(nodeID), !node.isHidden else { return false }
+            if node.kind == "spinner" || node.kind == "shimmer" {
+                return true
+            }
+            for childID in node.children {
+                if subtreeHasBusy(childID, depth: depth + 1) {
+                    return true
+                }
+            }
+            return false
+        }
+        if let dock = doc.dockNode, !dock.isHidden {
+            if subtreeHasBusy(dock.id, depth: 0) { return true }
+        }
+        if let main = doc.mainNode, !main.isHidden {
+            for childID in main.children.suffix(4).reversed() {
+                if subtreeHasBusy(childID, depth: 0) { return true }
+            }
+            return false
+        }
+        // Fallback for non-region docs (small test surfaces).
+        for childID in doc.root.children.suffix(8).reversed() {
+            if subtreeHasBusy(childID, depth: 0) { return true }
+        }
+        return false
     }
 }
 
-/// Equatable wrapper around each top-level `main` node so unchanged historical turns skip SwiftUI
-/// re-evaluation while the active turn or dock streams rapidly.
-private struct TspIosMainItemRow: View, Equatable {
-    let nodeID: String
+// MARK: - Incremental `main` Region Cache (O(1) on Dock-Only Updates)
+
+struct TspIosTranscriptRowItem: Equatable {
+    let id: String
     let subtreeVersion: UInt64
-    let foldVersion: UInt64
-    let blobVersion: UInt64
     let bottomGap: CGFloat
-    let document: TspDocument
-    let surfaceID: String
-    let session: TspSession
-    let widgetState: TspIosWidgetState
+}
 
-    static func == (lhs: TspIosMainItemRow, rhs: TspIosMainItemRow) -> Bool {
-        lhs.nodeID == rhs.nodeID
-            && lhs.subtreeVersion == rhs.subtreeVersion
-            && lhs.foldVersion == rhs.foldVersion
-            && lhs.blobVersion == rhs.blobVersion
-            && lhs.bottomGap == rhs.bottomGap
-            && lhs.surfaceID == rhs.surfaceID
+@MainActor
+final class TspIosMainRegionCache {
+    struct Snapshot {
+        let scrollIDs: [String]
+        let rows: [TspIosTranscriptRowItem]
     }
 
-    var body: some View {
-        TspIosNodeView(
-            nodeID: nodeID,
-            subtreeVersion: subtreeVersion,
-            document: document,
-            surfaceID: surfaceID,
-            session: session,
-            isBusy: false,
-            widgetState: widgetState
-        )
-        .padding(.bottom, bottomGap)
+    private var lastSurfaceID: String = ""
+    private var lastMainVersion: UInt64 = .max
+    private var lastFoldVersion: UInt64 = .max
+    private var visibilityCache: [String: (subtreeVersion: UInt64, visible: Bool)] = [:]
+    private var cachedSnapshot = Snapshot(scrollIDs: [], rows: [])
+    private(set) var recomputeCount: Int = 0
+
+    func resolve(
+        surfaceID: String,
+        mainVersion: UInt64,
+        foldVersion: UInt64,
+        doc: TspDocument,
+        session: TspSession
+    ) -> Snapshot {
+        if surfaceID == lastSurfaceID && mainVersion == lastMainVersion && foldVersion == lastFoldVersion {
+            return cachedSnapshot
+        }
+        if surfaceID != lastSurfaceID {
+            visibilityCache.removeAll(keepingCapacity: true)
+        }
+        lastSurfaceID = surfaceID
+        lastMainVersion = mainVersion
+        lastFoldVersion = foldVersion
+        recomputeCount += 1
+
+        let rawChildren: [String]
+        if doc.mainNode != nil || doc.dockNode != nil || doc.layerNode != nil {
+            rawChildren = (doc.mainNode?.isHidden == false) ? (doc.mainNode?.children ?? []) : []
+        } else {
+            rawChildren = doc.root.children.filter { cid in
+                guard let child = doc.node(cid), !child.isHidden else { return false }
+                let layer = child.props["layer"]?.stringValue
+                let role = child.role
+                return !(child.kind == "toast" || layer == "toast"
+                    || child.kind == "overlay" || child.kind == "picker" || layer == "modal" || layer == "overlay"
+                    || role == "dock" || child.kind == "editor" || child.kind == "input")
+            }
+        }
+
+        var visibleIDs: [String] = []
+        visibleIDs.reserveCapacity(rawChildren.count)
+        for cid in rawChildren {
+            guard let node = doc.node(cid) else { continue }
+            let visible: Bool
+            if let hit = visibilityCache[cid], hit.subtreeVersion == node.subtreeVersion {
+                visible = hit.visible
+            } else {
+                visible = TspIosNodeView.hasVisibleContent(node, in: doc, inDock: false)
+                visibilityCache[cid] = (node.subtreeVersion, visible)
+            }
+            if visible {
+                visibleIDs.append(cid)
+            }
+        }
+
+        if visibilityCache.count > rawChildren.count * 2 + 64 {
+            let live = Set(rawChildren)
+            visibilityCache = visibilityCache.filter { live.contains($0.key) }
+        }
+
+        var rows: [TspIosTranscriptRowItem] = []
+        rows.reserveCapacity(visibleIDs.count)
+        for idx in visibleIDs.indices {
+            let cid = visibleIDs[idx]
+            let ver = doc.node(cid)?.subtreeVersion ?? 0
+            let gap = TspIosSurfaceView.bottomSpacing(at: idx, in: visibleIDs, doc: doc, session: session)
+            rows.append(TspIosTranscriptRowItem(id: cid, subtreeVersion: ver, bottomGap: gap))
+        }
+
+        let snap = Snapshot(scrollIDs: visibleIDs, rows: rows)
+        cachedSnapshot = snap
+        return snap
     }
 }
 
-/// Tracks the enclosing `UIScrollView` to keep bottom-pinning clamped, responsive to content/bounds
-/// changes (keyboard, streaming growth, async diagrams), and completely free of `LazyVStack` blanking.
+// MARK: - Native UIKit Virtualized Transcript (`UITableView` + `UIHostingConfiguration`)
+
 @MainActor
-final class TspIosScrollPinController {
-    weak var scrollView: UIScrollView?
-    var onPinnedChanged: ((Bool) -> Void)?
-    var isPinned = true
-
-    private var lastAppliedVersions: (UInt64, UInt64, UInt64)?
-    private var isProgrammaticScroll = false
-    private var offsetObs: NSKeyValueObservation?
-    private var sizeObs: NSKeyValueObservation?
-    private var boundsObs: NSKeyValueObservation?
-
-    func attach(to scrollView: UIScrollView) {
-        guard self.scrollView !== scrollView else { return }
-        detach()
-        self.scrollView = scrollView
-
-        offsetObs = scrollView.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
-            Task { @MainActor [weak self, weak sv] in
-                guard let self, let sv, !self.isProgrammaticScroll else { return }
-                self.handleScrollOffsetChanged(sv)
-            }
-        }
-        sizeObs = scrollView.observe(\.contentSize, options: [.new]) { [weak self] sv, _ in
-            Task { @MainActor [weak self, weak sv] in
-                guard let self, let sv else { return }
-                if self.isPinned && !sv.isTracking && !sv.isDecelerating {
-                    self.applyBottomOffset(sv, animated: false)
-                }
-            }
-        }
-        boundsObs = scrollView.observe(\.bounds, options: [.new]) { [weak self] sv, _ in
-            Task { @MainActor [weak self, weak sv] in
-                guard let self, let sv else { return }
-                if self.isPinned && !sv.isTracking && !sv.isDecelerating {
-                    self.applyBottomOffset(sv, animated: false)
-                }
-            }
-        }
-    }
-
-    func detach() {
-        offsetObs?.invalidate()
-        sizeObs?.invalidate()
-        boundsObs?.invalidate()
-        offsetObs = nil
-        sizeObs = nil
-        boundsObs = nil
-        scrollView = nil
-    }
+final class TspIosTranscriptController {
+    weak var coordinator: TspIosTranscriptTableView.Coordinator?
 
     func scrollToBottomIfNeeded(
         mainVersion: UInt64,
@@ -618,119 +650,455 @@ final class TspIosScrollPinController {
         blobVersion: UInt64,
         force: Bool
     ) {
-        let versions = (mainVersion, foldVersion, blobVersion)
-        if !force, let last = lastAppliedVersions, last == versions {
-            return
-        }
-        lastAppliedVersions = versions
-        guard let sv = scrollView, !sv.isTracking else { return }
-        applyBottomOffset(sv, animated: false)
+        coordinator?.scrollToBottomIfNeeded(
+            mainVersion: mainVersion,
+            foldVersion: foldVersion,
+            blobVersion: blobVersion,
+            force: force
+        )
     }
 
     func scrollToBottom(animated: Bool) {
-        isPinned = true
-        guard let sv = scrollView else { return }
-        applyBottomOffset(sv, animated: animated)
+        coordinator?.scrollToBottom(animated: animated)
     }
 
-    private func handleScrollOffsetChanged(_ sv: UIScrollView) {
-        let insets = sv.adjustedContentInset
-        let maxY = TspIosSurfaceView.clampedBottomOffsetY(
-            contentHeight: sv.contentSize.height,
-            boundsHeight: sv.bounds.height,
-            topInset: insets.top,
-            bottomInset: insets.bottom
+    func scrollToNode(id: String, position: UITableView.ScrollPosition, animated: Bool) {
+        coordinator?.scrollToNode(id: id, position: position, animated: animated)
+    }
+}
+
+struct TspIosTranscriptTableView: UIViewRepresentable {
+    let pane: IosPaneModel
+    let rows: [TspIosTranscriptRowItem]
+    let surfaceID: String
+    let mainVersion: UInt64
+    let foldVersion: UInt64
+    let blobVersion: UInt64
+    let document: TspDocument
+    let session: TspSession
+    let widgetState: TspIosWidgetState
+    let controller: TspIosTranscriptController
+    @Binding var pinnedToBottom: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            pane: pane,
+            surfaceID: surfaceID,
+            document: document,
+            session: session,
+            widgetState: widgetState
         )
-        let distanceFromBottom = maxY - sv.contentOffset.y
-        if sv.isTracking || sv.isDragging {
-            if distanceFromBottom > 36 && isPinned {
+    }
+
+    func makeUIView(context: Context) -> TspIosTranscriptUITableView {
+        let tableView = TspIosTranscriptUITableView(frame: .zero, style: .plain)
+        tableView.backgroundColor = .clear
+        tableView.separatorStyle = .none
+        tableView.allowsSelection = false
+        tableView.keyboardDismissMode = .interactive
+        tableView.showsVerticalScrollIndicator = true
+        tableView.showsHorizontalScrollIndicator = false
+        tableView.contentInset = UIEdgeInsets(top: 10, left: 0, bottom: 10, right: 0)
+        tableView.contentInsetAdjustmentBehavior = .never
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.estimatedRowHeight = 64
+        tableView.sectionHeaderHeight = 0
+        tableView.sectionFooterHeight = 0
+        tableView.estimatedSectionHeaderHeight = 0
+        tableView.estimatedSectionFooterHeight = 0
+        tableView.tableHeaderView = UIView(frame: CGRect(x: 0, y: 0, width: 0, height: CGFloat.leastNonzeroMagnitude))
+        tableView.tableFooterView = UIView(frame: CGRect(x: 0, y: 0, width: 0, height: CGFloat.leastNonzeroMagnitude))
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: Coordinator.cellID)
+        tableView.dataSource = context.coordinator
+        tableView.delegate = context.coordinator
+
+        let coord = context.coordinator
+        coord.tableView = tableView
+        controller.coordinator = coord
+        coord.onPinnedChanged = { newPinned in
+            if pinnedToBottom != newPinned {
+                pinnedToBottom = newPinned
+            }
+        }
+        tableView.onBoundsChanged = { [weak coord] oldSize, newSize in
+            coord?.handleTableBoundsChanged(from: oldSize, to: newSize)
+        }
+        coord.applyUpdate(
+            rows: rows,
+            surfaceID: surfaceID,
+            mainVersion: mainVersion,
+            foldVersion: foldVersion,
+            blobVersion: blobVersion,
+            document: document,
+            session: session,
+            widgetState: widgetState,
+            isPinned: pinnedToBottom
+        )
+        return tableView
+    }
+
+    func updateUIView(_ uiView: TspIosTranscriptUITableView, context: Context) {
+        let coord = context.coordinator
+        controller.coordinator = coord
+        coord.onPinnedChanged = { newPinned in
+            if pinnedToBottom != newPinned {
+                pinnedToBottom = newPinned
+            }
+        }
+        coord.applyUpdate(
+            rows: rows,
+            surfaceID: surfaceID,
+            mainVersion: mainVersion,
+            foldVersion: foldVersion,
+            blobVersion: blobVersion,
+            document: document,
+            session: session,
+            widgetState: widgetState,
+            isPinned: pinnedToBottom
+        )
+    }
+
+    static func dismantleUIView(_ uiView: TspIosTranscriptUITableView, coordinator: Coordinator) {
+        uiView.onBoundsChanged = nil
+        uiView.dataSource = nil
+        uiView.delegate = nil
+        coordinator.tableView = nil
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITableViewDataSource, UITableViewDelegate {
+        static let cellID = "tspRow"
+
+        weak var tableView: TspIosTranscriptUITableView?
+        var onPinnedChanged: ((Bool) -> Void)?
+
+        private var rows: [TspIosTranscriptRowItem] = []
+        private var surfaceID: String
+        private var document: TspDocument
+        private var session: TspSession
+        private var widgetState: TspIosWidgetState
+
+        private var appliedMainVersion: UInt64 = .max
+        private var appliedFoldVersion: UInt64 = .max
+        private var appliedBlobVersion: UInt64 = .max
+        private var lastScrolledVersions: (UInt64, UInt64, UInt64)?
+
+        private weak var pane: IosPaneModel?
+        private var isPinned = true
+        private var isProgrammaticScroll = false
+
+        private var heightCache: [String: CGFloat] {
+            get { pane?.transcriptHeightCache ?? [:] }
+            set { pane?.transcriptHeightCache = newValue }
+        }
+
+        init(
+            pane: IosPaneModel,
+            surfaceID: String,
+            document: TspDocument,
+            session: TspSession,
+            widgetState: TspIosWidgetState
+        ) {
+            self.pane = pane
+            self.surfaceID = surfaceID
+            self.document = document
+            self.session = session
+            self.widgetState = widgetState
+        }
+
+        func applyUpdate(
+            rows newRows: [TspIosTranscriptRowItem],
+            surfaceID newSurfaceID: String,
+            mainVersion: UInt64,
+            foldVersion: UInt64,
+            blobVersion: UInt64,
+            document newDocument: TspDocument,
+            session newSession: TspSession,
+            widgetState newWidgetState: TspIosWidgetState,
+            isPinned newPinned: Bool
+        ) {
+            self.isPinned = newPinned
+
+            // O(1) fast-path: dock-only updates (typing on keyboard, working timer, cost, context)
+            // never touch `main` — do zero table work!
+            if newSurfaceID == surfaceID
+                && mainVersion == appliedMainVersion
+                && foldVersion == appliedFoldVersion
+                && blobVersion == appliedBlobVersion {
+                return
+            }
+
+            let oldRows = self.rows
+            let surfaceChanged = newSurfaceID != surfaceID
+            let foldOrBlobChanged = foldVersion != appliedFoldVersion || blobVersion != appliedBlobVersion
+
+            self.surfaceID = newSurfaceID
+            self.document = newDocument
+            self.session = newSession
+            self.widgetState = newWidgetState
+            self.appliedMainVersion = mainVersion
+            self.appliedFoldVersion = foldVersion
+            self.appliedBlobVersion = blobVersion
+            self.rows = newRows
+
+            if surfaceChanged {
+                heightCache.removeAll(keepingCapacity: true)
+                lastScrolledVersions = nil
+            }
+
+            guard let tableView else { return }
+
+            if surfaceChanged || oldRows.isEmpty || newRows.isEmpty {
+                UIView.performWithoutAnimation {
+                    tableView.reloadData()
+                    tableView.layoutIfNeeded()
+                }
+                if isPinned && !tableView.isTracking {
+                    pinToBottomNow(tableView, animated: false)
+                }
+                return
+            }
+
+            // Case 1: Identical ID list — streaming/updating one or a few existing rows in place.
+            if oldRows.count == newRows.count && zip(oldRows, newRows).allSatisfy({ $0.id == $1.id }) {
+                for idx in newRows.indices where foldOrBlobChanged || oldRows[idx] != newRows[idx] {
+                    heightCache.removeValue(forKey: newRows[idx].id)
+                }
+                var needsHeightUpdate = false
+                for indexPath in tableView.indexPathsForVisibleRows ?? [] {
+                    let idx = indexPath.row
+                    guard idx < newRows.count else { continue }
+                    if foldOrBlobChanged || oldRows[idx] != newRows[idx] {
+                        if let cell = tableView.cellForRow(at: indexPath) {
+                            cell.contentConfiguration = makeConfiguration(for: newRows[idx])
+                            needsHeightUpdate = true
+                        }
+                    }
+                }
+                if needsHeightUpdate {
+                    UIView.performWithoutAnimation {
+                        tableView.beginUpdates()
+                        tableView.endUpdates()
+                    }
+                    if isPinned && !tableView.isTracking && !tableView.isDecelerating {
+                        pinToBottomNow(tableView, animated: false)
+                    }
+                }
+                return
+            }
+
+            // Case 2: Append-only — new turn or tool row added at the bottom of the transcript.
+            if newRows.count > oldRows.count
+                && zip(oldRows, newRows.prefix(oldRows.count)).allSatisfy({ $0.id == $1.id }) {
+                let insertedPaths = (oldRows.count..<newRows.count).map { IndexPath(row: $0, section: 0) }
+                UIView.performWithoutAnimation {
+                    // Refresh any visible pre-existing row whose version or bottomGap changed (e.g. previous last row).
+                    for indexPath in tableView.indexPathsForVisibleRows ?? [] {
+                        let idx = indexPath.row
+                        guard idx < oldRows.count else { continue }
+                        if foldOrBlobChanged || oldRows[idx] != newRows[idx] {
+                            tableView.cellForRow(at: indexPath)?.contentConfiguration = makeConfiguration(for: newRows[idx])
+                        }
+                    }
+                    tableView.insertRows(at: insertedPaths, with: .none)
+                }
+                if isPinned && !tableView.isTracking && !tableView.isDecelerating {
+                    pinToBottomNow(tableView, animated: false)
+                }
+                return
+            }
+
+            // Case 3: Structural change (compaction, rewind, filter) — clean full reload.
+            UIView.performWithoutAnimation {
+                tableView.reloadData()
+                tableView.layoutIfNeeded()
+            }
+            if isPinned && !tableView.isTracking && !tableView.isDecelerating {
+                pinToBottomNow(tableView, animated: false)
+            }
+        }
+
+        func handleTableBoundsChanged(from oldSize: CGSize, to newSize: CGSize) {
+            guard let tableView else { return }
+            if abs(oldSize.width - newSize.width) > 1 {
+                heightCache.removeAll(keepingCapacity: true)
+            }
+            if abs(oldSize.height - newSize.height) > 1,
+               isPinned,
+               !tableView.isTracking,
+               !tableView.isDecelerating {
+                pinToBottomNow(tableView, animated: false)
+            }
+        }
+
+        func scrollToBottomIfNeeded(
+            mainVersion: UInt64,
+            foldVersion: UInt64,
+            blobVersion: UInt64,
+            force: Bool
+        ) {
+            let versions = (mainVersion, foldVersion, blobVersion)
+            if !force, let last = lastScrolledVersions, last == versions {
+                return
+            }
+            lastScrolledVersions = versions
+            guard let tableView, !tableView.isTracking else { return }
+            pinToBottomNow(tableView, animated: false)
+        }
+
+        func scrollToBottom(animated: Bool) {
+            isPinned = true
+            guard let tableView else { return }
+            pinToBottomNow(tableView, animated: animated)
+        }
+
+        func scrollToNode(id: String, position: UITableView.ScrollPosition, animated: Bool) {
+            guard let tableView,
+                  let idx = rows.firstIndex(where: { $0.id == id }) else { return }
+            if position == .top {
                 isPinned = false
-                onPinnedChanged?(false)
+            }
+            isProgrammaticScroll = true
+            tableView.scrollToRow(at: IndexPath(row: idx, section: 0), at: position, animated: animated)
+            isProgrammaticScroll = false
+        }
+
+        private func pinToBottomNow(_ tableView: UITableView, animated: Bool) {
+            guard !rows.isEmpty, tableView.bounds.height > 1 else { return }
+            let insets = tableView.adjustedContentInset
+            let targetY = TspIosSurfaceView.clampedBottomOffsetY(
+                contentHeight: tableView.contentSize.height,
+                boundsHeight: tableView.bounds.height,
+                topInset: insets.top,
+                bottomInset: insets.bottom
+            )
+            // If estimated heights haven't resolved the last row yet (e.g. initial open of long convo),
+            // jump straight to the last row first, then clamp to exact bottom offset.
+            let lastPath = IndexPath(row: rows.count - 1, section: 0)
+            let lastVisible = tableView.indexPathsForVisibleRows?.contains(lastPath) == true
+            isProgrammaticScroll = true
+            if !lastVisible && !animated {
+                UIView.performWithoutAnimation {
+                    tableView.scrollToRow(at: lastPath, at: .bottom, animated: false)
+                    tableView.layoutIfNeeded()
+                    let clampedY = TspIosSurfaceView.clampedBottomOffsetY(
+                        contentHeight: tableView.contentSize.height,
+                        boundsHeight: tableView.bounds.height,
+                        topInset: tableView.adjustedContentInset.top,
+                        bottomInset: tableView.adjustedContentInset.bottom
+                    )
+                    if abs(tableView.contentOffset.y - clampedY) > 1 {
+                        tableView.setContentOffset(CGPoint(x: 0, y: clampedY), animated: false)
+                    }
+                }
+            } else if abs(tableView.contentOffset.y - targetY) > 1 {
+                tableView.setContentOffset(CGPoint(x: 0, y: targetY), animated: animated)
+            }
+            isProgrammaticScroll = false
+        }
+
+        private func makeConfiguration(for row: TspIosTranscriptRowItem) -> UIHostingConfiguration<some View, EmptyView> {
+            let doc = document
+            let surfID = surfaceID
+            let sess = session
+            let state = widgetState
+            return UIHostingConfiguration {
+                TspIosNodeView(
+                    nodeID: row.id,
+                    subtreeVersion: row.subtreeVersion,
+                    document: doc,
+                    surfaceID: surfID,
+                    session: sess,
+                    isBusy: false,
+                    widgetState: state
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, row.bottomGap)
+            }
+            .margins(.horizontal, 12)
+            .margins(.vertical, 0)
+        }
+
+        // MARK: - UITableViewDataSource
+
+        func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+            rows.count
+        }
+
+        func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+            let cell = tableView.dequeueReusableCell(withIdentifier: Self.cellID, for: indexPath)
+            cell.backgroundColor = .clear
+            cell.contentView.backgroundColor = .clear
+            cell.selectionStyle = .none
+            if indexPath.row < rows.count {
+                cell.contentConfiguration = makeConfiguration(for: rows[indexPath.row])
+            }
+            return cell
+        }
+
+        // MARK: - UITableViewDelegate
+
+        func tableView(_ tableView: UITableView, estimatedHeightForRowAt indexPath: IndexPath) -> CGFloat {
+            guard indexPath.row < rows.count else { return 64 }
+            return heightCache[rows[indexPath.row].id] ?? 64
+        }
+
+        func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
+            guard indexPath.row < rows.count else { return }
+            let h = cell.bounds.height
+            if h > 1 {
+                heightCache[rows[indexPath.row].id] = h
+            }
+        }
+
+        func tableView(_ tableView: UITableView, didEndDisplaying cell: UITableViewCell, forRowAt indexPath: IndexPath) {
+            guard indexPath.row < rows.count else { return }
+            let h = cell.bounds.height
+            if h > 1 {
+                heightCache[rows[indexPath.row].id] = h
+            }
+        }
+
+        // MARK: - UIScrollViewDelegate (synchronous, zero KVO/Task overhead)
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard !isProgrammaticScroll else { return }
+            let insets = scrollView.adjustedContentInset
+            let maxY = TspIosSurfaceView.clampedBottomOffsetY(
+                contentHeight: scrollView.contentSize.height,
+                boundsHeight: scrollView.bounds.height,
+                topInset: insets.top,
+                bottomInset: insets.bottom
+            )
+            let distanceFromBottom = maxY - scrollView.contentOffset.y
+            if scrollView.isTracking || scrollView.isDragging {
+                if distanceFromBottom > 36 && isPinned {
+                    isPinned = false
+                    onPinnedChanged?(false)
+                } else if distanceFromBottom <= 20 && !isPinned {
+                    isPinned = true
+                    onPinnedChanged?(true)
+                }
             } else if distanceFromBottom <= 20 && !isPinned {
                 isPinned = true
                 onPinnedChanged?(true)
             }
-        } else if distanceFromBottom <= 20 && !isPinned {
-            isPinned = true
-            onPinnedChanged?(true)
         }
-    }
-
-    private func applyBottomOffset(_ sv: UIScrollView, animated: Bool) {
-        let insets = sv.adjustedContentInset
-        let targetY = TspIosSurfaceView.clampedBottomOffsetY(
-            contentHeight: sv.contentSize.height,
-            boundsHeight: sv.bounds.height,
-            topInset: insets.top,
-            bottomInset: insets.bottom
-        )
-        guard abs(sv.contentOffset.y - targetY) > 1 else { return }
-        isProgrammaticScroll = true
-        sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: targetY), animated: animated)
-        isProgrammaticScroll = false
     }
 }
 
-private struct TspIosScrollIntrospector: UIViewRepresentable {
-    let controller: TspIosScrollPinController
-    @Binding var pinnedToBottom: Bool
-    let mainVersion: UInt64
-    let foldVersion: UInt64
-    let blobVersion: UInt64
+final class TspIosTranscriptUITableView: UITableView {
+    var onBoundsChanged: ((CGSize, CGSize) -> Void)?
+    private var lastBoundsSize: CGSize = .zero
 
-    func makeUIView(context: Context) -> ProbeView {
-        let view = ProbeView()
-        view.isHidden = true
-        view.isUserInteractionEnabled = false
-        return view
-    }
-
-    func updateUIView(_ uiView: ProbeView, context: Context) {
-        controller.isPinned = pinnedToBottom
-        controller.onPinnedChanged = { pinned in
-            if pinnedToBottom != pinned {
-                pinnedToBottom = pinned
-            }
-        }
-        uiView.onAttach = { [weak controller] sv in
-            controller?.attach(to: sv)
-            if controller?.isPinned == true {
-                controller?.scrollToBottomIfNeeded(
-                    mainVersion: mainVersion,
-                    foldVersion: foldVersion,
-                    blobVersion: blobVersion,
-                    force: false
-                )
-            }
-        }
-        uiView.attachIfNeeded()
-    }
-
-    static func dismantleUIView(_ uiView: ProbeView, coordinator: ()) {
-        uiView.onAttach = nil
-    }
-
-    final class ProbeView: UIView {
-        var onAttach: ((UIScrollView) -> Void)?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            attachIfNeeded()
-        }
-
-        override func didMoveToSuperview() {
-            super.didMoveToSuperview()
-            attachIfNeeded()
-        }
-
-        func attachIfNeeded() {
-            var cursor = superview
-            while let view = cursor {
-                if let sv = view as? UIScrollView {
-                    onAttach?(sv)
-                    return
-                }
-                cursor = view.superview
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let current = bounds.size
+        if current != lastBoundsSize {
+            let previous = lastBoundsSize
+            lastBoundsSize = current
+            if current.height > 1 {
+                onBoundsChanged?(previous, current)
             }
         }
     }

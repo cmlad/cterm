@@ -289,7 +289,7 @@ enum TspTextFormatter {
 
     /// Markdown list nesting tracked line by line (and across block boundaries) so indented
     /// continuation paragraphs, fenced code, quotes, and tables line up with their item's text.
-    struct MarkdownListContext {
+    struct MarkdownListContext: Hashable {
         enum LineRole {
             case blank
             /// List item: marker at `indent`, text (and wrapped lines) at `textOffset`.
@@ -299,7 +299,7 @@ enum TspTextFormatter {
             case other
         }
 
-        private struct Level {
+        private struct Level: Hashable {
             let markerCol: Int
             let contentCol: Int
             let textOffset: CGFloat

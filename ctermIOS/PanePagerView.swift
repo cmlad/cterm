@@ -5,7 +5,14 @@ struct PanePagerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var session: IosWorkspaceSession
+    private let ownsSessionLifecycle: Bool
     @State private var swipeOffset: CGFloat = 0
+
+    /// Reuses an existing host-scoped continuously-synced session (zero reload on tab switch).
+    init(session: IosWorkspaceSession) {
+        self._session = State(initialValue: session)
+        self.ownsSessionLifecycle = false
+    }
 
     init(host: MuxPeerHost, initialTabID: MuxTabID, initialPaneID: MuxPaneID?) {
         self._session = State(initialValue: IosWorkspaceSession(
@@ -13,6 +20,7 @@ struct PanePagerView: View {
             initialTabID: initialTabID,
             initialPaneID: initialPaneID
         ))
+        self.ownsSessionLifecycle = true
     }
 
     private var paneIDs: [MuxPaneID] {
@@ -26,7 +34,7 @@ struct PanePagerView: View {
     }
 
     private var navTitle: String {
-        session.activePane?.displayTitle ?? session.host.name
+        session.activeTabDisplayTitle
     }
 
     private var canMutatePanes: Bool {
@@ -104,13 +112,21 @@ struct PanePagerView: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
-            session.connect()
+            if ownsSessionLifecycle {
+                session.connect()
+            }
         }
         .onDisappear {
-            session.detachAndClose()
+            if ownsSessionLifecycle {
+                session.detachAndClose()
+            } else {
+                session.clearActiveFocus()
+            }
         }
         .onChange(of: scenePhase) { _, newPhase in
-            session.handleScenePhase(newPhase)
+            if ownsSessionLifecycle {
+                session.handleScenePhase(newPhase)
+            }
         }
         .onChange(of: session.tabDismissedByServer) { _, dismissed in
             if dismissed {
@@ -120,21 +136,51 @@ struct PanePagerView: View {
     }
 
     private var compactHeaderBar: some View {
-        HStack(spacing: 4) {
+        let canSwitchTabs = session.isReady && !session.isDisplaced
+        let canPrev = canSwitchTabs && session.canSelectPreviousTab
+        let canNext = canSwitchTabs && session.canSelectNextTab
+
+        return HStack(spacing: 2) {
             Button {
                 dismiss()
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(TspIosPalette.fg)
-                    .frame(width: 44, height: 34)
+                    .frame(width: 36, height: 34)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Back")
 
+            Button {
+                session.selectAdjacentTab(delta: -1)
+            } label: {
+                Image(systemName: "arrow.left")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(canPrev ? TspIosPalette.fg : TspIosPalette.dim.opacity(0.4))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canPrev)
+            .accessibilityLabel("Previous Tab")
+
             headerCenterContent
                 .frame(maxWidth: .infinity)
+
+            Button {
+                session.selectAdjacentTab(delta: 1)
+            } label: {
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(canNext ? TspIosPalette.fg : TspIosPalette.dim.opacity(0.4))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canNext)
+            .accessibilityLabel("Next Tab")
 
             Menu {
                 Button {
@@ -253,7 +299,6 @@ struct PanePagerView: View {
 
     @ViewBuilder
     private func paneContent(for pane: IosPaneModel) -> some View {
-        let _ = pane.tspRevision
         VStack(spacing: 0) {
             if let status = pane.exitedStatus {
                 HStack(spacing: 8) {
@@ -272,10 +317,9 @@ struct PanePagerView: View {
                 }
             }
 
-            if pane.tspSession.activeSurface != nil {
-                TspIosSurfaceView(
+            if pane.hasActiveTspSurface {
+                TspIosLiveSurfaceHost(
                     pane: pane,
-                    tspRevision: pane.tspRevision,
                     isActivePane: pane.id == session.activePaneID
                 ) { size in
                     session.requestResize(paneID: pane.id, size: size)
@@ -291,6 +335,21 @@ struct PanePagerView: View {
         }
     }
 
+
+    private struct TspIosLiveSurfaceHost: View {
+        let pane: IosPaneModel
+        let isActivePane: Bool
+        let onResize: (MuxPaneSize) -> Void
+
+        var body: some View {
+            TspIosSurfaceView(
+                pane: pane,
+                tspRevision: pane.tspRevision,
+                isActivePane: isActivePane,
+                onResize: onResize
+            )
+        }
+    }
 
     private var displacedOverlay: some View {
         VStack(spacing: 14) {

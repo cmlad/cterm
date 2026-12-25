@@ -468,6 +468,109 @@ struct TspIosThinkingView: View {
 
 // MARK: - HUD Activity, Todo Pill & Background Jobs (`omp.hud.*`)
 
+/// Background jobs / subagents / fleet HUD pill (`omp.hud.seg`), matching macOS `buildHudSeg`.
+struct TspIosHudSegView: View {
+    let node: TspNode
+    let document: TspDocument
+    let surfaceID: String
+    let session: TspSession
+    let isBusy: Bool
+    let widgetState: TspIosWidgetState?
+
+    static func resolvedLabel(for node: TspNode, in document: TspDocument) -> String {
+        let children = node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
+        let iconChild = children.first { $0.kind == "icon" }
+        let countChild = children.first { $0.kind == "text" && $0.role != "omp.hud.glance" }
+        let aria = (node.props["aria"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !aria.isEmpty {
+            return aria
+        }
+        if let countChild {
+            let raw = TspIosNodeView.plainText(of: countChild).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty {
+                let iconName = iconChild?.props["name"]?.stringValue
+                if iconName == "job" {
+                    return raw == "1" ? "1 job running" : "\(raw) jobs running"
+                }
+                if iconName == "users" || iconName == "agents" {
+                    return raw == "1" ? "1 agent running" : "\(raw) agents running"
+                }
+                return raw
+            }
+        }
+        let iconName = iconChild?.props["name"]?.stringValue
+        if iconName == "users" || iconName == "agents" { return "Agents" }
+        if iconName == "job" { return "Jobs" }
+        return ""
+    }
+
+    /// Returns `true` when this HUD pill carries active status/count/glance (vs an idle bare button
+    /// with no running agents/jobs).
+    static func hasActiveContent(_ node: TspNode, in document: TspDocument) -> Bool {
+        let children = node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
+        if children.contains(where: { $0.role == "omp.hud.glance" }) { return true }
+        if let countChild = children.first(where: { $0.kind == "text" && $0.role != "omp.hud.glance" }) {
+            let raw = TspIosNodeView.plainText(of: countChild).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty && raw != "0" { return true }
+        }
+        return false
+    }
+
+    var body: some View {
+        let children = node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
+        let iconChild = children.first { $0.kind == "icon" }
+        let glanceChildren = children.filter { $0.role == "omp.hud.glance" }
+        let labelText = Self.resolvedLabel(for: node, in: document)
+        let clickAction = node.props["actions"]?["click"]?.stringValue ?? node.props["action"]?.stringValue
+
+        let pill = HStack(spacing: 5) {
+            if let iconChild,
+               let name = iconChild.props["name"]?.stringValue,
+               let sym = TspPalette.symbolName(forIcon: name) {
+                Image(systemName: sym)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(TspIosPalette.iconTint(forIcon: name, tone: iconChild.props["tone"]?.stringValue ?? "muted"))
+            }
+            if !labelText.isEmpty {
+                Text(labelText)
+                    .font(TspIosPalette.bodyFont(size: 12))
+                    .foregroundStyle(TspIosPalette.muted)
+                    .lineLimit(1)
+            }
+            ForEach(glanceChildren, id: \.id) { glance in
+                TspIosNodeView(
+                    nodeID: glance.id,
+                    subtreeVersion: glance.subtreeVersion,
+                    document: document,
+                    surfaceID: surfaceID,
+                    session: session,
+                    isBusy: isBusy,
+                    widgetState: widgetState
+                )
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(TspIosPalette.pillBg)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(TspIosPalette.borderMuted, lineWidth: 1)
+        )
+
+        if let clickAction, !clickAction.isEmpty {
+            Button {
+                session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: clickAction)
+            } label: {
+                pill
+            }
+            .buttonStyle(.plain)
+        } else {
+            pill
+        }
+    }
+}
+
 struct TspIosHudActivityView: View {
     let node: TspNode
     let document: TspDocument
@@ -482,27 +585,31 @@ struct TspIosHudActivityView: View {
         }
         let hasStatus = children.contains { $0.role == "omp.hud.status" }
 
-        HStack(alignment: .center, spacing: 10) {
-            if !hasStatus {
-                Spacer(minLength: 0)
-            }
-            ForEach(children, id: \.id) { child in
-                if child.kind == "checklist" || child.role == "omp.hud.todo" {
-                    TspIosHudTodoPillView(node: child, document: document, surfaceID: surfaceID, session: session, widgetState: widgetState)
-                } else {
-                    TspIosNodeView(
-                        nodeID: child.id,
-                        subtreeVersion: child.subtreeVersion,
-                        document: document,
-                        surfaceID: surfaceID,
-                        session: session,
-                        isBusy: isBusy,
-                        widgetState: widgetState
-                    )
+        if !children.isEmpty {
+            HStack(alignment: .center, spacing: 10) {
+                if !hasStatus {
+                    Spacer(minLength: 0)
+                }
+                ForEach(children, id: \.id) { child in
+                    if child.kind == "checklist" || child.role == "omp.hud.todo" {
+                        TspIosHudTodoPillView(node: child, document: document, surfaceID: surfaceID, session: session, widgetState: widgetState)
+                    } else if child.role == "omp.hud.seg" {
+                        TspIosHudSegView(node: child, document: document, surfaceID: surfaceID, session: session, isBusy: isBusy, widgetState: widgetState)
+                    } else {
+                        TspIosNodeView(
+                            nodeID: child.id,
+                            subtreeVersion: child.subtreeVersion,
+                            document: document,
+                            surfaceID: surfaceID,
+                            session: session,
+                            isBusy: isBusy,
+                            widgetState: widgetState
+                        )
+                    }
                 }
             }
+            .frame(minHeight: 22)
         }
-        .frame(minHeight: 24)
     }
 }
 

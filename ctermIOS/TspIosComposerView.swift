@@ -313,7 +313,15 @@ struct TspIosComposerView: View {
         self.nodeID = node.id
         self.nodeVersion = node.version
         self.programText = node.props["text"]?.stringValue ?? node.props["value"]?.stringValue ?? ""
-        self.placeholder = node.props["placeholder"]?.textValue ?? "Message omp…"
+        let rawPlaceholder = node.props["placeholder"]?.textValue ?? ""
+        // omp puts the session title in the composer placeholder; we now show that title in the
+        // navigation header, so avoid duplicating it inside the input box (matching macOS).
+        if let cleaned = IosPaneModel.cleanedSessionTitle(rawPlaceholder),
+           !IosPaneModel.isGenericComposerPlaceholder(cleaned) {
+            self.placeholder = "Message omp…"
+        } else {
+            self.placeholder = rawPlaceholder.isEmpty ? "Message omp…" : rawPlaceholder
+        }
         self.programCursor = node.props["cursor"]?.intValue
         self.session = session
         self.isBusy = isBusy

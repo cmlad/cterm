@@ -9,8 +9,10 @@ final class IosWorkspaceSession {
     private(set) var manifest: MuxWorkspaceManifest = .empty
     private(set) var panes: [MuxPaneID: IosPaneModel] = [:]
     private(set) var selectedTabID: MuxTabID
+    private(set) var hasExplicitTabSelection: Bool
     private(set) var activePaneID: MuxPaneID?
     private(set) var tabDismissedByServer = false
+    private(set) var isConnected = false
     private enum PendingStructuralMutation {
         case createTab(commitID: UUID, tabID: MuxTabID, paneID: MuxPaneID)
         case splitPane(commitID: UUID, newPaneID: MuxPaneID)
@@ -37,15 +39,34 @@ final class IosWorkspaceSession {
     @ObservationIgnored private var inputBannerTask: Task<Void, Never>?
     @ObservationIgnored private var pendingMutation: PendingStructuralMutation?
 
+    /// Host-scoped continuous-sync initializer (used by `TabsListView` so all tabs and panes on a
+    /// host stay continuously bootstrapped and synced across instant tab switches).
+    convenience init(
+        host: MuxPeerHost,
+        client: MuxClient? = nil,
+        stateDir: URL? = nil
+    ) {
+        self.init(
+            host: host,
+            initialTabID: MuxTabID(),
+            initialPaneID: nil,
+            hasExplicitTabSelection: false,
+            client: client,
+            stateDir: stateDir
+        )
+    }
+
     init(
         host: MuxPeerHost,
         initialTabID: MuxTabID,
         initialPaneID: MuxPaneID?,
+        hasExplicitTabSelection: Bool = true,
         client: MuxClient? = nil,
         stateDir: URL? = nil
     ) {
         self.host = host
         self.selectedTabID = initialTabID
+        self.hasExplicitTabSelection = hasExplicitTabSelection
         self.activePaneID = initialPaneID
 
         let muxClient = client ?? MuxClient(peer: host)
@@ -72,6 +93,10 @@ final class IosWorkspaceSession {
         return nil
     }
 
+    var allTabs: [MuxTabManifest] {
+        manifest.windows.flatMap(\.tabs).filter { !$0.root.paneIDs.isEmpty }
+    }
+
     var currentWindowTabs: [MuxTabManifest] {
         for window in manifest.windows {
             if window.tabs.contains(where: { $0.id == selectedTabID }) {
@@ -82,7 +107,7 @@ final class IosWorkspaceSession {
     }
 
     var currentTabIndex: Int? {
-        currentWindowTabs.firstIndex(where: { $0.id == selectedTabID })
+        allTabs.firstIndex(where: { $0.id == selectedTabID })
     }
 
     var canSelectPreviousTab: Bool {
@@ -92,7 +117,7 @@ final class IosWorkspaceSession {
 
     var canSelectNextTab: Bool {
         guard let idx = currentTabIndex else { return false }
-        return idx < currentWindowTabs.count - 1
+        return idx < allTabs.count - 1
     }
 
     var currentTabPaneIDs: [MuxPaneID] {
@@ -104,22 +129,72 @@ final class IosWorkspaceSession {
         return panes[activePaneID]
     }
 
+    func tabDisplayTitle(for tab: MuxTabManifest) -> String {
+        if let custom = tab.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !custom.isEmpty {
+            return custom
+        }
+        let paneIDs = tab.root.paneIDs
+        let targetPaneID = paneIDs.contains(tab.focusedPaneID) ? tab.focusedPaneID : paneIDs.first
+        if let targetPaneID, let pane = panes[targetPaneID] {
+            return pane.displayTitle
+        }
+        return "Terminal"
+    }
+
+    var activeTabDisplayTitle: String {
+        if let pane = activePane {
+            if let custom = currentTab?.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !custom.isEmpty {
+                return custom
+            }
+            return pane.displayTitle
+        }
+        if let tab = currentTab {
+            return tabDisplayTitle(for: tab)
+        }
+        return host.name
+    }
+
     // MARK: - Lifecycle
 
     func connect() {
+        guard !isConnected else { return }
+        isConnected = true
         errorMessage = nil
         isDisplaced = false
         tabDismissedByServer = false
         client.connect(allowTakeover: true)
     }
 
+    func reconnect() {
+        isConnected = false
+        connect()
+    }
+
     func detachAndClose() {
+        isConnected = false
         inputBannerTask?.cancel()
         inputBannerTask = nil
         pendingMutation = nil
         isCreatingTab = false
         isMutatingStructure = false
         client.disconnectPermanently()
+    }
+
+    /// Unfocuses the active pane while keeping the mux connection live and continuously syncing
+    /// every tab and pane on the host (called when returning from `PanePagerView` to `TabsListView`).
+    func clearActiveFocus() {
+        if let previousID = activePaneID, let previousPane = panes[previousID] {
+            if client.canSendOperations {
+                client.focus(previousID, focused: false)
+                client.visibility(previousID, visible: false)
+            }
+            previousPane.tspSession.setVisible(false)
+        }
+        hasExplicitTabSelection = false
+        activePaneID = nil
+        tabDismissedByServer = false
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
@@ -173,7 +248,7 @@ final class IosWorkspaceSession {
     }
 
     func selectAdjacentTab(delta: Int) {
-        let tabs = currentWindowTabs
+        let tabs = allTabs
         guard let idx = currentTabIndex else { return }
         let nextIdx = idx + delta
         guard nextIdx >= 0, nextIdx < tabs.count, nextIdx != idx else { return }
@@ -181,7 +256,8 @@ final class IosWorkspaceSession {
     }
 
     func selectTab(_ nextTab: MuxTabManifest) {
-        guard nextTab.id != selectedTabID else { return }
+        let alreadySelected = hasExplicitTabSelection && nextTab.id == selectedTabID && activePaneID != nil
+        guard !alreadySelected else { return }
         let previousID = activePaneID
         if let previousID, let previousPane = panes[previousID] {
             if client.canSendOperations {
@@ -191,6 +267,8 @@ final class IosWorkspaceSession {
             previousPane.tspSession.setVisible(false)
         }
 
+        hasExplicitTabSelection = true
+        tabDismissedByServer = false
         selectedTabID = nextTab.id
         let tabPaneIDs = nextTab.root.paneIDs
         let nextPaneID = tabPaneIDs.contains(nextTab.focusedPaneID)
@@ -360,6 +438,15 @@ final class IosWorkspaceSession {
             panes.removeValue(forKey: existingID)
         }
 
+        guard hasExplicitTabSelection else {
+            // Host-scoped browse mode (`TabsListView`): keep all panes continuously bootstrapped
+            // and synced without stealing focus or dismissing the view.
+            for pane in panes.values {
+                pane.tspSession.setVisible(false)
+            }
+            return
+        }
+
         guard let tab = currentTab else {
             tabDismissedByServer = true
             return
@@ -477,6 +564,7 @@ extension IosWorkspaceSession: MuxClientDelegate {
                     if let error {
                         showInputRejectedBanner("Couldn't create tab: \(error.message)")
                     } else {
+                        hasExplicitTabSelection = true
                         selectedTabID = tabID
                     }
                 case .splitPane(_, let newPaneID):
