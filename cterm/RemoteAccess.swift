@@ -800,9 +800,10 @@ final class RemoteAccess {
 
     nonisolated static func isAdminUnsupportedError(_ error: Error) -> Bool {
         let msg = error.localizedDescription.lowercased()
-        return msg.contains("application protocol")
-            || msg.contains("unsupported alpn")
-            || msg.contains("no alpn")
+        return msg.contains("peer doesn't support any known protocol")
+            || msg.contains("handshake failed: error 120")
+            || msg.contains("no_application_protocol")
+            || msg.contains("application protocol")
             || msg.contains("alpn")
     }
 
@@ -846,7 +847,13 @@ final class RemoteAccess {
             }
             _ = try await net(["peer-restart", peer.id, "mux"])
         } catch let meshError {
-            guard isLinuxMember(id: peer.id), Self.isAdminUnsupportedError(meshError) else {
+            guard Self.isAdminUnsupportedError(meshError) else {
+                throw meshError
+            }
+            if latestSwarmStatus == nil {
+                await refreshSwarmStatus(refresh: false)
+            }
+            guard isLinuxMember(id: peer.id) else {
                 throw meshError
             }
             let sshHost = peer.sshHost ?? savedSshHost(for: peer.id) ?? peer.name
@@ -876,7 +883,13 @@ final class RemoteAccess {
             }
             _ = try await net(["peer-restart", peer.id, "net"])
         } catch let meshError {
-            guard isLinuxMember(id: peer.id), Self.isAdminUnsupportedError(meshError) else {
+            guard Self.isAdminUnsupportedError(meshError) else {
+                throw meshError
+            }
+            if latestSwarmStatus == nil {
+                await refreshSwarmStatus(refresh: false)
+            }
+            guard isLinuxMember(id: peer.id) else {
                 throw meshError
             }
             let sshHost = peer.sshHost ?? savedSshHost(for: peer.id) ?? peer.name

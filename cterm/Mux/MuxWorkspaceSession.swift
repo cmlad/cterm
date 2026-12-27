@@ -879,6 +879,10 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             _ = await RemoteAccess.shared.ensureBundledNetVersion()
             guard !Task.isCancelled else { return }
             if let peer = self.muxClient.peerHost {
+                if RemoteAccess.shared.latestSwarmStatus == nil {
+                    await RemoteAccess.shared.refreshSwarmStatus(refresh: false)
+                    guard !Task.isCancelled else { return }
+                }
                 do {
                     let info = try await RemoteAccess.shared.fetchPeerInfo(peerID: peer.id)
                     guard !Task.isCancelled else { return }
@@ -887,8 +891,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                 } catch {
                     guard !Task.isCancelled else { return }
                     self.remotePeerInfo = nil
-                    self.remotePeerAdminUnsupported = RemoteAccess.shared.isLinuxMember(id: peer.id)
-                        && RemoteAccess.isAdminUnsupportedError(error)
+                    self.remotePeerAdminUnsupported = RemoteAccess.isAdminUnsupportedError(error)
                 }
             }
             for controller in self.windowControllers.values where !controller.isQuickOmp {
