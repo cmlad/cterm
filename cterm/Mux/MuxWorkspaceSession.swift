@@ -37,8 +37,6 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         var inFlight = false
     }
     private var pendingClipboardRequests: [UUID: PendingClipboardRequest] = [:]
-    private var activeMuxClipboardAlerts: [UUID: NSAlert] = [:]
-    private var muxClipboardPromptQueue = MuxClipboardPromptQueue()
     private var paneInputBackpressureAlert: NSAlert?
 
     private var muxAttachmentID: UUID?
@@ -1164,36 +1162,11 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         }
         pending.inFlight = true
         pendingClipboardRequests[id] = pending
-        if !pending.request.requiresPrompt {
-            fulfillClipboardRequest(id, presentingPrompt: false)
-        } else {
-            muxClipboardPromptQueue.enqueue(
-                requestID: id,
-                paneID: pending.request.paneID
-            )
-            presentNextClipboardPrompt()
-        }
+        fulfillClipboardRequest(id)
     }
 
-    private func presentNextClipboardPrompt() {
-        while let id = muxClipboardPromptQueue.beginNext() {
-            guard pendingClipboardRequests[id] != nil else {
-                muxClipboardPromptQueue.complete(requestID: id)
-                continue
-            }
-            fulfillClipboardRequest(id, presentingPrompt: true)
-            return
-        }
-    }
-
-    private func fulfillClipboardRequest(_ id: UUID, presentingPrompt: Bool) {
-        guard let pending = pendingClipboardRequests[id] else {
-            if presentingPrompt {
-                muxClipboardPromptQueue.complete(requestID: id)
-                presentNextClipboardPrompt()
-            }
-            return
-        }
+    private func fulfillClipboardRequest(_ id: UUID) {
+        guard let pending = pendingClipboardRequests[id] else { return }
         let payloads = pending.request.contents.indices.map { pending.payloads[$0] ?? Data() }
         let attachmentID = pending.attachmentID
         let paneID = pending.request.paneID
@@ -1205,33 +1178,14 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                   self.surface(for: paneID)?.hasExited == false else { return false }
             return true
         }
-        let presenter: GhosttyRuntime.MuxClipboardPromptPresenter? = presentingPrompt
-            ? { [weak self] alert, resolve in
-                guard let self, isValid(),
-                      let window = self.surface(for: paneID)?.owner?.window else {
-                    resolve(false)
-                    return
-                }
-                self.activeMuxClipboardAlerts[id] = alert
-                alert.beginSheetModal(for: window) { response in
-                    resolve(response == .alertFirstButtonReturn)
-                }
-            }
-            : nil
         runtime.fulfillMuxClipboard(
             pending.request,
             payloads: payloads,
-            isValid: isValid,
-            promptPresenter: presenter
+            isValid: isValid
         ) { [weak self] descriptors, data, available, result in
             guard let self else { return }
-            self.activeMuxClipboardAlerts.removeValue(forKey: id)
-            if presentingPrompt {
-                self.muxClipboardPromptQueue.complete(requestID: id)
-            }
             guard isValid() else {
                 self.pendingClipboardRequests.removeValue(forKey: id)
-                if presentingPrompt { self.presentNextClipboardPrompt() }
                 return
             }
             self.pendingClipboardRequests.removeValue(forKey: id)
@@ -1250,7 +1204,6 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                 requestID: id, result: result, contents: descriptors,
                 available: available, remember: false
             )))
-            if presentingPrompt { self.presentNextClipboardPrompt() }
         }
     }
 
@@ -1317,23 +1270,11 @@ final class MuxWorkspaceSession: MuxClientDelegate {
 
     private func invalidateMuxClipboardRequests(paneID: MuxPaneID? = nil) {
         if paneID == nil { muxAttachmentID = nil }
-        muxClipboardPromptQueue.cancel(paneID: paneID)
         let ids = pendingClipboardRequests.compactMap { id, pending in
             paneID == nil || pending.request.paneID == paneID ? id : nil
         }
         for id in ids {
             pendingClipboardRequests.removeValue(forKey: id)
-            guard let alert = activeMuxClipboardAlerts.removeValue(forKey: id) else { continue }
-            if let parent = alert.window.sheetParent {
-                parent.endSheet(alert.window, returnCode: .abort)
-            } else {
-                alert.window.close()
-            }
-        }
-        if paneID != nil {
-            DispatchQueue.main.async { [weak self] in
-                self?.presentNextClipboardPrompt()
-            }
         }
     }
 }

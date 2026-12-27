@@ -183,7 +183,10 @@ final class GhosttyRuntime {
         }
     }
 
-    static let configurationArguments = MuxTerminalProfile.ghosttyConfigurationArguments
+    static let configurationArguments = MuxTerminalProfile.ghosttyConfigurationArguments + [
+        "--clipboard-read=allow",
+        "--clipboard-write=allow",
+    ]
 
     private let arguments: CArgumentVector
     private let callbackContext = GhosttyCallbackContext()
@@ -720,16 +723,10 @@ final class GhosttyRuntime {
         }
     }
 
-    typealias MuxClipboardPromptPresenter = (
-        NSAlert,
-        @escaping (Bool) -> Void
-    ) -> Void
-
     func fulfillMuxClipboard(
         _ request: MuxClipboardRequest,
         payloads: [Data],
         isValid: @escaping () -> Bool,
-        promptPresenter: MuxClipboardPromptPresenter?,
         completion: @escaping (
             [MuxClipboardContentDescriptor],
             [Data],
@@ -737,61 +734,39 @@ final class GhosttyRuntime {
             MuxClipboardResult
         ) -> Void
     ) {
-        let perform = { (allowed: Bool) in
-            guard allowed, isValid() else {
-                completion([], [], [], .denied)
-                return
-            }
-            guard let pasteboard = Self.pasteboard(for: request.location) else {
-                completion([], [], [], .unsupported)
-                return
-            }
-            switch request.kind {
-            case .read:
-                let values = request.mimes.compactMap { mime -> (String, Data)? in
-                    Self.requestedData(mime: mime, pasteboard: pasteboard).map { (mime, $0) }
-                }
-                let available = request.list ? Self.availableMIMETypes(from: pasteboard) : []
-                if values.isEmpty, !request.list {
-                    completion([], [], [], .busy)
-                } else {
-                    completion(
-                        values.map { .init(mime: $0.0, byteCount: $0.1.count) },
-                        values.map(\.1), available, .success
-                    )
-                }
-            case .write:
-                guard payloads.count == request.contents.count else {
-                    completion([], [], [], .invalidData)
-                    return
-                }
-                let values = zip(request.contents, payloads).map {
-                    ClipboardContent(mime: $0.0.mime, data: $0.1)
-                }
-                Self.writeClipboardContents(values, to: pasteboard)
-                completion([], [], [], .success)
-            }
-        }
-
-        guard request.requiresPrompt else {
-            perform(true)
+        guard isValid() else {
+            completion([], [], [], .denied)
             return
         }
-        guard let promptPresenter else {
-            perform(false)
+        guard let pasteboard = Self.pasteboard(for: request.location) else {
+            completion([], [], [], .unsupported)
             return
         }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = request.kind == .read
-            ? "A terminal program wants to read your clipboard."
-            : "A terminal program wants to write to your clipboard."
-        if !request.name.isEmpty {
-            alert.informativeText = "Requesting program: \(request.name)"
+        switch request.kind {
+        case .read:
+            let values = request.mimes.compactMap { mime -> (String, Data)? in
+                Self.requestedData(mime: mime, pasteboard: pasteboard).map { (mime, $0) }
+            }
+            let available = request.list ? Self.availableMIMETypes(from: pasteboard) : []
+            if values.isEmpty, !request.list {
+                completion([], [], [], .busy)
+            } else {
+                completion(
+                    values.map { .init(mime: $0.0, byteCount: $0.1.count) },
+                    values.map(\.1), available, .success
+                )
+            }
+        case .write:
+            guard payloads.count == request.contents.count else {
+                completion([], [], [], .invalidData)
+                return
+            }
+            let values = zip(request.contents, payloads).map {
+                ClipboardContent(mime: $0.0.mime, data: $0.1)
+            }
+            Self.writeClipboardContents(values, to: pasteboard)
+            completion([], [], [], .success)
         }
-        alert.addButton(withTitle: "Allow")
-        alert.addButton(withTitle: "Deny")
-        promptPresenter(alert, perform)
     }
 
     private static func pasteboard(for location: MuxClipboardLocation) -> NSPasteboard? {
