@@ -32,6 +32,10 @@ final class IosPaneModel: Identifiable {
     @ObservationIgnored nonisolated(unsafe) private(set) var terminal: GhosttyTerminal?
     @ObservationIgnored nonisolated(unsafe) private(set) var renderState: GhosttyRenderState?
     @ObservationIgnored let tspSession: TspSession
+    private struct ComposerReference {
+        weak var coordinator: TspIosComposerCoordinator?
+    }
+    @ObservationIgnored private var composers: [ObjectIdentifier: ComposerReference] = [:]
 
     @ObservationIgnored var onBootstrapReady: ((UInt64) -> Void)?
     @ObservationIgnored var onSendInput: ((Data) -> Bool)?
@@ -357,6 +361,15 @@ final class IosPaneModel: Identifiable {
             removedBlobIDs: update.removedBlobIDs ?? []
         )
         tspSession.handleAppliedPayload(applied)
+        // Consume editor echoes at ingress. SwiftUI can defer or coalesce dock updates
+        // while the transcript is streaming; neither should delay releasing queued edits.
+        guard !composers.isEmpty, let surface = tspSession.activeSurface,
+              update.surfaceID == surface.id else { return }
+        for reference in composers.values {
+            if let composer = reference.coordinator {
+                syncComposer(composer, with: surface)
+            }
+        }
     }
 
     // MARK: - Viewport & Input
@@ -375,6 +388,24 @@ final class IosPaneModel: Identifiable {
         case encoded(Data)
         case requiresConfirmation
         case failed
+    }
+
+    func registerComposer(_ composer: TspIosComposerCoordinator) {
+        composer.pane = self
+        composers[ObjectIdentifier(composer)] = ComposerReference(coordinator: composer)
+        if let surface = tspSession.activeSurface {
+            syncComposer(composer, with: surface)
+        }
+    }
+
+    func unregisterComposer(_ composer: TspIosComposerCoordinator) {
+        composers.removeValue(forKey: ObjectIdentifier(composer))
+    }
+
+    private func syncComposer(_ composer: TspIosComposerCoordinator, with surface: TspSurface) {
+        guard surface.id == composer.surfaceID, surface.incarnation == composer.surfaceIncarnation,
+              let node = surface.document.node(composer.nodeID) else { return }
+        composer.applyProgramNode(node)
     }
 
     var isBracketedPasteEnabled: Bool {

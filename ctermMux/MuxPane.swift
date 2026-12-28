@@ -322,7 +322,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
     private var reapTimer: DispatchSourceTimer?
     private var reapKeepAlive: MuxPane?
     private var reportExitWhenReaped = false
-    private var pendingWrites = Data()
+    private var pendingWrites = MuxWriteQueue()
     private var statusBytes = Data()
     private var published = false
     private var closed = false
@@ -723,19 +723,21 @@ nonisolated final class MuxPane: @unchecked Sendable {
     func enqueuePtyWrite(
         _ data: Data,
         source: MuxPaneWriteSource = .terminalReply,
-        terminateOnOverflow: Bool = true
+        queued: Bool = false,
+        priority: Bool = false,
+        tracksEcho: Bool = false
     ) -> Bool {
         guard !closed, !data.isEmpty else { return false }
-        guard MuxPaneWriteAdmission.accepts(
-            pendingBytes: pendingWrites.count,
+        if !queued && !MuxPaneWriteAdmission.accepts(
+            pendingBytes: pendingWrites.boundedBytes,
             incomingBytes: data.count,
             source: source
-        ) else {
-            if terminateOnOverflow { terminate(reportExit: true) }
+        ) {
+            if source == .terminalReply { terminate(reportExit: true) }
             return false
         }
 
-        pendingWrites.append(data)
+        pendingWrites.enqueue(data, priority: priority, bounded: !queued, tracksEcho: tracksEcho)
         if writeSource == nil {
             let source = DispatchSource.makeWriteSource(fileDescriptor: masterFD, queue: queue)
             writeSource = source
@@ -750,10 +752,14 @@ nonisolated final class MuxPane: @unchecked Sendable {
             writeSource?.cancel(); writeSource = nil
             return
         }
-        let count = pendingWrites.withUnsafeBytes { raw in write(masterFD, raw.baseAddress, raw.count) }
-        if count > 0 {
-            pendingWrites.removeFirst(count)
-        } else if count < 0, errno != EAGAIN, errno != EWOULDBLOCK, errno != EINTR {
+        let count = pendingWrites.writeNext(preservePartialFrame: false) { data, tracksEcho in
+            let count = data.withUnsafeBytes { raw in write(masterFD, raw.baseAddress, raw.count) }
+            if tracksEcho, count > 0 {
+                recordInputEcho(data.prefix(count))
+            }
+            return count
+        }
+        if count < 0, errno != EAGAIN, errno != EWOULDBLOCK, errno != EINTR {
             terminate(reportExit: true)
         }
         if pendingWrites.isEmpty {
@@ -850,34 +856,37 @@ nonisolated final class MuxPane: @unchecked Sendable {
         return chunk.count - i
     }
 
-    func input(_ data: Data) -> InputResult {
+    func input(_ data: Data, queued: Bool = false) -> InputResult {
         guard !closed else { return .closed }
-        // User input is never worth terminating the shell. Report bounded
-        // backpressure to the client instead of silently truncating a paste.
-        let accepted = enqueuePtyWrite(
-            data,
-            source: .input,
-            terminateOnOverflow: false
-        )
-        if accepted {
-            atPrompt = false
-            awaitingOutputAfterInput = true
-            var echoEnabled = false
-            if cterm_pty_echo_enabled(masterFD, &echoEnabled) == 0, echoEnabled {
-                if pendingEchoOffset > 0 {
-                    pendingEchoBytes.removeFirst(pendingEchoOffset)
-                    pendingEchoOffset = 0
-                }
-                if pendingEchoBytes.count + data.count <= 65_536 {
-                    pendingEchoBytes.append(data)
-                } else {
-                    resetPendingEcho()
-                }
-            } else {
-                resetPendingEcho()
+        guard !data.isEmpty else { return .accepted }
+        guard enqueuePtyWrite(data, source: .input, queued: queued, tracksEcho: true) else {
+            return .backpressured
+        }
+        atPrompt = false
+        awaitingOutputAfterInput = true
+        return .accepted
+    }
+
+    func interrupt(_ data: Data) {
+        guard enqueuePtyWrite(data, source: .input, queued: true, priority: true, tracksEcho: true) else { return }
+        atPrompt = false
+        awaitingOutputAfterInput = true
+        writeReady()
+    }
+
+    private func recordInputEcho(_ data: Data) {
+        var echoEnabled = false
+        if cterm_pty_echo_enabled(masterFD, &echoEnabled) == 0, echoEnabled {
+            if pendingEchoOffset > 0 {
+                pendingEchoBytes.removeFirst(pendingEchoOffset)
+                pendingEchoOffset = 0
+            }
+            if pendingEchoBytes.count + data.count <= 65_536 {
+                pendingEchoBytes.append(data)
+                return
             }
         }
-        return accepted ? .accepted : .backpressured
+        resetPendingEcho()
     }
 
     func readScreen(
@@ -1185,11 +1194,14 @@ nonisolated final class MuxPane: @unchecked Sendable {
         tspSession.handleApcPayload(payload)
     }
 
-    func handleTspInteraction(_ interaction: MuxTspInteraction) {
+    func handleTspInteraction(_ interaction: MuxTspInteraction, queued: Bool) {
         tspSession.forwardClientInteraction(
             surfaceID: interaction.surfaceID,
             incarnation: interaction.incarnation,
-            payload: interaction.payload
+            payload: interaction.payload,
+            deliver: queued ? { [weak self] data in
+                _ = self?.enqueuePtyWrite(data, queued: true)
+            } : nil
         )
     }
 
@@ -1595,6 +1607,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
         statusSource?.cancel(); statusSource = nil
         readSource?.cancel(); readSource = nil
         writeSource?.cancel(); writeSource = nil
+        pendingWrites = MuxWriteQueue()
         if terminate { _ = cterm_pty_terminate(childPID) }
     }
 }

@@ -1059,7 +1059,8 @@ final class TspSession {
     func forwardClientInteraction(
         surfaceID: String,
         incarnation: UInt64,
-        payload: Data
+        payload: Data,
+        deliver: ((Data) -> Void)? = nil
     ) {
         guard role == .authoritative,
               payload.count <= MuxLimits.dataChunkBytes,
@@ -1073,13 +1074,18 @@ final class TspSession {
         guard let message = TspWire.split(inner), message.verb == "e",
               let body = try? TspValue.parseJSON(message.body),
               body["sf"]?.stringValue == surfaceID else { return }
-        writePty(payload)
+        (deliver ?? writePty)(payload)
     }
 
     func sendRawPty(_ data: Data) {
         guard !data.isEmpty, canSendDirectReply else { return }
         onUserInteraction?()
         writePty(data)
+    }
+
+    func interrupt() {
+        onUserInteraction?()
+        writePty(Data([0x03]))
     }
 
 

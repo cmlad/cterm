@@ -88,6 +88,7 @@ final class MuxClient {
     private(set) var remoteSshNetVersion: String?
     #endif
     private(set) var serverSupportsMultiClient = false
+    private var serverSupportsQueuedInput = false
     private(set) var replacedServerInstance = false
     private var token = UUID()
     private var fd: Int32 = -1
@@ -99,7 +100,7 @@ final class MuxClient {
 
     private var readSource: DispatchSourceRead?
     private var writeSource: DispatchSourceWrite?
-    private var outbound = Data()
+    private var outbound = MuxWriteQueue()
     private var didStartDefault = false
     private var startupAttemptsRemaining = 0
     private let ioQueue = DispatchQueue.main
@@ -488,6 +489,7 @@ final class MuxClient {
         let capabilities = [
             MuxCapability.workspaceSync,
             MuxCapability.multiClient,
+            MuxCapability.queuedInput,
         ]
         #endif
         send(.clientHello(major: MuxProtocolVersion.major, capabilities: capabilities))
@@ -657,6 +659,7 @@ final class MuxClient {
             }
             serverBuild = build
             serverSupportsMultiClient = capabilities?.contains(MuxCapability.multiClient) == true
+            serverSupportsQueuedInput = capabilities?.contains(MuxCapability.queuedInput) == true
             let allowTakeover = allowTakeoverOnNextAttach
             allowTakeoverOnNextAttach = false
             let sameInstance = instance == serverInstance
@@ -711,25 +714,51 @@ final class MuxClient {
     }
 
     func send(_ message: MuxMessage) {
-        do { enqueue(try MuxFrameEncoder.control(message)) }
-        catch { fail(error) }
+        do {
+            let frame = try MuxFrameEncoder.control(message)
+            #if os(iOS)
+            if case .tspInteraction = message {
+                enqueue(frame, bounded: false)
+                return
+            }
+            #endif
+            enqueue(frame)
+        } catch { fail(error) }
     }
 
     @discardableResult
     func sendInput(_ data: Data, paneID: MuxPaneID) -> Bool {
         guard case .attached = state else { return false }
         guard !data.isEmpty else { return true }
-        // One external write is one input operation. Keeping it in one mux
-        // frame lets the daemon accept or reject the operation atomically.
-        guard data.count <= MuxLimits.paneInputQueueBytes else { return false }
         do {
-            let frame = try MuxFrameEncoder.paneBytes(
-                tag: .paneInput,
-                paneID: paneID,
-                bytes: data
-            )
-            guard outbound.count <= MuxLimits.clientQueueBytes - frame.count else { return false }
+            #if os(iOS)
+            if data.count == 1, data.first == 0x03 {
+                enqueue(try MuxFrameEncoder.paneBytes(
+                    tag: serverSupportsQueuedInput ? .paneInterrupt : .paneInput,
+                    paneID: paneID,
+                    bytes: data
+                ), priority: true, bounded: false)
+                writeReady()
+            } else {
+                // Bound the frame, not the queue: a stop only has to wait
+                // for a frame already in flight, not for an entire paste.
+                let chunkSize = 64 * 1024
+                var start = data.startIndex
+                while start < data.endIndex {
+                    let end = start + min(chunkSize, data.endIndex - start)
+                    enqueue(try MuxFrameEncoder.paneBytes(
+                        tag: .paneInput, paneID: paneID, bytes: data[start..<end]
+                    ), bounded: false)
+                    start = end
+                }
+            }
+            #else
+            // Legacy clients keep one external write atomic and bounded.
+            guard data.count <= MuxLimits.paneInputQueueBytes else { return false }
+            let frame = try MuxFrameEncoder.paneBytes(tag: .paneInput, paneID: paneID, bytes: data)
+            guard outbound.boundedBytes <= MuxLimits.clientQueueBytes - frame.count else { return false }
             enqueue(frame)
+            #endif
             return true
         } catch {
             fail(error)
@@ -787,12 +816,12 @@ final class MuxClient {
         completion()
     }
 
-    private func enqueue(_ data: Data) {
-        guard outbound.count <= MuxLimits.clientQueueBytes - min(MuxLimits.clientQueueBytes, data.count) else {
+    private func enqueue(_ data: Data, priority: Bool = false, bounded: Bool = true) {
+        if bounded && outbound.boundedBytes > MuxLimits.clientQueueBytes - data.count {
             fail(MuxProtocolError.oversizedFrame(data.count))
             return
         }
-        outbound.append(data)
+        outbound.enqueue(data, priority: priority, bounded: bounded)
         if writeSource == nil, fd >= 0 {
             let source = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: ioQueue)
             writeSource = source
@@ -807,9 +836,11 @@ final class MuxClient {
             return
         }
         let gen = transportGeneration
-        let count = outbound.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
-        if count > 0 { outbound.removeFirst(count) }
-        else if count < 0, errno != EAGAIN, errno != EWOULDBLOCK, errno != EINTR {
+        let socket = fd
+        let count = outbound.writeNext { data, _ in
+            data.withUnsafeBytes { Darwin.send(socket, $0.baseAddress, $0.count, 0) }
+        }
+        if count < 0, errno != EAGAIN, errno != EWOULDBLOCK, errno != EINTR {
             Task { @MainActor [weak self] in
                 guard let self, self.transportGeneration == gen else { return }
                 self.transportClosed()
@@ -906,7 +937,7 @@ final class MuxClient {
             reapDetachedChild(pid)
         }
         #endif
-        outbound.removeAll(keepingCapacity: false)
+        outbound = MuxWriteQueue()
         decoder = MuxFrameDecoder()
         frameDelivery.removeAll()
         framePumpScheduled = false

@@ -212,6 +212,7 @@ struct TspIosSurfaceView: View {
                     .padding(.bottom, 72)
                 }
             }
+            .environment(pane)
             .sheet(
                 isPresented: Binding(
                     get: { widgetState.expandedMarkText != nil },

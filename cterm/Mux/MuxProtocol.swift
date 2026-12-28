@@ -20,6 +20,7 @@ nonisolated enum MuxCapability {
     static let workspaceSync = "workspaceSync"
     static let multiClient = "multiClient"
     static let clipboard = "clipboard"
+    static let queuedInput = "queuedInput"
 }
 
 nonisolated enum MuxLimits {
@@ -689,6 +690,69 @@ nonisolated enum MuxFrameTag: UInt8, Sendable {
     case paneInput = 2
     case paneDisplayLive = 3
     case paneCheckpoint = 4
+    case paneInterrupt = 5
+}
+
+/// FIFO writes with an urgent lane. A framed stream must finish a partially sent
+/// frame, whereas a PTY can take an interrupt before the remaining normal input.
+nonisolated struct MuxWriteQueue {
+    private struct Entry {
+        var data: Data
+        let bounded: Bool
+        let tracksEcho: Bool
+    }
+
+    private struct Lane {
+        private var entries: [Entry?] = []
+        private var head = 0
+        private(set) var isPartial = false
+        var isEmpty: Bool { head == entries.count }
+
+        mutating func append(_ entry: Entry) {
+            entries.append(entry)
+        }
+
+        mutating func write(using writer: (Data, Bool) -> Int) -> (written: Int, charged: Int) {
+            guard let entry = entries[head] else { preconditionFailure("Missing queued write") }
+            let written = writer(entry.data, entry.tracksEcho)
+            guard written > 0 else { return (written, 0) }
+            isPartial = written < entry.data.count
+            if isPartial {
+                entries[head]?.data = entry.data.dropFirst(written)
+            } else {
+                entries[head] = nil
+                head += 1
+                if isEmpty {
+                    entries.removeAll(keepingCapacity: true)
+                    head = 0
+                } else if head >= 32 && head >= entries.count / 2 {
+                    entries.removeFirst(head)
+                    head = 0
+                }
+            }
+            return (written, entry.bounded ? written : 0)
+        }
+    }
+
+    private var normal = Lane()
+    private var urgent = Lane()
+    private(set) var boundedBytes = 0
+    var isEmpty: Bool { normal.isEmpty && urgent.isEmpty }
+
+    mutating func enqueue(_ data: Data, priority: Bool = false, bounded: Bool = true, tracksEcho: Bool = false) {
+        let entry = Entry(data: data, bounded: bounded, tracksEcho: tracksEcho)
+        if priority { urgent.append(entry) } else { normal.append(entry) }
+        if bounded { boundedBytes += data.count }
+    }
+
+    mutating func writeNext(preservePartialFrame: Bool = true, using writer: (Data, Bool) -> Int) -> Int {
+        guard !isEmpty else { return 0 }
+        let result = !urgent.isEmpty && !(preservePartialFrame && normal.isPartial)
+            ? urgent.write(using: writer)
+            : normal.write(using: writer)
+        boundedBytes -= result.charged
+        return result.written
+    }
 }
 
 nonisolated struct MuxFrame: Equatable, Sendable {

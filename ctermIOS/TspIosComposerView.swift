@@ -4,28 +4,33 @@ import UIKit
 @MainActor
 final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
     let surfaceID: String
+    let surfaceIncarnation: UInt64?
     let nodeID: String
     private weak var session: TspSession?
+    weak var pane: IosPaneModel?
     weak var textView: UITextView?
 
-    private(set) var lastSyncedProgramText: String = ""
-    private var pendingLocalExpectedTexts: [String] = []
-    private var hasUnsentLocalEdit = false
+    private var lastSyncedProgramText = ""
+    // omp rejects edits based on a length it has not applied yet. Keep one target in flight,
+    // including across retries, so a late echo can never replace the newer local draft.
+    private var inFlightDraft: (text: String, cursor: Int)?
     private var pendingEditRetries = 0
     private var pendingEditTimeout: Task<Void, Never>?
     private var pendingSubmit = false
-    private var isSyncingFromProgram = false
+    private var isUpdatingTextView = false
+    private var lastProgramNodeVersion: UInt64?
     var isInsertingLiteralNewline = false
     var onLocalTextPresenceChanged: ((Bool) -> Void)?
     var onContentHeightChanged: ((CGFloat) -> Void)?
     private var currentLocalText: String = ""
     private var currentLocalCursor: Int = 0
 
-    static let pendingEditTimeoutSeconds: TimeInterval = 0.5
-    static let maxPendingEditRetries = 3
+    private static let pendingEditTimeoutSeconds: TimeInterval = 0.5
+    private static let maxPendingEditRetries = 3
 
     init(surfaceID: String, nodeID: String, session: TspSession) {
         self.surfaceID = surfaceID
+        self.surfaceIncarnation = session.activeSurface?.incarnation
         self.nodeID = nodeID
         self.session = session
     }
@@ -34,116 +39,115 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         pendingEditTimeout?.cancel()
     }
 
+    private var activeSession: TspSession? {
+        guard let session, let surface = session.activeSurface,
+              surface.id == surfaceID, surface.incarnation == surfaceIncarnation else { return nil }
+        return session
+    }
+
+    func applyProgramNode(_ node: TspNode) {
+        guard lastProgramNodeVersion != node.version else { return }
+        lastProgramNodeVersion = node.version
+        applyProgramText(
+            node.props["text"]?.stringValue ?? node.props["value"]?.stringValue ?? "",
+            cursor: node.props["cursor"]?.intValue
+        )
+    }
+
+    func detach() {
+        pane?.unregisterComposer(self)
+        pane = nil
+        textView = nil
+        session = nil
+        pendingEditTimeout?.cancel()
+    }
+
     func applyProgramText(_ programText: String, cursor: Int? = nil) {
-        if let matchIdx = pendingLocalExpectedTexts.firstIndex(of: programText) {
-            pendingLocalExpectedTexts.removeSubrange(0...matchIdx)
-            lastSyncedProgramText = programText
-            pendingEditRetries = 0
-            if pendingLocalExpectedTexts.isEmpty {
-                pendingEditTimeout?.cancel()
-                pendingEditTimeout = nil
-                if hasUnsentLocalEdit {
-                    hasUnsentLocalEdit = false
-                    sendCoalescedEdit()
-                } else {
-                    flushPendingSubmit()
-                }
-            }
+        guard !Self.sameText(programText, lastSyncedProgramText) else { return }
+        if let textView, textView.markedTextRange == nil, let liveText = textView.text,
+           !Self.sameText(liveText, currentLocalText) {
+            recordLocalDraft(liveText, cursor: textView.selectedRange.location)
+        }
+        let hasLocalDraft = textView?.markedTextRange != nil
+            || (session?.supportsNativeEdit == true
+                && (inFlightDraft != nil || !Self.sameText(currentLocalText, lastSyncedProgramText)))
+        lastSyncedProgramText = programText
+
+        inFlightDraft = nil
+        pendingEditTimeout?.cancel()
+        pendingEditTimeout = nil
+        pendingEditRetries = 0
+
+        if hasLocalDraft {
+            // An intermediate echo or producer-side change is a new edit base, not permission
+            // to overwrite UIKit's draft. Enter is released only once the whole draft matches.
+            advanceDraft()
             return
         }
 
-        // Program replaced text with something other than our expected draft echo:
-        // discard held Submit so we never send Enter against stale or cleared text.
-        // When programText == lastSyncedProgramText, the producer has not changed text, so
-        // preserve any recoverable local draft (e.g. after edit-retry exhaustion).
-        if programText != lastSyncedProgramText {
-            let exactMatch = programText == currentLocalText
-            pendingLocalExpectedTexts.removeAll()
-            hasUnsentLocalEdit = false
-            pendingEditRetries = 0
-            pendingEditTimeout?.cancel()
-            pendingEditTimeout = nil
-            lastSyncedProgramText = programText
-            if !exactMatch {
-                pendingSubmit = false
-                currentLocalText = programText
-                let targetCursor = min(cursor ?? (programText as NSString).length, (programText as NSString).length)
-                currentLocalCursor = max(0, targetCursor)
-                if let textView, textView.text != programText {
-                    isSyncingFromProgram = true
-                    textView.text = programText
-                    textView.selectedRange = NSRange(location: currentLocalCursor, length: 0)
-                    isSyncingFromProgram = false
-                    notifyContentHeight(for: textView)
-                }
-                onLocalTextPresenceChanged?(!programText.isEmpty)
-            } else {
-                flushPendingSubmit()
-            }
+        currentLocalText = programText
+        let length = programText.utf16.count
+        currentLocalCursor = max(0, min(cursor ?? length, length))
+        if let textView {
+            isUpdatingTextView = true
+            textView.text = programText
+            textView.selectedRange = NSRange(location: currentLocalCursor, length: 0)
+            isUpdatingTextView = false
+            notifyContentHeight(for: textView)
         }
+        onLocalTextPresenceChanged?(!programText.isEmpty)
     }
 
     func handleLocalChange(newText: String, cursor: Int) {
-        currentLocalText = newText
-        currentLocalCursor = max(0, min(cursor, (newText as NSString).length))
-        onLocalTextPresenceChanged?(!newText.isEmpty)
-        guard let session else { return }
-        if !session.supportsNativeEdit {
-            return
+        recordLocalDraft(newText, cursor: cursor)
+        advanceDraft()
+    }
+
+    private func recordLocalDraft(_ text: String, cursor: Int) {
+        let presenceChanged = currentLocalText.isEmpty != text.isEmpty
+        currentLocalText = text
+        currentLocalCursor = max(0, min(cursor, text.utf16.count))
+        if presenceChanged {
+            onLocalTextPresenceChanged?(!text.isEmpty)
         }
-        if !pendingLocalExpectedTexts.isEmpty {
-            hasUnsentLocalEdit = true
-            return
-        }
-        sendCoalescedEdit()
     }
 
     func submit() {
-        // Commit any active iOS autocorrect / IME marked text before checking draft sync,
-        // otherwise tapping Send right after typing a word can leave currentLocalText stale.
-        if let tv = textView {
-            if tv.markedTextRange != nil {
-                tv.unmarkText()
+        guard let session = activeSession else { return }
+        if let textView {
+            // Capture live UIKit text, including autocorrect or an active IME composition,
+            // before deciding which draft has to be acknowledged.
+            if textView.markedTextRange != nil {
+                isUpdatingTextView = true
+                textView.unmarkText()
+                isUpdatingTextView = false
             }
-            let liveText = tv.text ?? ""
-            let liveCursor = tv.selectedRange.location
-            if liveText != currentLocalText {
-                handleLocalChange(newText: liveText, cursor: liveCursor)
-            }
+            recordLocalDraft(textView.text ?? "", cursor: textView.selectedRange.location)
         }
 
-        guard let session else { return }
-        if !session.supportsNativeEdit {
-            let unsent = currentLocalText
-            if !unsent.isEmpty {
-                session.sendRawPty(Data(unsent.utf8))
+        guard session.supportsNativeEdit else {
+            if !session.acceptSelectedAutocomplete() {
+                // Text and Enter must be admitted as one input operation. Otherwise a full
+                // input queue can reject the text but still accept the shorter Enter write.
+                var bytes = Data(currentLocalText.utf8)
+                bytes.append(0x0D)
+                session.sendRawPty(bytes)
             }
-            performSubmit()
             return
         }
 
-        if pendingLocalExpectedTexts.isEmpty && !hasUnsentLocalEdit && lastSyncedProgramText == currentLocalText {
-            performSubmit()
-        } else {
-            // Coalesce repeated Send taps for the same pending draft into a single Enter.
-            pendingSubmit = true
-            if pendingLocalExpectedTexts.isEmpty && !hasUnsentLocalEdit && lastSyncedProgramText != currentLocalText {
-                pendingEditRetries = 0
-                sendCoalescedEdit()
-            }
-        }
+        pendingSubmit = true
+        advanceDraft()
     }
 
-    private func performSubmit() {
-        guard let session else { return }
-        if session.acceptSelectedAutocomplete() {
-            return
-        }
-        session.sendRawPty(Data([0x0D]))
+    private static func sameText(_ left: String, _ right: String) -> Bool {
+        // Swift equality is canonically equivalent; native edit offsets refer to exact units.
+        left.utf8.elementsEqual(right.utf8)
     }
 
     func interrupt() {
-        session?.sendRawPty(Data([0x03]))
+        pendingSubmit = false
+        session?.interrupt()
     }
 
     static func computeUTF16Edit(old: String, new: String) -> (from: Int, to: Int, text: String) {
@@ -189,64 +193,53 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         unit >= 0xDC00 && unit <= 0xDFFF
     }
 
-    private func sendCoalescedEdit() {
-        guard let session else { return }
-        let oldLen = (lastSyncedProgramText as NSString).length
-        let edit = Self.computeUTF16Edit(old: lastSyncedProgramText, new: currentLocalText)
-        pendingLocalExpectedTexts.append(currentLocalText)
+    private func advanceDraft() {
+        guard let session = activeSession, session.supportsNativeEdit, textView?.markedTextRange == nil else { return }
+
+        if let inFlightDraft {
+            if pendingEditTimeout == nil {
+                pendingEditRetries = 0
+                sendEdit(toward: inFlightDraft)
+            }
+        } else if !Self.sameText(lastSyncedProgramText, currentLocalText) {
+            let draft = (text: currentLocalText, cursor: currentLocalCursor)
+            inFlightDraft = draft
+            sendEdit(toward: draft)
+        } else if pendingSubmit {
+            pendingSubmit = false
+            if !session.acceptSelectedAutocomplete() {
+                session.sendRawPty(Data([0x0D]))
+            }
+        }
+    }
+
+    private func sendEdit(toward draft: (text: String, cursor: Int)) {
+        guard let session = activeSession else { return }
+        let edit = Self.computeUTF16Edit(old: lastSyncedProgramText, new: draft.text)
+        pendingEditTimeout?.cancel()
+        pendingEditTimeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.pendingEditTimeoutSeconds))
+            guard !Task.isCancelled else { return }
+            self?.retryPendingEdit()
+        }
         session.sendEdit(
             surfaceId: surfaceID,
             nodeId: nodeID,
             from: edit.from,
             to: edit.to,
             text: edit.text,
-            cursor: currentLocalCursor,
-            len: oldLen
+            cursor: draft.cursor,
+            len: lastSyncedProgramText.utf16.count
         )
-        scheduleRetryTimeout()
     }
 
-    private func scheduleRetryTimeout() {
+    func retryPendingEdit() {
         pendingEditTimeout?.cancel()
-        pendingEditTimeout = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(Self.pendingEditTimeoutSeconds))
-            guard !Task.isCancelled, let self, !self.pendingLocalExpectedTexts.isEmpty else { return }
-            if self.pendingEditRetries < Self.maxPendingEditRetries {
-                self.pendingEditRetries += 1
-                self.pendingLocalExpectedTexts.removeAll()
-                self.hasUnsentLocalEdit = false
-                self.sendFullDraftResync()
-            } else {
-                // Producer never acknowledged the draft: keep local text recoverable
-                // in the field, but discard queued Submit actions so Enter is NOT sent.
-                self.pendingLocalExpectedTexts.removeAll()
-                self.hasUnsentLocalEdit = false
-                self.pendingEditRetries = 0
-                self.pendingSubmit = false
-            }
-        }
-    }
-
-    private func sendFullDraftResync() {
-        guard let session else { return }
-        let oldLen = (lastSyncedProgramText as NSString).length
-        pendingLocalExpectedTexts.append(currentLocalText)
-        session.sendEdit(
-            surfaceId: surfaceID,
-            nodeId: nodeID,
-            from: 0,
-            to: oldLen,
-            text: currentLocalText,
-            cursor: currentLocalCursor,
-            len: oldLen
-        )
-        scheduleRetryTimeout()
-    }
-
-    private func flushPendingSubmit() {
-        guard pendingSubmit else { return }
-        pendingSubmit = false
-        performSubmit()
+        pendingEditTimeout = nil
+        // Stop automatic retries, but honor a late acknowledgement or an explicit retry.
+        guard let inFlightDraft, pendingEditRetries < Self.maxPendingEditRetries else { return }
+        pendingEditRetries += 1
+        sendEdit(toward: inFlightDraft)
     }
 
     func notifyContentHeight(for textView: UITextView) {
@@ -260,7 +253,7 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
     // MARK: - UITextViewDelegate
 
     func textViewDidChange(_ textView: UITextView) {
-        guard !isSyncingFromProgram else { return }
+        guard !isUpdatingTextView else { return }
         notifyContentHeight(for: textView)
         // Do not emit intermediate IME composition edits.
         if textView.markedTextRange != nil { return }
@@ -286,7 +279,6 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
 struct TspIosComposerView: View {
     let surfaceID: String
     let nodeID: String
-    let nodeVersion: UInt64
     let programText: String
     let placeholder: String
     let programCursor: Int?
@@ -296,6 +288,7 @@ struct TspIosComposerView: View {
     let onCoordinatorReady: ((TspIosComposerCoordinator) -> Void)?
     let onHasTextChanged: ((Bool) -> Void)?
 
+    @Environment(IosPaneModel.self) private var pane: IosPaneModel?
     @State private var coordinator: TspIosComposerCoordinator?
     @State private var hasLocalText = false
     @State private var editorHeight: CGFloat = 38
@@ -311,7 +304,6 @@ struct TspIosComposerView: View {
     ) {
         self.surfaceID = surfaceID
         self.nodeID = node.id
-        self.nodeVersion = node.version
         self.programText = node.props["text"]?.stringValue ?? node.props["value"]?.stringValue ?? ""
         let rawPlaceholder = node.props["placeholder"]?.textValue ?? ""
         // omp puts the session title in the composer placeholder; we now show that title in the
@@ -335,7 +327,6 @@ struct TspIosComposerView: View {
     }
 
     var body: some View {
-        let _ = nodeVersion
         if embedded {
             editorField
         } else {
@@ -394,17 +385,17 @@ struct TspIosComposerView: View {
             ComposerTextViewRepresentable(
                 surfaceID: surfaceID,
                 nodeID: nodeID,
-                nodeVersion: nodeVersion,
                 programText: programText,
                 programCursor: programCursor,
                 session: session,
+                pane: pane,
                 coordinatorBinding: $coordinator,
                 hasLocalText: $hasLocalText,
                 editorHeight: $editorHeight,
                 onCoordinatorReady: onCoordinatorReady,
                 onHasTextChanged: onHasTextChanged
             )
-            .id("\(surfaceID):\(nodeID)")
+            .id("\(surfaceID):\(session.activeSurface?.incarnation ?? 0):\(nodeID)")
             .frame(height: editorHeight)
         }
     }
@@ -413,10 +404,10 @@ struct TspIosComposerView: View {
 private struct ComposerTextViewRepresentable: UIViewRepresentable {
     let surfaceID: String
     let nodeID: String
-    let nodeVersion: UInt64
     let programText: String
     let programCursor: Int?
     let session: TspSession
+    let pane: IosPaneModel?
     @Binding var coordinatorBinding: TspIosComposerCoordinator?
     @Binding var hasLocalText: Bool
     @Binding var editorHeight: CGFloat
@@ -463,14 +454,19 @@ private struct ComposerTextViewRepresentable: UIViewRepresentable {
                 }
             }
         }
-        context.coordinator.textView = tv
-        context.coordinator.applyProgramText(programText, cursor: programCursor)
         let coord = context.coordinator
+        coord.textView = tv
+        if let pane {
+            pane.registerComposer(coord)
+        } else {
+            coord.applyProgramText(programText, cursor: programCursor)
+        }
         let readyCallback = onCoordinatorReady
         DispatchQueue.main.async {
+            guard coord.textView === tv else { return }
             coordinatorBinding = coord
             readyCallback?(coord)
-            let present = !programText.isEmpty
+            let present = !tv.text.isEmpty
             hasLocalText = present
             externalHasText?(present)
             coord.notifyContentHeight(for: tv)
@@ -479,8 +475,13 @@ private struct ComposerTextViewRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
-        let _ = nodeVersion
-        context.coordinator.applyProgramText(programText, cursor: programCursor)
+        if pane == nil {
+            context.coordinator.applyProgramText(programText, cursor: programCursor)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: UITextView, coordinator: TspIosComposerCoordinator) {
+        coordinator.detach()
     }
 }
 

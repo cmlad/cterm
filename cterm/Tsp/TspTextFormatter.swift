@@ -790,9 +790,16 @@ enum TspTextFormatter {
                 pStyle.tabStops = [NSTextTab(textAlignment: .left, location: textOffset)]
                 pStyle.lineSpacing = Self.markdownLineSpacing
                 pStyle.paragraphSpacing = 3
-                let glyph = depth == 0 ? "•\t" : "◦\t"
+                // A tab is a line-break opportunity in TextKit. Without the joiner it
+                // can leave the marker alone when the first word needs character wrapping.
+                // Geist lacks U+25E6 (`◦`), and on iOS its CoreText fallback triggers a
+                // tall/wrapping line break before the tab; use the system font which has `◦`.
+                let glyph = (depth == 0 ? "•\t" : "◦\t") + wordJoiner
+                let markerFont = depth == 0
+                    ? TspPalette.bodyFont(sans: sans, size: baseSize)
+                    : TspFont.systemFont(ofSize: baseSize + TspPalette.sizeBump, weight: .light)
                 let bullet = NSMutableAttributedString(string: glyph, attributes: [
-                    .font: TspPalette.bodyFont(sans: sans, size: baseSize),
+                    .font: markerFont,
                     .foregroundColor: TspPalette.accent,
                     .paragraphStyle: pStyle,
                 ])
@@ -811,7 +818,7 @@ enum TspTextFormatter {
                 pStyle.tabStops = [NSTextTab(textAlignment: .left, location: textOffset)]
                 pStyle.lineSpacing = Self.markdownLineSpacing
                 pStyle.paragraphSpacing = 3
-                let num = NSMutableAttributedString(string: "\(ordered.marker)\t", attributes: [
+                let num = NSMutableAttributedString(string: "\(ordered.marker)\t\(wordJoiner)", attributes: [
                     .font: TspPalette.bodyFont(sans: sans, size: baseSize),
                     .foregroundColor: TspPalette.muted,
                     .paragraphStyle: pStyle,

@@ -488,7 +488,7 @@ final class IosWorkspaceSession {
             self?.client.sendInput(data, paneID: id) ?? false
         }
         model.onInputRejected = { [weak self] in
-            self?.showInputRejectedBanner("Input queue full — terminal is busy.")
+            self?.showInputRejectedBanner("Terminal input couldn’t be sent. Check the connection and try again.")
         }
         model.onTspInteraction = { [weak self] surfaceID, incarnation, payload in
             self?.client.send(.tspInteraction(MuxTspInteraction(
@@ -613,7 +613,7 @@ extension IosWorkspaceSession: MuxClientDelegate {
                 tspTransfers[key] = payload
             }
         case .error(let error) where error.code == "paneInputBackpressure":
-            showInputRejectedBanner("Input queue full — terminal is busy.")
+            showInputRejectedBanner("The host rejected terminal input. Update the host’s cTerm and retry.")
         default:
             break
         }

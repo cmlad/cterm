@@ -186,10 +186,7 @@ struct TspIosMarkdownContentView: View {
     }
 
     private func blockquoteView(_ quoteText: String) -> some View {
-        HStack(alignment: .top, spacing: 0) {
-            RoundedRectangle(cornerRadius: 1)
-                .fill(TspIosPalette.quoteBar)
-                .frame(width: 2.5)
+        markdownBox(background: TspIosPalette.quoteBg, rail: TspIosPalette.quoteBar) {
             TspIosMarkdownContentView(
                 text: quoteText.trimmingCharacters(in: .whitespacesAndNewlines),
                 context: context,
@@ -201,8 +198,6 @@ struct TspIosMarkdownContentView: View {
             .padding(.trailing, 10)
             .padding(.vertical, 8)
         }
-        .background(TspIosPalette.quoteBg)
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
     private static func calloutStyle(_ kind: String) -> (title: String, symbol: String, color: Color, uiColor: UIColor) {
@@ -236,10 +231,7 @@ struct TspIosMarkdownContentView: View {
             )
         }
 
-        return HStack(alignment: .top, spacing: 0) {
-            RoundedRectangle(cornerRadius: 1)
-                .fill(style.color.opacity(0.75))
-                .frame(width: 2.5)
+        return markdownBox(background: style.color.opacity(0.08), rail: style.color.opacity(0.75)) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .center, spacing: 6) {
                     Image(systemName: style.symbol)
@@ -261,9 +253,26 @@ struct TspIosMarkdownContentView: View {
             .padding(.trailing, 12)
             .padding(.vertical, 9)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(style.color.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    private func markdownBox<Content: View>(
+        background: Color,
+        rail: Color,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let railWidth: CGFloat = 2.5
+        return content()
+            .padding(.leading, railWidth)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(background)
+            // The decorative rail follows the content height instead of accepting the parent's height.
+            .overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(rail)
+                    .frame(width: railWidth)
+                    .allowsHitTesting(false)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
     @ViewBuilder

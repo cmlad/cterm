@@ -166,6 +166,12 @@ final class IosAppTests: XCTestCase {
         let framePayload = Data(#"f;{"sf":"main","s":1,"ops":[["add","ed","main",null,{"id":"ed","k":"editor","p":{"text":""}}]]}"#.utf8)
 
         for paneID in [paneA, paneB] {
+            try serverEnd.sendControl(.tspApplied(MuxTspApplied(
+                paneID: paneID, surfaceID: nil, incarnation: nil, producerSequence: nil,
+                updateSequence: 0, offset: 0, final: true, transient: false,
+                payload: Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8),
+                reset: nil, removedBlobIDs: nil
+            )))
             let splitAt = openPayload.count / 2
             try serverEnd.sendControl(.tspApplied(MuxTspApplied(
                 paneID: paneID, surfaceID: "main", incarnation: 1, producerSequence: nil,
@@ -211,14 +217,21 @@ final class IosAppTests: XCTestCase {
         XCTAssertEqual(ack.updateSequence, 1)
 
         // Verify rapid composer edits coalesce one-in-flight and hold CR (0x0D) until echoes land.
-        guard let tspSessionA = session.panes[paneA]?.tspSession else {
-            XCTFail("Missing paneA tspSession")
-            return
-        }
-        let composer = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: tspSessionA)
+        let model = try XCTUnwrap(session.panes[paneA])
+        let composer = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: model.tspSession)
+        model.registerComposer(composer)
         composer.handleLocalChange(newText: "h", cursor: 1)
-        composer.handleLocalChange(newText: "hi", cursor: 2)
+        composer.handleLocalChange(newText: "hi, include the entire output", cursor: 29)
         composer.submit()
+
+        func sendEditorEcho(_ text: String, seq: Int) throws {
+            try serverEnd.sendControl(.tspApplied(MuxTspApplied(
+                paneID: paneA, surfaceID: "main", incarnation: 1, producerSequence: seq,
+                updateSequence: UInt64(seq + 1), offset: 0, final: true, transient: false,
+                payload: Data(#"f;{"sf":"main","s":\#(seq),"ops":[["set","ed",{"text":"\#(text)"}]]}"#.utf8),
+                reset: nil, removedBlobIDs: nil
+            )))
+        }
 
         // First message must be the first ev:edit ("h"), NOT CR.
         let firstEditFrame = try await serverEnd.readRawFrame()
@@ -230,17 +243,17 @@ final class IosAppTests: XCTestCase {
         }
         XCTAssertTrue(String(decoding: edit1.payload, as: UTF8.self).contains(#""text":"h""#))
 
-        // Echo "h" -> should flush coalesced second edit ("i").
-        composer.applyProgramText("h")
+        // The mux echo must flush the rest of the draft without any SwiftUI update.
+        try sendEditorEcho("h", seq: 2)
         let secondMsg = try await serverEnd.readControl()
         guard case .tspInteraction(let edit2) = secondMsg else {
             XCTFail("Expected second coalesced tspInteraction edit, got \(secondMsg)")
             return
         }
-        XCTAssertTrue(String(decoding: edit2.payload, as: UTF8.self).contains(#""text":"i""#))
+        XCTAssertTrue(String(decoding: edit2.payload, as: UTF8.self).contains(#""text":"i, include the entire output""#))
 
-        // Echo "hi" -> should now release held Submit CR (0x0D) as paneInput.
-        composer.applyProgramText("hi")
+        // Only the complete echo may release the held Submit CR (0x0D) as paneInput.
+        try sendEditorEcho("hi, include the entire output", seq: 3)
         let crFrame = try await serverEnd.readRawFrame()
         XCTAssertEqual(MuxFrameTag(rawValue: crFrame.tag), .paneInput)
         let (_, _, crBytes) = try MuxFrameEncoder.decodePaneBytes(crFrame.payload)
@@ -360,36 +373,37 @@ final class IosAppTests: XCTestCase {
     }
 
     @MainActor
-    func testComposerDoesNotSubmitOnConflictingOrUnackedEcho() async throws {
+    func testComposerPreservesDraftAndSelectionAcrossDelayedAndConflictingEchoes() {
         var sentRawPty: [Data] = []
-        var sentEvents: [Data] = []
-        let session = TspSession(role: .mirror) { data in
-            sentRawPty.append(data)
-        }
+        let session = makeNativeComposerSession { sentRawPty.append($0) }
+        var sentEvents: [String] = []
         session.onMirrorInteraction = { _, _, payload in
-            sentEvents.append(payload)
+            sentEvents.append(String(decoding: payload, as: UTF8.self))
         }
-        session.handleAppliedPayload(TspAppliedUpdate(
-            payload: Data(#"o;{"id":"main","mode":"screen","listen":true,"title":"omp"}"#.utf8),
-            surfaceID: "main", incarnation: 1, producerSequence: nil,
-            updateSequence: 1, transient: false
-        ))
-        XCTAssertNotNil(session.activeSurface)
-
         let composer = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: session)
+        let textView = UITextView()
+        composer.textView = textView
+        textView.text = "deploy"
+        composer.textViewDidChange(textView)
 
-        // 1. Conflicting program replacement must discard held Submit (no CR sent).
-        composer.handleLocalChange(newText: "deploy prod", cursor: 11)
+        let draft = "deploy after running the tests"
+        textView.text = draft
+        textView.selectedRange = NSRange(location: 7, length: 5)
         composer.submit()
-        composer.applyProgramText("different text")
-        XCTAssertTrue(sentRawPty.isEmpty, "Conflicting echo must NOT release held CR")
+        composer.retryPendingEdit()
 
-        // 2. Unacknowledged draft after retries exhaust must discard held Submit (no CR sent).
-        composer.handleLocalChange(newText: "different text!", cursor: 15)
-        composer.submit()
-        try await Task.sleep(for: .milliseconds(2_300))
-        XCTAssertTrue(sentRawPty.isEmpty, "Retry exhaustion must NOT release held CR")
-        XCTAssertGreaterThanOrEqual(sentEvents.count, 2)
+        // The original edit made it through despite the timeout. Its late echo, and then
+        // an unexpected intermediate editor state, must not overwrite UIKit or release CR.
+        composer.applyProgramText("deploy")
+        XCTAssertTrue(sentEvents.last?.contains(#""text":" after running the tests""#) == true)
+        composer.applyProgramText("deploy after")
+        XCTAssertTrue(sentEvents.last?.contains(#""text":" running the tests""#) == true)
+        XCTAssertEqual(textView.text, draft)
+        XCTAssertEqual(textView.selectedRange, NSRange(location: 7, length: 5))
+        XCTAssertTrue(sentRawPty.isEmpty)
+
+        composer.applyProgramText(draft)
+        XCTAssertEqual(sentRawPty, [Data([0x0D])])
     }
 
     @MainActor
@@ -922,29 +936,23 @@ final class IosAppTests: XCTestCase {
     }
 
     @MainActor
-    func testComposerSubmitAfterRetryExhaustionResyncsAndSendsCR() async throws {
+    func testComposerSubmitAfterRetryExhaustionResyncsAndSendsCR() {
         var emittedPty: [Data] = []
-        let session = TspSession(role: .mirror) { data in
-            emittedPty.append(data)
-        }
+        let session = makeNativeComposerSession { emittedPty.append($0) }
         var emittedEvents: [Data] = []
         session.onMirrorInteraction = { _, _, payload in
             emittedEvents.append(payload)
         }
-        session.handleAppliedPayload(TspAppliedUpdate(
-            payload: Data(#"o;{"id":"main","mode":"screen","listen":true,"title":"omp"}"#.utf8),
-            surfaceID: "main", incarnation: 1, producerSequence: nil,
-            updateSequence: 1, transient: false
-        ))
-        XCTAssertNotNil(session.activeSurface)
 
         let coordinator = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: session)
         coordinator.applyProgramText("", cursor: 0)
         coordinator.handleLocalChange(newText: "retry me", cursor: 8)
         coordinator.submit()
 
-        // Let initial edit + 2 retry timeouts expire (~2.0s total) without producer echo.
-        try await Task.sleep(for: .milliseconds(2_300))
+        // Exhaust the retry budget without a producer echo.
+        for _ in 0..<4 {
+            coordinator.retryPendingEdit()
+        }
         let preRetryEvents = emittedEvents.count
         XCTAssertFalse(emittedPty.contains(Data([0x0D])), "CR must not be sent while producer never echoed draft")
 
@@ -1222,14 +1230,7 @@ final class IosAppTests: XCTestCase {
     @MainActor
     func testComposerCoalescesRepeatedSendTapsBeforeEcho() {
         var emittedPty: [Data] = []
-        let session = TspSession(role: .mirror) { data in
-            emittedPty.append(data)
-        }
-        session.handleAppliedPayload(TspAppliedUpdate(
-            payload: Data(#"o;{"id":"main","mode":"screen","listen":true,"title":"omp"}"#.utf8),
-            surfaceID: "main", incarnation: 1, producerSequence: nil,
-            updateSequence: 1, transient: false
-        ))
+        let session = makeNativeComposerSession { emittedPty.append($0) }
         let composer = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: session)
         composer.handleLocalChange(newText: "ship it", cursor: 7)
         // Two Send taps before the producer echoes the draft must emit only ONE CR.
@@ -1377,7 +1378,7 @@ final class IosAppTests: XCTestCase {
         tv.selectedRange = NSRange(location: 11, length: 0)
         coordinator.submit()
 
-        XCTAssertEqual(sentRawPty, [Data("Do you work".utf8), Data([0x0D])])
+        XCTAssertEqual(sentRawPty, [Data("Do you work\r".utf8)])
     }
 
     @MainActor
@@ -2542,47 +2543,6 @@ final class IosAppTests: XCTestCase {
     }
 
     @MainActor
-    func testNestedBulletListRendersAllLinesWithoutClipping() throws {
-        let md = """
-        ### Full Test Verification
-        - **Rust workspace** (`cargo test --workspace --quiet`): **1,071 passed**, 0 failed, 34 ignored across 34 suites.
-        - **Go modules** (`go test -count=1 ./...`):
-          - `go/falfs-object-gateway` — **passed**
-          - `go/falfs-meta-client` — **passed**
-          - `go/falfs-proxy` — **passed**
-        """
-        let attr = TspTextFormatter.attributedString(forMarkdown: md, sans: true, baseSize: 14)
-        let view = TspIosRichTextView()
-        view.applyAttributedString(attr)
-        let measured = view.measure(maxWidth: 365)
-        XCTAssertGreaterThan(measured.height, 140, "Multi-item nested list must measure full height without clipping trailing bullets")
-
-        view.frame = CGRect(origin: .zero, size: measured)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let image = UIGraphicsImageRenderer(size: measured, format: format).image { _ in
-            view.draw(view.bounds)
-        }
-        guard let cg = image.cgImage, let data = cg.dataProvider?.data else {
-            XCTFail("Failed to rasterize TspIosRichTextView")
-            return
-        }
-        let ptr = CFDataGetBytePtr(data)!
-        let bpr = cg.bytesPerRow
-        // Verify pixels exist on the final nested bullet line (bottom 22px, right of the bullet glyph at x > 60).
-        var bottomTextPixels = 0
-        for y in max(0, cg.height - 22)..<cg.height {
-            for x in 60..<cg.width {
-                let i = y * bpr + x * 4
-                if ptr[i + 3] > 30 {
-                    bottomTextPixels += 1
-                }
-            }
-        }
-        XCTAssertGreaterThan(bottomTextPixels, 20, "Final nested bullet text must render visibly, never an empty bullet")
-    }
-
-    @MainActor
     func testHostScopedWorkspaceSessionContinuouslySyncsAllTabsForInstantSwitching() async throws {
         let host = MuxPeerHost(id: "peer-sync", name: "Swarmbox", addrs: [], sshHost: nil)
         let serverEnd = try SocketPairHarness()
@@ -2659,6 +2619,299 @@ final class IosAppTests: XCTestCase {
     }
 }
 
+extension IosAppTests {
+    @MainActor
+    func testComposerInterruptOvertakesQueuedPromptsWithoutDroppingOrReorderingThem() async throws {
+        let server = try SocketPairHarness()
+        let host = MuxPeerHost(id: "queued-input", name: "Test Mac", addrs: [], sshHost: nil)
+        let client = MuxClient(peer: host)
+        client.peerDialer = { _ in server.clientDialResult() }
+        client.connect()
+        defer { client.disconnectPermanently() }
+
+        guard case .clientHello(_, let capabilities) = try await server.readControl() else {
+            return XCTFail("Expected client hello")
+        }
+        XCTAssertTrue(capabilities?.contains(MuxCapability.queuedInput) == true)
+        try server.sendControl(.serverHello(
+            major: MuxProtocolVersion.major, instance: UUID(), build: "test",
+            capabilities: [MuxCapability.queuedInput]
+        ))
+        _ = try await server.readControl() // attach
+        try server.sendControl(.attachReady)
+        try await waitUntil {
+            if case .attached = client.state { return true }
+            return false
+        }
+
+        let pane = IosPaneModel(id: MuxPaneID(rawValue: UUID()))
+        pane.onSendInput = { client.sendInput($0, paneID: pane.id) }
+        defer { pane.onSendInput = nil }
+        let composer = TspIosComposerCoordinator(surfaceID: "main", nodeID: "editor", session: pane.tspSession)
+
+        // More than the old 16 MiB outbound limit, enqueued without yielding to the socket writer.
+        let prompt = Data(repeating: 0x61, count: 64 * 1024 - 1)
+        let promptCount = MuxLimits.clientQueueBytes / (prompt.count + 1) + 2
+        for index in 0..<promptCount {
+            var input = Data([UInt8(truncatingIfNeeded: index)])
+            input.append(prompt)
+            XCTAssertTrue(pane.sendTerminalInput(input))
+            XCTAssertTrue(pane.sendTerminalInput(Data([0x0D])))
+        }
+        composer.interrupt()
+
+        let first = try await server.readRawFrame()
+        XCTAssertEqual(MuxFrameTag(rawValue: first.tag), .paneInterrupt)
+        let (interruptPane, _, interrupt) = try MuxFrameEncoder.decodePaneBytes(first.payload)
+        XCTAssertEqual(interruptPane, pane.id)
+        XCTAssertEqual(interrupt, Data([0x03]))
+
+        for index in 0..<promptCount {
+            let inputFrame = try await server.readRawFrame()
+            XCTAssertEqual(MuxFrameTag(rawValue: inputFrame.tag), .paneInput)
+            let (_, _, input) = try MuxFrameEncoder.decodePaneBytes(inputFrame.payload)
+            XCTAssertEqual(input.first, UInt8(truncatingIfNeeded: index))
+            XCTAssertEqual(input.dropFirst(), prompt)
+            let submitFrame = try await server.readRawFrame()
+            let (_, _, submit) = try MuxFrameEncoder.decodePaneBytes(submitFrame.payload)
+            XCTAssertEqual(submit, Data([0x0D]))
+        }
+    }
+
+    func testInterruptPreservesPartialSocketFrameButBypassesPartialPtyInput() {
+        let prompt = Data("prompt\r".utf8)
+        let interrupt = Data([0x03])
+        for framed in [true, false] {
+            var writes = MuxWriteQueue()
+            writes.enqueue(prompt, bounded: false)
+            writes.enqueue(prompt, bounded: false)
+            XCTAssertEqual(writes.writeNext(preservePartialFrame: framed) { _, _ in 2 }, 2)
+            writes.enqueue(interrupt, priority: true, bounded: false)
+
+            var result: [Data] = []
+            for _ in 0..<3 {
+                _ = writes.writeNext(preservePartialFrame: framed) { data, _ in
+                    result.append(data)
+                    return data.count
+                }
+            }
+            XCTAssertTrue(writes.isEmpty)
+            let remainder = Data(prompt.dropFirst(2))
+            XCTAssertEqual(result, framed ? [remainder, interrupt, prompt] : [interrupt, remainder, prompt])
+        }
+    }
+}
+
+extension IosAppTests {
+    @MainActor
+    func testComposerSubmitsWhenEchoArrivesAfterAutomaticRetries() {
+        var sentRawPty: [Data] = []
+        let session = makeNativeComposerSession { sentRawPty.append($0) }
+        let composer = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: session)
+        composer.handleLocalChange(newText: "first", cursor: 5)
+        composer.handleLocalChange(newText: "first and last", cursor: 14)
+        composer.submit()
+
+        for _ in 0..<4 {
+            composer.retryPendingEdit()
+        }
+        composer.applyProgramText("first")
+        XCTAssertTrue(sentRawPty.isEmpty)
+
+        composer.applyProgramText("first and last")
+        XCTAssertEqual(sentRawPty, [Data([0x0D])])
+    }
+
+    @MainActor
+    func testComposerSubmitsWhenLocalUndoReturnsToInFlightText() {
+        var sentRawPty: [Data] = []
+        let session = makeNativeComposerSession { sentRawPty.append($0) }
+        let composer = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: session)
+        composer.handleLocalChange(newText: "deploy", cursor: 6)
+        composer.handleLocalChange(newText: "deployment", cursor: 10)
+        composer.handleLocalChange(newText: "deploy", cursor: 6)
+        composer.submit()
+        XCTAssertTrue(sentRawPty.isEmpty)
+
+        // The final draft was already sent. A redundant no-op edit would never be echoed.
+        composer.applyProgramText("deploy")
+        XCTAssertEqual(sentRawPty, [Data([0x0D])])
+    }
+
+    @MainActor
+    private func makeNativeComposerSession(writePty: @escaping (Data) -> Void) -> TspSession {
+        let session = TspSession(role: .mirror, writePty: writePty)
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8),
+            surfaceID: nil, incarnation: nil, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"main","mode":"screen","listen":true,"title":"omp"}"#.utf8),
+            surfaceID: "main", incarnation: 1, producerSequence: nil,
+            updateSequence: 2, transient: false
+        ))
+        return session
+    }
+}
+
+extension IosAppTests {
+    @MainActor
+    func testTightMarkdownListKeepsNestedMarkersWithFirstGlyph() throws {
+        try assertMarkdownListLayout(separator: "\n")
+    }
+
+    @MainActor
+    func testLooseMarkdownListKeepsNestedMarkersWithFirstGlyph() throws {
+        try assertMarkdownListLayout(separator: "\n\n")
+    }
+
+    @MainActor
+    private func assertMarkdownListLayout(separator: String) throws {
+        let items = [
+            ("- **Live smoke verified:**", "•", "Live smoke verified:"),
+            ("  - 4 KiB inline + 256 KiB non-inline write with `fsync`", "◦", "4 KiB inline + 256 KiB non-inline write with fsync"),
+            ("  - `SomeLongNonbreakingIdentifier`", "◦", "SomeLongNonbreakingIdentifier"),
+            ("    10. [AnotherLongNonbreakingIdentifier](https://example.com)", "10.", "AnotherLongNonbreakingIdentifier"),
+            ("        + `DeeplyNestedNonbreakingIdentifier`", "◦", "DeeplyNestedNonbreakingIdentifier"),
+            ("11) `TopLevelNonbreakingIdentifier`", "11)", "TopLevelNonbreakingIdentifier"),
+        ]
+        let context = TspTextFormatter.MarkdownContext()
+        let blocks = TspIosMarkdownCache.parsedBlocks(for: items.map(\.0).joined(separator: separator), context: context)
+        guard blocks.count == 1, case let .prose(prose, list) = blocks[0] else {
+            return XCTFail("Lists should render as a single attributed prose block")
+        }
+        let rendered = TspIosMarkdownCache.proseAttributedString(
+            prose: prose, list: list, thinking: false, context: context, restyleForThinking: { $0 }
+        )
+        XCTAssertEqual(
+            TspTextFormatter.removingJoiners(rendered.string),
+            items.map { "\($0.1)\t\($0.2)" }.joined(separator: separator),
+            "Only the source's paragraph breaks should separate list rows"
+        )
+
+        let storage = NSTextStorage(attributedString: rendered)
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: 365, height: 1_000))
+        container.lineFragmentPadding = 0
+        container.lineBreakMode = .byWordWrapping
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        let text = storage.string as NSString
+
+        for width: CGFloat in [365, 144] {
+            container.size.width = width
+            layout.ensureLayout(for: container)
+            func glyphPosition(at character: Int) -> CGPoint {
+                let glyph = layout.glyphIndexForCharacter(at: character)
+                let fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                return CGPoint(x: fragment.minX + layout.location(forGlyphAt: glyph).x, y: fragment.minY)
+            }
+
+            var columns: [(marker: CGFloat, body: CGFloat)] = []
+            for (_, _, body) in items {
+                let bodyRange = text.range(of: body)
+                let marker = glyphPosition(at: text.paragraphRange(for: bodyRange).location)
+                let first = glyphPosition(at: bodyRange.location)
+                XCTAssertEqual(marker.y, first.y, "Marker detached from \(body) at width \(width)")
+                columns.append((marker.x, first.x))
+
+                if width == 144 && !body.contains(" ") {
+                    let last = glyphPosition(at: NSMaxRange(bodyRange) - 1)
+                    XCTAssertGreaterThan(last.y, first.y, "Long items must wrap instead of clipping")
+                }
+            }
+            XCTAssertEqual(columns[1].marker, columns[0].body, accuracy: 0.5)
+            XCTAssertEqual(columns[2].body, columns[1].body, accuracy: 0.5)
+            XCTAssertEqual(columns[3].marker, columns[2].body, accuracy: 0.5)
+            XCTAssertEqual(columns[4].marker, columns[3].body, accuracy: 0.5)
+            XCTAssertEqual(columns[5].marker, columns[0].marker, accuracy: 0.5)
+        }
+    }
+}
+
+extension IosAppTests {
+    @MainActor
+    func testAgentsPickerFooterWrapsButtonsOntoSecondRow() throws {
+        let session = TspSession(role: .mirror) { _ in }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"omp","mode":"screen","listen":true}"#.utf8),
+            surfaceID: "omp", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"omp","s":1,"ops":[
+              ["add","agents","omp",null,{"id":"agents","k":"picker","p":{
+                "title":"Agents",
+                "items":[{"id":"agent","label":"Agent"}],
+                "actions":[
+                  {"id":"transcript","label":"Open transcript","primary":true},
+                  {"id":"revive","label":"Revive"},
+                  {"id":"kill","label":"Kill"},
+                  {"id":"group","label":"By parent"},
+                  {"id":"filter","label":"Filter"},
+                  {"id":"close","label":"Close"}
+                ]
+              }}]
+            ]}
+            """#.utf8),
+            surfaceID: "omp", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, transient: false
+        ))
+
+        let document = try XCTUnwrap(session.activeSurface?.document)
+        let picker = TspIosNodeView(
+            nodeID: "agents", document: document, surfaceID: "omp", session: session, isBusy: false
+        )
+        func height(at width: CGFloat) -> CGFloat {
+            let host = UIHostingController(rootView: picker.frame(width: width))
+            return host.sizeThatFits(in: CGSize(width: width, height: 900)).height
+        }
+
+        let extraHeight = height(at: 400) - height(at: 540)
+        XCTAssertGreaterThanOrEqual(extraHeight, 28, "The footer should add a row, not wrap just the text.")
+        XCTAssertLessThanOrEqual(extraHeight, 44, "The second row should have single-line buttons.")
+    }
+}
+
+extension IosAppTests {
+    @MainActor
+    func testJobsHudPillOmitsUnlabelledWidgetGlance() throws {
+        let session = TspSession(role: .mirror, nowMsProvider: { 1000 }, writePty: { _ in })
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s1","mode":"inline","listen":true}"#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: nil, updateSequence: 1, transient: false
+        ))
+        let frame = Data(#"""
+        f;{"sf":"s1","s":1,"ops":[
+          ["add","dock","s1",null,{"id":"dock","k":"col","c":[
+            {"id":"plain","k":"row","p":{"role":"omp.hud.seg","aria":"1 job running","actions":{"click":"jobs.open"}},"c":[
+              {"id":"plain/icon","k":"icon","p":{"name":"job","tone":"warning"}},
+              {"id":"plain/count","k":"text","p":{"spans":[{"t":"1","s":"num"}]}}
+            ]},
+            {"id":"widget","k":"row","p":{"role":"omp.hud.seg","aria":"1 job running","title":"1 job running · passed 3","actions":{"click":"jobs.open"}},"c":[
+              {"id":"widget/icon","k":"icon","p":{"name":"job","tone":"warning"}},
+              {"id":"widget/count","k":"text","p":{"spans":[{"t":"1","s":"num"}]}},
+              {"id":"widget/glance","k":"text","p":{"role":"omp.hud.glance","spans":[{"t":"3","s":"num strong"}]}}
+            ]}
+          ]}]
+        ]}
+        """#.utf8)
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: frame, surfaceID: "s1", incarnation: 1, producerSequence: 1, updateSequence: 2, transient: false
+        ))
+        let doc = try XCTUnwrap(session.activeSurface?.document)
+
+        func width(of id: String) throws -> CGFloat {
+            let node = try XCTUnwrap(doc.node(id))
+            let view = TspIosHudSegView(node: node, document: doc, surfaceID: "s1", session: session)
+            return UIHostingController(rootView: view).sizeThatFits(in: CGSize(width: 500, height: 100)).width
+        }
+
+        XCTAssertEqual(try width(of: "widget"), try width(of: "plain"), accuracy: 0.5)
+    }
+}
 // MARK: - Test Helpers
 
 @MainActor
@@ -2780,4 +3033,60 @@ private func waitUntil(timeout: Duration = .seconds(5), _ condition: @MainActor 
         try await Task.sleep(for: .milliseconds(10))
     }
     XCTFail("Timed out waiting for condition")
+}
+
+extension IosAppTests {
+    @MainActor
+    func testMarkdownQuoteAndCalloutHugTheirContents() {
+        let quote = "**Normal FalFS uses distributed caching to accelerate durable storage. DC Store uses distributed caching as the storage itself.**"
+        let cases = ["> \(quote)", "> [!NOTE]\n> \(quote)"]
+
+        for markdown in cases {
+            let host = UIHostingController(rootView: TspIosMarkdownView(text: markdown))
+            let size = host.sizeThatFits(in: CGSize(width: 360, height: 600))
+            XCTAssertGreaterThan(size.height, 20, markdown)
+            XCTAssertLessThan(size.height, 160, markdown)
+        }
+    }
+}
+
+extension IosAppTests {
+    @MainActor
+    func testUnselectedModelTapActivatesInOneTspEvent() throws {
+        let session = TspSession(role: .mirror) { _ in XCTFail("Model picks use structured TSP, not raw input") }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s1","mode":"inline","listen":true,"title":"omp"}"#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"s1","s":1,"ops":[
+              ["add","layer","s1",null,{"id":"layer","k":"col","c":[
+                {"id":"pick","k":"picker","p":{
+                  "anchor":"composer","noun":"models","selected":"google-vertex/gemini-4-neon",
+                  "items":[{"id":"google-vertex/gemini-4-neon","label":"Gemini 4 Neon"},{"id":"anthropic/claude-opus-5-5","label":"Claude Opus 5.5"}]
+                }}
+              ]}]
+            ]}
+            """#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, transient: false
+        ))
+        let picker = try XCTUnwrap(session.activeSurface?.document.node("pick"))
+        var payloads: [Data] = []
+        session.onMirrorInteraction = { _, _, payload in payloads.append(payload) }
+
+        TspIosInteractions.pickerTap(
+            itemID: .string("anthropic/claude-opus-5-5"), node: picker, surfaceID: "s1", session: session
+        )
+
+        XCTAssertEqual(payloads.count, 1)
+        let payload = try XCTUnwrap(payloads.first)
+        let message = try XCTUnwrap(TspWire.split(Data(payload.dropFirst(6).dropLast(2))))
+        let event = try TspValue.parseJSON(message.body)
+        XCTAssertEqual(event["ev"], .string("activate"))
+        XCTAssertEqual(event["id"], .string("pick"))
+        XCTAssertEqual(event["item"], .string("anthropic/claude-opus-5-5"))
+    }
 }

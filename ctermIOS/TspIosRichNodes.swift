@@ -468,14 +468,13 @@ struct TspIosThinkingView: View {
 
 // MARK: - HUD Activity, Todo Pill & Background Jobs (`omp.hud.*`)
 
-/// Background jobs / subagents / fleet HUD pill (`omp.hud.seg`), matching macOS `buildHudSeg`.
+/// Background jobs / subagents / fleet HUD pill (`omp.hud.seg`).
+/// The job widget's glance leaves its metric name in the desktop tooltip, so show only the running count here.
 struct TspIosHudSegView: View {
     let node: TspNode
     let document: TspDocument
     let surfaceID: String
     let session: TspSession
-    let isBusy: Bool
-    let widgetState: TspIosWidgetState?
 
     static func resolvedLabel(for node: TspNode, in document: TspDocument) -> String {
         let children = node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
@@ -519,7 +518,6 @@ struct TspIosHudSegView: View {
     var body: some View {
         let children = node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
         let iconChild = children.first { $0.kind == "icon" }
-        let glanceChildren = children.filter { $0.role == "omp.hud.glance" }
         let labelText = Self.resolvedLabel(for: node, in: document)
         let clickAction = node.props["actions"]?["click"]?.stringValue ?? node.props["action"]?.stringValue
 
@@ -536,17 +534,6 @@ struct TspIosHudSegView: View {
                     .font(TspIosPalette.bodyFont(size: 12))
                     .foregroundStyle(TspIosPalette.muted)
                     .lineLimit(1)
-            }
-            ForEach(glanceChildren, id: \.id) { glance in
-                TspIosNodeView(
-                    nodeID: glance.id,
-                    subtreeVersion: glance.subtreeVersion,
-                    document: document,
-                    surfaceID: surfaceID,
-                    session: session,
-                    isBusy: isBusy,
-                    widgetState: widgetState
-                )
             }
         }
         .padding(.horizontal, 8)
@@ -594,7 +581,7 @@ struct TspIosHudActivityView: View {
                     if child.kind == "checklist" || child.role == "omp.hud.todo" {
                         TspIosHudTodoPillView(node: child, document: document, surfaceID: surfaceID, session: session, widgetState: widgetState)
                     } else if child.role == "omp.hud.seg" {
-                        TspIosHudSegView(node: child, document: document, surfaceID: surfaceID, session: session, isBusy: isBusy, widgetState: widgetState)
+                        TspIosHudSegView(node: child, document: document, surfaceID: surfaceID, session: session)
                     } else {
                         TspIosNodeView(
                             nodeID: child.id,
@@ -1543,9 +1530,12 @@ struct TspIosFullChecklistView: View {
                     }
 
                     if !folded {
-                        ForEach(phase.items) { item in
-                            checklistRow(item)
+                        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 7, verticalSpacing: 5) {
+                            ForEach(Array(phase.items.enumerated()), id: \.element.id) { index, item in
+                                checklistRow(item, number: index + 1)
+                            }
                         }
+                        .padding(.leading, phase.title?.isEmpty == false ? 22 : 0)
                     }
                 }
             }
@@ -1553,7 +1543,7 @@ struct TspIosFullChecklistView: View {
     }
 
     @ViewBuilder
-    private func checklistRow(_ item: ChecklistItem) -> some View {
+    private func checklistRow(_ item: ChecklistItem, number: Int) -> some View {
         let (icon, color, textColor, strikethrough): (String, Color, Color, Bool) = switch item.status {
         case "done": ("checkmark.circle.fill", TspIosPalette.success, TspIosPalette.muted, false)
         case "active", "in_progress", "running": ("circle.inset.filled", TspIosPalette.accent, TspIosPalette.fg, false)
@@ -1561,11 +1551,13 @@ struct TspIosFullChecklistView: View {
         case "blocked", "error", "failed": ("exclamationmark.circle", TspIosPalette.error, TspIosPalette.error, false)
         default: ("circle", TspIosPalette.dim, TspIosPalette.fg, false)
         }
-        HStack(alignment: .top, spacing: 7) {
+        GridRow {
             Image(systemName: icon)
                 .font(.system(size: 12.5))
                 .foregroundStyle(color)
-                .padding(.top, 2)
+            Text("\(number).")
+                .font(TspIosPalette.digitFont(size: 11.5))
+                .foregroundStyle(TspIosPalette.dim)
             VStack(alignment: .leading, spacing: 2) {
                 TspIosPalette.richText(item.label, font: TspIosPalette.bodyFont(size: 13.5), color: textColor)
                     .strikethrough(strikethrough, color: TspIosPalette.dim)

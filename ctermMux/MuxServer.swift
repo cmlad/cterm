@@ -97,6 +97,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
         var supportsWorkspaceSync = false
         var supportsMultiClient = false
         var supportsClipboard = false
+        var supportsQueuedInput = false
         var decoder = MuxFrameDecoder()
         var readSource: DispatchSourceRead?
         var writeSource: DispatchSourceWrite?
@@ -368,12 +369,23 @@ nonisolated final class MuxServer: @unchecked Sendable {
     }
 
     private func handle(_ frame: MuxFrame, from candidate: Client) throws {
+        if frame.tag == MuxFrameTag.paneInterrupt.rawValue {
+            guard candidate.attached, candidate.role == .gui, candidate.supportsQueuedInput,
+                  guiClients[ObjectIdentifier(candidate)] === candidate else { return }
+            let (paneID, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
+            guard bytes.count == 1, bytes.first == 0x03 else {
+                throw ServerError.protocolFailure("invalid pane interrupt")
+            }
+            panes[paneID]?.interrupt(bytes)
+            return
+        }
         if frame.tag == MuxFrameTag.paneInput.rawValue {
             guard candidate.attached,
                   (candidate.role == .gui && guiClients[ObjectIdentifier(candidate)] === candidate)
                       || candidate.role == .control else { return }
             let (paneID, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
-            switch panes[paneID]?.input(bytes) ?? .closed {
+            let queued = candidate.role == .gui && candidate.supportsQueuedInput
+            switch panes[paneID]?.input(bytes, queued: queued) ?? .closed {
             case .accepted:
                 return
             case .closed:
@@ -412,6 +424,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
             candidate.supportsWorkspaceSync = capabilities?.contains(MuxCapability.workspaceSync) == true
             candidate.supportsMultiClient = capabilities?.contains(MuxCapability.multiClient) == true
             candidate.supportsClipboard = capabilities?.contains(MuxCapability.clipboard) == true
+            candidate.supportsQueuedInput = capabilities?.contains(MuxCapability.queuedInput) == true
             send(
                 .serverHello(
                     major: MuxProtocolVersion.major,
@@ -422,6 +435,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                         MuxCapability.workspaceSync,
                         MuxCapability.multiClient,
                         MuxCapability.clipboard,
+                        MuxCapability.queuedInput,
                     ]
                 ),
                 to: candidate
@@ -493,7 +507,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
             for gui in Array(guiClients.values) where gui.attached && !gui.closed {
                 sendPaneMessage(.paneClearApplied(paneID: paneID, kind: kind), paneID: paneID, to: gui)
             }
-        case .tspInteraction(let interaction): panes[interaction.paneID]?.handleTspInteraction(interaction)
+        case .tspInteraction(let interaction):
+            panes[interaction.paneID]?.handleTspInteraction(interaction, queued: candidate.supportsQueuedInput)
         case .tspRendered(let rendered): panes[rendered.paneID]?.tspRendered(rendered)
         case .paneVisibility(let paneID, let visible):
             handlePaneVisibility(paneID: paneID, visible: visible, from: candidate)

@@ -67,14 +67,7 @@ struct TspIosNodeView: View {
                 widgetState: widgetState
             )
         } else if role == "omp.hud.seg" {
-            TspIosHudSegView(
-                node: node,
-                document: document,
-                surfaceID: surfaceID,
-                session: session,
-                isBusy: isBusy,
-                widgetState: widgetState
-            )
+            TspIosHudSegView(node: node, document: document, surfaceID: surfaceID, session: session)
         } else if role == "omp.hud.jobs" && node.kind == "col" {
             TspIosHudJobsView(
                 node: node,
@@ -547,7 +540,7 @@ struct TspIosNodeView: View {
             TspIosComposerView(surfaceID: surfaceID, node: node, session: session, isBusy: isBusy)
 
         case "picker":
-            TspIosPickerView(node: node, surfaceID: surfaceID, session: session)
+            TspIosPickerView(node: node, version: node.version, surfaceID: surfaceID, session: session)
 
         case "overlay":
             VStack(alignment: .leading, spacing: 8) {
@@ -1022,6 +1015,7 @@ private struct TspIosComposerCardView: View {
                     if let modelNode {
                         TspIosComposerModelChip(
                             node: modelNode,
+                            subtreeVersion: modelNode.subtreeVersion,
                             document: document,
                             surfaceID: surfaceID,
                             session: session
@@ -1105,11 +1099,14 @@ private struct TspIosComposerCardView: View {
 
 private struct TspIosComposerModelChip: View {
     let node: TspNode
+    // The retained node and document keep their identity on model-name updates.
+    let subtreeVersion: UInt64
     let document: TspDocument
     let surfaceID: String
     let session: TspSession
 
     var body: some View {
+        let _ = subtreeVersion
         let children = node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
         let name = children
             .filter { $0.kind == "text" }
@@ -1939,7 +1936,11 @@ enum TspIosInteractions {
     }
 
     static func pickerTap(itemID: TspValue, node: TspNode, surfaceID: String, session: TspSession) {
-        if node.props["selected"] == itemID {
+        let noun = node.props["noun"]?.stringValue
+        // omp's composer model picker can activate the tapped row directly. Select
+        // only changes its highlight, while other pickers may need that preview step.
+        let isModelPicker = node.props["anchor"]?.stringValue == "composer" && (noun == "models" || noun == "roles")
+        if isModelPicker || node.props["selected"] == itemID {
             session.sendActivate(surfaceId: surfaceID, nodeId: node.id, item: itemID)
         } else {
             session.sendSelect(surfaceId: surfaceID, nodeId: node.id, item: itemID)
@@ -2123,6 +2124,7 @@ private struct TspIosButtonView: View {
 
 private struct TspIosPickerView: View {
     let node: TspNode
+    let version: UInt64
     let surfaceID: String
     let session: TspSession
     @State private var query = ""
@@ -2161,6 +2163,7 @@ private struct TspIosPickerView: View {
     }
 
     var body: some View {
+        let _ = version
         VStack(alignment: .leading, spacing: isInlineAutocomplete ? 6 : 10) {
             if !isInlineAutocomplete {
                 HStack {
@@ -2207,7 +2210,10 @@ private struct TspIosPickerView: View {
             }
 
             if !isInlineAutocomplete {
-                TextField("Filter…", text: $query)
+                if let subtitle = node.props["subtitle"]?.textValue, !subtitle.isEmpty {
+                    TspIosPalette.richText(subtitle, font: TspIosPalette.bodyFont(size: 12), color: TspIosPalette.muted)
+                }
+                TextField(node.props["placeholder"]?.textValue ?? "Filter…", text: $query)
                     .font(TspIosPalette.bodyFont(size: 14))
                     .foregroundStyle(TspIosPalette.fg)
                     .padding(.horizontal, 10)
@@ -2247,6 +2253,7 @@ private struct TspIosPickerView: View {
                             .padding(.vertical, 10)
                             .background(isSelected ? TspIosPalette.selectedBg : TspIosPalette.cardBg)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -2256,11 +2263,12 @@ private struct TspIosPickerView: View {
 
             if let actionDefs = node.props["actions"]?.arrayValue, !actionDefs.isEmpty {
                 Divider().overlay(TspIosPalette.borderMuted)
-                HStack(spacing: 8) {
+                TspIosFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                     ForEach(Array(actionDefs.enumerated()), id: \.offset) { _, act in
                         if let actID = act["id"]?.stringValue,
                            let label = act["label"]?.stringValue {
-                            let isPrimary = act["primary"]?.boolValue == true
+                            let isOn = act["on"]?.boolValue == true
+                            let isEmphasized = isOn || act["primary"]?.boolValue == true
                             Button {
                                 TspIosInteractions.pickerFooterAction(
                                     actID: actID,
@@ -2270,14 +2278,17 @@ private struct TspIosPickerView: View {
                                 )
                             } label: {
                                 Text(label)
-                                    .font(TspIosPalette.bodyFont(size: 13, weight: isPrimary ? .semibold : .regular))
+                                    .font(TspIosPalette.bodyFont(size: 13, weight: isEmphasized ? .semibold : .regular))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
-                                    .background(isPrimary ? TspIosPalette.selectedBg : TspIosPalette.cardBg)
+                                    .background(isEmphasized ? TspIosPalette.selectedBg : TspIosPalette.cardBg)
                                     .foregroundStyle(TspIosPalette.fg)
                                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(isOn ? .isSelected : [])
                         }
                     }
                 }
