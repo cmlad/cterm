@@ -16,9 +16,16 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
     private static let maxCacheEntries = 128
     private static let diagramPadding: CGFloat = 12
 
+    private struct Waiter {
+        weak var owner: AnyObject?
+        let hasOwner: Bool
+        let callback: @MainActor (RenderResult?) -> Void
+        var isAlive: Bool { !hasOwner || owner != nil }
+    }
+
     private var cache: [String: RenderResult] = [:]
     private var cacheOrder: [String] = []
-    private var waiters: [String: [(RenderResult?) -> Void]] = [:]
+    private var waiters: [String: [Waiter]] = [:]
     private var queue: [String] = []
     private var activeSource: String?
 
@@ -46,7 +53,11 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
         cache[Self.normalizedSource(source)]
     }
 
-    func render(source: String, completion: @escaping @MainActor (RenderResult?) -> Void) {
+    func render(
+        source: String,
+        owner: AnyObject? = nil,
+        completion: @escaping @MainActor (RenderResult?) -> Void
+    ) {
         let key = Self.normalizedSource(source)
         guard !key.isEmpty else {
             completion(nil)
@@ -60,11 +71,12 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
             completion(nil)
             return
         }
+        let waiter = Waiter(owner: owner, hasOwner: owner != nil, callback: completion)
         if waiters[key] != nil {
-            waiters[key]?.append(completion)
+            waiters[key]?.append(waiter)
             return
         }
-        waiters[key] = [completion]
+        waiters[key] = [waiter]
         queue.append(key)
         ensureWebViewLoaded()
         drainQueueIfReady()
@@ -314,38 +326,64 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
         }
     }
 
+    nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        Task { @MainActor [weak self, weak webView] in
+            guard let self, self.webView === webView else { return }
+            self.resetWebView()
+            if !self.queue.isEmpty {
+                self.ensureWebViewLoaded()
+            }
+        }
+    }
+
+    private func resetWebView() {
+        webView?.navigationDelegate = nil
+        webView = nil
+        offscreenWindow?.orderOut(nil)
+        offscreenWindow?.contentView = nil
+        offscreenWindow = nil
+        isWebViewReady = false
+        isLoadingWebView = false
+    }
+
     private func failAllPending() {
         let allWaiters = waiters
         waiters.removeAll()
         queue.removeAll()
         activeSource = nil
-        for callbacks in allWaiters.values {
-            for cb in callbacks { cb(nil) }
+        for list in allWaiters.values {
+            for waiter in list where waiter.isAlive { waiter.callback(nil) }
         }
     }
 
     private func drainQueueIfReady() {
-        guard isWebViewReady, activeSource == nil, !queue.isEmpty, let webView else { return }
-        let source = queue.removeFirst()
-        if let hit = cache[source] {
-            finish(source: source, result: hit)
-            drainQueueIfReady()
-            return
-        }
-        activeSource = source
-        renderCounter &+= 1
-        let renderId = "cterm_mmd_\(renderCounter)"
+        guard isWebViewReady, activeSource == nil, let webView else { return }
+        while !queue.isEmpty {
+            let source = queue.removeFirst()
+            if let list = waiters[source], !list.contains(where: \.isAlive) {
+                waiters.removeValue(forKey: source)
+                continue
+            }
+            if let hit = cache[source] {
+                finish(source: source, result: hit)
+                continue
+            }
+            activeSource = source
+            renderCounter &+= 1
+            let renderId = "cterm_mmd_\(renderCounter)"
 
-        Task { @MainActor [weak self, weak webView] in
-            guard let self, let webView else { return }
-            // Ordered in only while rendering (WebKit needs a live layer tree for snapshots); an
-            // idle ordered-in window shows up in Cmd-` cycling and window switchers.
-            self.offscreenWindow?.orderBack(nil)
-            let result = await self.renderInWebView(webView, source: source, renderId: renderId)
-            if self.queue.isEmpty { self.offscreenWindow?.orderOut(nil) }
-            self.activeSource = nil
-            self.finish(source: source, result: result)
-            self.drainQueueIfReady()
+            Task { @MainActor [weak self, weak webView] in
+                guard let self, let webView else { return }
+                // Ordered in only while rendering (WebKit needs a live layer tree for snapshots); an
+                // idle ordered-in window shows up in Cmd-` cycling and window switchers.
+                self.offscreenWindow?.orderBack(nil)
+                let result = await self.renderInWebView(webView, source: source, renderId: renderId)
+                if self.queue.isEmpty { self.offscreenWindow?.orderOut(nil) }
+                self.activeSource = nil
+                self.finish(source: source, result: result)
+                self.drainQueueIfReady()
+            }
+            return
         }
     }
 
@@ -378,8 +416,23 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
                 contentWorld: .page
             )
         } catch {
-            lastRenderError = "js: \(error)"
-            return nil
+            let repaired = Self.repairFlowchartLabels(source)
+            if repaired != source {
+                do {
+                    rawObj = try await webView.callAsyncJavaScript(
+                        "return await window.__renderMermaid(source, renderId);",
+                        arguments: ["source": repaired, "renderId": "\(renderId)_r"],
+                        in: nil,
+                        contentWorld: .page
+                    )
+                } catch let retryError {
+                    lastRenderError = "js: \(retryError)"
+                    return nil
+                }
+            } else {
+                lastRenderError = "js: \(error)"
+                return nil
+            }
         }
 
         guard let dict = rawObj as? [String: Any],
@@ -425,10 +478,222 @@ final class TspMermaidRenderer: NSObject, WKNavigationDelegate {
         if let result {
             storeCache(source: source, result: result)
         }
-        let callbacks = waiters.removeValue(forKey: source) ?? []
-        for cb in callbacks {
-            cb(result)
+        let list = waiters.removeValue(forKey: source) ?? []
+        for waiter in list where waiter.isAlive {
+            waiter.callback(result)
         }
+    }
+
+    /// Quotes unquoted Mermaid `flowchart`/`graph` node labels (e.g. `A[Run (prod)]` -> `A["Run (prod)"]`).
+    /// Used only as a fallback when `mermaid.render()` throws a syntax error, so valid diagrams are never altered.
+    static func repairFlowchartLabels(_ source: String) -> String {
+        let lines = source.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var headerIndex: Int?
+        var inFrontmatter = false
+        for (idx, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if idx == 0 && trimmed == "---" {
+                inFrontmatter = true
+                continue
+            }
+            if inFrontmatter {
+                if trimmed == "---" { inFrontmatter = false }
+                continue
+            }
+            if trimmed.isEmpty || trimmed.hasPrefix("%%") { continue }
+            let lower = trimmed.lowercased()
+            if lower == "flowchart" || lower.hasPrefix("flowchart ") || lower.hasPrefix("flowchart\t")
+                || lower == "graph" || lower.hasPrefix("graph ") || lower.hasPrefix("graph\t") {
+                headerIndex = idx
+            }
+            break
+        }
+        guard let headerIndex else { return source }
+
+        var out = lines
+        for idx in (headerIndex + 1)..<lines.count {
+            out[idx] = repairFlowchartLine(lines[idx])
+        }
+        return out.joined(separator: "\n")
+    }
+
+    private static func repairFlowchartLine(_ line: String) -> String {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.hasPrefix("%%") { return line }
+        let lower = trimmed.lowercased()
+        for kw in ["classdef ", "class ", "style ", "linkstyle ", "click ", "direction ", "acctitle", "accdescr"] {
+            if lower.hasPrefix(kw) { return line }
+        }
+        if lower == "end" { return line }
+
+        let chars = Array(line)
+        let n = chars.count
+        var result = ""
+        result.reserveCapacity(n + 16)
+        var i = 0
+        let isSubgraph = lower.hasPrefix("subgraph ") || lower.hasPrefix("subgraph\t")
+
+        func isIdChar(_ c: Character) -> Bool {
+            c.isASCII && (c.isLetter || c.isNumber || c == "_" || c == "-" || c == ".")
+        }
+
+        func matches(_ pos: Int, _ s: [Character]) -> Bool {
+            guard pos + s.count <= n else { return false }
+            for k in 0..<s.count where chars[pos + k] != s[k] { return false }
+            return true
+        }
+
+        func isArrowAt(_ pos: Int) -> Bool {
+            matches(pos, ["-", "-", ">"]) || matches(pos, ["-", "-", "-"])
+                || matches(pos, ["=", "=", ">"]) || matches(pos, ["-", ".", "-"])
+                || matches(pos, ["<", "-", "-"])
+        }
+
+        let multiShapes: [([Character], [Character])] = [
+            (["(", "(", "("], [")", ")", ")"]),
+            (["(", "("], [")", ")"]),
+            (["(", "["], ["]", ")"]),
+            (["[", "["], ["]", "]"]),
+            (["[", "("], [")", "]"]),
+            (["{", "{"], ["}", "}"]),
+            (["[", "/"], ["/", "]"]),
+            (["[", "/"], ["\\", "]"]),
+            (["[", "\\"], ["\\", "]"]),
+            (["[", "\\"], ["/", "]"]),
+        ]
+        let singleShapes: [(Character, Character)] = [
+            ("[", "]"),
+            ("(", ")"),
+            ("{", "}"),
+        ]
+
+        func quoteInner(_ inner: String) -> String {
+            let t = inner.trimmingCharacters(in: .whitespaces)
+            if t.isEmpty { return inner }
+            if t.count >= 2 && t.first == "\"" && t.last == "\"" { return inner }
+            let escaped = inner.replacingOccurrences(of: "\"", with: "#quot;")
+            return "\"\(escaped)\""
+        }
+
+        func tryConsumeShape(at start: Int) -> Int? {
+            // Try multi-character shape delimiters first; only accept if closed before an arrow.
+            for (open, close) in multiShapes where matches(start, open) {
+                var j = start + open.count
+                var inQuote = false
+                while j < n {
+                    if chars[j] == "\"" { inQuote.toggle() }
+                    if !inQuote && matches(j, close) {
+                        let inner = String(chars[(start + open.count)..<j])
+                        result.append(contentsOf: open)
+                        result.append(quoteInner(inner))
+                        result.append(contentsOf: close)
+                        return j + close.count
+                    }
+                    if !inQuote && isArrowAt(j) { break }
+                    j += 1
+                }
+            }
+            // Fall back to single-character shape delimiters with same-kind nesting depth.
+            for (open, close) in singleShapes where start < n && chars[start] == open {
+                var j = start + 1
+                var depth = 1
+                var inQuote = false
+                while j < n {
+                    let c = chars[j]
+                    if c == "\"" {
+                        inQuote.toggle()
+                    } else if !inQuote {
+                        if c == open {
+                            depth += 1
+                        } else if c == close {
+                            depth -= 1
+                            if depth == 0 {
+                                let inner = String(chars[(start + 1)..<j])
+                                result.append(open)
+                                result.append(quoteInner(inner))
+                                result.append(close)
+                                return j + 1
+                            }
+                        }
+                    }
+                    j += 1
+                }
+            }
+            return nil
+        }
+
+        while i < n {
+            let c = chars[i]
+            // Preserve double-quoted strings verbatim.
+            if c == "\"" {
+                result.append(c)
+                i += 1
+                while i < n {
+                    result.append(chars[i])
+                    if chars[i] == "\"" { i += 1; break }
+                    i += 1
+                }
+                continue
+            }
+            // Preserve pipe-delimited edge labels |...| verbatim.
+            if c == "|" {
+                result.append(c)
+                i += 1
+                while i < n {
+                    result.append(chars[i])
+                    if chars[i] == "|" { i += 1; break }
+                    i += 1
+                }
+                continue
+            }
+            // Preserve inline edge labels `-- text -->`, `-. text .->`, `== text ==>` verbatim.
+            if (matches(i, ["-", "-", " "]) || matches(i, ["-", ".", " "]) || matches(i, ["=", "=", " "]))
+                && (i == 0 || chars[i - 1].isWhitespace) {
+                let start = i
+                i += 3
+                var foundEnd = false
+                while i < n {
+                    if matches(i, ["-", "-", ">"]) || matches(i, ["-", "-", "-"])
+                        || matches(i, [".", "-", ">"]) || matches(i, ["=", "=", ">"]) {
+                        i += 3
+                        foundEnd = true
+                        break
+                    }
+                    i += 1
+                }
+                if foundEnd {
+                    result.append(contentsOf: chars[start..<i])
+                    continue
+                }
+                i = start
+            }
+            // Match a node identifier followed by a shape opener (allowing spaces before `[` on subgraph lines).
+            if isIdChar(c) && (i == 0 || (!isIdChar(chars[i - 1]) && chars[i - 1] != ":")) {
+                let idStart = i
+                while i < n && isIdChar(chars[i]) { i += 1 }
+                result.append(contentsOf: chars[idStart..<i])
+                if isSubgraph {
+                    let wsStart = i
+                    while i < n && (chars[i] == " " || chars[i] == "\t") { i += 1 }
+                    if i < n && chars[i] == "[" {
+                        result.append(contentsOf: chars[wsStart..<i])
+                        if let next = tryConsumeShape(at: i) {
+                            i = next
+                            continue
+                        }
+                    } else {
+                        i = wsStart
+                    }
+                }
+                if let next = tryConsumeShape(at: i) {
+                    i = next
+                }
+                continue
+            }
+            result.append(c)
+            i += 1
+        }
+        return result
     }
 
     private func storeCache(source: String, result: RenderResult) {
@@ -482,7 +747,7 @@ final class TspMermaidContainerView: NSView {
             installRenderedDiagram(cached)
         } else {
             installFallback(fallbackView)
-            TspMermaidRenderer.shared.render(source: mermaidSource) { [weak self] result in
+            TspMermaidRenderer.shared.render(source: mermaidSource, owner: self) { [weak self] result in
                 guard let self, let result else { return }
                 self.installRenderedDiagram(result)
                 self.onRendered?()

@@ -414,6 +414,20 @@ final class TspIosDiagramRenderer: NSObject, WKNavigationDelegate {
         }
     }
 
+    nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        Task { @MainActor [weak self, weak webView] in
+            guard let self, self.webView === webView else { return }
+            self.webView?.navigationDelegate = nil
+            self.webView?.removeFromSuperview()
+            self.webView = nil
+            self.isWebViewReady = false
+            self.isLoadingWebView = false
+            if !self.queue.isEmpty {
+                self.ensureWebViewLoaded()
+            }
+        }
+    }
+
     private func failAllPending() {
         let allWaiters = waiters
         waiters.removeAll()
@@ -474,12 +488,23 @@ final class TspIosDiagramRenderer: NSObject, WKNavigationDelegate {
                     contentWorld: .page
                 )
             case .mermaid:
-                rawObj = try await webView.callAsyncJavaScript(
-                    "return await window.__renderMermaid(source, renderId);",
-                    arguments: ["source": key.source, "renderId": renderId],
-                    in: nil,
-                    contentWorld: .page
-                )
+                do {
+                    rawObj = try await webView.callAsyncJavaScript(
+                        "return await window.__renderMermaid(source, renderId);",
+                        arguments: ["source": key.source, "renderId": renderId],
+                        in: nil,
+                        contentWorld: .page
+                    )
+                } catch {
+                    let repaired = Self.repairFlowchartLabels(key.source)
+                    guard repaired != key.source else { return nil }
+                    rawObj = try await webView.callAsyncJavaScript(
+                        "return await window.__renderMermaid(source, renderId);",
+                        arguments: ["source": repaired, "renderId": "\(renderId)_r"],
+                        in: nil,
+                        contentWorld: .page
+                    )
+                }
             }
         } catch {
             return nil
@@ -510,6 +535,207 @@ final class TspIosDiagramRenderer: NSObject, WKNavigationDelegate {
             return nil
         }
         return RenderResult(image: snapshot, size: targetSize)
+    }
+
+    /// Quotes unquoted Mermaid `flowchart`/`graph` node labels as a fallback on parse failure.
+    static func repairFlowchartLabels(_ source: String) -> String {
+        let lines = source.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var headerIndex: Int?
+        var inFrontmatter = false
+        for (idx, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if idx == 0 && trimmed == "---" {
+                inFrontmatter = true
+                continue
+            }
+            if inFrontmatter {
+                if trimmed == "---" { inFrontmatter = false }
+                continue
+            }
+            if trimmed.isEmpty || trimmed.hasPrefix("%%") { continue }
+            let lower = trimmed.lowercased()
+            if lower == "flowchart" || lower.hasPrefix("flowchart ") || lower.hasPrefix("flowchart\t")
+                || lower == "graph" || lower.hasPrefix("graph ") || lower.hasPrefix("graph\t") {
+                headerIndex = idx
+            }
+            break
+        }
+        guard let headerIndex else { return source }
+
+        var out = lines
+        for idx in (headerIndex + 1)..<lines.count {
+            out[idx] = repairFlowchartLine(lines[idx])
+        }
+        return out.joined(separator: "\n")
+    }
+
+    private static func repairFlowchartLine(_ line: String) -> String {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.hasPrefix("%%") { return line }
+        let lower = trimmed.lowercased()
+        for kw in ["classdef ", "class ", "style ", "linkstyle ", "click ", "direction ", "acctitle", "accdescr"] {
+            if lower.hasPrefix(kw) { return line }
+        }
+        if lower == "end" { return line }
+
+        let chars = Array(line)
+        let n = chars.count
+        var result = ""
+        result.reserveCapacity(n + 16)
+        var i = 0
+        let isSubgraph = lower.hasPrefix("subgraph ") || lower.hasPrefix("subgraph\t")
+
+        func isIdChar(_ c: Character) -> Bool {
+            c.isASCII && (c.isLetter || c.isNumber || c == "_" || c == "-" || c == ".")
+        }
+
+        func matches(_ pos: Int, _ s: [Character]) -> Bool {
+            guard pos + s.count <= n else { return false }
+            for k in 0..<s.count where chars[pos + k] != s[k] { return false }
+            return true
+        }
+
+        func isArrowAt(_ pos: Int) -> Bool {
+            matches(pos, ["-", "-", ">"]) || matches(pos, ["-", "-", "-"])
+                || matches(pos, ["=", "=", ">"]) || matches(pos, ["-", ".", "-"])
+                || matches(pos, ["<", "-", "-"])
+        }
+
+        let multiShapes: [([Character], [Character])] = [
+            (["(", "(", "("], [")", ")", ")"]),
+            (["(", "("], [")", ")"]),
+            (["(", "["], ["]", ")"]),
+            (["[", "["], ["]", "]"]),
+            (["[", "("], [")", "]"]),
+            (["{", "{"], ["}", "}"]),
+            (["[", "/"], ["/", "]"]),
+            (["[", "/"], ["\\", "]"]),
+            (["[", "\\"], ["\\", "]"]),
+            (["[", "\\"], ["/", "]"]),
+        ]
+        let singleShapes: [(Character, Character)] = [("[", "]"), ("(", ")"), ("{", "}")]
+
+        func quoteInner(_ inner: String) -> String {
+            let t = inner.trimmingCharacters(in: .whitespaces)
+            if t.isEmpty { return inner }
+            if t.count >= 2 && t.first == "\"" && t.last == "\"" { return inner }
+            let escaped = inner.replacingOccurrences(of: "\"", with: "#quot;")
+            return "\"\(escaped)\""
+        }
+
+        func tryConsumeShape(at start: Int) -> Int? {
+            for (open, close) in multiShapes where matches(start, open) {
+                var j = start + open.count
+                var inQuote = false
+                while j < n {
+                    if chars[j] == "\"" { inQuote.toggle() }
+                    if !inQuote && matches(j, close) {
+                        let inner = String(chars[(start + open.count)..<j])
+                        result.append(contentsOf: open)
+                        result.append(quoteInner(inner))
+                        result.append(contentsOf: close)
+                        return j + close.count
+                    }
+                    if !inQuote && isArrowAt(j) { break }
+                    j += 1
+                }
+            }
+            for (open, close) in singleShapes where start < n && chars[start] == open {
+                var j = start + 1
+                var depth = 1
+                var inQuote = false
+                while j < n {
+                    let c = chars[j]
+                    if c == "\"" {
+                        inQuote.toggle()
+                    } else if !inQuote {
+                        if c == open {
+                            depth += 1
+                        } else if c == close {
+                            depth -= 1
+                            if depth == 0 {
+                                let inner = String(chars[(start + 1)..<j])
+                                result.append(open)
+                                result.append(quoteInner(inner))
+                                result.append(close)
+                                return j + 1
+                            }
+                        }
+                    }
+                    j += 1
+                }
+            }
+            return nil
+        }
+
+        while i < n {
+            let c = chars[i]
+            if c == "\"" {
+                result.append(c)
+                i += 1
+                while i < n {
+                    result.append(chars[i])
+                    if chars[i] == "\"" { i += 1; break }
+                    i += 1
+                }
+                continue
+            }
+            if c == "|" {
+                result.append(c)
+                i += 1
+                while i < n {
+                    result.append(chars[i])
+                    if chars[i] == "|" { i += 1; break }
+                    i += 1
+                }
+                continue
+            }
+            if (matches(i, ["-", "-", " "]) || matches(i, ["-", ".", " "]) || matches(i, ["=", "=", " "]))
+                && (i == 0 || chars[i - 1].isWhitespace) {
+                let start = i
+                i += 3
+                var foundEnd = false
+                while i < n {
+                    if matches(i, ["-", "-", ">"]) || matches(i, ["-", "-", "-"])
+                        || matches(i, [".", "-", ">"]) || matches(i, ["=", "=", ">"]) {
+                        i += 3
+                        foundEnd = true
+                        break
+                    }
+                    i += 1
+                }
+                if foundEnd {
+                    result.append(contentsOf: chars[start..<i])
+                    continue
+                }
+                i = start
+            }
+            if isIdChar(c) && (i == 0 || (!isIdChar(chars[i - 1]) && chars[i - 1] != ":")) {
+                let idStart = i
+                while i < n && isIdChar(chars[i]) { i += 1 }
+                result.append(contentsOf: chars[idStart..<i])
+                if isSubgraph {
+                    let wsStart = i
+                    while i < n && (chars[i] == " " || chars[i] == "\t") { i += 1 }
+                    if i < n && chars[i] == "[" {
+                        result.append(contentsOf: chars[wsStart..<i])
+                        if let next = tryConsumeShape(at: i) {
+                            i = next
+                            continue
+                        }
+                    } else {
+                        i = wsStart
+                    }
+                }
+                if let next = tryConsumeShape(at: i) {
+                    i = next
+                }
+                continue
+            }
+            result.append(c)
+            i += 1
+        }
+        return result
     }
 
     private func finish(key: RenderKey, result: RenderResult?) {

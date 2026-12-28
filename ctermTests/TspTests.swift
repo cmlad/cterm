@@ -2570,6 +2570,33 @@ final class TspTests: XCTestCase {
         let pngData = try XCTUnwrap(testPb.data(forType: .png))
         XCTAssertEqual(Array(pngData.prefix(4)), [0x89, 0x50, 0x4E, 0x47], "Copied Mermaid diagram must be valid PNG")
 
+        // Unquoted flowchart node labels containing parentheses (common LLM output) must auto-repair and render.
+        let unquotedParensDiagram = #"""
+        flowchart LR
+          A[Merge PR to main<br/>touching db/**] --> B[Staging Cloud Build<br/>db-migrations runs auto]
+          A --> C[Dispatch 'Run DB migrations (production)'<br/>on main: dry-run or apply]
+          C --> D[release-alpha env gate<br/>team-platform reviewer ≠ you]
+          D --> E[Fast-forward merge main → release-alpha<br/>& push via RELEASE_ALPHA_DEPLOY_KEY]
+          E --> F[Prod Cloud Build<br/>db-migrations runs db/cloudbuild.yml]
+        """#
+        let repaired = TspMermaidRenderer.repairFlowchartLabels(unquotedParensDiagram)
+        XCTAssertTrue(repaired.contains(#"C["Dispatch 'Run DB migrations (production)'<br/>on main: dry-run or apply"]"#))
+        XCTAssertEqual(
+            TspMermaidRenderer.repairFlowchartLabels("sequenceDiagram\n  A->>B: call(1)"),
+            "sequenceDiagram\n  A->>B: call(1)",
+            "Non-flowchart diagrams must not be modified"
+        )
+        let parenView = TspMermaidContainerView(mermaidSource: unquotedParensDiagram, fallbackView: NSView())
+        let parenDeadline = Date().addingTimeInterval(15.0)
+        while !parenView.isRendered && Date() < parenDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        XCTAssertTrue(
+            parenView.isRendered,
+            "Flowchart with unquoted parens in node labels must repair and render (err=\(TspMermaidRenderer.shared.lastRenderError ?? "none"))"
+        )
+        XCTAssertTrue(parenView.renderedSvg?.contains("production") == true)
+
         // Invalid / partial streaming mermaid syntax must keep the readable code fallback cleanly.
         let badFallback = NSView()
         let badView = TspMermaidContainerView(mermaidSource: "flowchart LR\n  A -->", fallbackView: badFallback)
