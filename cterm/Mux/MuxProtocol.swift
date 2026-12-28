@@ -21,6 +21,7 @@ nonisolated enum MuxCapability {
     static let multiClient = "multiClient"
     static let clipboard = "clipboard"
     static let queuedInput = "queuedInput"
+    static let tspWindow = "tspWindow"
 }
 
 nonisolated enum MuxLimits {
@@ -104,6 +105,18 @@ nonisolated struct MuxLiveTransferBudget: Sendable {
         let promoted = waiting.removeFirst()
         waitingBytes -= promoted
         activeBytes = promoted
+    }
+
+    mutating func rebuild(bytesList: [Int]) {
+        guard let first = bytesList.first else {
+            activeBytes = nil
+            waiting.removeAll(keepingCapacity: false)
+            waitingBytes = 0
+            return
+        }
+        activeBytes = first
+        waiting = Array(bytesList.dropFirst())
+        waitingBytes = waiting.reduce(0, +)
     }
 }
 
@@ -441,6 +454,41 @@ nonisolated struct MuxTspApplied: Codable, Equatable, Sendable {
     var payload: Data
     var reset: Bool?
     var removedBlobIDs: [String]?
+    var lazyHeader: Bool?
+}
+
+nonisolated struct MuxTspLoadHistory: Codable, Equatable, Sendable {
+    var paneID: MuxPaneID
+    var surfaceID: String
+    var incarnation: UInt64
+    var throughNodeID: String?
+}
+
+nonisolated struct MuxTspWindow: Codable, Equatable, Sendable {
+    var paneID: MuxPaneID
+    var surfaceID: String
+    var incarnation: UInt64
+    var olderCount: Int
+}
+
+nonisolated struct MuxTspSearch: Codable, Equatable, Sendable {
+    var paneID: MuxPaneID
+    var surfaceID: String
+    var incarnation: UInt64
+    var requestID: UInt64
+    var query: String
+}
+
+nonisolated struct MuxTspSearchHit: Codable, Equatable, Sendable {
+    var nodeID: String
+    var count: Int
+}
+
+nonisolated struct MuxTspSearchResult: Codable, Equatable, Sendable {
+    var paneID: MuxPaneID
+    var requestID: UInt64
+    var total: Int
+    var hits: [MuxTspSearchHit]
 }
 
 nonisolated struct MuxTspRendered: Codable, Equatable, Sendable {
@@ -615,6 +663,10 @@ nonisolated enum MuxMessage: Codable, Sendable {
     case tspApplied(MuxTspApplied)
     case tspInteraction(MuxTspInteraction)
     case tspRendered(MuxTspRendered)
+    case tspLoadHistory(MuxTspLoadHistory)
+    case tspWindow(MuxTspWindow)
+    case tspSearch(MuxTspSearch)
+    case tspSearchResult(MuxTspSearchResult)
     case clipboardRequest(MuxClipboardRequest)
     case clipboardChunk(MuxClipboardChunk)
     case clipboardResponse(MuxClipboardResponse)

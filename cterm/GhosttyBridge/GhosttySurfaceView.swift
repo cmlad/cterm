@@ -109,15 +109,41 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     /// Starts with this pane's occlusion: a pane that is not on screen (unshown window, background
     /// tab) must not lay out its TSP transcript for every restore batch.
     weak var tspOverlayView: TspSurfaceView? {
-        didSet { tspOverlayView?.setOccluded(occluded) }
+        didSet {
+            tspOverlayView?.isApplyingLazyHeader = isApplyingLazyHeader
+            tspOverlayView?.setOccluded(occluded)
+        }
     }
     private(set) var isApplyingCheckpoint = false
+    private(set) var isApplyingLazyHeader = false {
+        didSet { tspOverlayView?.isApplyingLazyHeader = isApplyingLazyHeader }
+    }
     private(set) lazy var tspSession: TspSession = {
         let session = TspSession(role: .mirror) { [weak self] data in
             self?.forwardExternalWrite(data)
         }
         session.onUpdate = { [weak self] in
-            self?.tspOverlayView?.scheduleRender()
+            guard let self, !self.isApplyingLazyHeader else { return }
+            self.tspOverlayView?.scheduleRender()
+        }
+        session.onLoadOlderHistory = { [weak self] surfaceID, incarnation, throughNodeID in
+            guard let self, self.muxClient.serverSupportsTspWindow else { return }
+            self.muxClient.send(.tspLoadHistory(MuxTspLoadHistory(
+                paneID: self.paneID,
+                surfaceID: surfaceID,
+                incarnation: incarnation,
+                throughNodeID: throughNodeID
+            )))
+        }
+        session.onSearchUnloaded = { [weak self] surfaceID, incarnation, requestID, query in
+            guard let self, self.muxClient.serverSupportsTspWindow else { return }
+            self.muxClient.send(.tspSearch(MuxTspSearch(
+                paneID: self.paneID,
+                surfaceID: surfaceID,
+                incarnation: incarnation,
+                requestID: requestID,
+                query: query
+            )))
         }
         session.onTitleChange = { [weak self] title in
             guard let self else { return }
@@ -1029,6 +1055,8 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     func handleTspApplied(_ update: MuxTspApplied, payload: Data) {
         let removedBlobIDs = update.removedBlobIDs ?? []
+        let lazyHeader = update.lazyHeader == true
+        if lazyHeader { isApplyingLazyHeader = true }
         guard !payload.isEmpty || update.reset == true || !removedBlobIDs.isEmpty else { return }
         tspSession.handleAppliedPayload(TspAppliedUpdate(
             payload: payload,
@@ -1038,8 +1066,28 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
             updateSequence: update.updateSequence,
             transient: update.transient,
             reset: update.reset == true,
-            removedBlobIDs: removedBlobIDs
+            removedBlobIDs: removedBlobIDs,
+            lazyHeader: lazyHeader
         ))
+    }
+
+    func handleTspWindow(_ window: MuxTspWindow) {
+        isApplyingLazyHeader = false
+        tspSession.applyWindowState(
+            surfaceID: window.surfaceID,
+            incarnation: window.incarnation,
+            olderCount: window.olderCount
+        )
+        tspOverlayView?.scheduleRender()
+        tspOverlayView?.handleTspWindowUpdated()
+    }
+
+    func handleTspSearchResult(_ result: MuxTspSearchResult) {
+        tspOverlayView?.handleRemoteFindResult(
+            requestID: result.requestID,
+            total: result.total,
+            hits: result.hits.map { ($0.nodeID, $0.count) }
+        )
     }
 
     func handleTspPromptStart() {
@@ -1084,6 +1132,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         isMuxReady = false
         hasExited = false
         isApplyingCheckpoint = true
+        isApplyingLazyHeader = false
         // Bootstrap is a replacement snapshot. The daemon may have closed an
         // overlay while this same mirror was disconnected.
         tspSession.handleFullReset()
@@ -1185,6 +1234,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         guard !hasExited else { return }
         hasExited = true
         isApplyingCheckpoint = false
+        isApplyingLazyHeader = false
         isMuxReady = false
         passwordInput = false
         updateSecureInput()

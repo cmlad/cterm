@@ -89,6 +89,7 @@ final class MuxClient {
     #endif
     private(set) var serverSupportsMultiClient = false
     private var serverSupportsQueuedInput = false
+    private(set) var serverSupportsTspWindow = false
     private(set) var replacedServerInstance = false
     private var token = UUID()
     private var fd: Int32 = -1
@@ -484,12 +485,14 @@ final class MuxClient {
             MuxCapability.workspaceSync,
             MuxCapability.multiClient,
             MuxCapability.clipboard,
+            MuxCapability.tspWindow,
         ]
         #else
         let capabilities = [
             MuxCapability.workspaceSync,
             MuxCapability.multiClient,
             MuxCapability.queuedInput,
+            MuxCapability.tspWindow,
         ]
         #endif
         send(.clientHello(major: MuxProtocolVersion.major, capabilities: capabilities))
@@ -660,6 +663,7 @@ final class MuxClient {
             serverBuild = build
             serverSupportsMultiClient = capabilities?.contains(MuxCapability.multiClient) == true
             serverSupportsQueuedInput = capabilities?.contains(MuxCapability.queuedInput) == true
+            serverSupportsTspWindow = capabilities?.contains(MuxCapability.tspWindow) == true
             let allowTakeover = allowTakeoverOnNextAttach
             allowTakeoverOnNextAttach = false
             let sameInstance = instance == serverInstance

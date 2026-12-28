@@ -83,6 +83,18 @@ enum TspSurfaceMode: String, Sendable {
 }
 
 
+enum TspAppliedKind: Sendable, Equatable {
+    case other
+    case blob(id: String)
+    case open(chat: Bool)
+    case frame(
+        referencedBlobIDs: Set<String>,
+        moves: [TspMoveSummary],
+        navigationTargets: [String],
+        addedMainChildren: [TspAddedMainChild]
+    )
+}
+
 struct TspAppliedUpdate: Sendable {
     var payload: Data
     var surfaceID: String?
@@ -92,6 +104,8 @@ struct TspAppliedUpdate: Sendable {
     var transient: Bool
     var reset = false
     var removedBlobIDs: [String] = []
+    var lazyHeader = false
+    var kind: TspAppliedKind = .other
 }
 
 /// Live or retained TSP surface instance inside a pane (§4).
@@ -120,6 +134,10 @@ final class TspSurface {
     var lastReportedCols: Int?
     var lastReportedCellW: Double?
     var lastReportedCellH: Double?
+    /// Number of unloaded older `main` children retained on the daemon (mirror only).
+    var olderHistoryCount: Int = 0
+    /// Whether an older-history load request is currently in flight (mirror only).
+    var isLoadingOlderHistory: Bool = false
 
     init(
         id: String,
@@ -203,8 +221,14 @@ final class TspSession {
     private var appliedUpdateSequence: UInt64 = 0
     private var pendingAppliedUpdates: [TspAppliedUpdate] = []
     var onAppliedUpdate: ((TspAppliedUpdate) -> Void)?
+    /// Optional authoritative fan-out callback returning `true` iff at least one visible client
+    /// was handed the update. When set, frames with no visible delivery are acked on apply.
+    var onAppliedUpdateWithDelivery: ((TspAppliedUpdate) -> Bool)?
     var onRendered: ((String, UInt64, UInt64, Bool) -> Void)?
     var onMirrorInteraction: ((String, UInt64, Data) -> Void)?
+    var onLoadOlderHistory: ((String, UInt64, String?) -> Void)?
+    var onWindowUpdated: ((String, UInt64, Int) -> Void)?
+    var onSearchUnloaded: ((String, UInt64, UInt64, String) -> Void)?
     var requestRetainedCapacity: ((Int, TspReclaimProtection) -> Bool)?
     /// Called whenever surface presence, visibility, title, or document content changes.
     var onUpdate: (() -> Void)?
@@ -279,6 +303,35 @@ final class TspSession {
 
     // MARK: - Inbound APC & Lifecycle
 
+    var chatSurface: TspSurface? {
+        if let inline = inlineSurface, inline.chat { return inline }
+        if let screen = screenSurface, screen.chat { return screen }
+        return nil
+    }
+
+    func requestLoadOlderHistory(throughNodeID: String? = nil) {
+        guard role == .mirror,
+              let surface = chatSurface,
+              surface.olderHistoryCount > 0,
+              !surface.isLoadingOlderHistory else { return }
+        surface.isLoadingOlderHistory = true
+        onLoadOlderHistory?(surface.id, surface.incarnation, throughNodeID)
+    }
+
+    func applyWindowState(surfaceID: String, incarnation: UInt64, olderCount: Int) {
+        guard role == .mirror,
+              let surface = openSurface(id: surfaceID),
+              surface.incarnation == incarnation else { return }
+        surface.olderHistoryCount = max(0, olderCount)
+        surface.isLoadingOlderHistory = false
+        onWindowUpdated?(surfaceID, incarnation, surface.olderHistoryCount)
+    }
+
+    func requestSearchUnloaded(surfaceID: String, incarnation: UInt64, requestID: UInt64, query: String) {
+        guard role == .mirror else { return }
+        onSearchUnloaded?(surfaceID, incarnation, requestID, query)
+    }
+
     func handleApcPayload(_ afterTspSemi: Data) {
         guard let split = TspWire.split(afterTspSemi) else { return }
         let out = reassembler.feed(split)
@@ -295,12 +348,27 @@ final class TspSession {
             if let surfaceID = update.surfaceID,
                let surface = openSurface(id: surfaceID) {
                 surface.highestAppliedUpdateSequence = update.updateSequence
-                if let producerSequence = update.producerSequence,
-                   isVisible || (surface.highestAppliedSeq ?? 0) < producerSequence {
+            }
+            let deliveredToVisible: Bool
+            if let deliver = onAppliedUpdateWithDelivery {
+                deliveredToVisible = deliver(update)
+            } else {
+                onAppliedUpdate?(update)
+                deliveredToVisible = isVisible
+            }
+            if let surfaceID = update.surfaceID,
+               let surface = openSurface(id: surfaceID),
+               let producerSequence = update.producerSequence {
+                if deliveredToVisible {
                     surface.producerSequenceByUpdate[update.updateSequence] = producerSequence
+                } else {
+                    surface.highestAppliedSeq = max(
+                        surface.highestAppliedSeq ?? producerSequence,
+                        producerSequence
+                    )
+                    flushAck(for: surface)
                 }
             }
-            onAppliedUpdate?(update)
         }
     }
 
@@ -448,6 +516,132 @@ final class TspSession {
     }
 
 
+    private func nextSyntheticUpdateSequence() -> UInt64 {
+        appliedUpdateSequence &+= 1
+        return appliedUpdateSequence
+    }
+
+    /// Emit `b` updates for any referenced blobs not yet sent to a lazy client.
+    func lazyBlobUpdates(for blobIDs: Set<String>, sentBlobIDs: inout Set<String>) -> [TspAppliedUpdate] {
+        var result: [TspAppliedUpdate] = []
+        let missing = blobIDs.subtracting(sentBlobIDs).sorted()
+        for id in missing {
+            guard let blob = blobs[id] else { continue }
+            sentBlobIDs.insert(id)
+            result.append(TspAppliedUpdate(
+                payload: blobPayload(id: id, blob: blob),
+                surfaceID: nil, incarnation: nil, producerSequence: nil,
+                updateSequence: nextSyntheticUpdateSequence(),
+                transient: false, kind: .blob(id: id)
+            ))
+        }
+        return result
+    }
+
+    /// Build the atomic header for a lazy client bootstrap or resync: reset, hello, needed blobs,
+    /// full non-chat surfaces, and the chat surface's `main` (without children), `dock`, `layer`,
+    /// `suspend`, and non-main-child `focus`.
+    func lazyRestoreHeader(
+        sentBlobIDs: inout Set<String>
+    ) -> (updates: [TspAppliedUpdate], chatSurfaceID: String?, chatIncarnation: UInt64?) {
+        var result: [TspAppliedUpdate] = []
+        // A reset tears down both surfaces and the client's blob store.
+        sentBlobIDs.removeAll()
+        result.append(TspAppliedUpdate(
+            payload: Data(), surfaceID: nil, incarnation: nil, producerSequence: nil,
+            updateSequence: nextSyntheticUpdateSequence(),
+            transient: false, reset: true, lazyHeader: true
+        ))
+        func append(_ payload: Data, surface: TspSurface? = nil) {
+            result.append(TspAppliedUpdate(
+                payload: payload, surfaceID: surface?.id, incarnation: surface?.incarnation,
+                producerSequence: nil, updateSequence: nextSyntheticUpdateSequence(),
+                transient: false
+            ))
+        }
+        if case let .live(app, version, features) = programState {
+            var hello: [String: TspValue] = [
+                "q": .string("hello"), "v": .array([.number(1)]),
+                "features": .array(features.sorted().map(TspValue.string)),
+            ]
+            if let app { hello["app"] = .string(app) }
+            if let version { hello["ver"] = .string(version) }
+            if let payload = rawPayload(verb: "q", json: hello) { append(payload) }
+        }
+        let nowMs = nowMsProvider()
+        var chatSurfaceID: String?
+        var chatIncarnation: UInt64?
+        for surface in [inlineSurface, screenSurface].compactMap({ $0 }) {
+            let opsGroups: [[TspValue]]
+            let neededBlobs: Set<String>
+            if surface.chat {
+                chatSurfaceID = surface.id
+                chatIncarnation = surface.incarnation
+                let header = surface.document.canonicalRestoreHeaderOps(nowMs: nowMs)
+                opsGroups = header.groups
+                neededBlobs = header.referencedBlobIDs
+            } else {
+                opsGroups = surface.document.canonicalRestoreOps(nowMs: nowMs)
+                neededBlobs = surface.document.referencedBlobIDs
+            }
+            result.append(contentsOf: lazyBlobUpdates(for: neededBlobs, sentBlobIDs: &sentBlobIDs))
+            var open: [String: TspValue] = [
+                "id": .string(surface.id), "mode": .string(surface.mode.rawValue),
+                "listen": .bool(surface.listen), "closable": .bool(surface.closable),
+                "chat": .bool(surface.chat), "font": .string(surface.font),
+            ]
+            if let title = surface.title { open["title"] = .string(title) }
+            if let role = surface.role { open["role"] = .string(role) }
+            if surface.inPlaceOfInline { open["inline"] = .bool(true) }
+            if let payload = rawPayload(verb: "o", json: open) { append(payload, surface: surface) }
+            var frameSequence = 0
+            for ops in opsGroups {
+                frameSequence += 1
+                if let payload = rawPayload(verb: "f", json: [
+                    "sf": .string(surface.id), "s": .number(Double(frameSequence)),
+                    "ops": .array(ops),
+                ]) {
+                    append(payload, surface: surface)
+                }
+            }
+        }
+        return (result, chatSurfaceID, chatIncarnation)
+    }
+
+    /// Build the atomic unit for one direct child of `main`, inserted before `beforeID`
+    /// (or appended when `nil`), preceded by any missing blobs it references.
+    func lazyRestoreMainChild(
+        surfaceID: String,
+        incarnation: UInt64,
+        childID: String,
+        beforeID: String?,
+        sentBlobIDs: inout Set<String>
+    ) -> (updates: [TspAppliedUpdate], encodedBytes: Int)? {
+        guard let surface = openSurface(id: surfaceID),
+              surface.incarnation == incarnation,
+              let built = surface.document.canonicalRestoreMainChildOps(
+                  childID: childID, beforeID: beforeID, nowMs: nowMsProvider()
+              ) else { return nil }
+        var updates = lazyBlobUpdates(for: built.referencedBlobIDs, sentBlobIDs: &sentBlobIDs)
+        var totalBytes = updates.reduce(0) { $0 + $1.payload.count }
+        var frameSequence = 0
+        for ops in built.groups {
+            frameSequence += 1
+            if let payload = rawPayload(verb: "f", json: [
+                "sf": .string(surface.id), "s": .number(Double(frameSequence)),
+                "ops": .array(ops),
+            ]) {
+                totalBytes += payload.count
+                updates.append(TspAppliedUpdate(
+                    payload: payload, surfaceID: surface.id, incarnation: surface.incarnation,
+                    producerSequence: nil, updateSequence: nextSyntheticUpdateSequence(),
+                    transient: false
+                ))
+            }
+        }
+        return (updates, max(totalBytes, built.encodedBytes))
+    }
+
     private func rawPayload(verb: String, json: [String: TspValue]) -> Data? {
         guard let body = try? TspValue.object(json).toJSONData() else { return nil }
         return TspWire.payload(TspMessage(verb: verb, params: [], body: body))
@@ -465,12 +659,14 @@ final class TspSession {
         _ payload: Data,
         surface: TspSurface? = nil,
         producerSequence: Int? = nil,
-        transient: Bool = false
+        transient: Bool = false,
+        kind: TspAppliedKind = .other
     ) {
         guard role == .authoritative else { return }
         pendingAppliedUpdates.append(TspAppliedUpdate(
             payload: payload, surfaceID: surface?.id, incarnation: surface?.incarnation,
-            producerSequence: producerSequence, updateSequence: 0, transient: transient
+            producerSequence: producerSequence, updateSequence: 0, transient: transient,
+            kind: kind
         ))
     }
 
@@ -587,7 +783,11 @@ final class TspSession {
         if let surface {
             surface.highestAppliedUpdateSequence = update.updateSequence
         }
-        onAppliedUpdate?(update)
+        if let deliver = onAppliedUpdateWithDelivery {
+            _ = deliver(update)
+        } else {
+            onAppliedUpdate?(update)
+        }
     }
     /// Look up a content-addressed binary blob by 64-char SHA-256 hex ID (memory first, then `$TERN_BLOB_DIR`).
     func blobData(for id: String) -> Data? {
@@ -1186,7 +1386,7 @@ final class TspSession {
             emitError(sf: nil, seq: nil, op: nil, msg: "retained-state pool exhausted")
             return
         }
-        if let blob = blobs[id] { queueApplied(blobPayload(id: id, blob: blob)) }
+        if let blob = blobs[id] { queueApplied(blobPayload(id: id, blob: blob), kind: .blob(id: id)) }
         onUpdate?()
     }
 
@@ -1283,7 +1483,7 @@ final class TspSession {
         }
         onUpdate?()
         if let payload = rawPayload(verb: "o", json: parsed.objectValue ?? [:]) {
-            queueApplied(payload, surface: surface)
+            queueApplied(payload, surface: surface, kind: .open(chat: surface.chat))
         }
     }
 
@@ -1310,9 +1510,10 @@ final class TspSession {
             return
         }
 
-        for id in referencedBlobIDs(in: .array(ops)) where blobs[id] == nil {
+        let frameBlobs = referencedBlobIDs(in: .array(ops))
+        for id in frameBlobs where blobs[id] == nil {
             if blobData(for: id) != nil, let blob = blobs[id] {
-                queueApplied(blobPayload(id: id, blob: blob))
+                queueApplied(blobPayload(id: id, blob: blob), kind: .blob(id: id))
             }
         }
         let result = surface.document.applyFrame(
@@ -1340,12 +1541,17 @@ final class TspSession {
             "ops": .array(accepted),
         ]) {
             queueApplied(
-                payload, surface: surface, producerSequence: seq, transient: transient
+                payload,
+                surface: surface,
+                producerSequence: seq,
+                transient: transient,
+                kind: .frame(
+                    referencedBlobIDs: frameBlobs,
+                    moves: result.moves,
+                    navigationTargets: result.navigationTargets,
+                    addedMainChildren: result.addedMainChildren
+                )
             )
-        }
-        if !isVisible {
-            surface.highestAppliedSeq = seq
-            flushAck(for: surface)
         }
         onUpdate?()
     }

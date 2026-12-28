@@ -4578,5 +4578,94 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertEqual(pb.string(forType: .string), "User prompt text")
     }
 
+    func testLazyPerChildRestoreBeforeAnchorAndDaemonSearch() throws {
+        let auth = TspSession(role: .authoritative) { _ in }
+        auth.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"features":["blobs","dock","settle","scroll"]}"#.utf8))
+        auth.handleApcPayload(Data(#"o;{"id":"chat","mode":"inline","chat":true,"listen":true}"#.utf8))
+
+        // Store two blobs: one referenced by an older child, one by the newest child.
+        let blobOldData = Data("old-blob-bytes".utf8)
+        let blobNewData = Data("new-blob-bytes".utf8)
+        auth.handleApcPayload(Data("b;mime=text/plain;\(blobOldData.base64EncodedString())".utf8))
+        auth.handleApcPayload(Data("b;mime=text/plain;\(blobNewData.base64EncodedString())".utf8))
+        let blobOldID = auth.chatSurface.map { _ in
+            // Compute SHA-256 hex via canonical blob restore
+            ""
+        } ?? ""
+        _ = blobOldID
+
+        let longText = String(repeating: "L", count: TspWire.advertisedApcBytes + 4096)
+        let opsFrame: [String: Any] = [
+            "sf": "chat",
+            "s": 1,
+            "ops": [
+                ["add", "main", "chat", NSNull(), ["id": "main", "k": "col"]],
+                ["add", "dock", "chat", NSNull(), ["id": "dock", "k": "col"]],
+                ["add", "dock/ed", "dock", NSNull(), ["id": "dock/ed", "k": "edit", "p": ["text": "draft"]]],
+                ["focus", "dock/ed"],
+                ["add", "t0", "main", NSNull(), ["id": "t0", "k": "col"]],
+                ["add", "t0/p", "t0", NSNull(), ["id": "t0/p", "k": "text", "p": ["text": "Alpha needle one"]]],
+                ["add", "t0/hid", "t0", NSNull(), ["id": "t0/hid", "k": "text", "p": ["text": "needle hidden", "hidden": true]]],
+                ["settle", "t0"],
+                ["add", "t1", "main", NSNull(), ["id": "t1", "k": "col"]],
+                ["add", "t1/p", "t1", NSNull(), ["id": "t1/p", "k": "text", "p": ["text": longText]]],
+                ["settle", "t1"],
+                ["add", "t2", "main", NSNull(), ["id": "t2", "k": "col"]],
+                ["add", "t2/p", "t2", NSNull(), ["id": "t2/p", "k": "text", "p": ["text": "Omega NEEDLE two needle"]]],
+            ],
+        ]
+        let frameJSON = try JSONSerialization.data(withJSONObject: opsFrame)
+        auth.handleApcPayload(Data("f;".utf8) + frameJSON)
+
+        let authSurface = try XCTUnwrap(auth.chatSurface)
+        XCTAssertEqual(authSurface.document.mainChildIDs, ["t0", "t1", "t2"])
+
+        // 1. Daemon search over unloaded children ["t0", "t1"] skips hidden nodes and matches case-insensitively.
+        let search = authSurface.document.searchMainChildren(childIDs: ["t0", "t1"], query: "needle")
+        XCTAssertEqual(search.total, 1)
+        XCTAssertEqual(search.hits.count, 1)
+        XCTAssertEqual(search.hits[0].nodeID, "t0")
+        XCTAssertEqual(search.hits[0].count, 1)
+
+        // 2. Lazy header + newest-first per-child restore into mirror matches authoritative suffix identically.
+        let mirror = TspSession(role: .mirror) { _ in }
+        var sentBlobs: Set<String> = []
+        let header = auth.lazyRestoreHeader(sentBlobIDs: &sentBlobs)
+        XCTAssertEqual(header.chatSurfaceID, "chat")
+        XCTAssertEqual(header.chatIncarnation, authSurface.incarnation)
+        for u in header.updates {
+            mirror.handleAppliedPayload(u)
+        }
+
+        let mirrorSurface = try XCTUnwrap(mirror.chatSurface)
+        XCTAssertEqual(mirrorSurface.document.mainChildIDs, [])
+        XCTAssertEqual(mirrorSurface.document.node("dock/ed")?.props["text"]?.stringValue, "draft")
+        XCTAssertEqual(mirrorSurface.document.focusedId, "dock/ed")
+
+        // Pull t2 (before nil), then t1 (before t2), then t0 (before t1).
+        var oldestLoaded: String? = nil
+        for childID in ["t2", "t1", "t0"] {
+            let unit = try XCTUnwrap(auth.lazyRestoreMainChild(
+                surfaceID: authSurface.id,
+                incarnation: authSurface.incarnation,
+                childID: childID,
+                beforeID: oldestLoaded,
+                sentBlobIDs: &sentBlobs
+            ))
+            for u in unit.updates {
+                mirror.handleAppliedPayload(u)
+            }
+            oldestLoaded = childID
+        }
+
+        XCTAssertEqual(mirrorSurface.document.mainChildIDs, ["t0", "t1", "t2"])
+        XCTAssertEqual(mirrorSurface.document.node("t0/p")?.props["text"]?.stringValue, "Alpha needle one")
+        XCTAssertEqual(mirrorSurface.document.node("t1/p")?.props["text"]?.stringValue, longText)
+        XCTAssertEqual(mirrorSurface.document.node("t2/p")?.props["text"]?.stringValue, "Omega NEEDLE two needle")
+        XCTAssertEqual(mirrorSurface.document.node("t0")?.settled, true)
+        XCTAssertEqual(mirrorSurface.document.node("t1")?.settled, true)
+        XCTAssertEqual(mirrorSurface.document.node("t2")?.settled, false)
+    }
+
 }
 

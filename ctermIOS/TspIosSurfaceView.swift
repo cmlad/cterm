@@ -59,6 +59,7 @@ struct TspIosSurfaceView: View {
                             session: pane.tspSession,
                             widgetState: widgetState,
                             controller: transcriptController,
+                            onNeedOlderHistory: { [weak pane] in pane?.tspSession.requestLoadOlderHistory() },
                             pinnedToBottom: $pinnedToBottom
                         )
                         .background(
@@ -565,6 +566,7 @@ final class TspIosMainRegionCache {
     }
 
     private var lastSurfaceID: String = ""
+    private weak var lastDocument: TspDocument?
     private var lastMainVersion: UInt64 = .max
     private var lastFoldVersion: UInt64 = .max
     private var visibilityCache: [String: (subtreeVersion: UInt64, visible: Bool)] = [:]
@@ -578,13 +580,15 @@ final class TspIosMainRegionCache {
         doc: TspDocument,
         session: TspSession
     ) -> Snapshot {
-        if surfaceID == lastSurfaceID && mainVersion == lastMainVersion && foldVersion == lastFoldVersion {
+        let surfaceChanged = surfaceID != lastSurfaceID || doc !== lastDocument
+        if !surfaceChanged && mainVersion == lastMainVersion && foldVersion == lastFoldVersion {
             return cachedSnapshot
         }
-        if surfaceID != lastSurfaceID {
+        if surfaceChanged {
             visibilityCache.removeAll(keepingCapacity: true)
         }
         lastSurfaceID = surfaceID
+        lastDocument = doc
         lastMainVersion = mainVersion
         lastFoldVersion = foldVersion
         recomputeCount += 1
@@ -679,6 +683,7 @@ struct TspIosTranscriptTableView: UIViewRepresentable {
     let session: TspSession
     let widgetState: TspIosWidgetState
     let controller: TspIosTranscriptController
+    let onNeedOlderHistory: () -> Void
     @Binding var pinnedToBottom: Bool
 
     func makeCoordinator() -> Coordinator {
@@ -687,7 +692,8 @@ struct TspIosTranscriptTableView: UIViewRepresentable {
             surfaceID: surfaceID,
             document: document,
             session: session,
-            widgetState: widgetState
+            widgetState: widgetState,
+            onNeedOlderHistory: onNeedOlderHistory
         )
     }
 
@@ -787,6 +793,9 @@ struct TspIosTranscriptTableView: UIViewRepresentable {
         private weak var pane: IosPaneModel?
         private var isPinned = true
         private var isProgrammaticScroll = false
+        private var isReloadingRows = false
+        private var isOlderHistoryRequestScheduled = false
+        private let onNeedOlderHistory: () -> Void
 
         private var heightCache: [String: CGFloat] {
             get { pane?.transcriptHeightCache ?? [:] }
@@ -798,13 +807,15 @@ struct TspIosTranscriptTableView: UIViewRepresentable {
             surfaceID: String,
             document: TspDocument,
             session: TspSession,
-            widgetState: TspIosWidgetState
+            widgetState: TspIosWidgetState,
+            onNeedOlderHistory: @escaping () -> Void
         ) {
             self.pane = pane
             self.surfaceID = surfaceID
             self.document = document
             self.session = session
             self.widgetState = widgetState
+            self.onNeedOlderHistory = onNeedOlderHistory
         }
 
         func applyUpdate(
@@ -819,10 +830,12 @@ struct TspIosTranscriptTableView: UIViewRepresentable {
             isPinned newPinned: Bool
         ) {
             self.isPinned = newPinned
+            guard let tableView else { return }
+            defer { maybeRequestOlderHistory(in: tableView) }
 
-            // O(1) fast-path: dock-only updates (typing on keyboard, working timer, cost, context)
-            // never touch `main` — do zero table work!
-            if newSurfaceID == surfaceID
+            let surfaceChanged = newSurfaceID != surfaceID || newDocument !== document
+            // O(1) fast path: dock-only and window-count updates need no row work.
+            if !surfaceChanged
                 && mainVersion == appliedMainVersion
                 && foldVersion == appliedFoldVersion
                 && blobVersion == appliedBlobVersion {
@@ -830,7 +843,6 @@ struct TspIosTranscriptTableView: UIViewRepresentable {
             }
 
             let oldRows = self.rows
-            let surfaceChanged = newSurfaceID != surfaceID
             let foldOrBlobChanged = foldVersion != appliedFoldVersion || blobVersion != appliedBlobVersion
 
             self.surfaceID = newSurfaceID
@@ -840,20 +852,14 @@ struct TspIosTranscriptTableView: UIViewRepresentable {
             self.appliedMainVersion = mainVersion
             self.appliedFoldVersion = foldVersion
             self.appliedBlobVersion = blobVersion
-            self.rows = newRows
 
             if surfaceChanged {
                 heightCache.removeAll(keepingCapacity: true)
                 lastScrolledVersions = nil
             }
 
-            guard let tableView else { return }
-
             if surfaceChanged || oldRows.isEmpty || newRows.isEmpty {
-                UIView.performWithoutAnimation {
-                    tableView.reloadData()
-                    tableView.layoutIfNeeded()
-                }
+                reloadRows(newRows, in: tableView)
                 if isPinned && !tableView.isTracking {
                     pinToBottomNow(tableView, animated: false)
                 }
@@ -862,6 +868,7 @@ struct TspIosTranscriptTableView: UIViewRepresentable {
 
             // Case 1: Identical ID list — streaming/updating one or a few existing rows in place.
             if oldRows.count == newRows.count && zip(oldRows, newRows).allSatisfy({ $0.id == $1.id }) {
+                self.rows = newRows
                 for idx in newRows.indices where foldOrBlobChanged || oldRows[idx] != newRows[idx] {
                     heightCache.removeValue(forKey: newRows[idx].id)
                 }
@@ -891,6 +898,7 @@ struct TspIosTranscriptTableView: UIViewRepresentable {
             // Case 2: Append-only — new turn or tool row added at the bottom of the transcript.
             if newRows.count > oldRows.count
                 && zip(oldRows, newRows.prefix(oldRows.count)).allSatisfy({ $0.id == $1.id }) {
+                self.rows = newRows
                 let insertedPaths = (oldRows.count..<newRows.count).map { IndexPath(row: $0, section: 0) }
                 UIView.performWithoutAnimation {
                     // Refresh any visible pre-existing row whose version or bottomGap changed (e.g. previous last row).
@@ -909,14 +917,45 @@ struct TspIosTranscriptTableView: UIViewRepresentable {
                 return
             }
 
-            // Case 3: Structural change (compaction, rewind, filter) — clean full reload.
+            // Case 3: History prepend, optionally coalesced with a live append.
+            if newRows.count > oldRows.count,
+               let prependedCount = newRows.firstIndex(where: { $0.id == oldRows[0].id }),
+               prependedCount > 0,
+               newRows[prependedCount...].starts(with: oldRows, by: { $0.id == $1.id }) {
+                let anchorPath = tableView.indexPathsForVisibleRows?.first
+                let anchorOffset = anchorPath.map { tableView.rectForRow(at: $0).minY - tableView.contentOffset.y }
+                reloadRows(newRows, in: tableView)
+                if isPinned {
+                    pinToBottomNow(tableView, animated: false)
+                } else if let anchorPath, let anchorOffset, anchorPath.row + prependedCount < rows.count {
+                    let newPath = IndexPath(row: anchorPath.row + prependedCount, section: 0)
+                    isProgrammaticScroll = true
+                    tableView.scrollToRow(at: newPath, at: .top, animated: false)
+                    tableView.layoutIfNeeded()
+                    let newRect = tableView.rectForRow(at: newPath)
+                    tableView.contentOffset = CGPoint(
+                        x: 0, y: max(-tableView.adjustedContentInset.top, newRect.minY - anchorOffset)
+                    )
+                    isProgrammaticScroll = false
+                }
+                return
+            }
+
+            // Case 4: Other structural change (compaction, rewind, filter).
+            reloadRows(newRows, in: tableView)
+            if isPinned && !tableView.isTracking && !tableView.isDecelerating {
+                pinToBottomNow(tableView, animated: false)
+            }
+        }
+
+        private func reloadRows(_ newRows: [TspIosTranscriptRowItem], in tableView: UITableView) {
+            isReloadingRows = true
+            rows = newRows
             UIView.performWithoutAnimation {
                 tableView.reloadData()
                 tableView.layoutIfNeeded()
             }
-            if isPinned && !tableView.isTracking && !tableView.isDecelerating {
-                pinToBottomNow(tableView, animated: false)
-            }
+            isReloadingRows = false
         }
 
         func handleTableBoundsChanged(from oldSize: CGSize, to newSize: CGSize) {
@@ -930,6 +969,7 @@ struct TspIosTranscriptTableView: UIViewRepresentable {
                !tableView.isDecelerating {
                 pinToBottomNow(tableView, animated: false)
             }
+            maybeRequestOlderHistory(in: tableView)
         }
 
         func scrollToBottomIfNeeded(
@@ -1053,17 +1093,36 @@ struct TspIosTranscriptTableView: UIViewRepresentable {
         }
 
         func tableView(_ tableView: UITableView, didEndDisplaying cell: UITableViewCell, forRowAt indexPath: IndexPath) {
-            guard indexPath.row < rows.count else { return }
+            // During a reload, outgoing cells still report their old index paths.
+            guard !isReloadingRows, indexPath.row < rows.count else { return }
             let h = cell.bounds.height
             if h > 1 {
                 heightCache[rows[indexPath.row].id] = h
             }
         }
 
-        // MARK: - UIScrollViewDelegate (synchronous, zero KVO/Task overhead)
+        private func maybeRequestOlderHistory(in scrollView: UIScrollView) {
+            guard !isReloadingRows,
+                  !isOlderHistoryRequestScheduled,
+                  let surface = session.activeSurface, surface.id == surfaceID, surface.document === document,
+                  surface.chat, surface.olderHistoryCount > 0, !surface.isLoadingOlderHistory,
+                  scrollView.bounds.height > 0,
+                  scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+                    <= max(scrollView.bounds.height, 200) else { return }
+            isOlderHistoryRequestScheduled = true
+            DispatchQueue.main.async { [weak self, weak surface] in
+                guard let self else { return }
+                self.isOlderHistoryRequestScheduled = false
+                guard self.tableView != nil, let surface, self.session.activeSurface === surface else { return }
+                self.onNeedOlderHistory()
+            }
+        }
+
+        // MARK: - UIScrollViewDelegate
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            guard !isProgrammaticScroll else { return }
+            guard !isProgrammaticScroll, !isReloadingRows else { return }
+            maybeRequestOlderHistory(in: scrollView)
             let insets = scrollView.adjustedContentInset
             let maxY = TspIosSurfaceView.clampedBottomOffsetY(
                 contentHeight: scrollView.contentSize.height,

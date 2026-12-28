@@ -3,6 +3,16 @@ import AppKit
 // MARK: - Main Pure-AppKit TSP Surface View
 
 final class TspSurfaceView: NSView {
+    /// The scroll view can consume a wheel event even when its clip is already at the top.
+    private final class MainScrollView: NSScrollView {
+        var onScrollUp: (() -> Void)?
+
+        override func scrollWheel(with event: NSEvent) {
+            super.scrollWheel(with: event)
+            if event.scrollingDeltaY > 0 { onScrollUp?() }
+        }
+    }
+
     static let contentMaxWidth: CGFloat = 1000
     static let narrowComposerThreshold: CGFloat = 700
     var lastComposerNarrow = false
@@ -29,7 +39,7 @@ final class TspSurfaceView: NSView {
     var dockStackWidthConstraint: NSLayoutConstraint?
     var layerOverlayLayouts: [LayerOverlayLayout] = []
     let session: TspSession
-    let mainScrollView = NSScrollView()
+    let mainScrollView: NSScrollView
     let mainContentView = TspMainDocumentView()
     let mainStack = NSStackView()
     let dockSeparator = NSView()
@@ -44,6 +54,7 @@ final class TspSurfaceView: NSView {
     /// Incremental cache of top-level `main` child views keyed by node ID (§5.1); `slot` is the
     /// `mainStack` arranged view holding `view`.
     var mainItemCache: [String: (view: NSView, slot: TspMainItemSlot, subtreeVersion: UInt64, foldVersion: UInt64, blobVersion: UInt64, hasBlobRef: Bool, hasLiveClock: Bool)] = [:]
+    private var mainItemOrder: [String] = []
     /// Clip origin of the last `updateMainItemMounting` pass; scrolling re-evaluates once it moves a
     /// quarter viewport from here.
     var lastMountPassClipY: CGFloat?
@@ -57,8 +68,7 @@ final class TspSurfaceView: NSView {
     /// Eventless folds, the todo popover and the floating toast (`TspSurfaceView+Agent`).
     let agentUi = TspAgentUiState()
     var blobImageCache: [String: NSImage] = [:]
-    var lastRenderedSurfaceId: String?
-    var lastRenderedSurfaceIncarnation: UInt64 = 0
+    private weak var lastRenderedSurface: TspSurface?
     var lastDockSubtreeVersion: UInt64 = 0
     var lastDockBlobVersion: UInt64 = 0
     var lastRenderedFoldVersion: UInt64 = 0
@@ -78,6 +88,7 @@ final class TspSurfaceView: NSView {
     var renderScheduled = false
     var pendingRenderWorkItem: DispatchWorkItem?
     var isViewOccluded = false
+    var isApplyingLazyHeader = false
     var needsRenderWhenVisible = false
     var pointerTrackingArea: NSTrackingArea?
     var dynamicToolTipTag: NSView.ToolTipTag?
@@ -208,7 +219,7 @@ final class TspSurfaceView: NSView {
     var onVisibilityChanged: ((Bool) -> Void)?
     /// Find over `main` while the pane's search bar is open (`TspSurfaceFind.swift`).
     let findState = TspFindState()
-    /// Reports `(total, selected)` find results to the search bar; nil total clears the count.
+    /// Reports `(total, zero-based selection)` find results; nil total clears the count.
     var onFindResultsChanged: ((Int?, Int?) -> Void)?
     override var intrinsicContentSize: NSSize {
         NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
@@ -216,7 +227,10 @@ final class TspSurfaceView: NSView {
 
     init(session: TspSession) {
         self.session = session
+        let mainScrollView = MainScrollView()
+        self.mainScrollView = mainScrollView
         super.init(frame: .zero)
+        mainScrollView.onScrollUp = { [weak self] in self?.maybeRequestOlderHistory() }
         wantsLayer = true
         layer?.backgroundColor = TspPalette.canvasBg.cgColor
         // Sit above the Ghostty Metal view (zPosition 0) but below PaneTree.DimmingView
@@ -1241,6 +1255,7 @@ final class TspSurfaceView: NSView {
         clearHoverState()
         TspHoverRevealContainer.suppressForScroll()
         super.scrollWheel(with: event)
+        if event.scrollingDeltaY > 0 { maybeRequestOlderHistory() }
         if isActivePaneProvider?() == true,
            let window,
            (window.firstResponder == nil || window.firstResponder === window) {
@@ -1265,11 +1280,13 @@ final class TspSurfaceView: NSView {
         let targetY = up ? max(0, currentY - page) : min(maxY, currentY + page)
         clip.scroll(to: NSPoint(x: 0, y: targetY))
         mainScrollView.reflectScrolledClipView(clip)
+        if up { maybeRequestOlderHistory() }
     }
 
     /// Coalesce document mutations to at most one render + one `ack` per runloop tick (§6.1),
     /// pacing rapid `main`-only streaming frames so typing in `nativeEditorView` stays responsive.
     func scheduleRender() {
+        guard !isApplyingLazyHeader else { return }
         if isViewOccluded {
             needsRenderWhenVisible = true
             return
@@ -1279,7 +1296,7 @@ final class TspSurfaceView: NSView {
         let delay: TimeInterval = {
             guard let surface = session.activeSurface,
                   !isHidden,
-                  lastRenderedSurfaceId == surface.id else {
+                  lastRenderedSurface === surface else {
                 return 0
             }
             let doc = surface.document
@@ -1357,8 +1374,8 @@ final class TspSurfaceView: NSView {
             "hover_active": TspHoverRevealContainer.currentHovered?.isDescendant(of: self) == true,
             "find_active": findState.isActive,
             "find_query": findState.query,
-            "find_total": findState.hits.count,
-            "find_selected": findState.index ?? NSNull(),
+            "find_total": findHitCount,
+            "find_selected": findSelectedIndex ?? NSNull(),
         ]
     }
 
@@ -1390,6 +1407,7 @@ final class TspSurfaceView: NSView {
         TspHoverRevealContainer.suppressForScroll()
         clip.scroll(to: NSPoint(x: targetX, y: targetY))
         mainScrollView.reflectScrolledClipView(clip)
+        if toTop { maybeRequestOlderHistory() }
     }
 
     /// Re-renders composer metadata (session name / PR link) when terminal OSC 0 title or cwd updates.
@@ -1513,10 +1531,11 @@ final class TspSurfaceView: NSView {
     }
 
     func renderNow() {
-        needsRenderWhenVisible = false
         renderScheduled = false
         pendingRenderWorkItem?.cancel()
         pendingRenderWorkItem = nil
+        guard !isApplyingLazyHeader else { return }
+        needsRenderWhenVisible = false
 
         let preFirstResponder = window?.firstResponder
         let paneOwnedFocus = (preFirstResponder === nativeEditorView)
@@ -1537,8 +1556,8 @@ final class TspSurfaceView: NSView {
             if nativeDictationState.isActive {
                 onNativeDictationTargetLost?()
             }
-            lastRenderedSurfaceId = nil
-            lastRenderedSurfaceIncarnation = 0
+            lastRenderedSurface = nil
+            findDidRender(mainChanged: true)
             lastRenderedComposerCwd = nil
             lastRenderedComposerSessionName = nil
             pickerViewCache.removeAll()
@@ -1563,11 +1582,11 @@ final class TspSurfaceView: NSView {
         }
         let doc = surface.document
         let sans = surface.font == "sans"
-        let surfaceChanged = (lastRenderedSurfaceId != surface.id || lastRenderedSurfaceIncarnation != surface.incarnation)
+        let surfaceChanged = lastRenderedSurface !== surface
 
         if surfaceChanged {
-            lastRenderedSurfaceId = surface.id
-            lastRenderedSurfaceIncarnation = surface.incarnation
+            lastRenderedSurface = surface
+            mainItemOrder.removeAll()
             mainItemCache.removeAll()
             pickerViewCache.removeAll()
             listViewCache.removeAll()
@@ -1655,6 +1674,19 @@ final class TspSurfaceView: NSView {
         }
 
         // 1. Reconcile `main` region incrementally by top-level child `subtreeVersion`.
+        let previousFirstID = mainItemOrder.first
+        var scrollAnchor: (id: String, offset: CGFloat)?
+        if surface.chat && !surfaceChanged && !wasNearBottom,
+           doc.pendingScroll == nil, doc.pendingReveal == nil,
+           let previousFirstID, doc.mainChildIDs.first != previousFirstID {
+            for (id, slot) in zip(mainItemOrder, mainStack.arrangedSubviews) {
+                let frame = mainStack.convert(slot.frame, to: mainContentView)
+                if frame.maxY > savedScrollOrigin.y {
+                    scrollAnchor = (id, frame.minY - savedScrollOrigin.y)
+                    break
+                }
+            }
+        }
         let mainChanged = reconcileMain(surface: surface, doc: doc, sans: sans, isFullScreenPicker: isFullScreenPicker)
         if mainChanged {
             lastMainRenderUptime = ProcessInfo.processInfo.systemUptime
@@ -1739,17 +1771,22 @@ final class TspSurfaceView: NSView {
                 }
                 let clip = mainScrollView.contentView
                 mainFollowsBottom = mainContentView.frame.height - (clip.bounds.origin.y + clip.bounds.height) <= 1
-            } else if !surface.drawsInline {
-                if surfaceChanged {
-                    scrollMainToTop()
-                }
+            } else if surfaceChanged {
+                if surface.drawsInline { scrollMainToBottom() } else { scrollMainToTop() }
+            } else if needsLayoutPass && wasNearBottom && !foldChanged {
+                scrollMainToBottom()
             } else if needsLayoutPass {
-                if surfaceChanged || (wasNearBottom && !foldChanged) {
-                    scrollMainToBottom()
+                let targetY: CGFloat?
+                if let scrollAnchor, let previousFirstID, mainItemOrder.first != previousFirstID,
+                   mainItemCache[previousFirstID] != nil, let slot = mainItemCache[scrollAnchor.id]?.slot {
+                    targetY = mainStack.convert(slot.frame, to: mainContentView).minY - scrollAnchor.offset
                 } else {
+                    targetY = surface.drawsInline ? savedScrollOrigin.y : nil
+                }
+                if let targetY {
                     let clip = mainScrollView.contentView
                     let maxY = max(0, mainContentView.frame.height - clip.bounds.height)
-                    let clampedY = min(max(0, savedScrollOrigin.y), maxY)
+                    let clampedY = min(max(0, targetY), maxY)
                     if abs(clip.bounds.origin.y - clampedY) > 0.5 {
                         clip.scroll(to: NSPoint(x: savedScrollOrigin.x, y: clampedY))
                         mainScrollView.reflectScrolledClipView(clip)
@@ -1807,18 +1844,37 @@ final class TspSurfaceView: NSView {
         } else {
             session.didDrawFrame(consumedTransients: consumedTransients)
         }
+        maybeRequestOlderHistory()
+    }
+
+    func handleTspWindowUpdated() {
+        findWindowDidUpdate()
+        // A queued render will first restore the viewport against the newly prepended slots.
+        if !isRenderScheduled { maybeRequestOlderHistory() }
+    }
+
+    private func maybeRequestOlderHistory() {
+        guard !isViewOccluded, !isApplyingLazyHeader, !isRenderingMainLayout,
+              !findState.pendingStepBackToRemote,
+              let surface = session.activeSurface, surface.chat,
+              surface.olderHistoryCount > 0, !surface.isLoadingOlderHistory else { return }
+        let bounds = mainScrollView.contentView.bounds
+        guard bounds.minY <= max(bounds.height, 200) else { return }
+        session.requestLoadOlderHistory()
     }
 
     func scrollMainToTop() {
         let clip = mainScrollView.contentView
         clip.scroll(to: NSPoint(x: 0, y: 0))
         mainScrollView.reflectScrolledClipView(clip)
+        maybeRequestOlderHistory()
     }
     /// Re-derives `mainFollowsBottom` only when the clip origin moved; viewport resizes (dock growth)
     /// and content growth keep the current pin.
     func mainClipBoundsDidChange() {
         let clip = mainScrollView.contentView
         let y = clip.bounds.origin.y
+        defer { maybeRequestOlderHistory() }
         guard abs(y - lastObservedMainClipOriginY) > 0.01 else { return }
         lastObservedMainClipOriginY = y
         guard !isRenderingMainLayout else { return }
@@ -2297,6 +2353,7 @@ final class TspSurfaceView: NSView {
             }
             desiredIds.append(cid)
         }
+        mainItemOrder = desiredIds
         let desiredSet = Set(desiredIds)
 
         var didMutate = false

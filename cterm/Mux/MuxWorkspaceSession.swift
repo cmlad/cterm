@@ -1026,6 +1026,10 @@ final class MuxWorkspaceSession: MuxClientDelegate {
             } else {
                 tspTransfers[key] = payload
             }
+        case .tspWindow(let window):
+            surface(for: window.paneID)?.handleTspWindow(window)
+        case .tspSearchResult(let result):
+            surface(for: result.paneID)?.handleTspSearchResult(result)
         case .clipboardRequest(let request):
             guard let attachmentID = muxAttachmentID else { return true }
             pendingClipboardRequests[request.id] = PendingClipboardRequest(

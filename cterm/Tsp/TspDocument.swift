@@ -15,10 +15,30 @@ struct TspReclaimProtection: Equatable, Sendable {
     }
 }
 
+struct TspMoveSummary: Sendable, Equatable {
+    let nodeID: String
+    /// Top-level `main` child containing `nodeID` before the move (`nil` if outside `main`).
+    let sourceMainChildID: String?
+    /// Top-level `main` child containing `nodeID` after the move (`nil` if outside `main`).
+    let destinationMainChildID: String?
+    /// Destination parent ID.
+    let destinationParentID: String
+    /// Destination `before` sibling ID (`nil` = appended at end).
+    let destinationBeforeID: String?
+}
+
+struct TspAddedMainChild: Sendable, Equatable {
+    let id: String
+    let beforeID: String?
+}
+
 struct TspFrameApplyResult: Sendable {
     var errors: [TspFrameError]
     var retainedByteDelta: Int
     var canonicalOperations: [TspValue]
+    var moves: [TspMoveSummary] = []
+    var navigationTargets: [String] = []
+    var addedMainChildren: [TspAddedMainChild] = []
 
     var isEmpty: Bool { errors.isEmpty }
     var count: Int { errors.count }
@@ -190,6 +210,22 @@ final class TspDocument {
         nodes[id]
     }
 
+    var mainChildIDs: [String] {
+        nodes["main"]?.children ?? []
+    }
+
+    /// Returns the direct child of `"main"` that contains `nodeID` (or `nodeID` itself if it is
+    /// a direct child of `"main"`), or `nil` if `nodeID` is not inside `"main"`.
+    func topLevelMainChildID(of nodeID: String) -> String? {
+        guard nodeID != "main", nodes[nodeID] != nil else { return nil }
+        var cur = nodeID
+        while let parent = nodes[cur]?.parentId {
+            if parent == "main" { return cur }
+            cur = parent
+        }
+        return nil
+    }
+
     func depth(of id: String) -> Int {
         var d = 0
         var cur = nodes[id]?.parentId
@@ -221,11 +257,17 @@ final class TspDocument {
         let initialBytes = totalEstimatedBytes
         var errors: [TspFrameError] = []
         var canonical: [TspValue] = []
+        var moves: [TspMoveSummary] = []
+        var navigationTargets: [String] = []
+        var addedMainChildren: [TspAddedMainChild] = []
         for (idx, rawOp) in ops.enumerated() {
             guard let arr = rawOp.arrayValue, let opName = arr.first?.stringValue else {
                 errors.append(TspFrameError(opIndex: idx, message: "malformed op"))
                 continue
             }
+            let preMoveSourceMainChild: String? = (opName == "move" && arr.count >= 4)
+                ? arr[1].stringValue.flatMap { topLevelMainChildID(of: $0) }
+                : nil
             // Only admission control rolls an applied op back, so only the authority (which
             // passes `requestRetainedCapacity`) pays for a whole-document snapshot per op.
             let snapshot = requestRetainedCapacity == nil ? nil : snapshotState()
@@ -257,26 +299,104 @@ final class TspDocument {
             if let producerSequence {
                 markMutation(for: arr, sequence: producerSequence)
             }
+            switch opName {
+            case "move" where arr.count >= 4:
+                if let id = arr[1].stringValue, let newParentId = arr[2].stringValue {
+                    moves.append(TspMoveSummary(
+                        nodeID: id,
+                        sourceMainChildID: preMoveSourceMainChild,
+                        destinationMainChildID: topLevelMainChildID(of: id),
+                        destinationParentID: newParentId,
+                        destinationBeforeID: arr[3].stringValue
+                    ))
+                }
+            case "reveal", "scroll":
+                if arr.count >= 2, let id = arr[1].stringValue {
+                    navigationTargets.append(id)
+                }
+            case "focus":
+                if arr.count >= 2, let id = arr[1].stringValue {
+                    navigationTargets.append(id)
+                }
+            case "add" where arr.count >= 5:
+                if let id = arr[1].stringValue, arr[2].stringValue == "main" {
+                    addedMainChildren.append(TspAddedMainChild(
+                        id: id,
+                        beforeID: arr[3].stringValue
+                    ))
+                }
+            default:
+                break
+            }
             canonical.append(rawOp)
         }
         return TspFrameApplyResult(
             errors: errors,
             retainedByteDelta: totalEstimatedBytes - initialBytes,
-            canonicalOperations: canonical
+            canonicalOperations: canonical,
+            moves: moves,
+            navigationTargets: navigationTargets,
+            addedMainChildren: addedMainChildren
         )
     }
 
     /// Recreate retained state using existing TSP operations. Transient reveal and
     /// scroll requests are intentionally omitted.
     func canonicalRestoreOps(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000) -> [[TspValue]] {
+        buildRestoreOps(nowMs: nowMs, includeMainChildren: true).groups
+    }
+
+    /// Recreate retained state for a lazy chat header: `main` without its children, plus `dock`,
+    /// `layer`, and any other root children, together with `suspend` and non-main-child `focus`.
+    func canonicalRestoreHeaderOps(
+        nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000
+    ) -> (groups: [[TspValue]], referencedBlobIDs: Set<String>) {
+        let built = buildRestoreOps(nowMs: nowMs, includeMainChildren: false)
+        return (built.groups, built.referencedBlobIDs)
+    }
+
+    /// Recreate a single direct child of `main`, inserted before `beforeID` (or appended when `nil`).
+    func canonicalRestoreMainChildOps(
+        childID: String,
+        beforeID: String?,
+        nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000
+    ) -> (groups: [[TspValue]], referencedBlobIDs: Set<String>, encodedBytes: Int)? {
+        guard let child = nodes[childID], child.parentId == "main" else { return nil }
+        return buildRestoreOps(
+            nowMs: nowMs,
+            includeMainChildren: true,
+            onlyMainChild: (child: child, beforeID: beforeID)
+        )
+    }
+
+    private func buildRestoreOps(
+        nowMs: Double,
+        includeMainChildren: Bool,
+        onlyMainChild: (child: TspNode, beforeID: String?)? = nil
+    ) -> (groups: [[TspValue]], referencedBlobIDs: Set<String>, encodedBytes: Int) {
         var operations: [(value: TspValue, encodedBytes: Int)] = []
         var longTexts: [(String, String)] = []
+        var includedNodeIDs: [String] = []
+        var referencedBlobs = Set<String>()
 
         func append(_ operation: TspValue) {
             let body: TspValue = .object([
                 "sf": .string(surfaceId), "s": .number(1), "ops": .array([operation]),
             ])
             operations.append((operation, (try? body.toJSONData())?.count ?? Int.max))
+        }
+
+        func collectBlobs(_ value: TspValue) {
+            switch value {
+            case .string(let string):
+                let normalized = string.lowercased()
+                if normalized.count == 64, normalized.allSatisfy(\.isHexDigit) {
+                    referencedBlobs.insert(normalized)
+                }
+            case .array(let values): values.forEach(collectBlobs)
+            case .object(let values): values.values.forEach(collectBlobs)
+            case .null, .bool, .number: break
+            }
         }
 
         func restoredProps(_ node: TspNode) -> [String: TspValue] {
@@ -305,26 +425,37 @@ final class TspDocument {
         // Restore one node at a time in parent-first order. A subtree may
         // have grown across many valid producer frames and therefore cannot
         // safely be encoded as one recursive add operation.
-        func appendNode(_ node: TspNode, parentID: String) {
+        func appendNode(_ node: TspNode, parentID: String, beforeID: String? = nil) {
+            includedNodeIDs.append(node.id)
             append(.array([
-                .string("add"), .string(node.id), .string(parentID), .null,
+                .string("add"), .string(node.id), .string(parentID),
+                beforeID.map(TspValue.string) ?? .null,
                 .object(["id": .string(node.id), "k": .string(node.kind)]),
             ]))
             let props = restoredProps(node)
             for key in props.keys.sorted() {
                 guard let value = props[key] else { continue }
+                collectBlobs(value)
                 append(.array([
                     .string("set"), .string(node.id), .object([key: value]),
                 ]))
+            }
+            if !includeMainChildren && node.id == "main" {
+                return
             }
             for childID in node.children {
                 if let child = nodes[childID] { appendNode(child, parentID: node.id) }
             }
         }
 
-        for childID in root.children {
-            if let child = nodes[childID] { appendNode(child, parentID: surfaceId) }
+        if let onlyMainChild {
+            appendNode(onlyMainChild.child, parentID: "main", beforeID: onlyMainChild.beforeID)
+        } else {
+            for childID in root.children {
+                if let child = nodes[childID] { appendNode(child, parentID: surfaceId) }
+            }
         }
+
         for (id, text) in longTexts {
             var utf16Offset = 0
             var start = text.startIndex
@@ -347,16 +478,36 @@ final class TspDocument {
                 start = end
             }
         }
-        for node in nodes.values where node.id != surfaceId && node.settled {
-            append(.array([.string("settle"), .string(node.id)]))
+
+        if onlyMainChild != nil {
+            let includedSet = Set(includedNodeIDs)
+            for id in includedNodeIDs {
+                if let node = nodes[id], node.settled {
+                    append(.array([.string("settle"), .string(node.id)]))
+                }
+            }
+            if let focusedId, includedSet.contains(focusedId) {
+                append(.array([.string("focus"), .string(focusedId)]))
+            }
+        } else {
+            let includedSet = Set(includedNodeIDs)
+            for id in includedNodeIDs {
+                if let node = nodes[id], node.id != surfaceId, node.settled {
+                    append(.array([.string("settle"), .string(node.id)]))
+                }
+            }
+            if suspended { append(.array([.string("suspend")])) }
+            if let focusedId, includedSet.contains(focusedId) {
+                append(.array([.string("focus"), .string(focusedId)]))
+            }
         }
-        if suspended { append(.array([.string("suspend")])) }
-        if let focusedId { append(.array([.string("focus"), .string(focusedId)])) }
 
         var groups: [[TspValue]] = []
         var current: [TspValue] = []
         var currentBytes = 0
+        var totalBytes = 0
         for operation in operations {
+            totalBytes += operation.encodedBytes
             if !current.isEmpty,
                operation.encodedBytes > TspWire.maxMessageReassembledBytes
                     - min(TspWire.maxMessageReassembledBytes, currentBytes) {
@@ -371,7 +522,44 @@ final class TspDocument {
             )
         }
         if !current.isEmpty { groups.append(current) }
-        return groups
+        return (groups, referencedBlobs, totalBytes)
+    }
+
+    /// Search the given direct children of `main` (in document order) using `TspFindText`.
+    /// Returns total match count across all given children and per-child counts for up to
+    /// `maxHits` matching children nearest the window (the suffix of matching children).
+    func searchMainChildren(
+        childIDs: [String],
+        query: String,
+        maxHits: Int = 2048
+    ) -> (total: Int, hits: [(nodeID: String, count: Int)]) {
+        guard !query.isEmpty, !childIDs.isEmpty else { return (0, []) }
+        var total = 0
+        var perChild: [(nodeID: String, count: Int)] = []
+
+        func walkSubtree(_ id: String, count: inout Int) {
+            guard let node = nodes[id], !node.isHidden else { return }
+            let text = TspFindText.searchableText(of: node, in: self)
+            if !text.isEmpty {
+                count += TspFindText.count(of: query, in: text)
+            }
+            for child in node.children {
+                walkSubtree(child, count: &count)
+            }
+        }
+
+        for childID in childIDs {
+            var childCount = 0
+            walkSubtree(childID, count: &childCount)
+            if childCount > 0 {
+                total += childCount
+                perChild.append((childID, childCount))
+            }
+        }
+        if perChild.count > maxHits {
+            perChild = Array(perChild.suffix(maxHits))
+        }
+        return (total, perChild)
     }
 
     /// Remove acknowledged settled direct children of `main`, oldest first.
@@ -987,5 +1175,223 @@ final class TspDocument {
         guard nodes[id] != nil else { return "unknown scroll node '\(id)'" }
         pendingScroll = (id, amount)
         return nil
+    }
+}
+
+/// Shared Foundation-only searchable text and matching for in-surface find (used by both
+/// macOS `TspSurfaceFind` and `cterm-mux` daemon search).
+enum TspFindText {
+    private static let wordJoiner = "\u{2060}"
+
+    /// Leftmost-first, non-overlapping, case-insensitive occurrences of `query` in `text`, matched
+    /// as if `text` had no word joiners (drawn paths carry them; see `TspTextFormatter.locationChip`).
+    static func ranges(of query: String, in text: NSString) -> [NSRange] {
+        guard !query.isEmpty, text.length > 0 else { return [] }
+        guard text.range(of: wordJoiner, options: .literal).location != NSNotFound else {
+            return plainRanges(of: query, in: text)
+        }
+        let joiner = (wordJoiner as NSString).character(at: 0)
+        var units: [unichar] = []
+        var origin: [Int] = []
+        units.reserveCapacity(text.length)
+        origin.reserveCapacity(text.length)
+        for i in 0..<text.length {
+            let unit = text.character(at: i)
+            if unit != joiner {
+                units.append(unit)
+                origin.append(i)
+            }
+        }
+        let stripped = NSString(characters: units, length: units.count)
+        return plainRanges(of: query, in: stripped).map { range in
+            let start = origin[range.location]
+            return NSRange(location: start, length: origin[NSMaxRange(range) - 1] + 1 - start)
+        }
+    }
+
+    private static func plainRanges(of query: String, in text: NSString) -> [NSRange] {
+        var result: [NSRange] = []
+        var searchStart = 0
+        while searchStart < text.length {
+            let found = text.range(
+                of: query,
+                options: [.caseInsensitive],
+                range: NSRange(location: searchStart, length: text.length - searchStart)
+            )
+            guard found.location != NSNotFound, found.length > 0 else { break }
+            result.append(found)
+            searchStart = found.location + found.length
+        }
+        return result
+    }
+
+    static func count(of query: String, in text: String) -> Int {
+        guard !query.isEmpty, !text.isEmpty else { return 0 }
+        let ns = text as NSString
+        var count = 0
+        var searchStart = 0
+        while searchStart < ns.length {
+            let found = ns.range(
+                of: query,
+                options: [.caseInsensitive],
+                range: NSRange(location: searchStart, length: ns.length - searchStart)
+            )
+            guard found.location != NSNotFound, found.length > 0 else { break }
+            count += 1
+            searchStart = found.location + found.length
+        }
+        return count
+    }
+
+    /// A node's own searchable text: primary text, span props, tool head fields and structured rows,
+    /// joined by `\n` so no match spans two fields. Children are searched as their own nodes.
+    static func searchableText(of node: TspNode, in doc: TspDocument) -> String {
+        var parts: [String] = []
+        func add(_ value: TspValue?) {
+            if let text = value?.textValue, !text.isEmpty { parts.append(text) }
+        }
+        let props = node.props
+        if node.kind == "diff", let hunks = props["hunks"]?.arrayValue {
+            for hunk in hunks {
+                for line in hunk["lines"]?.arrayValue ?? [] {
+                    guard let raw = line.stringValue else { continue }
+                    let first = raw.first
+                    parts.append(first == "+" || first == "-" || first == " " ? String(raw.dropFirst()) : raw)
+                }
+            }
+        } else {
+            add(props["text"])
+        }
+        add(props["spans"])
+        // A string `head` naming a child node is a reference, not text.
+        if let head = props["head"], !(head.stringValue.map { doc.node($0) != nil } ?? false) {
+            add(head)
+        }
+        add(props["label"])
+        add(props["detail"])
+        add(props["value"])
+        switch node.kind {
+        case "tool":
+            for key in ["title", "target", "command", "intent", "meta"] { add(props[key]) }
+        case "card", "section", "md":
+            add(props["title"])
+        case "agent":
+            add(props["name"])
+            add(props["task"])
+            add(props["tool"]?["intent"])
+        case "checklist":
+            for phase in props["phases"]?.arrayValue ?? [] {
+                add(phase["title"])
+                for item in phase["items"]?.arrayValue ?? [] { add(item["text"]) }
+            }
+            for item in props["items"]?.arrayValue ?? [] { add(item["text"]) }
+        case "json":
+            // A string root is already searched as `value`.
+            if props["value"]?.stringValue == nil {
+                add(jsonInlineText(props["value"] ?? .null).map(TspValue.string))
+            }
+        case "kv":
+            for item in props["items"]?.arrayValue ?? [] {
+                add(item["k"])
+                add(item["v"])
+            }
+        case "table":
+            let cols = props["cols"]?.arrayValue ?? []
+            for col in cols { add(col["head"]) }
+            for row in props["rows"]?.arrayValue ?? [] {
+                guard let cells = row["cells"] else { continue }
+                if let byCol = cells.objectValue {
+                    for col in cols {
+                        guard let id = col["id"]?.stringValue else { continue }
+                        add(cellText(byCol[id]))
+                    }
+                } else {
+                    for cell in cells.arrayValue ?? [] { add(cellText(cell)) }
+                }
+            }
+        default:
+            break
+        }
+        // Ask/select options and generic labeled items.
+        for key in ["options", "items"] where node.kind != "kv" && node.kind != "checklist" {
+            for option in props[key]?.arrayValue ?? [] {
+                if option.stringValue != nil {
+                    add(option)
+                } else {
+                    add(option["label"])
+                    add(option["detail"])
+                }
+            }
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    private static func cellText(_ cell: TspValue?) -> TspValue? {
+        guard let cell else { return nil }
+        if cell.textValue != nil { return cell }
+        if let text = cell["text"] { return text }
+        if let badge = cell["badge"]?["text"] { return badge }
+        if let button = cell["button"]?["text"] { return button }
+        if case let .number(n) = cell { return .string(n.rounded() == n ? String(Int(n)) : String(n)) }
+        return nil
+    }
+
+    private static func jsonInlineText(_ value: TspValue) -> String? {
+        var out = ""
+        appendJsonInline(value, to: &out)
+        return out
+    }
+
+    private static func appendJsonInline(_ value: TspValue, to out: inout String) {
+        switch value {
+        case .object(let o):
+            out += "{"
+            for (i, key) in o.keys.sorted().enumerated() {
+                if i > 0 { out += ", " }
+                out += jsonKeyText(key) + ": "
+                appendJsonInline(o[key] ?? .null, to: &out)
+            }
+            out += "}"
+        case .array(let a):
+            out += "["
+            for (i, item) in a.enumerated() {
+                if i > 0 { out += ", " }
+                appendJsonInline(item, to: &out)
+            }
+            out += "]"
+        case .string(let s):
+            out += jsonQuoted(s)
+        case .number(let n):
+            if n.isFinite, n.rounded() == n, abs(n) < 1e15 {
+                out += String(Int64(n))
+            } else {
+                out += String(n)
+            }
+        case .bool(let b):
+            out += b ? "true" : "false"
+        case .null:
+            out += "null"
+        }
+    }
+
+    private static func jsonQuoted(_ s: String) -> String {
+        var out = "\""
+        for ch in s {
+            switch ch {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\t": out += "\\t"
+            case "\r": out += "\\r"
+            default: out.append(ch)
+            }
+        }
+        return out + "\""
+    }
+
+    private static func jsonKeyText(_ key: String) -> String {
+        let bare = !key.isEmpty && key.first.map { $0.isLetter || $0 == "_" || $0 == "$" } == true
+            && key.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "$" }
+        return bare ? key : jsonQuoted(key)
     }
 }

@@ -336,6 +336,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
     var onPromptStart: (@Sendable (MuxPaneID) -> Void)?
     var onNonEchoOutput: (@Sendable (MuxPaneID, UInt64) -> Void)?
     var onTspApplied: (@Sendable (MuxTspApplied) -> Void)?
+    var onTspAppliedWithDelivery: (@Sendable (MuxTspApplied, TspAppliedKind) -> Bool)?
     var onClipboardRequest: (@Sendable (MuxClipboardRequest, [Data]) -> Void)?
     var onExit: (@Sendable (MuxPaneID, Int32) -> Void)?
     var onNotification: (@Sendable (MuxPaneID, String, String) -> Void)?
@@ -492,21 +493,14 @@ nonisolated final class MuxPane: @unchecked Sendable {
         tspSession = TspSession(role: .authoritative) { [weak self] data in
             self?.enqueuePtyWrite(data)
         }
-        tspSession.onAppliedUpdate = { [weak self] update in
-            guard let self, published else { return }
-            onTspApplied?(MuxTspApplied(
-                paneID: id,
-                surfaceID: update.surfaceID,
-                incarnation: update.incarnation,
-                producerSequence: update.producerSequence,
-                updateSequence: update.updateSequence,
-                offset: 0,
-                final: true,
-                transient: update.transient,
-                payload: update.payload,
-                reset: update.reset,
-                removedBlobIDs: update.removedBlobIDs
-            ))
+        tspSession.onAppliedUpdateWithDelivery = { [weak self] update in
+            guard let self, published else { return false }
+            let applied = Self.muxTspApplied(update, paneID: id)
+            if let deliver = onTspAppliedWithDelivery {
+                return deliver(applied, update.kind)
+            }
+            onTspApplied?(applied)
+            return true
         }
         tspSession.requestRetainedCapacity = { [weak self] bytes, protection in
             self?.onRetainedCapacityRequest?(bytes, protection) ?? false
@@ -1205,24 +1199,77 @@ nonisolated final class MuxPane: @unchecked Sendable {
         )
     }
 
+    var hasTspState: Bool {
+        tspSession.hasLiveSurface || tspSession.programState != .none
+    }
+
+    var tspChatSurfaceInfo: (surfaceID: String, incarnation: UInt64, mainChildIDs: [String])? {
+        guard let chat = tspSession.chatSurface else { return nil }
+        return (chat.id, chat.incarnation, chat.document.mainChildIDs)
+    }
+
+    func tspTopLevelMainChildID(surfaceID: String, incarnation: UInt64, nodeID: String) -> String? {
+        guard let chat = tspSession.chatSurface,
+              chat.id == surfaceID, chat.incarnation == incarnation else { return nil }
+        return chat.document.topLevelMainChildID(of: nodeID)
+    }
+
+    func tspLazyRestoreHeader(
+        sentBlobIDs: inout Set<String>
+    ) -> (updates: [MuxTspApplied], chatSurfaceID: String?, chatIncarnation: UInt64?) {
+        let header = tspSession.lazyRestoreHeader(sentBlobIDs: &sentBlobIDs)
+        return (header.updates.map { Self.muxTspApplied($0, paneID: id) },
+                header.chatSurfaceID, header.chatIncarnation)
+    }
+
+    func tspLazyRestoreMainChild(
+        surfaceID: String, incarnation: UInt64, childID: String, beforeID: String?,
+        sentBlobIDs: inout Set<String>
+    ) -> (updates: [MuxTspApplied], encodedBytes: Int)? {
+        guard let child = tspSession.lazyRestoreMainChild(
+            surfaceID: surfaceID, incarnation: incarnation, childID: childID, beforeID: beforeID,
+            sentBlobIDs: &sentBlobIDs
+        ) else { return nil }
+        return (child.updates.map { Self.muxTspApplied($0, paneID: id) }, child.encodedBytes)
+    }
+
+    func tspLazyBlobUpdates(
+        for blobIDs: Set<String>, sentBlobIDs: inout Set<String>
+    ) -> [MuxTspApplied] {
+        tspSession.lazyBlobUpdates(for: blobIDs, sentBlobIDs: &sentBlobIDs).map {
+            Self.muxTspApplied($0, paneID: id)
+        }
+    }
+
+    func tspSearchUnloaded(
+        surfaceID: String, incarnation: UInt64, childIDs: [String], query: String
+    ) -> (total: Int, hits: [MuxTspSearchHit]) {
+        guard let chat = tspSession.chatSurface,
+              chat.id == surfaceID, chat.incarnation == incarnation else { return (0, []) }
+        let result = chat.document.searchMainChildren(childIDs: childIDs, query: query)
+        return (result.total, result.hits.map { MuxTspSearchHit(nodeID: $0.nodeID, count: $0.count) })
+    }
+
     func tspRestoreUpdateIterator() -> AnyIterator<MuxTspApplied> {
         let source = tspSession.canonicalRestoreUpdateIterator()
-        return AnyIterator { [id] in
-            guard let update = source.next() else { return nil }
-            return MuxTspApplied(
-                paneID: id,
-                surfaceID: update.surfaceID,
-                incarnation: update.incarnation,
-                producerSequence: update.producerSequence,
-                updateSequence: update.updateSequence,
-                offset: 0,
-                final: true,
-                transient: false,
-                payload: update.payload,
-                reset: update.reset,
-                removedBlobIDs: update.removedBlobIDs
-            )
-        }
+        return AnyIterator { [id] in source.next().map { Self.muxTspApplied($0, paneID: id) } }
+    }
+
+    private static func muxTspApplied(_ update: TspAppliedUpdate, paneID: MuxPaneID) -> MuxTspApplied {
+        MuxTspApplied(
+            paneID: paneID,
+            surfaceID: update.surfaceID,
+            incarnation: update.incarnation,
+            producerSequence: update.producerSequence,
+            updateSequence: update.updateSequence,
+            offset: 0,
+            final: true,
+            transient: update.transient,
+            payload: update.payload,
+            reset: update.reset,
+            removedBlobIDs: update.removedBlobIDs,
+            lazyHeader: update.lazyHeader ? true : nil
+        )
     }
 
     func tspRendered(_ rendered: MuxTspRendered) {

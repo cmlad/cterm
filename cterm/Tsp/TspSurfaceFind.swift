@@ -6,163 +6,6 @@ struct TspFindHit: Equatable {
     let nth: Int
 }
 
-/// Searchable text and matching for in-surface find.
-enum TspFindText {
-    /// Leftmost-first, non-overlapping, case-insensitive occurrences of `query` in `text`, matched
-    /// as if `text` had no word joiners (drawn paths carry them; see `TspTextFormatter.locationChip`).
-    static func ranges(of query: String, in text: NSString) -> [NSRange] {
-        guard !query.isEmpty, text.length > 0 else { return [] }
-        guard text.range(of: TspTextFormatter.wordJoiner, options: .literal).location != NSNotFound else {
-            return plainRanges(of: query, in: text)
-        }
-        // Match in the text without joiners, then map each match back onto `text`.
-        let joiner = (TspTextFormatter.wordJoiner as NSString).character(at: 0)
-        var units: [unichar] = []
-        var origin: [Int] = []
-        units.reserveCapacity(text.length)
-        origin.reserveCapacity(text.length)
-        for i in 0..<text.length {
-            let unit = text.character(at: i)
-            if unit != joiner {
-                units.append(unit)
-                origin.append(i)
-            }
-        }
-        let stripped = NSString(characters: units, length: units.count)
-        return plainRanges(of: query, in: stripped).map { range in
-            let start = origin[range.location]
-            return NSRange(location: start, length: origin[NSMaxRange(range) - 1] + 1 - start)
-        }
-    }
-
-    private static func plainRanges(of query: String, in text: NSString) -> [NSRange] {
-        var result: [NSRange] = []
-        var searchStart = 0
-        while searchStart < text.length {
-            let found = text.range(
-                of: query,
-                options: [.caseInsensitive],
-                range: NSRange(location: searchStart, length: text.length - searchStart)
-            )
-            guard found.location != NSNotFound, found.length > 0 else { break }
-            result.append(found)
-            searchStart = found.location + found.length
-        }
-        return result
-    }
-
-    static func count(of query: String, in text: String) -> Int {
-        guard !query.isEmpty, !text.isEmpty else { return 0 }
-        let ns = text as NSString
-        var count = 0
-        var searchStart = 0
-        while searchStart < ns.length {
-            let found = ns.range(
-                of: query,
-                options: [.caseInsensitive],
-                range: NSRange(location: searchStart, length: ns.length - searchStart)
-            )
-            guard found.location != NSNotFound, found.length > 0 else { break }
-            count += 1
-            searchStart = found.location + found.length
-        }
-        return count
-    }
-
-    /// A node's own searchable text: primary text, span props, tool head fields and structured rows,
-    /// joined by `\n` so no match spans two fields. Children are searched as their own nodes.
-    static func searchableText(of node: TspNode, in doc: TspDocument) -> String {
-        var parts: [String] = []
-        func add(_ value: TspValue?) {
-            if let text = value?.textValue, !text.isEmpty { parts.append(text) }
-        }
-        let props = node.props
-        if node.kind == "diff", let hunks = props["hunks"]?.arrayValue {
-            for hunk in hunks {
-                for line in hunk["lines"]?.arrayValue ?? [] {
-                    guard let raw = line.stringValue else { continue }
-                    let first = raw.first
-                    parts.append(first == "+" || first == "-" || first == " " ? String(raw.dropFirst()) : raw)
-                }
-            }
-        } else {
-            add(props["text"])
-        }
-        add(props["spans"])
-        // A string `head` naming a child node is a reference, not text.
-        if let head = props["head"], !(head.stringValue.map { doc.node($0) != nil } ?? false) {
-            add(head)
-        }
-        add(props["label"])
-        add(props["detail"])
-        add(props["value"])
-        switch node.kind {
-        case "tool":
-            for key in ["title", "target", "command", "intent", "meta"] { add(props[key]) }
-        case "card", "section", "md":
-            add(props["title"])
-        case "agent":
-            add(props["name"])
-            add(props["task"])
-            add(props["tool"]?["intent"])
-        case "checklist":
-            for phase in props["phases"]?.arrayValue ?? [] {
-                add(phase["title"])
-                for item in phase["items"]?.arrayValue ?? [] { add(item["text"]) }
-            }
-            for item in props["items"]?.arrayValue ?? [] { add(item["text"]) }
-        case "json":
-            // A string root is already searched as `value`.
-            if props["value"]?.stringValue == nil {
-                add(TspJsonView.inlineText(props["value"] ?? .null).map(TspValue.string))
-            }
-        case "kv":
-            for item in props["items"]?.arrayValue ?? [] {
-                add(item["k"])
-                add(item["v"])
-            }
-        case "table":
-            let cols = props["cols"]?.arrayValue ?? []
-            for col in cols { add(col["head"]) }
-            for row in props["rows"]?.arrayValue ?? [] {
-                guard let cells = row["cells"] else { continue }
-                if let byCol = cells.objectValue {
-                    for col in cols {
-                        guard let id = col["id"]?.stringValue else { continue }
-                        add(cellText(byCol[id]))
-                    }
-                } else {
-                    for cell in cells.arrayValue ?? [] { add(cellText(cell)) }
-                }
-            }
-        default:
-            break
-        }
-        // Ask/select options and generic labeled items.
-        for key in ["options", "items"] where node.kind != "kv" && node.kind != "checklist" {
-            for option in props[key]?.arrayValue ?? [] {
-                if option.stringValue != nil {
-                    add(option)
-                } else {
-                    add(option["label"])
-                    add(option["detail"])
-                }
-            }
-        }
-        return parts.joined(separator: "\n")
-    }
-
-    private static func cellText(_ cell: TspValue?) -> TspValue? {
-        guard let cell else { return nil }
-        if cell.textValue != nil { return cell }
-        if let text = cell["text"] { return text }
-        if let badge = cell["badge"]?["text"] { return badge }
-        if let button = cell["button"]?["text"] { return button }
-        if case let .number(n) = cell { return .string(n.rounded() == n ? String(Int(n)) : String(n)) }
-        return nil
-    }
-}
-
 /// A rendered text element carrying find marks: a label's attributed background, or a text view's
 /// rendering attribute. Restorable without touching text someone else replaced meanwhile.
 @MainActor
@@ -318,9 +161,16 @@ final class TspFindState {
     var pendingQuery: String?
     var pendingWork: DispatchWorkItem?
     var textCache: [String: TextEntry] = [:]
-    var cacheSurfaceKey = ""
+    weak var cacheSurface: TspSurface?
     var hitsMainVersion: UInt64 = 0
     var hitsQuery = ""
+    var remoteRequestID: UInt64 = 0
+    var remoteTotal = 0
+    // Oldest to newest; the last hit is the nearest unloaded child.
+    var remoteHits: [(nodeID: String, count: Int)] = []
+    var pendingStepBackToRemote = false
+    var pendingRemoteTargetNodeID: String?
+    var preLoadFirstLocalNodeID: String?
     /// Marks per top-level `main` item, keyed by its node id.
     var roots: [String: RootMarks] = [:]
     weak var strongMark: TspFindMark?
@@ -331,12 +181,18 @@ final class TspFindState {
         guard let index, hits.indices.contains(index) else { return nil }
         return hits[index]
     }
+
+    func clearRemoteStep() {
+        pendingStepBackToRemote = false
+        pendingRemoteTargetNodeID = nil
+        preLoadFirstLocalNodeID = nil
+    }
 }
 
 extension TspSurfaceView {
     var isFindActive: Bool { findState.isActive }
-    var findHitCount: Int { findState.hits.count }
-    var findSelectedIndex: Int? { findState.index }
+    var findHitCount: Int { findState.remoteTotal + findState.hits.count }
+    var findSelectedIndex: Int? { findState.index.map { findState.remoteTotal + $0 } }
 
     /// Searches the active surface's `main` region for `query` (debounced while typing).
     func updateFind(query: String) {
@@ -375,9 +231,18 @@ extension TspSurfaceView {
         let state = findState
         state.isActive = true
         state.query = query
-        recomputeFindHits(force: true)
-        state.index = state.hits.isEmpty ? nil : state.hits.count - 1
+        state.clearRemoteStep()
         clearFindMarks()
+        if isApplyingLazyHeader {
+            state.hits = []
+            state.index = nil
+            state.remoteTotal = 0
+            state.remoteHits = []
+            reportFind()
+            return
+        }
+        recomputeFindHits(force: true)
+        state.index = state.hits.indices.last
         focusCurrentFindHit()
         reportFind()
     }
@@ -386,8 +251,17 @@ extension TspSurfaceView {
     func stepFind(back: Bool) {
         flushPendingFind()
         let state = findState
-        guard state.isActive, !state.query.isEmpty else { return }
+        guard state.isActive, !state.query.isEmpty, !isApplyingLazyHeader else { return }
         recomputeFindHits(force: false)
+        if back {
+            if state.pendingStepBackToRemote { return }
+            if (state.hits.isEmpty || state.index == 0), state.remoteTotal > 0 {
+                requestRemoteFindStep()
+                return
+            }
+        } else {
+            state.clearRemoteStep()
+        }
         let n = state.hits.count
         guard n > 0 else {
             state.index = nil
@@ -413,16 +287,75 @@ extension TspSurfaceView {
         state.query = ""
         state.hitsQuery = ""
         state.textCache.removeAll()
+        state.remoteTotal = 0
+        state.remoteHits = []
+        state.clearRemoteStep()
+    }
+
+    func handleRemoteFindResult(requestID: UInt64, total: Int, hits: [(nodeID: String, count: Int)]) {
+        let state = findState
+        guard state.isActive, !state.query.isEmpty, !isApplyingLazyHeader,
+              requestID == state.remoteRequestID, let surface = session.activeSurface,
+              surface === state.cacheSurface, surface.olderHistoryCount > 0 else { return }
+        state.remoteTotal = total
+        state.remoteHits = hits
+        if state.pendingStepBackToRemote, !surface.isLoadingOlderHistory {
+            if total > 0 {
+                requestRemoteFindStep()
+            } else {
+                state.clearRemoteStep()
+                state.index = state.hits.indices.last
+                focusCurrentFindHit()
+            }
+        }
+        reportFind()
+    }
+
+    func findWindowDidUpdate() {
+        let state = findState
+        guard state.isActive, !state.query.isEmpty else { return }
+        recomputeFindHits(force: true)
+
+        if state.pendingStepBackToRemote, let surface = session.activeSurface {
+            let doc = surface.document
+            let targetIndex = state.pendingRemoteTargetNodeID.flatMap { target in
+                state.hits.lastIndex { doc.topLevelMainChildID(of: $0.nodeId) == target }
+            }
+            let firstPriorIndex = state.preLoadFirstLocalNodeID.flatMap { first in
+                state.hits.firstIndex { doc.topLevelMainChildID(of: $0.nodeId) == first }
+            }
+            let prependedIndex = firstPriorIndex.flatMap { $0 > 0 ? $0 - 1 : nil }
+            if let index = targetIndex ?? prependedIndex {
+                state.index = index
+                state.clearRemoteStep()
+            } else if surface.olderHistoryCount == 0 || (firstPriorIndex == nil && !state.hits.isEmpty) {
+                state.index = state.hits.indices.last
+                state.clearRemoteStep()
+            }
+        }
+        if state.index != nil { focusCurrentFindHit() }
+        reportFind()
+    }
+
+    private func requestRemoteFindStep() {
+        let state = findState
+        let target = state.remoteHits.last?.nodeID
+        state.pendingStepBackToRemote = true
+        state.pendingRemoteTargetNodeID = target
+        state.preLoadFirstLocalNodeID = state.hits.first.flatMap {
+            session.activeSurface?.document.topLevelMainChildID(of: $0.nodeId)
+        }
+        session.requestLoadOlderHistory(throughNodeID: target)
     }
 
     /// Keeps hits and marks current after a render while find is open.
     func findDidRender(mainChanged: Bool) {
         let state = findState
         guard state.isActive, !state.query.isEmpty else { return }
-        let before = state.hits.count
-        let beforeIndex = state.index
+        let before = findHitCount
+        let beforeIndex = findSelectedIndex
         recomputeFindHits(force: false)
-        if state.hits.count != before || state.index != beforeIndex {
+        if findHitCount != before || findSelectedIndex != beforeIndex {
             reportFind()
         }
         if mainChanged {
@@ -435,28 +368,49 @@ extension TspSurfaceView {
         if state.query.isEmpty {
             onFindResultsChanged?(nil, nil)
         } else {
-            onFindResultsChanged?(state.hits.count, state.index)
+            onFindResultsChanged?(findHitCount, findSelectedIndex)
         }
     }
 
     /// Rewalks `main` when its subtree or the query changed, keeping the current match by identity.
     private func recomputeFindHits(force: Bool) {
         let state = findState
-        guard let surface = session.activeSurface, let main = surface.document.mainNode else {
+        let surface = session.activeSurface
+        let surfaceChanged = surface !== state.cacheSurface
+        let query = state.query
+        let refreshRemote = force || surfaceChanged || state.hitsQuery != query
+        if surface?.chat != true || surface?.olderHistoryCount == 0 || query.isEmpty {
+            state.remoteTotal = 0
+            state.remoteHits = []
+        } else if refreshRemote, let surface {
+            state.remoteRequestID &+= 1
+            state.remoteTotal = 0
+            state.remoteHits = []
+            session.requestSearchUnloaded(
+                surfaceID: surface.id, incarnation: surface.incarnation,
+                requestID: state.remoteRequestID, query: query
+            )
+        }
+
+        guard let surface, let main = surface.document.mainNode else {
             state.hits = []
             state.index = nil
+            state.hitsQuery = query
+            state.hitsMainVersion = 0
+            state.cacheSurface = nil
+            state.textCache.removeAll()
+            state.clearRemoteStep()
             return
         }
         let doc = surface.document
-        let surfaceKey = "\(surface.id)#\(surface.incarnation)"
-        if surfaceKey != state.cacheSurfaceKey {
-            state.cacheSurfaceKey = surfaceKey
+        if surfaceChanged {
+            state.cacheSurface = surface
             state.textCache.removeAll()
-        } else if !force, state.hitsQuery == state.query, state.hitsMainVersion == main.subtreeVersion {
+            state.clearRemoteStep()
+        } else if !force, state.hitsQuery == query, state.hitsMainVersion == main.subtreeVersion {
             return
         }
-        let previous = state.currentHit
-        let query = state.query
+        let previous = surfaceChanged ? nil : state.currentHit
         var hits: [TspFindHit] = []
         var visited = 0
         if !query.isEmpty {
@@ -489,13 +443,16 @@ extension TspSurfaceView {
         state.hitsMainVersion = main.subtreeVersion
         if let previous, let kept = hits.firstIndex(of: previous) {
             state.index = kept
-        } else if let index = state.index {
-            state.index = hits.isEmpty ? nil : min(index, hits.count - 1)
+        } else if !surfaceChanged, let index = state.index, let last = hits.indices.last {
+            state.index = min(index, last)
+        } else {
+            state.index = hits.indices.last
         }
     }
 
     /// Unfolds the current match's folded ancestors, marks it, and scrolls it into view.
     private func focusCurrentFindHit() {
+        guard !isViewOccluded, !isApplyingLazyHeader else { return }
         let state = findState
         guard let hit = state.currentHit, let surface = session.activeSurface else {
             applyFindMarks()

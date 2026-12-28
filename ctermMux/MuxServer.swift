@@ -79,10 +79,67 @@ nonisolated final class MuxServer: @unchecked Sendable {
         deinit { closeFile() }
     }
 
+    struct LiveTspUnit {
+        let paneID: MuxPaneID
+        let updates: [MuxTspApplied]
+        var windowFrame: Data? = nil
+    }
+
     enum BufferedPaneEvent {
         case display(MuxPaneID, Data)
         case control(Data)
-        case tsp(MuxTspApplied)
+        case tsp(LiveTspUnit)
+    }
+
+    enum LazyTspStale {
+        case overflow
+        case replay(capDeadline: DispatchTime, timer: DispatchSourceTimer)
+
+        func cancelTimer() {
+            if case .replay(_, let timer) = self { timer.cancel() }
+        }
+    }
+
+    struct LazyTspTransfer {
+        var needsHeader: Bool
+        var targetChildID: String?
+        var bytesSent = 0
+        var childrenSent = 0
+        let softBudgetBytes = 256 * 1024
+    }
+
+    final class LazyTspPaneState: @unchecked Sendable {
+        var chatSurfaceID: String?
+        var chatIncarnation: UInt64?
+        var loadedChildIDs = Set<String>()
+        var sentBlobIDs = Set<String>()
+        var lastLiveUpdateSequence: UInt64 = 0
+        var stale: LazyTspStale?
+        var activeTransfer: LazyTspTransfer?
+        var cancelledWindow: MuxTspWindow?
+
+        func matches(surfaceID: String?, incarnation: UInt64?) -> Bool {
+            chatSurfaceID != nil && chatSurfaceID == surfaceID && chatIncarnation == incarnation
+        }
+
+        func window(paneID: MuxPaneID, olderCount: Int) -> MuxTspWindow? {
+            guard let chatSurfaceID, let chatIncarnation else { return nil }
+            return MuxTspWindow(
+                paneID: paneID, surfaceID: chatSurfaceID, incarnation: chatIncarnation, olderCount: olderCount
+            )
+        }
+
+        func cancelTransfer(paneID: MuxPaneID) -> MuxTspWindow? {
+            guard activeTransfer != nil else { return nil }
+            activeTransfer = nil
+            return window(paneID: paneID, olderCount: 0)
+        }
+
+        func windowStart(in childIDs: [String]) -> Int {
+            loadedChildIDs.formIntersection(childIDs)
+            guard !loadedChildIDs.isEmpty else { return childIDs.count }
+            return childIDs.firstIndex(where: loadedChildIDs.contains) ?? childIDs.count
+        }
     }
 
     enum ClientRole {
@@ -98,6 +155,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
         var supportsMultiClient = false
         var supportsClipboard = false
         var supportsQueuedInput = false
+        var supportsTspWindow = false
         var decoder = MuxFrameDecoder()
         var readSource: DispatchSourceRead?
         var writeSource: DispatchSourceWrite?
@@ -118,6 +176,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
         var bootstrapEventBytes: [MuxPaneID: Int] = [:]
         var liveEvents: [BufferedPaneEvent] = []
         var liveEventOffset = 0
+        var liveTspUpdateIndex = 0
         var pendingLiveFrame: Data?
         var pendingLiveConsumed = 0
         var pendingLiveComplete = false
@@ -129,8 +188,22 @@ nonisolated final class MuxServer: @unchecked Sendable {
         var focusedPanes = Set<MuxPaneID>()
         var visiblePanes = Set<MuxPaneID>()
         var desiredPaneSizes: [MuxPaneID: MuxPaneSize] = [:]
+        var lazyTspStates: [MuxPaneID: LazyTspPaneState] = [:]
+
+        func lazyTspState(for paneID: MuxPaneID) -> LazyTspPaneState {
+            if let state = lazyTspStates[paneID] { return state }
+            let state = LazyTspPaneState()
+            lazyTspStates[paneID] = state
+            return state
+        }
+
+        func discardLazyTspStates() {
+            for state in lazyTspStates.values { state.stale?.cancelTimer() }
+            lazyTspStates.removeAll()
+        }
 
         func discardQueuedState() {
+            discardLazyTspStates()
             outbound.removeAll(keepingCapacity: true)
             outboundFrameLengths.removeAll(keepingCapacity: true)
             activeSpool?.closeFile()
@@ -142,6 +215,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
             pendingPanes.removeAll()
             liveEvents.removeAll(keepingCapacity: true)
             liveEventOffset = 0
+            liveTspUpdateIndex = 0
             pendingLiveFrame = nil
             pendingLiveConsumed = 0
             pendingLiveComplete = false
@@ -425,6 +499,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
             candidate.supportsMultiClient = capabilities?.contains(MuxCapability.multiClient) == true
             candidate.supportsClipboard = capabilities?.contains(MuxCapability.clipboard) == true
             candidate.supportsQueuedInput = capabilities?.contains(MuxCapability.queuedInput) == true
+            candidate.supportsTspWindow = capabilities?.contains(MuxCapability.tspWindow) == true
             send(
                 .serverHello(
                     major: MuxProtocolVersion.major,
@@ -436,6 +511,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                         MuxCapability.multiClient,
                         MuxCapability.clipboard,
                         MuxCapability.queuedInput,
+                        MuxCapability.tspWindow,
                     ]
                 ),
                 to: candidate
@@ -509,7 +585,18 @@ nonisolated final class MuxServer: @unchecked Sendable {
             }
         case .tspInteraction(let interaction):
             panes[interaction.paneID]?.handleTspInteraction(interaction, queued: candidate.supportsQueuedInput)
-        case .tspRendered(let rendered): panes[rendered.paneID]?.tspRendered(rendered)
+        case .tspRendered(var rendered):
+            if candidate.supportsTspWindow {
+                rendered.updateSequence = min(
+                    rendered.updateSequence,
+                    candidate.lazyTspStates[rendered.paneID]?.lastLiveUpdateSequence ?? 0
+                )
+            }
+            panes[rendered.paneID]?.tspRendered(rendered)
+        case .tspLoadHistory(let request):
+            loadLazyTspHistory(request, for: candidate)
+        case .tspSearch(let request):
+            searchLazyTspHistory(request, for: candidate)
         case .paneVisibility(let paneID, let visible):
             handlePaneVisibility(paneID: paneID, visible: visible, from: candidate)
         case .clipboardChunk(let chunk):
@@ -788,7 +875,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 generation: generation,
                 metadata: pane.metadata,
                 exitStatus: pane.exitedStatus,
-                tspUpdates: pane.tspRestoreUpdateIterator()
+                tspUpdates: candidate.supportsTspWindow ? AnyIterator { nil } : pane.tspRestoreUpdateIterator()
             )
             drainCheckpoint(for: candidate)
         } catch {
@@ -848,6 +935,12 @@ nonisolated final class MuxServer: @unchecked Sendable {
             gui.bootstrapQueue.removeAll { $0 == paneID }
             gui.bootstrapQueue.insert(paneID, at: 0)
             gui.pendingPanes.insert(paneID)
+            if let state = gui.lazyTspStates[paneID] {
+                state.stale?.cancelTimer()
+                state.stale = nil
+                state.activeTransfer = nil
+                state.cancelledWindow = nil
+            }
             gui.capturingPanes.remove(paneID)
             gui.bootstrapEvents.removeValue(forKey: paneID)
             gui.bootstrapEventBytes.removeValue(forKey: paneID)
@@ -1021,6 +1114,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
         candidate.capturingPanes.remove(paneID)
         candidate.bootstrapEvents.removeValue(forKey: paneID)
         candidate.bootstrapEventBytes.removeValue(forKey: paneID)
+        candidate.lazyTspStates.removeValue(forKey: paneID)?.stale?.cancelTimer()
         return wasActive
     }
 
@@ -1137,11 +1231,22 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 self.queueLiveEvent(.control(frame), to: sub)
             }
         }
-        pane.onTspApplied = { [weak self] update in
-            guard let self else { return }
+        pane.onTspAppliedWithDelivery = { [weak self, weak pane] update, kind in
+            guard let self, let pane else { return false }
+            var deliveredToVisible = false
             for gui in Array(self.guiClients.values) where gui.attached && !gui.closed {
-                self.sendPaneTsp(update, to: gui)
+                let accepted: Bool
+                if gui.supportsTspWindow {
+                    accepted = self.sendLazyPaneTsp(update, kind: kind, pane: pane, to: gui)
+                } else {
+                    self.sendPaneTsp(update, to: gui)
+                    accepted = true
+                }
+                if accepted && gui.visiblePanes.contains(update.paneID) {
+                    deliveredToVisible = true
+                }
             }
+            return deliveredToVisible
         }
         pane.onRetainedCapacityRequest = { [weak self, weak pane] bytes, protection in
             guard let self, let pane else { return false }
@@ -1259,7 +1364,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
         let paneID = update.paneID
         if candidate.pendingPanes.contains(paneID) {
             guard candidate.capturingPanes.contains(paneID) else { return }
-            bufferPaneEvent(.tsp(update), paneID: paneID, byteCount: update.payload.count, client: candidate)
+            bufferPaneEvent(
+                .tsp(LiveTspUnit(paneID: paneID, updates: [update])),
+                paneID: paneID, byteCount: update.payload.count, client: candidate
+            )
             return
         }
         sendTspApplied(update, to: candidate)
@@ -1274,10 +1382,298 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 sendPaneDisplayDirect(bytes, paneID: paneID, to: candidate)
             case .control(let frame):
                 queueLiveEvent(.control(frame), to: candidate)
-            case .tsp(let update):
-                sendTspApplied(update, to: candidate)
+            case .tsp(let unit):
+                if !candidate.supportsTspWindow { queueLiveEvent(.tsp(unit), to: candidate) }
             }
         }
+        guard !candidate.closed, candidate.supportsTspWindow,
+              panes[paneID]?.hasTspState == true else { return }
+        let state = candidate.lazyTspState(for: paneID)
+        state.stale?.cancelTimer()
+        state.stale = nil
+        state.activeTransfer = LazyTspTransfer(needsHeader: true, targetChildID: nil)
+        drainLazyTransfers(for: candidate)
+    }
+
+    private func sendLazyPaneTsp(
+        _ update: MuxTspApplied, kind: TspAppliedKind, pane: MuxPane, to candidate: Client
+    ) -> Bool {
+        let paneID = update.paneID
+        guard !candidate.pendingPanes.contains(paneID) else { return false }
+        let state = candidate.lazyTspState(for: paneID)
+        if update.reset == true {
+            state.stale?.cancelTimer()
+            guard cancelLazyTspTransfer(paneID: paneID, state: state, for: candidate) else { return false }
+            candidate.lazyTspStates.removeValue(forKey: paneID)
+            return sendLazyTspUnit(paneID: paneID, updates: [update], to: candidate)
+        }
+        if case .blob = kind { return false }
+        if case .open(chat: true) = kind {
+            cancelLazyTspTransfer(paneID: paneID, state: state, for: candidate)
+            debounceLazyTspReplay(paneID: paneID, state: state, for: candidate)
+            return false
+        }
+        if let stale = state.stale {
+            if case .replay = stale { debounceLazyTspReplay(paneID: paneID, state: state, for: candidate) }
+            return false
+        }
+        // A scheduled header has not rebuilt the mirror yet. Its capture includes these updates.
+        guard state.activeTransfer?.needsHeader != true else { return false }
+
+        var updates: [MuxTspApplied] = []
+        var window: MuxTspWindow?
+        if case .frame(let references, let moves, let targets, let additions) = kind {
+            if state.matches(surfaceID: update.surfaceID, incarnation: update.incarnation) {
+                func inWindow(_ childID: String?) -> Bool {
+                    childID.map(state.loadedChildIDs.contains) ?? true
+                }
+                if moves.contains(where: { move in
+                    let sourceLoaded = inWindow(move.sourceMainChildID)
+                    return sourceLoaded != inWindow(move.destinationMainChildID) ||
+                        (move.destinationParentID == "main" && move.sourceMainChildID != nil &&
+                         sourceLoaded != inWindow(move.destinationBeforeID))
+                }) {
+                    markLazyTspOverflow(paneID: paneID, for: candidate)
+                    drainLazyTransfers(for: candidate)
+                    return false
+                }
+                if !targets.isEmpty {
+                    let navigation = loadLazyTspNavigationTargets(targets, pane: pane, state: state, to: candidate)
+                    guard navigation.accepted else { return false }
+                    window = navigation.window
+                }
+                for addition in additions {
+                    if inWindow(addition.beforeID) {
+                        state.loadedChildIDs.insert(addition.id)
+                    } else {
+                        state.loadedChildIDs.remove(addition.id)
+                    }
+                }
+            }
+            if !references.isEmpty {
+                updates = pane.tspLazyBlobUpdates(for: references, sentBlobIDs: &state.sentBlobIDs)
+            }
+        } else if state.chatSurfaceID != nil {
+            let chat = pane.tspChatSurfaceInfo
+            if !state.matches(surfaceID: chat?.surfaceID, incarnation: chat?.incarnation) {
+                guard cancelLazyTspTransfer(paneID: paneID, state: state, for: candidate) else { return false }
+                state.chatSurfaceID = nil
+                state.chatIncarnation = nil
+                state.loadedChildIDs.removeAll()
+            }
+        }
+        if let removed = update.removedBlobIDs, !removed.isEmpty {
+            state.sentBlobIDs.subtract(removed)
+        }
+        updates.append(update)
+        guard sendLazyTspUnit(paneID: paneID, updates: updates, window: window, to: candidate) else {
+            return false
+        }
+        state.lastLiveUpdateSequence = max(state.lastLiveUpdateSequence, update.updateSequence)
+        return true
+    }
+
+    private func debounceLazyTspReplay(paneID: MuxPaneID, state: LazyTspPaneState, for candidate: Client) {
+        guard !candidate.closed else { return }
+        let now = DispatchTime.now()
+        if case .replay(let cap, let timer) = state.stale {
+            timer.schedule(deadline: min(now + .milliseconds(100), cap))
+            return
+        }
+        let cap = now + .seconds(1)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.setEventHandler { [weak self, weak candidate, weak state] in
+            guard let self, let candidate, let state,
+                  !candidate.closed, !candidate.pendingPanes.contains(paneID),
+                  case .replay(let currentCap, _) = state.stale, cap == currentCap else { return }
+            state.stale?.cancelTimer()
+            state.stale = nil
+            state.activeTransfer = LazyTspTransfer(needsHeader: true, targetChildID: nil)
+            drainLazyTransfers(for: candidate)
+        }
+        state.stale = .replay(capDeadline: cap, timer: timer)
+        timer.schedule(deadline: now + .milliseconds(100))
+        timer.resume()
+    }
+
+    private func loadLazyTspHistory(_ request: MuxTspLoadHistory, for candidate: Client) {
+        guard candidate.supportsTspWindow, !candidate.pendingPanes.contains(request.paneID),
+              let pane = panes[request.paneID], let chat = pane.tspChatSurfaceInfo,
+              let state = candidate.lazyTspStates[request.paneID], state.stale == nil,
+              state.matches(surfaceID: request.surfaceID, incarnation: request.incarnation),
+              chat.surfaceID == request.surfaceID, chat.incarnation == request.incarnation else { return }
+
+        let windowStart = state.windowStart(in: chat.mainChildIDs)
+        let olderIDs = chat.mainChildIDs.prefix(windowStart)
+        var requestedTarget: String?
+        if let through = request.throughNodeID {
+            let childID = pane.tspTopLevelMainChildID(
+                surfaceID: chat.surfaceID, incarnation: chat.incarnation, nodeID: through
+            ) ?? through
+            if olderIDs.contains(childID) {
+                requestedTarget = childID
+            } else {
+                if state.activeTransfer == nil,
+                   let window = state.window(paneID: pane.id, olderCount: windowStart) {
+                    sendLazyTspWindow(window, to: candidate)
+                }
+                return
+            }
+        }
+        var transfer = state.activeTransfer ?? LazyTspTransfer(needsHeader: false, targetChildID: nil)
+        if let requestedTarget {
+            if let currentTarget = transfer.targetChildID {
+                transfer.targetChildID = olderIDs.first { $0 == currentTarget || $0 == requestedTarget }
+            } else {
+                transfer.targetChildID = requestedTarget
+            }
+        }
+        state.activeTransfer = transfer
+        drainLazyTransfers(for: candidate)
+    }
+
+    private func searchLazyTspHistory(_ request: MuxTspSearch, for candidate: Client) {
+        guard candidate.supportsTspWindow, !candidate.pendingPanes.contains(request.paneID),
+              let pane = panes[request.paneID], let chat = pane.tspChatSurfaceInfo,
+              let state = candidate.lazyTspStates[request.paneID], state.stale == nil,
+              state.matches(surfaceID: request.surfaceID, incarnation: request.incarnation),
+              chat.surfaceID == request.surfaceID, chat.incarnation == request.incarnation else { return }
+
+        let windowStart = state.windowStart(in: chat.mainChildIDs)
+        let result = pane.tspSearchUnloaded(
+            surfaceID: request.surfaceID, incarnation: request.incarnation,
+            childIDs: Array(chat.mainChildIDs.prefix(windowStart)), query: request.query
+        )
+        send(.tspSearchResult(MuxTspSearchResult(
+            paneID: request.paneID, requestID: request.requestID, total: result.total, hits: result.hits
+        )), to: candidate)
+    }
+
+    private func loadLazyTspNavigationTargets(
+        _ targets: [String], pane: MuxPane, state: LazyTspPaneState, to candidate: Client
+    ) -> (accepted: Bool, window: MuxTspWindow?) {
+        guard let chat = pane.tspChatSurfaceInfo,
+              state.matches(surfaceID: chat.surfaceID, incarnation: chat.incarnation) else { return (true, nil) }
+        let childIDs = chat.mainChildIDs
+        let windowStart = state.windowStart(in: childIDs)
+        var targetChildren = Set<String>()
+        for target in targets {
+            if let childID = pane.tspTopLevelMainChildID(
+                surfaceID: chat.surfaceID, incarnation: chat.incarnation, nodeID: target
+            ), !state.loadedChildIDs.contains(childID) {
+                targetChildren.insert(childID)
+            }
+        }
+        guard !targetChildren.isEmpty,
+              let first = childIDs[..<windowStart].firstIndex(where: targetChildren.contains) else { return (true, nil) }
+        for index in (first..<windowStart).reversed() {
+            guard let child = captureLazyTspChild(at: index, in: childIDs, pane: pane, state: state),
+                  sendLazyTspUnit(paneID: pane.id, updates: child.updates, to: candidate) else { return (false, nil) }
+        }
+        // An already-running transfer reports the resulting window when it finishes.
+        return (true, state.activeTransfer == nil ? state.window(paneID: pane.id, olderCount: first) : nil)
+    }
+
+    private func captureLazyTspChild(
+        at index: Int, in childIDs: [String], pane: MuxPane, state: LazyTspPaneState
+    ) -> (updates: [MuxTspApplied], encodedBytes: Int)? {
+        guard let surfaceID = state.chatSurfaceID, let incarnation = state.chatIncarnation else { return nil }
+        let childID = childIDs[index]
+        let child = pane.tspLazyRestoreMainChild(
+            surfaceID: surfaceID, incarnation: incarnation, childID: childID,
+            beforeID: index + 1 < childIDs.count ? childIDs[index + 1] : nil,
+            sentBlobIDs: &state.sentBlobIDs
+        )
+        if child != nil { state.loadedChildIDs.insert(childID) }
+        return child
+    }
+
+    private func drainLazyTransfers(for candidate: Client) {
+        guard candidate.supportsTspWindow, !candidate.closed, !candidate.closeAfterFlush,
+              candidate.outbound.isEmpty, candidate.liveEvents.isEmpty else { return }
+        var next: (MuxPane, LazyTspPaneState)?
+        for (id, state) in candidate.lazyTspStates where !candidate.pendingPanes.contains(id) {
+            guard let pane = panes[id] else { continue }
+            if case .overflow = state.stale {
+                state.activeTransfer = LazyTspTransfer(needsHeader: true, targetChildID: nil)
+            }
+            guard state.cancelledWindow != nil || state.activeTransfer != nil else { continue }
+            if next == nil { next = (pane, state) }
+            if candidate.visiblePanes.contains(id) {
+                next = (pane, state)
+                break
+            }
+        }
+        guard let (pane, state) = next else { return }
+        let paneID = pane.id
+        if let window = state.cancelledWindow {
+            state.cancelledWindow = nil
+            sendLazyTspWindow(window, to: candidate)
+            return
+        }
+        guard var transfer = state.activeTransfer else { return }
+        if transfer.needsHeader {
+            var header = pane.tspLazyRestoreHeader(sentBlobIDs: &state.sentBlobIDs)
+            state.chatSurfaceID = header.chatSurfaceID
+            state.chatIncarnation = header.chatIncarnation
+            state.loadedChildIDs.removeAll()
+            state.stale = nil
+            transfer.needsHeader = false
+            let hasChildren = pane.tspChatSurfaceInfo?.mainChildIDs.isEmpty == false
+            state.activeTransfer = hasChildren ? transfer : nil
+            if header.chatSurfaceID == nil {
+                // No chat surface means no closing window notification to release drawing.
+                header.updates[0].lazyHeader = nil
+            }
+            sendLazyTspUnit(
+                paneID: paneID, updates: header.updates,
+                window: hasChildren ? nil : state.window(paneID: paneID, olderCount: 0), to: candidate
+            )
+            return
+        }
+        guard let chat = pane.tspChatSurfaceInfo,
+              state.matches(surfaceID: chat.surfaceID, incarnation: chat.incarnation) else {
+            if let window = state.cancelTransfer(paneID: paneID) { sendLazyTspWindow(window, to: candidate) }
+            return
+        }
+        let childIDs = chat.mainChildIDs
+        let windowStart = state.windowStart(in: childIDs)
+        guard windowStart > 0,
+              let child = captureLazyTspChild(at: windowStart - 1, in: childIDs, pane: pane, state: state) else {
+            if let window = state.cancelTransfer(paneID: paneID) { sendLazyTspWindow(window, to: candidate) }
+            return
+        }
+        transfer.bytesSent += child.encodedBytes
+        transfer.childrenSent += 1
+        let olderCount = windowStart - 1
+        let finished = olderCount == 0 || (transfer.targetChildID.map {
+            !childIDs.prefix(olderCount).contains($0)
+        } ?? (transfer.childrenSent >= 1 && transfer.bytesSent >= transfer.softBudgetBytes))
+        state.activeTransfer = finished ? nil : transfer
+        sendLazyTspUnit(
+            paneID: paneID, updates: child.updates,
+            window: finished ? state.window(paneID: paneID, olderCount: olderCount) : nil, to: candidate
+        )
+    }
+
+    @discardableResult
+    private func cancelLazyTspTransfer(paneID: MuxPaneID, state: LazyTspPaneState, for candidate: Client) -> Bool {
+        guard let window = state.cancelTransfer(paneID: paneID) ?? state.cancelledWindow else { return true }
+        state.cancelledWindow = nil
+        guard sendLazyTspWindow(window, to: candidate) else {
+            state.cancelledWindow = window
+            return false
+        }
+        return true
+    }
+
+    private func markLazyTspOverflow(paneID: MuxPaneID, for candidate: Client) {
+        let state = candidate.lazyTspState(for: paneID)
+        state.stale?.cancelTimer()
+        if let window = state.cancelTransfer(paneID: paneID) {
+            state.cancelledWindow = window
+        }
+        state.stale = .overflow
     }
 
     func manifestFitsProtocolFrame(_ candidateManifest: MuxWorkspaceManifest) -> Bool {
@@ -1424,10 +1820,41 @@ nonisolated final class MuxServer: @unchecked Sendable {
     }
 
     private func sendTspApplied(_ update: MuxTspApplied, to candidate: Client) {
-        queueLiveEvent(.tsp(update), to: candidate)
+        queueLiveEvent(.tsp(LiveTspUnit(paneID: update.paneID, updates: [update])), to: candidate)
+    }
+
+    @discardableResult
+    private func sendLazyTspWindow(_ window: MuxTspWindow, to candidate: Client) -> Bool {
+        sendLazyTspUnit(paneID: window.paneID, updates: [], window: window, to: candidate)
+    }
+
+    @discardableResult
+    private func sendLazyTspUnit(
+        paneID: MuxPaneID, updates: [MuxTspApplied], window: MuxTspWindow? = nil, to candidate: Client
+    ) -> Bool {
+        let windowFrame: Data?
+        if let window {
+            guard let frame = try? MuxFrameEncoder.control(.tspWindow(window)) else {
+                closeClient(candidate)
+                return false
+            }
+            windowFrame = frame
+        } else {
+            guard !updates.isEmpty else { return true }
+            windowFrame = nil
+        }
+        return enqueueLiveEvent(
+            .tsp(LiveTspUnit(paneID: paneID, updates: updates, windowFrame: windowFrame)), to: candidate
+        )
     }
 
     func queueLiveEvent(_ event: BufferedPaneEvent, to candidate: Client) {
+        _ = enqueueLiveEvent(event, to: candidate)
+    }
+
+    @discardableResult
+    private func enqueueLiveEvent(_ event: BufferedPaneEvent, to candidate: Client) -> Bool {
+        guard !candidate.closed else { return false }
         let bytes = liveEventBytes(event)
         // The active transfer is bounded by retained-state limits and streamed
         // through the socket queue a chunk at a time. Waiting live deltas and
@@ -1436,17 +1863,49 @@ nonisolated final class MuxServer: @unchecked Sendable {
             bytes: bytes,
             occupiedBytes: candidate.outbound.count
         ) else {
-            closeClient(candidate)
-            return
+            if candidate.supportsTspWindow, case .tsp(let unit) = event {
+                recoverLazyTspOverflow(triggeredBy: unit.paneID, for: candidate)
+            } else {
+                closeClient(candidate)
+            }
+            return false
         }
         candidate.liveEvents.append(event)
         pumpLiveEvents(for: candidate)
+        return !candidate.closed
+    }
+
+    private func recoverLazyTspOverflow(triggeredBy paneID: MuxPaneID, for candidate: Client) {
+        var affected = Set([paneID])
+        // Keep the current atomic unit if framing has started, including its pending chunk.
+        let keepFirst = candidate.pendingLiveFrame != nil || candidate.liveEventOffset != 0 ||
+            candidate.liveTspUpdateIndex != 0
+        var retained = 0
+        for index in candidate.liveEvents.indices {
+            let event = candidate.liveEvents[index]
+            if case .tsp(let unit) = event, index != 0 || !keepFirst {
+                affected.insert(unit.paneID)
+            } else {
+                if retained != index { candidate.liveEvents[retained] = event }
+                retained += 1
+            }
+        }
+        candidate.liveEvents.removeLast(candidate.liveEvents.count - retained)
+        candidate.liveBudget.rebuild(bytesList: candidate.liveEvents.map(liveEventBytes))
+        for id in affected where panes[id] != nil { markLazyTspOverflow(paneID: id, for: candidate) }
+        if candidate.outbound.isEmpty, candidate.liveEvents.isEmpty {
+            queue.async { [weak self, weak candidate] in
+                guard let self, let candidate else { return }
+                drainLazyTransfers(for: candidate)
+            }
+        }
     }
 
     private func liveEventBytes(_ event: BufferedPaneEvent) -> Int {
         switch event {
         case .display(_, let payload): return payload.count
-        case .tsp(let update): return update.payload.count
+        case .tsp(let unit):
+            return unit.updates.reduce(unit.windowFrame?.count ?? 0) { $0 + $1.payload.count }
         case .control(let frame): return frame.count
         }
     }
@@ -1472,7 +1931,14 @@ nonisolated final class MuxServer: @unchecked Sendable {
                         )
                         consumed = end - candidate.liveEventOffset
                         complete = end == payload.count
-                    case .tsp(let update):
+                    case .tsp(let unit):
+                        if candidate.liveTspUpdateIndex == unit.updates.count, let windowFrame = unit.windowFrame {
+                            frame = windowFrame
+                            consumed = 0
+                            complete = true
+                            break
+                        }
+                        let update = unit.updates[candidate.liveTspUpdateIndex]
                         let end = min(
                             update.payload.count,
                             candidate.liveEventOffset + MuxLimits.dataChunkBytes / 2
@@ -1488,7 +1954,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
                             transient: update.transient,
                             payload: update.payload.subdata(in: candidate.liveEventOffset..<end),
                             reset: update.reset,
-                            removedBlobIDs: update.removedBlobIDs
+                            removedBlobIDs: update.removedBlobIDs,
+                            lazyHeader: update.lazyHeader
                         )))
                         consumed = end - candidate.liveEventOffset
                         complete = end == update.payload.count
@@ -1511,8 +1978,13 @@ nonisolated final class MuxServer: @unchecked Sendable {
             candidate.pendingLiveConsumed = 0
             candidate.pendingLiveComplete = false
             if complete {
-                candidate.liveEvents.removeFirst()
                 candidate.liveEventOffset = 0
+                if case .tsp(let unit) = event, candidate.liveTspUpdateIndex < unit.updates.count {
+                    candidate.liveTspUpdateIndex += 1
+                    if candidate.liveTspUpdateIndex < unit.updates.count || unit.windowFrame != nil { continue }
+                }
+                candidate.liveEvents.removeFirst()
+                candidate.liveTspUpdateIndex = 0
                 candidate.liveBudget.completeActive()
             } else {
                 candidate.liveEventOffset += consumed
@@ -1540,8 +2012,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
     private func writeReady(_ candidate: Client) {
         if candidate.outbound.isEmpty {
             pumpLiveEvents(for: candidate)
-            if candidate.outbound.isEmpty { drainCheckpoint(for: candidate) }
-            if candidate.outbound.isEmpty { pumpLiveEvents(for: candidate) }
+            if candidate.outbound.isEmpty, candidate.liveEvents.isEmpty {
+                drainCheckpoint(for: candidate)
+                drainLazyTransfers(for: candidate)
+            }
         }
         guard !candidate.outbound.isEmpty else {
             candidate.writeSource?.cancel(); candidate.writeSource = nil
@@ -1567,7 +2041,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
             pumpLiveEvents(for: candidate)
             if candidate.outbound.isEmpty, candidate.liveEvents.isEmpty {
                 drainCheckpoint(for: candidate)
-                pumpLiveEvents(for: candidate)
+                drainLazyTransfers(for: candidate)
             }
         } else if count < 0, errno != EAGAIN, errno != EWOULDBLOCK, errno != EINTR {
             closeClient(candidate)
@@ -1583,6 +2057,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
     func closeClient(_ candidate: Client?) {
         guard let candidate, !candidate.closed else { return }
         candidate.closed = true
+        candidate.discardLazyTspStates()
         handshakingClients.removeValue(forKey: candidate.fd)
         candidate.handshakeTimer?.cancel(); candidate.handshakeTimer = nil
         candidate.closeTimer?.cancel(); candidate.closeTimer = nil

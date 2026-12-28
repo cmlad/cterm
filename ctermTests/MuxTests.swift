@@ -2136,4 +2136,291 @@ final class MuxTests: XCTestCase {
             return false
         }, "Stale multi-client resume after legacy takeover must be rejected with displaced")
     }
+
+    func testLazyReplayAcksOneCreditProducerWithoutClientRender() throws {
+        let daemon = try launchIsolatedDaemon()
+        defer {
+            if daemon.process.isRunning { daemon.process.terminate(); daemon.process.waitUntilExit() }
+            try? FileManager.default.removeItem(at: daemon.directory)
+        }
+
+        let caps = [MuxCapability.workspaceSync, MuxCapability.multiClient, MuxCapability.tspWindow]
+        let (guiFD, initialDec, _, rev0) = try openGuiConnection(
+            socketPath: daemon.socketPath,
+            capabilities: caps,
+            awaitAttachReady: true
+        )
+        var dec = initialDec
+        defer { close(guiFD) }
+
+        let paneID = MuxPaneID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: UUID(),
+            manifest: manifest(panes: [paneID]),
+            launches: [.init(paneID: paneID, inheritWorkingDirectoryFrom: nil, initialSize: .initial)],
+            destroy: [],
+            baseRevision: rev0
+        ))), fd: guiFD)
+        let bootMsgs0 = try receiveMessages(fd: guiFD, decoder: &dec) { msg in
+            if case .paneBootstrapEnd(let id, _) = msg { return id == paneID }
+            return false
+        }
+        let bootGen = try XCTUnwrap(bootMsgs0.compactMap { msg -> UInt64? in
+            if case .paneBootstrapEnd(let id, let g) = msg, id == paneID { return g }
+            return nil
+        }.last)
+        try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: paneID, generation: bootGen)), fd: guiFD)
+        try sendAll(try MuxFrameEncoder.control(.paneVisibility(paneID: paneID, visible: true)), fd: guiFD)
+
+        // Write a tiny one-credit producer script that opens a chat surface, sends 5 frames waiting
+        // for an ack on stdin after each frame, and writes a marker file upon completion.
+        let doneFile = daemon.directory.appendingPathComponent("replay-acked.txt").path
+        let scriptPath = daemon.directory.appendingPathComponent("producer.py").path
+        let script = """
+        import os, sys, termios, tty, json, select, time
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        tty.setraw(fd)
+        def send_tsp(s):
+            os.write(1, ("\\x1b_tsp;" + s + "\\x1b\\\\").encode("utf-8"))
+        def wait_ack(seq, timeout=4.0):
+            buf = ""
+            end = time.time() + timeout
+            needle = f'"s":{seq}'
+            while time.time() < end:
+                r, _, _ = select.select([fd], [], [], 0.05)
+                if r:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="ignore")
+                    if '"ev":"ack"' in buf and needle in buf:
+                        return True
+            return False
+        try:
+            send_tsp('q;{"q":"hello","v":[1],"features":["blobs","dock","settle","scroll"]}')
+            send_tsp('o;{"id":"chat","mode":"inline","chat":true,"listen":true}')
+            ok = True
+            for i in range(1, 6):
+                ops = [["add","main","chat",None,{"id":"main","k":"col"}]] if i == 1 else []
+                ops.append(["add",f"t{i}","main",None,{"id":f"t{i}","k":"text","p":{"text":f"turn {i}"}}])
+                send_tsp("f;" + json.dumps({"sf":"chat","s":i,"ops":ops}, separators=(",",":")))
+                if not wait_ack(i):
+                    ok = False
+                    break
+            with open(\(String(reflecting: doneFile)), "w") as f:
+                f.write("OK" if ok else "FAIL")
+            time.sleep(10)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        """
+        try script.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+        let cmd = "python3 \(scriptPath)\n"
+        try sendAll(try MuxFrameEncoder.paneBytes(tag: .paneInput, paneID: paneID, bytes: Data(cmd.utf8)), fd: guiFD)
+
+        // Wait for tspWindow (arrives after the ~100ms replay debounce) — client NEVER sends tspRendered!
+        var gotWindow: MuxTspWindow?
+        _ = try receiveMessages(fd: guiFD, decoder: &dec) { msg in
+            if case .tspWindow(let w) = msg, w.paneID == paneID {
+                gotWindow = w
+                return true
+            }
+            return false
+        }
+        XCTAssertNotNil(gotWindow, "Lazy client must receive closing tspWindow after replay debounce")
+
+        // Verify the one-credit producer received all 5 acks without any client tspRendered.
+        let deadline = Date().addingTimeInterval(3.0)
+        while !FileManager.default.fileExists(atPath: doneFile) && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        let status = try? String(contentsOfFile: doneFile, encoding: .utf8)
+        XCTAssertEqual(status, "OK", "One-credit producer replaying into new chat incarnation must be acked locally without client render")
+    }
+
+    func testLazyHistoryLoadAndSearchInterleavedWithLiveMutation() throws {
+        let daemon = try launchIsolatedDaemon()
+        defer {
+            if daemon.process.isRunning { daemon.process.terminate(); daemon.process.waitUntilExit() }
+            try? FileManager.default.removeItem(at: daemon.directory)
+        }
+
+        // First client (legacy) triggers a shell command that populates 30 large main children (~600 KiB > 256 KiB budget).
+        let (seedFD, seedDec0, _, seedRev0) = try openGuiConnection(
+            socketPath: daemon.socketPath,
+            capabilities: [MuxCapability.workspaceSync, MuxCapability.multiClient],
+            awaitAttachReady: true
+        )
+        var seedDec = seedDec0
+        let paneID = MuxPaneID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: UUID(),
+            manifest: manifest(panes: [paneID]),
+            launches: [.init(paneID: paneID, inheritWorkingDirectoryFrom: nil, initialSize: .initial)],
+            destroy: [],
+            baseRevision: seedRev0
+        ))), fd: seedFD)
+        let seedBootMsgs = try receiveMessages(fd: seedFD, decoder: &seedDec) { msg in
+            if case .paneBootstrapEnd(let id, _) = msg { return id == paneID }
+            return false
+        }
+        let seedBootGen = try XCTUnwrap(seedBootMsgs.compactMap { msg -> UInt64? in
+            if case .paneBootstrapEnd(let id, let g) = msg, id == paneID { return g }
+            return nil
+        }.last)
+        try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: paneID, generation: seedBootGen)), fd: seedFD)
+
+        let readyFile = daemon.directory.appendingPathComponent("seeded.txt").path
+        let seedScript = daemon.directory.appendingPathComponent("seed.py").path
+        let py = """
+        import os, sys, termios, tty, json, select, time
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        tty.setraw(fd)
+        def send_tsp(s):
+            os.write(1, ("\\x1b_tsp;" + s + "\\x1b\\\\").encode("utf-8"))
+        try:
+            send_tsp('q;{"q":"hello","v":[1],"features":["blobs","dock","settle","scroll"]}')
+            send_tsp('o;{"id":"chat","mode":"inline","chat":true,"listen":true}')
+            send_tsp('f;{"sf":"chat","s":1,"ops":[["add","main","chat",null,{"id":"main","k":"col"}]]}')
+            pad = "X" * 20000
+            for i in range(30):
+                tag = "NEEDLE_TARGET" if i == 2 else "filler"
+                ops = [
+                    ["add", f"turn-{i}", "main", None, {"id": f"turn-{i}", "k": "text", "p": {"text": f"Turn {i} {tag} " + pad}}],
+                    ["settle", f"turn-{i}"]
+                ]
+                send_tsp("f;" + json.dumps({"sf":"chat","s":i+2,"ops":ops}, separators=(",",":")))
+            with open(\(String(reflecting: readyFile)), "w") as f:
+                f.write("READY")
+            buf = b""
+            end = time.time() + 10.0
+            while time.time() < end:
+                r, _, _ = select.select([fd], [], [], 0.05)
+                if r:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    if b"LIVE" in buf:
+                        send_tsp('f;{"sf":"chat","s":40,"ops":[["add","turn-30","main",null,{"id":"turn-30","k":"text","p":{"text":"live tail"}}]]}')
+                        break
+            time.sleep(10)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        """
+        try py.write(toFile: seedScript, atomically: true, encoding: .utf8)
+        try sendAll(try MuxFrameEncoder.paneBytes(tag: .paneInput, paneID: paneID, bytes: Data("python3 \(seedScript)\n".utf8)), fd: seedFD)
+        let seedDeadline = Date().addingTimeInterval(5.0)
+        while !FileManager.default.fileExists(atPath: readyFile) && Date() < seedDeadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: readyFile))
+        // Give daemon a moment to ingest all 30 frames from PTY.
+        Thread.sleep(forTimeInterval: 0.3)
+        close(seedFD)
+
+        // Attach a lazy client and verify tail-only bootstrap, daemon search, and load-through.
+        let caps = [MuxCapability.workspaceSync, MuxCapability.multiClient, MuxCapability.tspWindow]
+        let (lazyFD, lazyDec0, _, _) = try openGuiConnection(
+            socketPath: daemon.socketPath,
+            capabilities: caps,
+            awaitAttachReady: false
+        )
+        var lazyDec = lazyDec0
+        defer { close(lazyFD) }
+
+        var lazyBootGen: UInt64 = 0
+        _ = try receiveMessages(fd: lazyFD, decoder: &lazyDec) { msg in
+            switch msg {
+            case .paneBootstrapBegin(let id, let gen) where id == paneID:
+                lazyBootGen = gen; return false
+            case .paneBootstrapEnd(let id, _) where id == paneID:
+                return true
+            default: return false
+            }
+        }
+        try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: paneID, generation: lazyBootGen)), fd: lazyFD)
+
+        let mirror = TspSession(role: .mirror) { _ in }
+        var chunks: [UInt64: Data] = [:]
+        func applyMsg(_ msg: MuxMessage) {
+            if case .tspApplied(let u) = msg, u.paneID == paneID {
+                var buf = chunks[u.updateSequence] ?? Data()
+                buf.append(u.payload)
+                if u.final {
+                    chunks.removeValue(forKey: u.updateSequence)
+                    mirror.handleAppliedPayload(TspAppliedUpdate(
+                        payload: buf, surfaceID: u.surfaceID, incarnation: u.incarnation,
+                        producerSequence: u.producerSequence, updateSequence: u.updateSequence,
+                        transient: u.transient, reset: u.reset == true,
+                        removedBlobIDs: u.removedBlobIDs ?? [], lazyHeader: u.lazyHeader == true
+                    ))
+                } else {
+                    chunks[u.updateSequence] = buf
+                }
+            }
+        }
+
+        var firstWindow: MuxTspWindow?
+        let bootMsgs = try receiveMessages(fd: lazyFD, decoder: &lazyDec) { msg in
+            if case .tspWindow(let w) = msg, w.paneID == paneID {
+                firstWindow = w
+                return true
+            }
+            return false
+        }
+        bootMsgs.forEach(applyMsg)
+        let win0 = try XCTUnwrap(firstWindow)
+        XCTAssertGreaterThan(win0.olderCount, 0, "Tail-only bootstrap must leave older turns unloaded")
+        let mirrorSurface = try XCTUnwrap(mirror.chatSurface)
+        let initialIDs = mirrorSurface.document.mainChildIDs
+        XCTAssertTrue(initialIDs.contains("turn-29"), "Newest turn must be loaded")
+        XCTAssertFalse(initialIDs.contains("turn-2"), "Old turn-2 must not be loaded initially")
+        XCTAssertEqual(initialIDs.count + win0.olderCount, 30)
+
+        // Search unloaded history for NEEDLE_TARGET (lives in turn-2).
+        try sendAll(try MuxFrameEncoder.control(.tspSearch(MuxTspSearch(
+            paneID: paneID, surfaceID: win0.surfaceID, incarnation: win0.incarnation,
+            requestID: 42, query: "needle_target"
+        ))), fd: lazyFD)
+        var searchResult: MuxTspSearchResult?
+        let searchMsgs = try receiveMessages(fd: lazyFD, decoder: &lazyDec) { msg in
+            if case .tspSearchResult(let r) = msg, r.requestID == 42 {
+                searchResult = r
+                return true
+            }
+            return false
+        }
+        searchMsgs.forEach(applyMsg)
+        let res = try XCTUnwrap(searchResult)
+        XCTAssertEqual(res.total, 1)
+        XCTAssertEqual(res.hits, [MuxTspSearchHit(nodeID: "turn-2", count: 1)])
+
+        // Interleave a live mutation (append turn-30) while loading through turn-2.
+        try sendAll(try MuxFrameEncoder.paneBytes(tag: .paneInput, paneID: paneID, bytes: Data("LIVE\n".utf8)), fd: lazyFD)
+        try sendAll(try MuxFrameEncoder.control(.tspLoadHistory(MuxTspLoadHistory(
+            paneID: paneID, surfaceID: win0.surfaceID, incarnation: win0.incarnation,
+            throughNodeID: "turn-2"
+        ))), fd: lazyFD)
+
+        var loadedWindow: MuxTspWindow?
+        let loadMsgs = try receiveMessages(fd: lazyFD, decoder: &lazyDec) { msg in
+            if case .tspWindow(let w) = msg, w.paneID == paneID {
+                loadedWindow = w
+                return true
+            }
+            return false
+        }
+        loadMsgs.forEach(applyMsg)
+        let win1 = try XCTUnwrap(loadedWindow)
+        XCTAssertEqual(win1.olderCount, 2, "Only turn-0 and turn-1 should remain unloaded after loading through turn-2")
+        let loadedIDs = mirrorSurface.document.mainChildIDs
+        XCTAssertEqual(loadedIDs.first, "turn-2", "Oldest loaded turn must be turn-2")
+        XCTAssertTrue(loadedIDs.contains("turn-29"))
+        // Verify contiguous ordering turn-2 .. turn-29 (plus optional live turn-30 at tail).
+        for idx in 0..<28 {
+            XCTAssertEqual(loadedIDs[idx], "turn-\(idx + 2)")
+        }
+    }
 }

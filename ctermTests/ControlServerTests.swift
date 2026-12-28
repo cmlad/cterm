@@ -3552,6 +3552,120 @@ final class ControlServerTests: XCTestCase {
         XCTAssertEqual(audit["clean"] as? Bool, true, "Window layout audit failed after dictation guard checks: \(audit)")
     }
 
+    func testLazyTspTailBootstrapAndScrollToTopLoadsOlderHistory() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let muxBin = productsDir.appendingPathComponent("cterm-mux-products/cterm-mux").path
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm").path
+        guard FileManager.default.isExecutableFile(atPath: muxBin),
+              FileManager.default.isExecutableFile(atPath: appBin) else {
+            throw XCTSkip("Run under the `cterm` scheme to build cterm-mux and cTerm.app")
+        }
+
+        let workDir = URL(fileURLWithPath: "/tmp/cterm-lazy-e2e-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        let muxSock = workDir.appendingPathComponent("mux.sock").path
+        let ctrlSock = workDir.appendingPathComponent("ctrl.sock").path
+        let dumpInitial = workDir.appendingPathComponent("dump-initial.json").path
+        let dumpAfterScroll = workDir.appendingPathComponent("dump-after.json").path
+
+        var cleanEnv = ProcessInfo.processInfo.environment
+        for key in ["CTERM_MUX_SOCKET", "CTERM_CONTROL_SOCKET", "TERN_PANE_SOCKET", "TERN_BLOCK_ID", "OMP_SESSION_ID"] {
+            cleanEnv.removeValue(forKey: key)
+        }
+
+        let mux = Process()
+        mux.executableURL = URL(fileURLWithPath: muxBin)
+        mux.arguments = ["serve", "--socket", muxSock]
+        mux.environment = cleanEnv
+        mux.standardOutput = FileHandle.nullDevice
+        mux.standardError = FileHandle.nullDevice
+        try mux.run()
+        defer {
+            if mux.isRunning { mux.terminate(); mux.waitUntilExit() }
+            try? FileManager.default.removeItem(at: workDir)
+        }
+        XCTAssertTrue(Self.waitForFile(muxSock, timeoutSeconds: 5.0), "cterm-mux failed to bind socket")
+
+        let app = Process()
+        app.executableURL = URL(fileURLWithPath: appBin)
+        app.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
+        app.environment = cleanEnv
+        app.standardOutput = FileHandle.nullDevice
+        app.standardError = FileHandle.nullDevice
+        try app.run()
+        defer {
+            if app.isRunning { app.terminate(); app.waitUntilExit() }
+        }
+        XCTAssertTrue(Self.waitForFile(ctrlSock, timeoutSeconds: 10.0), "cTerm.app failed to bind control socket")
+        _ = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 5000])
+
+        // Emit a 30-turn chat surface (~600 KiB > 256 KiB soft budget) from the pane's PTY.
+        let readyFile = workDir.appendingPathComponent("ready.txt").path
+        let scriptPath = workDir.appendingPathComponent("emit.py").path
+        let py = """
+        import os, sys, termios, tty, json, time
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        tty.setraw(fd)
+        def send_tsp(s):
+            os.write(1, ("\\x1b_tsp;" + s + "\\x1b\\\\").encode("utf-8"))
+        try:
+            send_tsp('q;{"q":"hello","v":[1],"features":["blobs","dock","settle","scroll"]}')
+            send_tsp('o;{"id":"chat","mode":"inline","chat":true,"listen":true}')
+            send_tsp('f;{"sf":"chat","s":1,"ops":[["add","main","chat",null,{"id":"main","k":"col"}]]}')
+            pad = "A" * 20000
+            for i in range(30):
+                ops = [
+                    ["add", f"turn-{i}", "main", None, {"id": f"turn-{i}", "k": "text", "p": {"text": f"Turn {i} " + pad}}],
+                    ["settle", f"turn-{i}"]
+                ]
+                send_tsp("f;" + json.dumps({"sf":"chat","s":i+2,"ops":ops}, separators=(",",":")))
+            with open(\(String(reflecting: readyFile)), "w") as f:
+                f.write("OK")
+            time.sleep(30)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        """
+        try py.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+        let sendRes = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "send_pty",
+            "text": "python3 \(scriptPath)\n",
+        ])
+        XCTAssertEqual(sendRes["ok"] as? Bool, true)
+
+        let deadline = Date().addingTimeInterval(8.0)
+        while !FileManager.default.fileExists(atPath: readyFile) && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: readyFile))
+        // Wait past the ~100 ms replay debounce for the tail-only snapshot to arrive and render.
+        Thread.sleep(forTimeInterval: 0.5)
+        _ = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 5000])
+
+        let dump1 = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "dump_tsp", "path": dumpInitial])
+        XCTAssertEqual(dump1["ok"] as? Bool, true)
+        let initialPayloads = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: dumpInitial))) as? [String]).joined(separator: "\n")
+        XCTAssertTrue(initialPayloads.contains("\"turn-29\""), "Tail snapshot must include newest turn")
+        XCTAssertFalse(initialPayloads.contains("\"turn-0\""), "Tail snapshot must NOT include oldest turn-0 initially")
+
+        // Scroll to the top to trigger loading older history.
+        for _ in 0..<5 {
+            _ = try Self.sendControl(socketPath: ctrlSock, command: [
+                "cmd": "scroll",
+                "target": "tsp",
+                "to_top": true,
+            ])
+            Thread.sleep(forTimeInterval: 0.25)
+            _ = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 3000])
+        }
+
+        let dump2 = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "dump_tsp", "path": dumpAfterScroll])
+        XCTAssertEqual(dump2["ok"] as? Bool, true)
+        let afterPayloads = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: dumpAfterScroll))) as? [String]).joined(separator: "\n")
+        XCTAssertTrue(afterPayloads.contains("\"turn-0\""), "Scrolling to top must load older turns down to turn-0")
+        XCTAssertTrue(afterPayloads.contains("\"turn-29\""), "Newest turn must remain present")
+    }
+
     private nonisolated static func readJSONLine(from fd: Int32) throws -> [String: Any] {
         var buf = Data()
         var ch: UInt8 = 0

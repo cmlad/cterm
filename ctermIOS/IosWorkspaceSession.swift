@@ -498,6 +498,15 @@ final class IosWorkspaceSession {
                 payload: payload
             )))
         }
+        model.onLoadOlderHistory = { [weak self] surfaceID, incarnation, throughNodeID in
+            guard let self, self.client.serverSupportsTspWindow else { return }
+            self.client.send(.tspLoadHistory(MuxTspLoadHistory(
+                paneID: id,
+                surfaceID: surfaceID,
+                incarnation: incarnation,
+                throughNodeID: throughNodeID
+            )))
+        }
         model.onTspRendered = { [weak self] surfaceID, incarnation, updateSequence, consumedTransients in
             guard let self, id == self.activePaneID else { return }
             self.client.send(.tspRendered(MuxTspRendered(
@@ -612,6 +621,10 @@ extension IosWorkspaceSession: MuxClientDelegate {
             } else {
                 tspTransfers[key] = payload
             }
+        case .tspWindow(let window):
+            panes[window.paneID]?.handleTspWindow(window)
+        case .tspSearchResult:
+            return true
         case .error(let error) where error.code == "paneInputBackpressure":
             showInputRejectedBanner("The host rejected terminal input. Update the host’s cTerm and retry.")
         default:

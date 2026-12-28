@@ -24,6 +24,7 @@ final class IosPaneModel: Identifiable {
     @ObservationIgnored private var bootstrapGeneration: UInt64 = 0
     @ObservationIgnored private var isBootstrapping = false
     @ObservationIgnored private var isApplyingAtomicBootstrap = false
+    @ObservationIgnored private var isApplyingLazyHeader = false
     @ObservationIgnored private var pendingBootstrapReset = false
     @ObservationIgnored private var pendingBootstrapGrid: MuxPaneSize?
     @ObservationIgnored private var pendingBootstrapCheckpoints: [Data] = []
@@ -41,6 +42,7 @@ final class IosPaneModel: Identifiable {
     @ObservationIgnored var onSendInput: ((Data) -> Bool)?
     @ObservationIgnored var onInputRejected: (() -> Void)?
     @ObservationIgnored var onTspInteraction: ((String, UInt64, Data) -> Void)?
+    @ObservationIgnored var onLoadOlderHistory: ((String, UInt64, String?) -> Void)?
     @ObservationIgnored var onTspRendered: ((String, UInt64, UInt64, Bool) -> Void)?
     @ObservationIgnored var onFatalError: ((String) -> Void)?
 
@@ -70,7 +72,7 @@ final class IosPaneModel: Identifiable {
         }
 
         self.tspSession.onUpdate = { [weak self] in
-            guard let self, !self.isApplyingAtomicBootstrap else { return }
+            guard let self, !self.isApplyingAtomicBootstrap, !self.isApplyingLazyHeader else { return }
             self.syncActiveTspSurfaceFlag()
             self.tspRevision &+= 1
         }
@@ -81,6 +83,9 @@ final class IosPaneModel: Identifiable {
         }
         self.tspSession.onMirrorInteraction = { [weak self] surfaceID, incarnation, payload in
             self?.onTspInteraction?(surfaceID, incarnation, payload)
+        }
+        self.tspSession.onLoadOlderHistory = { [weak self] surfaceID, incarnation, throughNodeID in
+            self?.onLoadOlderHistory?(surfaceID, incarnation, throughNodeID)
         }
         self.tspSession.onRendered = { [weak self] surfaceID, incarnation, updateSequence, consumedTransients in
             self?.onTspRendered?(surfaceID, incarnation, updateSequence, consumedTransients)
@@ -177,6 +182,7 @@ final class IosPaneModel: Identifiable {
     func beginBootstrap(generation: UInt64) {
         bootstrapGeneration = generation
         isBootstrapping = true
+        isApplyingLazyHeader = false
         isBootstrapped = false
         pendingBootstrapReset = false
         pendingBootstrapGrid = nil
@@ -228,6 +234,7 @@ final class IosPaneModel: Identifiable {
         let exitStatus = pendingBootstrapExitStatus
 
         isBootstrapping = false
+        isApplyingLazyHeader = false
         pendingBootstrapReset = false
         pendingBootstrapGrid = nil
         pendingBootstrapCheckpoints.removeAll(keepingCapacity: false)
@@ -337,16 +344,29 @@ final class IosPaneModel: Identifiable {
     }
 
     func handleTspApplied(_ update: MuxTspApplied, payload: Data) {
+        if update.lazyHeader == true {
+            isApplyingLazyHeader = true
+        }
         if isBootstrapping {
             pendingBootstrapTspUpdates.append((update, payload))
             return
         }
         let revBefore = tspRevision
         applyTspUpdate(update, payload: payload)
+        guard !isApplyingLazyHeader else { return }
         syncActiveTspSurfaceFlag()
         if tspRevision == revBefore {
             tspRevision &+= 1
         }
+    }
+
+    func handleTspWindow(_ window: MuxTspWindow) {
+        isApplyingLazyHeader = false
+        tspSession.applyWindowState(
+            surfaceID: window.surfaceID, incarnation: window.incarnation, olderCount: window.olderCount
+        )
+        syncActiveTspSurfaceFlag()
+        tspRevision &+= 1
     }
 
     private func applyTspUpdate(_ update: MuxTspApplied, payload: Data) {
