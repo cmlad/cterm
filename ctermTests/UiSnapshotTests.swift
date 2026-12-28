@@ -943,6 +943,112 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertEqual(gapAbove, gapBelow, accuracy: 1.5, "above \(gapAbove) below \(gapBelow)")
     }
 
+    /// Hover-revealed action/metadata rows on user prompts (`omp.user.tools`) and assistant turns
+    /// (`omp.turn.usage`) must vertically align icon ink with metadata text ink and keep even
+    /// horizontal spacing between icons, separator dot, and metadata text.
+    func testTurnMetaHoverPanelsAlignment() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:hover","mode":"inline","title":"Hover","font":"sans"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:hover","s":1,"ops":[
+          ["add","main","s:hover",null,{"id":"main","k":"col","c":[
+            {"id":"u1","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"u1/m","k":"md","p":{"text":"ok we need to simplify, i want:"}},
+              {"id":"u1/tools","k":"row","p":{"role":"omp.user.tools"},"c":[
+                {"id":"u1/tools/copy","k":"icon","p":{"name":"copy","actions":{"click":"copy-message"}}},
+                {"id":"u1/tools/edit","k":"icon","p":{"name":"edit","actions":{"click":"edit-message"}}},
+                {"id":"u1/tools/dot","k":"text","p":{"text":"·"}},
+                {"id":"u1/tools/time","k":"text","p":{"text":"12:30"}}
+              ]}
+            ]},
+            {"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"a1/m","k":"md","p":{"text":"Fair point — `main-only` while keeping the gate on `apply`."}},
+              {"id":"a1/usage","k":"row","p":{"role":"omp.turn.usage"},"c":[
+                {"id":"a1/usage/copy","k":"icon","p":{"name":"copy","actions":{"click":"copy-answer"}}},
+                {"id":"a1/usage/dot","k":"text","p":{"text":"·"}},
+                {"id":"a1/usage/text","k":"text","p":{"text":"11.7s · 3.6K tok · $0.05 this turn"}}
+              ]}
+            ]},
+            {"id":"u2","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"u2/m","k":"md","p":{"text":"next prompt below"}}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 640, height: 320, contentView: view)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        // Reveal both hover panels simultaneously for visual & geometric verification.
+        func revealAll(_ root: NSView) {
+            if let container = root as? TspHoverRevealContainer {
+                container.revealedView?.alphaValue = 1
+            }
+            for sub in root.subviews { revealAll(sub) }
+        }
+        revealAll(view)
+        view.layoutSubtreeIfNeeded()
+
+        try renderAndAudit(name: "tsp_turn_meta_hover_panels", view: view, window: window)
+
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == "tsp:\(id)" { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        func iconImage(in box: NSView) -> NSImageView? {
+            if let iv = box as? NSImageView { return iv }
+            for sub in box.subviews { if let iv = iconImage(in: sub) { return iv } }
+            return nil
+        }
+        func winRect(_ v: NSView) -> NSRect { v.convert(v.bounds, to: nil) }
+
+        // User prompt hover row: icons sit centered inside their 20×20 hitboxes, nudged up to match
+        // 12pt text cap-height ink, and the leading copy icon aligns with the prompt text above.
+        let promptCopyBox = try XCTUnwrap(find("u1/tools/copy", in: view))
+        let promptEditBox = try XCTUnwrap(find("u1/tools/edit", in: view))
+        let promptDot = try XCTUnwrap(find("u1/tools/dot", in: view))
+        let promptTime = try XCTUnwrap(find("u1/tools/time", in: view))
+        let promptBody = try XCTUnwrap(find("u1/m", in: view))
+        let promptCopyIcon = try XCTUnwrap(iconImage(in: promptCopyBox))
+        let promptEditIcon = try XCTUnwrap(iconImage(in: promptEditBox))
+
+        let pCopyRect = winRect(promptCopyIcon)
+        let pEditRect = winRect(promptEditIcon)
+        let pDotRect = winRect(promptDot)
+        let pTimeRect = winRect(promptTime)
+        let pBodyRect = winRect(promptBody)
+
+        XCTAssertEqual(pCopyRect.midY, pEditRect.midY, accuracy: 0.5, "Prompt hover icons must share vertical center")
+        // Window coordinates are bottom-left origin (+Y is up): icon center sits ~1.75pt above label box center
+        // so it aligns with single-line Geist cap-height ink.
+        XCTAssertEqual(pCopyRect.midY - pTimeRect.midY, 1.75, accuracy: 0.5, "Prompt icon must align with text ink")
+        XCTAssertEqual(pCopyRect.minX, pBodyRect.minX, accuracy: 2.0, "Prompt hover copy icon must align with prompt text")
+        XCTAssertLessThanOrEqual(pDotRect.minX - pEditRect.maxX, 7.0, "Edit icon to dot gap must not have excess dead space")
+        XCTAssertEqual(pDotRect.minX - pEditRect.maxX, pTimeRect.minX - pDotRect.maxX, accuracy: 3.0, "Separator dot should sit evenly between edit icon and timestamp")
+
+        // Assistant turn hover row: same vertical ink alignment, symmetric dot spacing, and flush leading edge.
+        let replyCopyBox = try XCTUnwrap(find("a1/usage/copy", in: view))
+        let replyDot = try XCTUnwrap(find("a1/usage/dot", in: view))
+        let replyText = try XCTUnwrap(find("a1/usage/text", in: view))
+        let replyBody = try XCTUnwrap(find("a1/m", in: view))
+        let replyCopyIcon = try XCTUnwrap(iconImage(in: replyCopyBox))
+
+        let rCopyRect = winRect(replyCopyIcon)
+        let rDotRect = winRect(replyDot)
+        let rTextRect = winRect(replyText)
+        let rBodyRect = winRect(replyBody)
+
+        XCTAssertEqual(rCopyRect.midY - rTextRect.midY, 1.75, accuracy: 0.5, "Response icon must align with text ink")
+        XCTAssertEqual(rCopyRect.minX, rBodyRect.minX, accuracy: 2.0, "Response hover copy icon must align with response text")
+        XCTAssertEqual(rDotRect.minX - rCopyRect.maxX, rTextRect.minX - rDotRect.maxX, accuracy: 2.0, "Separator dot should sit evenly between copy icon and turn stats")
+    }
+
     /// A freshly submitted prompt sits at the bottom of `main` right above the dock's working row.
     func testSubmittedPromptToWorkingRowGap() throws {
         let session = TspSession(role: .authoritative) { _ in }
