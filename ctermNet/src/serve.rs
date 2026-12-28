@@ -212,7 +212,7 @@ pub struct Host {
 }
 
 impl Host {
-    /// Binds this machine's relay-only endpoint for serving and creates the `serve-ready` marker
+    /// Binds this machine's endpoint for serving and creates the `serve-ready` marker
     /// once the local dial-proxy Unix socket is listening.
     pub async fn bind(state: Arc<StateDir>) -> Result<Self> {
         Self::bind_with_lease_config(state, LeaseConfig::default()).await

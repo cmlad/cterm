@@ -100,8 +100,8 @@ impl World {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let host = Host::bind_with_lease_config(state.clone(), lease).await.unwrap();
         assert!(
-            host.endpoint().bound_sockets().is_empty(),
-            "production relay-only Host must have zero bound IP sockets"
+            !host.endpoint().bound_sockets().is_empty(),
+            "production Host must bind IP transports for direct hole-punching"
         );
         tokio::spawn(host.run(script));
         wait_for(&state.path("serve-ready")).await;
@@ -118,14 +118,14 @@ impl World {
         std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\nexec cat\n", marker.display()))
             .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let host = Host::bind_with_relay_and_lease(state.clone(), Relay::ConfiguredWithDirect, lease)
+        let host = Host::bind_with_relay_and_lease(state.clone(), Relay::Configured, lease)
             .await
             .unwrap();
         let port = host
             .endpoint()
             .bound_sockets()
             .first()
-            .expect("ConfiguredWithDirect must bind an IP socket")
+            .expect("Relay::Configured must bind an IP socket")
             .port();
         tokio::spawn(host.run(script));
         wait_for(&state.path("serve-ready")).await;
@@ -291,18 +291,18 @@ async fn swarm_join_v2_and_mutual_mesh() {
     assert_eq!(mac2.relay().unwrap(), Some(world.relay_url.clone()));
     assert!(swarm::load_state_swarm(&mac2).unwrap().is_some());
 
-    // Standalone relay-only endpoint binds zero IP sockets.
+    // Standalone endpoint binds IP transports for direct hole-punching.
     let standalone_ep = endpoint::bind(&mac2, &[], Relay::Configured).await.unwrap();
-    assert!(standalone_ep.bound_sockets().is_empty());
+    assert!(!standalone_ep.bound_sockets().is_empty());
     standalone_ep.close().await;
 
-    // Bind mac1's production relay-only Host; dial mac2 -> mac1 with standalone dial::connect.
+    // Bind mac1's production Host; dial mac2 -> mac1 with standalone dial::connect.
     let marker1 = world.dir.path().join(format!("mux-started-{}", id(&mac1)));
     let script1 = world.dir.path().join(format!("fake-mux-{}", id(&mac1)));
     std::fs::write(&script1, format!("#!/bin/sh\ntouch '{}'\nexec cat\n", marker1.display())).unwrap();
     std::fs::set_permissions(&script1, std::fs::Permissions::from_mode(0o700)).unwrap();
     let host1 = Host::bind(mac1.clone()).await.unwrap();
-    assert!(host1.endpoint().bound_sockets().is_empty());
+    assert!(!host1.endpoint().bound_sockets().is_empty());
     let ep1 = host1.endpoint().clone();
     tokio::spawn(host1.run(script1));
     wait_for(&mac1.path("serve-ready")).await;
@@ -315,6 +315,20 @@ async fn swarm_join_v2_and_mutual_mesh() {
         .unwrap()
         .unwrap();
     assert_eq!(&buf, b"ping1");
+    // Connection should upgrade to a direct IP path via QAD / hole-punching.
+    let upgraded_direct = tokio::time::timeout(Duration::from_secs(10), async {
+        use n0_future::StreamExt;
+        let mut paths = s1.conn.paths_stream();
+        while let Some(list) = paths.next().await {
+            if list.iter().any(|p| p.is_selected() && p.is_ip()) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(upgraded_direct, "expected connection to upgrade to a direct IP path");
     drop(s1);
 
     // mac2 also starts serving; verify mutual mesh (mac1 -> mac2 sharing host1's relay endpoint).

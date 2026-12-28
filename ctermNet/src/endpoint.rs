@@ -1,4 +1,5 @@
-//! Binding this machine's iroh endpoint: its key and pinned relay transport.
+//! Binding this machine's iroh endpoint: its key, pinned relay (with QUIC address discovery),
+//! and direct IP transports for hole-punching.
 
 use anyhow::{Result, bail};
 use iroh::{Endpoint, RelayConfig, RelayMap, RelayMode, endpoint::presets, tls::CaTlsConfig};
@@ -17,12 +18,11 @@ pub const ADMIN_ALPN: &[u8] = b"cterm/admin/1";
 /// Transport policy for the bound endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Relay {
-    /// Relay-only: outbound connections to the pinned relay, zero bound IP sockets, no mDNS.
+    /// Pinned relay (with QUIC address discovery) plus direct IP transports for hole-punching
+    /// (no mDNS multicast).
     Configured,
     /// Direct IP transports and mDNS only, no relay.
     Off,
-    /// Configured pinned relay (with QUIC address discovery) plus direct IP transports.
-    ConfiguredWithDirect,
 }
 
 /// Binds this machine's endpoint, accepting `alpns`.
@@ -39,30 +39,15 @@ pub async fn bind(state: &StateDir, alpns: &[&[u8]], relay: Relay) -> Result<End
             let ca = state
                 .relay_ca()?
                 .ok_or_else(|| anyhow::anyhow!("relay is set but relay-ca.der is missing"))?;
+            let quic_port = url.port_or_known_default().unwrap_or(443);
             let mut config = RelayConfig::from(url);
-            config.quic = None;
+            config.quic = Some(RelayQuicConfig::new(quic_port));
             builder = builder
-                .clear_ip_transports()
                 .relay_mode(RelayMode::Custom(RelayMap::from_iter([config])))
                 .ca_tls_config(CaTlsConfig::custom_roots([CertificateDer::from(ca)]));
         }
         Relay::Off => {
             builder = builder.address_lookup(MdnsAddressLookup::builder());
-        }
-        Relay::ConfiguredWithDirect => {
-            let Some(url) = state.relay()? else {
-                bail!("no relay configured");
-            };
-            let ca = state
-                .relay_ca()?
-                .ok_or_else(|| anyhow::anyhow!("relay is set but relay-ca.der is missing"))?;
-            let quic_port = url.port_or_known_default().unwrap_or(443);
-            let mut config = RelayConfig::from(url);
-            config.quic = Some(RelayQuicConfig::new(quic_port));
-            builder = builder
-                .address_lookup(MdnsAddressLookup::builder())
-                .relay_mode(RelayMode::Custom(RelayMap::from_iter([config])))
-                .ca_tls_config(CaTlsConfig::custom_roots([CertificateDer::from(ca)]));
         }
     }
 

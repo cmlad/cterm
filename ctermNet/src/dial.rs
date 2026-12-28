@@ -66,8 +66,8 @@ pub struct MuxStream {
     pub lease_revoked: Option<tokio::sync::watch::Receiver<Option<String>>>,
 }
 
-/// Connects to `host` over the pinned relay (outbound-only; `extra` is accepted for CLI
-/// compatibility and ignored) and opens the mux stream.
+/// Connects to `host` via the pinned relay and direct IP paths (using remembered addresses and
+/// `extra` hints) and opens the mux stream.
 pub async fn connect(
     state: Arc<StateDir>,
     host: EndpointId,
@@ -116,7 +116,7 @@ async fn connect_with_endpoint(
     shared_endpoint: Option<Endpoint>,
     state: Arc<StateDir>,
     host: EndpointId,
-    _extra: &[SocketAddr],
+    extra: &[SocketAddr],
     timeout: Duration,
     lease: LeaseConfig,
     path_tx: Option<mpsc::UnboundedSender<&'static str>>,
@@ -153,7 +153,22 @@ async fn connect_with_endpoint(
         Some(ep) => ep,
         None => endpoint::bind(&state, &[], Relay::Configured).await?,
     };
-    let addr = EndpointAddr::new(host).with_relay_url(relay);
+    let mut addr = EndpointAddr::new(host).with_relay_url(relay);
+    let mut seen_addrs = Vec::new();
+    if let Some(remembered) = state.addresses()?.get(&host) {
+        for &a in remembered {
+            if !seen_addrs.contains(&a) {
+                seen_addrs.push(a);
+                addr = addr.with_ip_addr(a);
+            }
+        }
+    }
+    for &extra in extra {
+        if !seen_addrs.contains(&extra) {
+            seen_addrs.push(extra);
+            addr = addr.with_ip_addr(extra);
+        }
+    }
     if deadline.saturating_duration_since(Instant::now()).is_zero() {
         return Err(DialError::Unreachable(format!("{host}: no answer within {timeout:?}")));
     }
