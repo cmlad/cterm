@@ -275,6 +275,72 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tsp_model_picker_snug_popup", view: view, window: window)
     }
 
+    /// Model picker side preview: multi-character badges (capabilities and wrapping Roles pills)
+    /// must size to their full label width instead of collapsing to square pills.
+    func testSnapshotTspModelPickerSidePreviewBadges() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:mp","mode":"screen","title":"Select Model"}"#.utf8))
+
+        let roles = ["default", "smol", "slow", "vision", "plan", "commit", "tiny", "mini", "task", "opus", "neon", "sol", "helium", "astra"]
+        let roleNodes = roles.enumerated().map { idx, name in
+            #"{"id":"role_\#(idx)","k":"badge","p":{"text":"\#(name)","tone":"muted"}}"#
+        }.joined(separator: ",")
+
+        let frame = #"""
+        f;{"sf":"s:mp","s":1,"ops":[
+          ["add","main","s:mp",null,{"id":"main","k":"col"}],
+          ["add","p1","main",null,{"id":"p1","k":"picker","p":{"title":"Select Model","size":"screen","preview":"side","selected":"m1","items":[
+            {"id":"m1","label":"Gemini 4 Neon","detail":"google-vertex/gemini-4-neon"},
+            {"id":"m2","label":"Claude Opus 5.5","detail":"anthropic/claude-opus-5-5"}
+          ]},"c":[
+            {"id":"pv","k":"col","p":{"gap":"sm"},"c":[
+              {"id":"pv_title","k":"text","p":{"text":"Gemini 4 Neon"}},
+              {"id":"pv_id","k":"text","p":{"spans":[{"t":"google-vertex/gemini-4-neon","s":"mono"}]}},
+              {"id":"pv_caps","k":"row","p":{"gap":"xs","wrap":true},"c":[
+                {"id":"cap_cur","k":"badge","p":{"text":"current","tone":"success"}},
+                {"id":"cap_rea","k":"badge","p":{"text":"reasoning","tone":"muted"}},
+                {"id":"cap_vis","k":"badge","p":{"text":"vision","tone":"muted"}},
+                {"id":"cap_sq","k":"badge","p":{"text":"V","tone":"muted"}}
+              ]},
+              {"id":"pv_roles_lbl","k":"text","p":{"text":"Roles","tone":"muted"}},
+              {"id":"pv_roles","k":"row","p":{"gap":"xs","wrap":true},"c":[\#(roleNodes)]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 900, height: 560, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_model_picker_side_preview_badges", view: view, window: window)
+
+        func findView(withIdentifier id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews {
+                if let hit = findView(withIdentifier: id, in: sub) { return hit }
+            }
+            return nil
+        }
+
+        for id in ["tsp:cap_cur", "tsp:cap_rea", "tsp:cap_vis", "tsp:role_0", "tsp:role_5", "tsp:role_12"] {
+            let badge = try XCTUnwrap(findView(withIdentifier: id, in: view), "Missing badge \(id)")
+            let label = try XCTUnwrap(badge.subviews.compactMap { $0 as? NSTextField }.first, "Missing label in \(id)")
+            XCTAssertGreaterThanOrEqual(
+                label.bounds.width,
+                label.intrinsicContentSize.width - 1,
+                "Badge \(id) (\(label.stringValue)) clipped: bounds=\(label.bounds.width) intrinsic=\(label.intrinsicContentSize.width)"
+            )
+            XCTAssertGreaterThan(badge.bounds.width, badge.bounds.height + 8, "Multi-char badge \(id) should be wider than square")
+        }
+
+        let squareBadge = try XCTUnwrap(findView(withIdentifier: "tsp:cap_sq", in: view))
+        XCTAssertGreaterThanOrEqual(squareBadge.bounds.width, squareBadge.bounds.height - 0.5)
+    }
+
     /// omp's secret-paste prompt: the masked value (head · censor · tail mono runs in a gapless row)
     /// reads as one token, not three words split by the row's default gap.
     func testSnapshotTspSecretPasteValueIsOneToken() throws {

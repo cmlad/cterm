@@ -2853,9 +2853,11 @@ extension TspSurfaceView {
             .font: TspPalette.bodyFont(sans: sans, size: 11, weight: .medium),
             .foregroundColor: accentColor,
         ]), selectable: false, wraps: false)
+        label.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         pill.addSubview(label)
         let hugWidth = pill.widthAnchor.constraint(equalToConstant: 0)
-        hugWidth.priority = .defaultHigh
+        hugWidth.priority = .init(500)
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(greaterThanOrEqualTo: pill.leadingAnchor, constant: 5),
             label.trailingAnchor.constraint(lessThanOrEqualTo: pill.trailingAnchor, constant: -5),
