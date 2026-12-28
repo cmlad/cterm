@@ -11,6 +11,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let controller = shared ?? RemoteAccessWindowController()
         shared = controller
         controller.isWindowOpen = true
+        controller.updatedMemberIDs.removeAll()
+        controller.relayUpdated = false
         controller.refresh(refreshRemoteStatus: true)
         controller.window?.center()
         controller.showWindow(nil)
@@ -53,6 +55,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private let relayDot = NSView()
     private let relayAddressLabel = NSTextField(labelWithString: "")
     private let updateRelayButton = NSButton(title: "Update", target: nil, action: nil)
+    private let relayUpdatedLabel = NSTextField(labelWithString: "Updated")
     private let removeRelayButton = NSButton(title: "Leave…", target: nil, action: nil)
 
     private var joinActionRow: NSStackView!
@@ -88,9 +91,18 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private var offerGeneration: UInt64 = 0
     private var isWindowOpen = false
     private var lastOfferDeniedLabel: String?
+    private enum StatusTone {
+        case neutral
+        case success
+        case error
+    }
+
     private var swarmObserver: NSObjectProtocol?
     private weak var activeButton: NSButton?
-    private var busyMemberIDs: Set<String> = []
+    private var updatingMemberIDs: Set<String> = []
+    private var removingMemberIDs: Set<String> = []
+    private var updatedMemberIDs: Set<String> = []
+    private var relayUpdated = false
 
     private init() {
         let window = NSWindow(
@@ -160,12 +172,17 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         updateRelayButton.toolTip = "Update cterm-net on relay over SSH"
         updateRelayButton.setContentHuggingPriority(.required, for: .horizontal)
 
+        relayUpdatedLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        relayUpdatedLabel.textColor = .systemGreen
+        relayUpdatedLabel.setContentHuggingPriority(.required, for: .horizontal)
+        relayUpdatedLabel.isHidden = true
+
         removeRelayButton.target = self
         removeRelayButton.action = #selector(confirmRemoveRelay)
         removeRelayButton.controlSize = .small
         removeRelayButton.setContentHuggingPriority(.required, for: .horizontal)
 
-        let relayCardRow = NSStackView(views: [relayDot, relayTag, relayAddressLabel, NSView(), updateRelayButton, removeRelayButton])
+        let relayCardRow = NSStackView(views: [relayDot, relayTag, relayAddressLabel, NSView(), updateRelayButton, relayUpdatedLabel, removeRelayButton])
         relayCardRow.orientation = .horizontal
         relayCardRow.alignment = .centerY
         relayCardRow.spacing = 8
@@ -213,8 +230,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             meshSetupNote,
             relaySetupRow,
             joinExistingRow,
-            meshSetupStatus,
             relayCard,
+            meshSetupStatus,
             joinActionRow,
             joinStatus,
             membersHeaderRow,
@@ -271,6 +288,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let label = NSTextField(wrappingLabelWithString: "")
         label.textColor = .secondaryLabelColor
         label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        label.preferredMaxLayoutWidth = width
+        label.setContentHuggingPriority(.required, for: .vertical)
         label.widthAnchor.constraint(equalToConstant: width).isActive = true
         label.isHidden = true
         return label
@@ -308,9 +327,15 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         return row
     }
 
-    private func setStatus(_ label: NSTextField, _ text: String) {
+    private func setStatus(_ label: NSTextField, _ text: String, tone: StatusTone = .neutral) {
+        switch tone {
+        case .neutral: label.textColor = .secondaryLabelColor
+        case .success: label.textColor = .systemGreen
+        case .error: label.textColor = .systemRed
+        }
         label.stringValue = text
         label.isHidden = text.isEmpty
+        label.invalidateIntrinsicContentSize()
         fitWindow()
     }
 
@@ -331,7 +356,9 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         // Configured relay card
         relayCard.isHidden = !hasRelayOrMesh
         relayAddressLabel.stringValue = relayURL ?? "Configured"
+        updateRelayButton.isHidden = relayUpdated
         updateRelayButton.isEnabled = activeButton !== updateRelayButton
+        relayUpdatedLabel.isHidden = !relayUpdated
         removeRelayButton.title = enrolled ? "Leave…" : "Forget…"
         removeRelayButton.isEnabled = activeButton !== removeRelayButton
 
@@ -386,7 +413,11 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         }
         let status = access.latestSwarmStatus
         let selfID = status?.self_id
-        let members = status?.members ?? []
+        let members = (status?.members ?? []).sorted {
+            let cmp = $0.label.localizedCaseInsensitiveCompare($1.label)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return $0.id < $1.id
+        }
 
         for (index, member) in members.enumerated() {
             if index > 0 {
@@ -447,18 +478,28 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 leftCol.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -10),
             ]
             if !isSelf {
-                let isBusy = busyMemberIDs.contains(member.id)
+                let isUpdating = updatingMemberIDs.contains(member.id)
+                let isRemoving = removingMemberIDs.contains(member.id)
+                let isBusy = isUpdating || isRemoving
                 var actionButtons: [NSView] = []
                 if member.role != "admin" && member.serves {
-                    let update = NSButton(title: "Update", target: self, action: #selector(updateMemberNet(_:)))
-                    update.identifier = NSUserInterfaceItemIdentifier(member.id)
-                    update.toolTip = "Update cterm-net on \(member.label)"
-                    update.controlSize = .small
-                    update.isEnabled = !isBusy
-                    update.setContentHuggingPriority(.required, for: .horizontal)
-                    actionButtons.append(update)
+                    if updatedMemberIDs.contains(member.id) && !isUpdating {
+                        let label = NSTextField(labelWithString: "Updated")
+                        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+                        label.textColor = .systemGreen
+                        label.setContentHuggingPriority(.required, for: .horizontal)
+                        actionButtons.append(label)
+                    } else {
+                        let update = NSButton(title: isUpdating ? "Updating…" : "Update", target: self, action: #selector(updateMemberNet(_:)))
+                        update.identifier = NSUserInterfaceItemIdentifier(member.id)
+                        update.toolTip = "Update cterm-net on \(member.label)"
+                        update.controlSize = .small
+                        update.isEnabled = !isBusy
+                        update.setContentHuggingPriority(.required, for: .horizontal)
+                        actionButtons.append(update)
+                    }
                 }
-                let remove = NSButton(title: "Remove", target: self, action: #selector(removeMember(_:)))
+                let remove = NSButton(title: isRemoving ? "Removing…" : "Remove", target: self, action: #selector(removeMember(_:)))
                 remove.identifier = NSUserInterfaceItemIdentifier(member.id)
                 remove.toolTip = member.label
                 remove.controlSize = .small
@@ -641,9 +682,31 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             host = savedHost
         }
 
-        run(updateRelayButton, status: meshSetupStatus) { [access] progress in
-            try await access.upgradeAndRestartRelay(sshHost: host, onStatus: progress)
-            return "Updated relay on \(host)."
+        relayUpdated = false
+        activeButton = updateRelayButton
+        updateRelayButton.isEnabled = false
+        updateRelayButton.title = "Updating…"
+        setStatus(meshSetupStatus, "Updating relay on \(host)…", tone: .neutral)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let message = try await self.access.upgradeAndRestartRelay(sshHost: host) { [weak self] msg in
+                    guard let self else { return }
+                    self.setStatus(self.meshSetupStatus, msg, tone: .neutral)
+                }
+                if self.activeButton === self.updateRelayButton { self.activeButton = nil }
+                self.updateRelayButton.isEnabled = true
+                self.updateRelayButton.title = "Update"
+                self.relayUpdated = true
+                self.refresh(refreshRemoteStatus: false)
+                self.setStatus(self.meshSetupStatus, message, tone: .success)
+            } catch {
+                if self.activeButton === self.updateRelayButton { self.activeButton = nil }
+                self.updateRelayButton.isEnabled = true
+                self.updateRelayButton.title = "Update"
+                self.refresh(refreshRemoteStatus: false)
+                self.setStatus(self.meshSetupStatus, error.localizedDescription, tone: .error)
+            }
         }
     }
 
@@ -682,6 +745,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func refreshClicked() {
+        updatedMemberIDs.removeAll()
+        relayUpdated = false
         run(refreshButton, status: hostingStatus) { [access] _ in
             if access.isSwarmEnabled {
                 await access.refreshSwarmStatus(refresh: true)
@@ -840,20 +905,23 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             addrs: member?.addrs ?? [],
             sshHost: access.savedSshHost(for: id)
         )
-        busyMemberIDs.insert(id)
+        updatedMemberIDs.remove(id)
+        updatingMemberIDs.insert(id)
         refreshMembersOnly()
-        setStatus(membersStatus, "Updating cterm-net on \(name)…")
-        Task {
-            let result: String
+        setStatus(membersStatus, "Updating cterm-net on \(name)…", tone: .neutral)
+        Task { [weak self] in
+            guard let self else { return }
             do {
-                try await access.upgradeAndRestartPeerNet(peer)
-                result = "Updated cterm-net on \(name)."
+                let message = try await self.access.upgradeAndRestartPeerNet(peer)
+                self.updatingMemberIDs.remove(id)
+                self.updatedMemberIDs.insert(id)
+                self.refreshMembersOnly()
+                self.setStatus(self.membersStatus, message, tone: .success)
             } catch {
-                result = error.localizedDescription
+                self.updatingMemberIDs.remove(id)
+                self.refreshMembersOnly()
+                self.setStatus(self.membersStatus, error.localizedDescription, tone: .error)
             }
-            busyMemberIDs.remove(id)
-            refreshMembersOnly()
-            setStatus(membersStatus, result)
         }
     }
 
@@ -867,20 +935,20 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         alert.addButton(withTitle: "Remove")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        busyMemberIDs.insert(id)
+        removingMemberIDs.insert(id)
         refreshMembersOnly()
-        setStatus(membersStatus, "Removing \(name)…")
+        setStatus(membersStatus, "Removing \(name)…", tone: .neutral)
         Task {
-            let result: String
             do {
                 _ = try await access.kickMember(id: id)
-                result = "Removed \(name) from the mesh."
+                removingMemberIDs.remove(id)
+                refreshMembersOnly()
+                setStatus(membersStatus, "✓ Removed \(name) from the mesh.", tone: .success)
             } catch {
-                result = error.localizedDescription
+                removingMemberIDs.remove(id)
+                refreshMembersOnly()
+                setStatus(membersStatus, error.localizedDescription, tone: .error)
             }
-            busyMemberIDs.remove(id)
-            refreshMembersOnly()
-            setStatus(membersStatus, result)
         }
     }
 

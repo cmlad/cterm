@@ -867,21 +867,32 @@ final class RemoteAccess {
         }
     }
 
+    private nonisolated static func shortNetVersion(_ version: String) -> String {
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.split(whereSeparator: \.isWhitespace).last.map(String.init) ?? trimmed
+    }
+
     /// Upgrades (if outdated) and restarts `cterm-net` on a mesh peer.
     /// Uses in-band `cterm/admin/1` over mesh; falls back to SSH for Linux peers running an
     /// older `cterm-net` that predates `cterm/admin/1`.
-    func upgradeAndRestartPeerNet(_ peer: MuxPeerHost) async throws {
+    @discardableResult
+    func upgradeAndRestartPeerNet(_ peer: MuxPeerHost) async throws -> String {
         do {
             let info = try await fetchPeerInfo(peerID: peer.id)
             guard info.can_upgrade else {
                 throw RemoteAccessError("Restarting the net server is not available on \(peer.name); restart it in a local window on \(peer.name) itself.")
             }
             let localVersion = try await net(["version"])
-            if info.net_version != localVersion {
+            let shortVer = Self.shortNetVersion(localVersion)
+            let upgraded = info.net_version != localVersion
+            if upgraded {
                 let binary = try Self.resolveLocalLinuxNetBinary(arch: info.arch, resourcesURL: Bundle.main.resourceURL)
                 _ = try await net(["peer-install", peer.id, "net", binary.path])
             }
             _ = try await net(["peer-restart", peer.id, "net"])
+            return upgraded
+                ? "Updated cterm-net on \(peer.name) to \(shortVer)."
+                : "cterm-net on \(peer.name) is already up to date (\(shortVer)); restarted."
         } catch let meshError {
             guard Self.isAdminUnsupportedError(meshError) else {
                 throw meshError
@@ -894,7 +905,12 @@ final class RemoteAccess {
             }
             let sshHost = peer.sshHost ?? savedSshHost(for: peer.id) ?? peer.name
             do {
-                try await upgradeAndRestartSshNet(sshHost: sshHost)
+                let upgraded = try await upgradeAndRestartSshNet(sshHost: sshHost)
+                let shortVer = (try? await net(["version"])).map(Self.shortNetVersion) ?? ""
+                let verSuffix = shortVer.isEmpty ? "" : " (\(shortVer))"
+                return upgraded
+                    ? "Updated cterm-net on \(peer.name) via SSH\(verSuffix)."
+                    : "cterm-net on \(peer.name) is already up to date\(verSuffix); restarted via SSH."
             } catch let sshError {
                 throw RemoteAccessError(
                     "Could not upgrade cterm-net on \(peer.name) over mesh (its cterm-net predates in-band upgrades: \(meshError.localizedDescription)), and SSH fallback to \(sshHost) failed: \(sshError.localizedDescription)"
@@ -926,9 +942,10 @@ final class RemoteAccess {
     }
 
     /// Upgrades (if outdated) and restarts `cterm-net.service` on a Linux host over SSH.
-    func upgradeAndRestartSshNet(sshHost rawHost: String) async throws {
+    @discardableResult
+    func upgradeAndRestartSshNet(sshHost rawHost: String) async throws -> Bool {
         let host = try MuxHostValidation.validateSshHost(rawHost)
-        try await installNet(on: host, onStatus: { _ in }, installMux: false)
+        let upgraded = try await installNet(on: host, onStatus: { _ in }, installMux: false)
         let restartScript = """
         \(MuxSshRemoteScripts.linuxSystemdUserPreamble(unavailable: "echo 'systemd user services are not available on this host' >&2; exit 3"))
         systemctl --user restart cterm-net.service
@@ -940,15 +957,17 @@ final class RemoteAccess {
         fi
         """
         _ = try await Self.ssh(host, "/bin/sh -s", stdin: restartScript)
+        return upgraded
     }
 
     /// Upgrades (if outdated) and restarts `cterm-relay.service` on the relay host over SSH.
+    @discardableResult
     func upgradeAndRestartRelay(
         sshHost rawHost: String,
         onStatus: @escaping @MainActor (String) -> Void
-    ) async throws {
+    ) async throws -> String {
         let host = try MuxHostValidation.validateSshHost(rawHost)
-        try await installNet(on: host, onStatus: onStatus, installMux: false)
+        let upgraded = try await installNet(on: host, onStatus: onStatus, installMux: false)
         onStatus("Restarting relay on \(host)…")
         let restartScript = """
         \(MuxSshRemoteScripts.linuxSystemdUserPreamble(unavailable: "echo 'systemd user services are not available on this host' >&2; exit 3"))
@@ -962,6 +981,11 @@ final class RemoteAccess {
         """
         _ = try await Self.ssh(host, "/bin/sh -s", stdin: restartScript)
         relayAdminHost = host
+        let shortVer = (try? await net(["version"])).map(Self.shortNetVersion) ?? ""
+        let verSuffix = shortVer.isEmpty ? "" : " (\(shortVer))"
+        return upgraded
+            ? "Updated relay on \(host)\(verSuffix)."
+            : "Relay on \(host) is already up to date\(verSuffix); restarted."
     }
 
     // MARK: - Over SSH: Relay Setup & Adding Linux Servers
@@ -1080,7 +1104,8 @@ final class RemoteAccess {
         return MuxPeerHost(id: hostID, name: host, addrs: [], sshHost: host)
     }
 
-    private func installNet(on host: String, onStatus: @escaping @MainActor (String) -> Void, installMux: Bool = false) async throws {
+    @discardableResult
+    private func installNet(on host: String, onStatus: @escaping @MainActor (String) -> Void, installMux: Bool = false) async throws -> Bool {
         onStatus("Checking \(host)…")
         let probe = try await Self.ssh(host, #"uname -s; uname -m; command -v gunzip >/dev/null 2>&1 && echo gz || echo raw; "$HOME/.local/bin/cterm-mux" version 2>/dev/null || echo none; "$HOME/.local/bin/cterm-net" version 2>/dev/null || echo none"#)
         let lines = probe.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
@@ -1110,12 +1135,13 @@ final class RemoteAccess {
             }.value
         }
         let localVersion = try await net(["version"])
-        guard lines[4] != localVersion else { return }
+        guard lines[4] != localVersion else { return false }
         let binary = try Self.resolveLocalLinuxNetBinary(arch: arch, resourcesURL: Bundle.main.resourceURL)
         onStatus("Installing cterm-net on \(host)…")
         try await Task.detached {
             try MuxSshBootstrap.uploadBinary(host: host, localURL: binary, name: "cterm-net", remoteHasGunzip: hasGunzip)
         }.value
+        return true
     }
 
     // MARK: - Helpers
