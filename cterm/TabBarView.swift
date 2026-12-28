@@ -477,7 +477,7 @@ enum TabBarPalette {
     /// Tint 0 is this red set; tint n keeps each color's OKLCH lightness and chroma and rotates its
     /// hue by n/tintCount of a turn, so every tint reads equally bright.
     private static let red: [(Int, Int, Int)] = [
-        (0x24, 0x0c, 0x0c), (0x4d, 0x1c, 0x1c), (0x3d, 0x18, 0x18), (0x5c, 0x24, 0x24),
+        (0x46, 0x18, 0x18), (0x70, 0x2b, 0x2b), (0x5e, 0x24, 0x24), (0x84, 0x36, 0x36),
     ]
 
     private static let tinted: [[CGColor]] = (0..<tintCount).map { tint in
