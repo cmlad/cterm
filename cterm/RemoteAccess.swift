@@ -675,7 +675,7 @@ final class RemoteAccess {
             await refreshSwarmStatus(refresh: false)
             let device = "\(result.label) (\(Self.fingerprint(result.id)))"
             return result.admitted
-                ? "\(device) was admitted before confirmation was lost. Kick it below if unintended."
+                ? "\(device) was admitted before confirmation was lost. Remove it below if unintended."
                 : "\(device) is not a member. The interrupted approval can no longer admit it."
         } catch {
             return "Join approval is unconfirmed. Refresh to retry before inviting another device. \(error.localizedDescription)"
@@ -942,6 +942,28 @@ final class RemoteAccess {
         _ = try await Self.ssh(host, "/bin/sh -s", stdin: restartScript)
     }
 
+    /// Upgrades (if outdated) and restarts `cterm-relay.service` on the relay host over SSH.
+    func upgradeAndRestartRelay(
+        sshHost rawHost: String,
+        onStatus: @escaping @MainActor (String) -> Void
+    ) async throws {
+        let host = try MuxHostValidation.validateSshHost(rawHost)
+        try await installNet(on: host, onStatus: onStatus, installMux: false)
+        onStatus("Restarting relay on \(host)…")
+        let restartScript = """
+        \(MuxSshRemoteScripts.linuxSystemdUserPreamble(unavailable: "echo 'systemd user services are not available on this host' >&2; exit 3"))
+        systemctl --user restart cterm-relay.service
+        sleep 1
+        if ! systemctl --user is-active --quiet cterm-relay.service; then
+            journalctl --user -u cterm-relay.service -n 5 --no-pager >&2 2>/dev/null || true
+            echo 'cterm-relay.service did not stay running' >&2
+            exit 4
+        fi
+        """
+        _ = try await Self.ssh(host, "/bin/sh -s", stdin: restartScript)
+        relayAdminHost = host
+    }
+
     // MARK: - Over SSH: Relay Setup & Adding Linux Servers
 
     private nonisolated static let remoteNet = "\"$HOME/.local/bin/cterm-net\""
@@ -1033,15 +1055,15 @@ final class RemoteAccess {
         } catch {
             if let fresh = try? await fetchStrictSwarmStatus(timeoutMs: 5000) {
                 if fresh.members?.contains(where: { $0.id == hostID }) == true {
-                    throw RemoteAccessError("\(host) (\(fp)) was admitted to the mesh despite a lost reply (\(error.localizedDescription)). Retry setup safely or revoke it via Kick in Members.")
+                    throw RemoteAccessError("\(host) (\(fp)) was admitted to the mesh despite a lost reply (\(error.localizedDescription)). Retry setup safely or revoke it via Remove in Members.")
                 }
                 throw error
             }
-            throw RemoteAccessError("Admission outcome for \(host) (\(fp)) is uncertain (\(error.localizedDescription)) and the relay could not be reached to confirm. Check Members once the relay is reachable and Kick it if unintended.")
+            throw RemoteAccessError("Admission outcome for \(host) (\(fp)) is uncertain (\(error.localizedDescription)) and the relay could not be reached to confirm. Check Members once the relay is reachable and Remove it if unintended.")
         }
 
         guard let logBytes = FileManager.default.contents(atPath: statePath("swarm.log")) else {
-            throw RemoteAccessError("\(host) (\(fp)) was admitted to the mesh, but local swarm.log could not be read. Check Members to Kick it if unintended.")
+            throw RemoteAccessError("\(host) (\(fp)) was admitted to the mesh, but local swarm.log could not be read. Check Members to Remove it if unintended.")
         }
         let logText = String(decoding: logBytes, as: UTF8.self)
         do {
@@ -1052,7 +1074,7 @@ final class RemoteAccess {
             if wasAlreadyMember {
                 throw RemoteAccessError("Failed configuring \(host) (\(fp)): \(error.localizedDescription). Retry safely; existing membership was not revoked.")
             }
-            throw RemoteAccessError("\(host) (\(fp)) was already admitted to the mesh, but remote setup failed (\(error.localizedDescription)). You can retry safely or revoke it via Kick in Members.")
+            throw RemoteAccessError("\(host) (\(fp)) was already admitted to the mesh, but remote setup failed (\(error.localizedDescription)). You can retry safely or revoke it via Remove in Members.")
         }
         rememberPeerSshHost(host, for: hostID, name: host)
         return MuxPeerHost(id: hostID, name: host, addrs: [], sshHost: host)
@@ -1089,10 +1111,7 @@ final class RemoteAccess {
         }
         let localVersion = try await net(["version"])
         guard lines[4] != localVersion else { return }
-        guard let binary = Bundle.main.resourceURL?.appendingPathComponent("cterm-net-linux-\(arch)"),
-              FileManager.default.isReadableFile(atPath: binary.path) else {
-            throw RemoteAccessError("This cTerm build has no cterm-net for Linux \(arch). Run Scripts/build-net.sh and rebuild.")
-        }
+        let binary = try Self.resolveLocalLinuxNetBinary(arch: arch, resourcesURL: Bundle.main.resourceURL)
         onStatus("Installing cterm-net on \(host)…")
         try await Task.detached {
             try MuxSshBootstrap.uploadBinary(host: host, localURL: binary, name: "cterm-net", remoteHasGunzip: hasGunzip)

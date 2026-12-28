@@ -1,8 +1,8 @@
 import AppKit
 
-/// File › Configure Mesh…: Mesh relay setup/removal, one-click Copy Join URL with
-/// fingerprint confirmation, live Members list with Kick, hosting toggle, and
-/// direct Linux server setup over SSH.
+/// File › Configure Mesh…: Mesh relay setup/update/removal, one-click Copy Join URL with
+/// fingerprint confirmation, live Members list with net Update and Remove, hosting toggle,
+/// and direct Linux server setup over SSH.
 @MainActor
 final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private static var shared: RemoteAccessWindowController?
@@ -52,6 +52,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private let relayCard = CardContainerView()
     private let relayDot = NSView()
     private let relayAddressLabel = NSTextField(labelWithString: "")
+    private let updateRelayButton = NSButton(title: "Update", target: nil, action: nil)
     private let removeRelayButton = NSButton(title: "Leave…", target: nil, action: nil)
 
     private var joinActionRow: NSStackView!
@@ -63,6 +64,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private let membersEpochLabel = NSTextField(labelWithString: "")
     private let membersCard = CardContainerView()
     private let membersStack = NSStackView()
+    private let membersStatus = RemoteAccessWindowController.status()
 
     // Hosting toggle
     private let hostingCheckbox = NSButton(
@@ -88,6 +90,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private var lastOfferDeniedLabel: String?
     private var swarmObserver: NSObjectProtocol?
     private weak var activeButton: NSButton?
+    private var busyMemberIDs: Set<String> = []
 
     private init() {
         let window = NSWindow(
@@ -151,12 +154,18 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         relayAddressLabel.isSelectable = true
         relayAddressLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        updateRelayButton.target = self
+        updateRelayButton.action = #selector(updateRelay)
+        updateRelayButton.controlSize = .small
+        updateRelayButton.toolTip = "Update cterm-net on relay over SSH"
+        updateRelayButton.setContentHuggingPriority(.required, for: .horizontal)
+
         removeRelayButton.target = self
         removeRelayButton.action = #selector(confirmRemoveRelay)
         removeRelayButton.controlSize = .small
         removeRelayButton.setContentHuggingPriority(.required, for: .horizontal)
 
-        let relayCardRow = NSStackView(views: [relayDot, relayTag, relayAddressLabel, NSView(), removeRelayButton])
+        let relayCardRow = NSStackView(views: [relayDot, relayTag, relayAddressLabel, NSView(), updateRelayButton, removeRelayButton])
         relayCardRow.orientation = .horizontal
         relayCardRow.alignment = .centerY
         relayCardRow.spacing = 8
@@ -210,6 +219,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             joinStatus,
             membersHeaderRow,
             membersCard,
+            membersStatus,
         ])
 
         let hostingSection = Self.column(spacing: 6, [
@@ -321,6 +331,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         // Configured relay card
         relayCard.isHidden = !hasRelayOrMesh
         relayAddressLabel.stringValue = relayURL ?? "Configured"
+        updateRelayButton.isEnabled = activeButton !== updateRelayButton
         removeRelayButton.title = enrolled ? "Leave…" : "Forget…"
         removeRelayButton.isEnabled = activeButton !== removeRelayButton
 
@@ -331,6 +342,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         if !enrolled {
             joinStatus.stringValue = ""
             joinStatus.isHidden = true
+            membersStatus.stringValue = ""
+            membersStatus.isHidden = true
         }
 
         // Hosting checkbox — never clobber user's click while toggle is in flight
@@ -434,17 +447,36 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 leftCol.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -10),
             ]
             if !isSelf {
-                let kick = NSButton(title: "Kick", target: self, action: #selector(kickMember(_:)))
-                kick.identifier = NSUserInterfaceItemIdentifier(member.id)
-                kick.toolTip = member.label
-                kick.controlSize = .small
-                kick.translatesAutoresizingMaskIntoConstraints = false
-                kick.setContentHuggingPriority(.required, for: .horizontal)
-                row.addSubview(kick)
+                let isBusy = busyMemberIDs.contains(member.id)
+                var actionButtons: [NSView] = []
+                if member.role != "admin" && member.serves {
+                    let update = NSButton(title: "Update", target: self, action: #selector(updateMemberNet(_:)))
+                    update.identifier = NSUserInterfaceItemIdentifier(member.id)
+                    update.toolTip = "Update cterm-net on \(member.label)"
+                    update.controlSize = .small
+                    update.isEnabled = !isBusy
+                    update.setContentHuggingPriority(.required, for: .horizontal)
+                    actionButtons.append(update)
+                }
+                let remove = NSButton(title: "Remove", target: self, action: #selector(removeMember(_:)))
+                remove.identifier = NSUserInterfaceItemIdentifier(member.id)
+                remove.toolTip = member.label
+                remove.controlSize = .small
+                remove.isEnabled = !isBusy
+                remove.setContentHuggingPriority(.required, for: .horizontal)
+                actionButtons.append(remove)
+
+                let actionsRow = NSStackView(views: actionButtons)
+                actionsRow.orientation = .horizontal
+                actionsRow.alignment = .centerY
+                actionsRow.spacing = 6
+                actionsRow.translatesAutoresizingMaskIntoConstraints = false
+                actionsRow.setContentHuggingPriority(.required, for: .horizontal)
+                row.addSubview(actionsRow)
                 constraints.append(contentsOf: [
-                    kick.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -12),
-                    kick.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                    leftCol.trailingAnchor.constraint(lessThanOrEqualTo: kick.leadingAnchor, constant: -8),
+                    actionsRow.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -12),
+                    actionsRow.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                    leftCol.trailingAnchor.constraint(lessThanOrEqualTo: actionsRow.leadingAnchor, constant: -8),
                 ])
             } else {
                 constraints.append(
@@ -588,6 +620,33 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    @objc private func updateRelay() {
+        let savedHost = access.relayAdminHost?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let host: String
+        if savedHost.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "Update Mesh Relay"
+            alert.informativeText = "Enter the SSH host running cterm-relay so cTerm can update cterm-net and restart the relay service."
+            alert.addButton(withTitle: "Update")
+            alert.addButton(withTitle: "Cancel")
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+            field.placeholderString = "SSH host, e.g. devbox-cterm-relay"
+            alert.accessoryView = field
+            alert.window.initialFirstResponder = field
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            let entered = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !entered.isEmpty else { return }
+            host = entered
+        } else {
+            host = savedHost
+        }
+
+        run(updateRelayButton, status: meshSetupStatus) { [access] progress in
+            try await access.upgradeAndRestartRelay(sshHost: host, onStatus: progress)
+            return "Updated relay on \(host)."
+        }
+    }
+
     @objc private func confirmRemoveRelay() {
         let alert = NSAlert()
         let enrolled = access.isSwarmEnabled
@@ -606,7 +665,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             let warning = NSAlert()
             warning.alertStyle = .warning
             warning.messageText = "Forget Without Revoking?"
-            warning.informativeText = "This stops hosting and replaces the local key, but copies of the old key still grant access. Ask another admin to kick this Mac. If this is the last admin you could lose control of the mesh."
+            warning.informativeText = "This stops hosting and replaces the local key, but copies of the old key still grant access. Ask another admin to remove this Mac. If this is the last admin you could lose control of the mesh."
             warning.addButton(withTitle: "Cancel")
             warning.addButton(withTitle: "Forget Without Revoking")
             guard warning.runModal() == .alertSecondButtonReturn else { return }
@@ -744,7 +803,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         Inviter Fingerprint: \(inviterFP)
         This Mac’s Fingerprint: \(localFP)
 
-        Joining grants this Mac Admin authority to admit or kick members and grants reciprocal terminal access to any mesh members that enable hosting.
+        Joining grants this Mac Admin authority to admit or remove members and grants reciprocal terminal access to any mesh members that enable hosting.
         """
         step2.addButton(withTitle: "Cancel")
         step2.addButton(withTitle: "Join")
@@ -771,19 +830,57 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    @objc private func kickMember(_ sender: NSButton) {
+    @objc private func updateMemberNet(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        let member = access.latestSwarmStatus?.members?.first(where: { $0.id == id })
+        let name = member?.label ?? String(id.prefix(12))
+        let peer = MuxPeerHost(
+            id: id,
+            name: name,
+            addrs: member?.addrs ?? [],
+            sshHost: access.savedSshHost(for: id)
+        )
+        busyMemberIDs.insert(id)
+        refreshMembersOnly()
+        setStatus(membersStatus, "Updating cterm-net on \(name)…")
+        Task {
+            let result: String
+            do {
+                try await access.upgradeAndRestartPeerNet(peer)
+                result = "Updated cterm-net on \(name)."
+            } catch {
+                result = error.localizedDescription
+            }
+            busyMemberIDs.remove(id)
+            refreshMembersOnly()
+            setStatus(membersStatus, result)
+        }
+    }
+
+    @objc private func removeMember(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
         let name = sender.toolTip ?? String(id.prefix(12))
         let alert = NSAlert()
-        alert.messageText = "Kick “\(name)” from the Mesh?"
+        alert.messageText = "Remove “\(name)” from the Mesh?"
         alert.informativeText = "This permanently revokes \(name)’s cterm-net identity (\(RemoteAccess.fingerprint(id))) across every node in the mesh—even if it is currently offline—so no future cterm-net connections can be made to or from it. It does not undo commands previously run via shell access."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Kick")
+        alert.addButton(withTitle: "Remove")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        run(sender, status: joinStatus) { [access] _ in
-            _ = try await access.kickMember(id: id)
-            return "Kicked \(name) from the mesh."
+        busyMemberIDs.insert(id)
+        refreshMembersOnly()
+        setStatus(membersStatus, "Removing \(name)…")
+        Task {
+            let result: String
+            do {
+                _ = try await access.kickMember(id: id)
+                result = "Removed \(name) from the mesh."
+            } catch {
+                result = error.localizedDescription
+            }
+            busyMemberIDs.remove(id)
+            refreshMembersOnly()
+            setStatus(membersStatus, result)
         }
     }
 
