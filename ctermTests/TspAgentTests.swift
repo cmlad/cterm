@@ -569,4 +569,81 @@ final class TspAgentTests: XCTestCase {
 
         window.contentView = nil
     }
+
+    @MainActor
+    func testModalOverlayDismissesOnOutsideClickAndIgnoresInsideClick() throws {
+        let (view, session) = makeView(#"""
+        ["add","u1","main",null,{"id":"u1","k":"md","p":{"text":"Prompt"}}],
+        ["add","jobs","layer",null,{"id":"jobs","k":"overlay","p":{"modal":true,"anchor":"center","size":"lg"},"c":[
+          {"id":"jobs/title","k":"text","p":{"text":"Final Waves 7 and 8"}}
+        ]}]
+        """#, width: 900, height: 700)
+        events.removeAll()
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 900, height: 700),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+        defer { window.contentView = nil }
+
+        func makeMouseDown(at point: NSPoint) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: point,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1
+            )!
+        }
+
+        let overlayView = try XCTUnwrap(view.layerHost.subviews.first)
+        let insideRect = overlayView.convert(overlayView.bounds, to: nil)
+        let insidePadPt = NSPoint(x: insideRect.minX + 2, y: insideRect.minY + 2)
+        let outsidePt = NSPoint(x: 8, y: 8)
+
+        // 1. Clicking non-interactive space inside the modal overlay must not dismiss it,
+        //    even when `mouseDown` bubbles up the responder chain to `layerHost`.
+        let insideHit = view.hitTest(view.convert(insidePadPt, from: nil))
+        XCTAssertNotNil(insideHit)
+        XCTAssertFalse(insideHit === view.layerHost)
+        overlayView.mouseDown(with: makeMouseDown(at: insidePadPt))
+        XCTAssertTrue(events.isEmpty, "inside click should not dismiss overlay, got \(events)")
+
+        // 2. Clicking the backdrop outside the modal overlay sends Esc (0x1B).
+        let outsideHit = view.hitTest(view.convert(outsidePt, from: nil))
+        XCTAssertTrue(outsideHit === view.layerHost)
+        outsideHit?.mouseDown(with: makeMouseDown(at: outsidePt))
+        XCTAssertEqual(events, ["\u{1B}"])
+
+        // 3. Modal overlay with an esc action in `actions` dispatches that action instead of raw Esc.
+        send(session, view, seq: 2, #"""
+        ["del","jobs"],
+        ["add","ov2","layer",null,{"id":"ov2","k":"overlay","p":{"modal":true,"actions":[{"id":"jobs.close","keys":["esc"]}]},"c":[
+          {"id":"ov2/t","k":"text","p":{"text":"Jobs"}}
+        ]}]
+        """#)
+        events.removeAll()
+        view.layerHost.mouseDown(with: makeMouseDown(at: outsidePt))
+        XCTAssertEqual(events.count, 1)
+        XCTAssertTrue(events[0].contains(#""act":"jobs.close""#), "expected jobs.close, got \(events[0])")
+
+        // 4. Explicit `actions.outside: false` opts out of outside-click dismissal.
+        send(session, view, seq: 3, #"""
+        ["del","ov2"],
+        ["add","ov3","layer",null,{"id":"ov3","k":"overlay","p":{"modal":true,"actions":{"outside":false}},"c":[
+          {"id":"ov3/t","k":"text","p":{"text":"Locked"}}
+        ]}]
+        """#)
+        events.removeAll()
+        view.layerHost.mouseDown(with: makeMouseDown(at: outsidePt))
+        XCTAssertTrue(events.isEmpty, "explicit outside:false should not dismiss, got \(events)")
+    }
 }

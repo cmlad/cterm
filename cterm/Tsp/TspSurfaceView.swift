@@ -2709,16 +2709,25 @@ final class TspSurfaceView: NSView {
             layerHost.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.52).cgColor
         }
 
-        // Wire outside-click action from topmost overlay if present.
-        if let top = visibleChildren.last {
-            if let outsideAct = top.props["actions"]?["outside"]?.stringValue {
+        // Wire outside-click dismissal from topmost modal overlay.
+        if let top = visibleChildren.last(where: { TspSession.isModalOverlayNode($0) }) ?? visibleChildren.last {
+            if let outsideProp = top.props["actions"]?["outside"] {
+                if let outsideAct = outsideProp.stringValue, !outsideAct.isEmpty {
+                    layerHost.onOutsideClick = { [weak self] in
+                        self?.session.sendAction(surfaceId: surface.id, nodeId: top.id, rawAction: outsideAct)
+                    }
+                }
+            } else if let escAct = Self.escapeAction(for: top) {
                 layerHost.onOutsideClick = { [weak self] in
-                    self?.session.sendAction(surfaceId: surface.id, nodeId: top.id, rawAction: outsideAct)
+                    self?.session.sendAction(surfaceId: surface.id, nodeId: top.id, rawAction: escAct)
                 }
             } else if top.kind == "picker" {
-                let closeAct = Self.pickerCloseAction(for: top)
                 layerHost.onOutsideClick = { [weak self] in
-                    self?.session.sendAction(surfaceId: surface.id, nodeId: top.id, rawAction: closeAct)
+                    self?.session.sendAction(surfaceId: surface.id, nodeId: top.id, rawAction: "close")
+                }
+            } else if TspSession.isModalOverlayNode(top) {
+                layerHost.onOutsideClick = { [weak self] in
+                    self?.session.sendRawPty(Data([0x1B]))
                 }
             }
         }

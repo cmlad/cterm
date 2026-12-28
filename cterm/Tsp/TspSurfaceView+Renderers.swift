@@ -3377,7 +3377,7 @@ extension TspSurfaceView {
         return wrapper
     }
 
-    static func pickerCloseAction(for node: TspNode) -> String {
+    static func escapeAction(for node: TspNode) -> String? {
         for act in node.props["actions"]?.arrayValue ?? [] {
             let keys = act["keys"]?.arrayValue?.compactMap(\.stringValue) ?? []
             if keys.contains(where: { $0.lowercased() == "esc" || $0.lowercased() == "escape" }),
@@ -3385,7 +3385,11 @@ extension TspSurfaceView {
                 return id
             }
         }
-        return "close"
+        return nil
+    }
+
+    static func pickerCloseAction(for node: TspNode) -> String {
+        escapeAction(for: node) ?? "close"
     }
 
     func buildPicker(

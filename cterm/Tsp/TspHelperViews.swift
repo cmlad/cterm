@@ -614,9 +614,10 @@ final class TspLayerHostView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        if hasInteractiveLayerContent && isModal {
-            onOutsideClick?()
-        }
+        guard hasInteractiveLayerContent && isModal else { return }
+        let local = convert(event.locationInWindow, from: nil)
+        guard !subviews.contains(where: { !$0.isHidden && $0.frame.contains(local) }) else { return }
+        onOutsideClick?()
     }
 }
 /// Compact top-right copy button for fenced code blocks with hover tint and checkmark feedback.
