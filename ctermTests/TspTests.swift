@@ -4572,10 +4572,56 @@ f;{"sf":"s:1","s":1,"ops":[
         view.handleFieldEditorSelectionChanged(editor)
         XCTAssertEqual(pb.string(forType: .string), "First answer paragraph.\n\nSecond answer paragraph.")
 
-        // 4. Clicking copy-message populates pasteboard immediately from the user prompt card.
+        // 4. Real mouseDown hit-test on copyBox triggers copy-answer and swaps icon to checkmark.
+        pb.clearContents()
+        pb.setString("SENTINEL2", forType: .string)
+        let copyCenterInWindow = copyBox.convert(NSPoint(x: copyBox.bounds.midX, y: copyBox.bounds.midY), to: nil)
+        let hitView = view.hitTest(view.convert(copyCenterInWindow, from: nil))
+        XCTAssertTrue(hitView === copyBox, "Clicking copy button must hit TspInteractiveBox, got \(String(describing: hitView))")
+        let clickEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: copyCenterInWindow,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1.0
+        ))
+        hitView?.mouseDown(with: clickEvent)
+        XCTAssertEqual(pb.string(forType: .string), "First answer paragraph.\n\nSecond answer paragraph.")
+        let iconView = copyBox.subviews.first?.subviews.first as? NSImageView
+        XCTAssertEqual(iconView?.contentTintColor, TspPalette.success)
+
+        // 5. Clicking copy-message populates pasteboard immediately from the user prompt card.
         let userCopyNode = try XCTUnwrap(surface.document.node("main/1/tools/copy"))
         view.performAction("copy-message", node: userCopyNode, surface: surface, event: nil, sourceView: nil)
         XCTAssertEqual(pb.string(forType: .string), "User prompt text")
+
+        // 6. Full markdown extraction preserves fenced code blocks, tables, sections, and rewound turns.
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":2,"ops":[
+          ["add","main/3","main",null,{"id":"main/3","k":"col","p":{"role":"omp.assistant.rewound"},"c":[
+            {"id":"main/3/md","k":"md","p":{"text":"Intro with **bold**."}},
+            {"id":"main/3/code","k":"code","p":{"lang":"swift","text":"let x = 1"}},
+            {"id":"main/3/tbl","k":"table","p":{"cols":["A","B"],"rows":[["1","2"]]}},
+            {"id":"main/3/sec","k":"section","p":{"title":"Notes"},"c":[
+              {"id":"main/3/sec/t","k":"md","p":{"text":"Detail line."}}
+            ]},
+            {"id":"main/3/rewound","k":"badge","p":{"role":"omp.assistant.rewound-tag","text":"rewound"}},
+            {"id":"main/3/turn-usage","k":"row","p":{"role":"omp.turn.usage"},"c":[
+              {"id":"main/3/turn-usage/copy","k":"icon","p":{"name":"copy","role":"omp.turn.copy","actions":{"click":"copy-answer"}}}
+            ]}
+          ]}]
+        ]}
+        """#.utf8))
+        let rewoundCopyNode = try XCTUnwrap(surface.document.node("main/3/turn-usage/copy"))
+        let richMarkdown = TspTextFormatter.copyMarkdown(forAction: "copy-answer", node: rewoundCopyNode, in: surface.document)
+        XCTAssertEqual(
+            richMarkdown,
+            "Intro with **bold**.\n\n```swift\nlet x = 1\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n**Notes**\n\nDetail line."
+        )
     }
 
     func testLazyPerChildRestoreBeforeAnchorAndDaemonSearch() throws {

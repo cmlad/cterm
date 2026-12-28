@@ -1504,6 +1504,7 @@ struct TspIosTurnMetaRowView: View {
     let session: TspSession
     let isBusy: Bool
     var widgetState: TspIosWidgetState? = nil
+    @State private var copiedNodeIDs: Set<String> = []
 
     private static func isSeparator(_ child: TspNode) -> Bool {
         guard child.kind == "text" else { return false }
@@ -1563,11 +1564,24 @@ struct TspIosTurnMetaRowView: View {
                 } else if child.kind == "icon" {
                     if let name = child.props["name"]?.stringValue,
                        let sym = TspPalette.symbolName(forIcon: name) {
-                        let iconImg = Image(systemName: sym)
+                        let isCopied = copiedNodeIDs.contains(child.id)
+                        let iconImg = Image(systemName: isCopied ? "checkmark" : sym)
                             .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(metaColor)
+                            .foregroundStyle(isCopied ? TspIosPalette.success : metaColor)
                         if let clickAction, !clickAction.isEmpty {
                             Button {
+                                if clickAction == "copy-answer"
+                                    || clickAction == "copy-message"
+                                    || clickAction == "btw-copy"
+                                    || clickAction == "copy" {
+                                    if let md = TspTextFormatter.copyMarkdown(forAction: clickAction, node: child, in: document) {
+                                        UIPasteboard.general.string = md
+                                    }
+                                    copiedNodeIDs.insert(child.id)
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                                        copiedNodeIDs.remove(child.id)
+                                    }
+                                }
                                 session.sendAction(surfaceId: surfaceID, nodeId: child.id, rawAction: clickAction)
                             } label: {
                                 iconImg

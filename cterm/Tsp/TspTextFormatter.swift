@@ -2450,4 +2450,191 @@ extension TspTextFormatter {
         out.addAttribute(.tspToolTip, value: "[INFERENCE]", range: NSRange(location: 0, length: out.length))
         return out
     }
+
+    // MARK: - Full-Response Markdown Extraction
+
+    /// Extracts the full markdown text for `copy-answer`, `copy-message`, `btw-copy`, or `copy`
+    /// directly from a `TspDocument` so clicking a response/message copy button populates the
+    /// clipboard synchronously with complete markdown (including fenced code blocks, diffs,
+    /// tables, and sections) while excluding thinking, tool chrome, and usage metadata.
+    static func copyMarkdown(forAction actionName: String, node: TspNode, in doc: TspDocument) -> String? {
+        let liveNode = doc.node(node.id) ?? node
+        if let direct = liveNode.props["text"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !direct.isEmpty {
+            return direct
+        }
+
+        func findAncestor(matching predicate: (TspNode) -> Bool) -> TspNode? {
+            var cur: TspNode? = liveNode
+            while let candidate = cur {
+                if predicate(candidate) { return candidate }
+                cur = candidate.parentId.flatMap { doc.node($0) }
+            }
+            return nil
+        }
+
+        let effectiveAction: String
+        if actionName == "copy" {
+            if liveNode.role == "omp.turn.copy" {
+                effectiveAction = "copy-answer"
+            } else if liveNode.role == "omp.user.tool" {
+                effectiveAction = "copy-message"
+            } else {
+                effectiveAction = actionName
+            }
+        } else {
+            effectiveAction = actionName
+        }
+
+        let container: TspNode?
+        switch effectiveAction {
+        case "copy-answer":
+            container = findAncestor {
+                $0.role == "omp.assistant" || $0.role == "omp.assistant.rewound"
+            } ?? findAncestor { $0.role?.hasPrefix("omp.btw") == true || $0.kind == "card" }
+        case "copy-message":
+            container = findAncestor {
+                $0.role == "omp.user" || $0.role == "omp.user.synthetic" || $0.props["tone"]?.stringValue == "user"
+            }
+        case "btw-copy":
+            container = findAncestor { $0.kind == "card" || ($0.role?.hasPrefix("omp.btw") == true) }
+        default:
+            container = nil
+        }
+        guard let container else { return nil }
+
+        var parts: [String] = []
+        collectMarkdown(from: container, in: doc, into: &parts)
+        let joined = parts.joined(separator: "\n\n")
+        return joined.isEmpty ? nil : joined
+    }
+
+    private static func fencedCodeBlock(_ body: String, language: String = "") -> String {
+        let trimmed = body.trimmingCharacters(in: .newlines)
+        guard !trimmed.isEmpty else { return "" }
+        var fence = "```"
+        while trimmed.contains(fence) {
+            fence += "`"
+        }
+        let lang = language.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(fence)\(lang)\n\(trimmed)\n\(fence)"
+    }
+
+    private static func markdownTable(from node: TspNode) -> String? {
+        let headerValues = node.props["cols"]?.arrayValue
+            ?? node.props["columns"]?.arrayValue
+            ?? node.props["headers"]?.arrayValue
+            ?? []
+        let headers: [String] = headerValues.map { col in
+            if let s = col.stringValue { return s }
+            if let obj = col.objectValue {
+                return obj["label"]?.textValue ?? obj["title"]?.textValue ?? obj["text"]?.textValue ?? ""
+            }
+            return col.textValue ?? ""
+        }
+        let rowValues = node.props["rows"]?.arrayValue ?? []
+        let rows: [[String]] = rowValues.compactMap { rowVal in
+            guard let cells = rowVal.arrayValue else { return nil }
+            return cells.map { $0.textValue ?? "" }
+        }
+        let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
+        guard colCount > 0 else { return nil }
+
+        func escapeCell(_ raw: String) -> String {
+            raw.replacingOccurrences(of: "|", with: "\\|")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespaces)
+        }
+        func formatRow(_ cells: [String]) -> String {
+            let padded = (0..<colCount).map { idx in
+                escapeCell(idx < cells.count ? cells[idx] : "")
+            }
+            return "| " + padded.joined(separator: " | ") + " |"
+        }
+
+        var lines: [String] = []
+        let effectiveHeaders = headers.isEmpty ? Array(repeating: "", count: colCount) : headers
+        lines.append(formatRow(effectiveHeaders))
+        lines.append("| " + Array(repeating: "---", count: colCount).joined(separator: " | ") + " |")
+        for row in rows {
+            lines.append(formatRow(row))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func plainText(of node: TspNode) -> String {
+        if let spans = node.props["spans"]?.arrayValue, !spans.isEmpty {
+            return spans.compactMap { $0["t"]?.stringValue }.joined()
+        }
+        return node.props["text"]?.stringValue ?? ""
+    }
+
+    private static func collectMarkdown(from current: TspNode, in doc: TspDocument, into parts: inout [String]) {
+        for cid in current.children {
+            guard let child = doc.node(cid), !child.isHidden else { continue }
+            if let role = child.role,
+               role == "omp.turn.usage"
+                || role == "omp.turn.copy"
+                || role == "omp.user.tools"
+                || role == "omp.user.tool"
+                || role == "omp.user.time"
+                || role == "omp.user.images"
+                || role == "omp.error.actions"
+                || role == "omp.assistant.rewound-tag"
+                || role == "omp.btw.copied"
+                || role.hasPrefix("omp.assistant.request")
+                || role.hasPrefix("omp.thinking")
+                || role.hasPrefix("omp.tool") {
+                continue
+            }
+            switch child.kind {
+            case "md":
+                let text = (child.props["text"]?.stringValue ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { parts.append(text) }
+            case "text":
+                let text = plainText(of: child)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { parts.append(text) }
+            case "code":
+                let body = child.props["text"]?.stringValue ?? ""
+                let lang = child.props["lang"]?.stringValue ?? ""
+                let fenced = fencedCodeBlock(body, language: lang)
+                if !fenced.isEmpty { parts.append(fenced) }
+            case "shell":
+                let cmd = child.props["cmd"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let out = child.props["text"]?.stringValue?.trimmingCharacters(in: .newlines) ?? ""
+                let combined = [cmd.isEmpty ? nil : "$ \(cmd)", out.isEmpty ? nil : out]
+                    .compactMap { $0 }
+                    .joined(separator: "\n")
+                let fenced = fencedCodeBlock(combined, language: "sh")
+                if !fenced.isEmpty { parts.append(fenced) }
+            case "diff":
+                let body: String
+                if let text = child.props["text"]?.stringValue, !text.isEmpty {
+                    body = text
+                } else if let lines = child.props["lines"]?.arrayValue {
+                    body = lines.compactMap(\.textValue).joined(separator: "\n")
+                } else {
+                    body = ""
+                }
+                let fenced = fencedCodeBlock(body, language: "diff")
+                if !fenced.isEmpty { parts.append(fenced) }
+            case "table":
+                if let table = markdownTable(from: child) {
+                    parts.append(table)
+                }
+            case "section":
+                if let title = child.props["title"]?.textValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !title.isEmpty {
+                    parts.append("**\(title)**")
+                }
+                collectMarkdown(from: child, in: doc, into: &parts)
+            case "col", "row", "card", "scroll":
+                collectMarkdown(from: child, in: doc, into: &parts)
+            default:
+                continue
+            }
+        }
+    }
 }
