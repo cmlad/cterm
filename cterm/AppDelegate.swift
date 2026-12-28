@@ -384,12 +384,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
-    @IBAction func disconnectFromServer(_ sender: Any?) {
-        guard let controller = keyTerminalWindowController,
-              controller.session.remoteHost != nil else { return }
-        controller.session.detachAndClose()
-    }
-
     /// File-menu restart: the key window's remote server when it has one, else the local server.
     @IBAction func restartServer(_ sender: Any?) {
         guard let session = keyTerminalWindowController?.session, let host = session.remoteHost else {
@@ -670,14 +664,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 : "Restart Net Server…"
             return RemoteAccess.shared.canRestartNetServer
         }
-        if menuItem.action == #selector(disconnectFromServer(_:)) {
-            if let host = keyTerminalWindowController?.session.remoteHost {
-                menuItem.title = "Disconnect from \(host)"
-                return true
-            }
-            menuItem.title = "Disconnect from Server"
-            return false
-        }
         guard menuItem.action == #selector(closePaneOrWindow(_:)) else { return true }
         if let controller = NSApp.keyWindow?.windowController as? TerminalWindowController {
             menuItem.title = "Close Pane"
@@ -851,8 +837,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let connectItem = fileMenu.addItem(withTitle: "Connect to Server…", action: #selector(connectToServer(_:)), keyEquivalent: "k")
         connectItem.keyEquivalentModifierMask = [.command, .shift]
         connectItem.target = self
-        let disconnectItem = fileMenu.addItem(withTitle: "Disconnect from Server", action: #selector(disconnectFromServer(_:)), keyEquivalent: "")
-        disconnectItem.target = self
         let remoteAccessItem = fileMenu.addItem(withTitle: "Configure Mesh…", action: #selector(showRemoteAccess(_:)), keyEquivalent: "")
         remoteAccessItem.target = self
         fileMenu.addItem(.separator())

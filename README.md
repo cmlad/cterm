@@ -90,7 +90,7 @@ To connect from macOS `cterm.app`:
 1. Choose **File → Connect to Server…** (`⇧⌘K`) and pick a recently connected host or one from `~/.ssh/config` (or type any `hostname` / `user@host`), or launch with `--ssh <host>`.
 2. `cterm` connects via `/usr/bin/ssh` (honoring `~/.ssh/config`, keys, `ProxyJump`, and Tailscale SSH), installs or updates `~/.local/bin/cterm-mux` on the remote host automatically when needed, starts the remote multiplexer, and opens a single remote window labeled `[host]`.
 3. cterm never stops a running remote multiplexer. When it runs an older build than the app ships, the tab bar shows `host *`; **File → Restart Server on host to Update…** (which ends that host's sessions) switches it to the installed build.
-4. Closing that remote window or choosing **File → Disconnect from Server** detaches cleanly without terminating remote sessions. On Linux hosts with `systemd-logind` (`KillUserProcesses=yes`), enable lingering once (`loginctl enable-linger "$USER"`) so detached sessions survive SSH logout.
+4. Closing that remote window detaches cleanly without terminating remote sessions. On Linux hosts with `systemd-logind` (`KillUserProcesses=yes`), enable lingering once (`loginctl enable-linger "$USER"`) so detached sessions survive SSH logout.
 
 Manual OpenSSH Unix-socket forwarding against `cterm-mux serve` + `--mux-socket` remains supported as well.
 
