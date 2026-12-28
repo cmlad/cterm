@@ -22,6 +22,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private var isScreen: Bool = false
     private var isCaretAnchored: Bool = false
     private var isSnug: Bool = false
+    private var rowInsetX: CGFloat = 16
     private var fitsContent = false
     private var isQuestion = false
     private var closeAction: String = "close"
@@ -326,8 +327,8 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         bodyView.addSubview(tableScroll)
         bodyView.addSubview(emptyLabel)
         NSLayoutConstraint.activate([
-            emptyLabel.leadingAnchor.constraint(equalTo: bodyView.leadingAnchor, constant: 18),
-            emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: bodyView.trailingAnchor, constant: -18),
+            emptyLabel.leadingAnchor.constraint(equalTo: bodyView.leadingAnchor, constant: 16),
+            emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: bodyView.trailingAnchor, constant: -16),
             emptyLabel.topAnchor.constraint(equalTo: bodyView.topAnchor, constant: 16),
         ])
 
@@ -336,7 +337,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         footerBar.orientation = .horizontal
         footerBar.alignment = .centerY
         footerBar.spacing = 8
-        footerBar.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
+        footerBar.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
         footerBar.setClippingResistancePriority(.init(1), for: .horizontal)
         footerBar.setContentHuggingPriority(.required, for: .vertical)
 
@@ -616,6 +617,11 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         headerStack.edgeInsets = !anyHeaderVisible
             ? NSEdgeInsets()
             : (newIsCaret ? NSEdgeInsets(top: 8, left: 10, bottom: 7, right: 10) : NSEdgeInsets(top: 12, left: 16, bottom: 10, right: 16))
+        let newRowInsetX: CGFloat = !newIsCaret
+            ? 16
+            : (anyHeaderVisible ? 10 : TspOptionMenuStyle.rowInsetX)
+        let rowInsetChanged = (newRowInsetX != rowInsetX)
+        rowInsetX = newRowInsetX
 
         // 4. Footer actions (rebuild only when changed)
         let actionDefs = node.props["actions"]?.arrayValue ?? []
@@ -714,6 +720,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             || (newColumns != lastColumnsProp)
             || (lastSans != sans)
             || snugChanged
+            || rowInsetChanged
 
         lastSans = sans
         let oldSelected = selectedVal
@@ -860,14 +867,14 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         case let .group(label, count):
             let cell = (tableView.makeView(withIdentifier: Self.groupCellId, owner: self) as? TspPickerGroupCell)
                 ?? TspPickerGroupCell(identifier: Self.groupCellId)
-            cell.configure(text: count.map { "\(label) · \($0)" } ?? label, sans: sans)
+            cell.configure(text: count.map { "\(label) · \($0)" } ?? label, sans: sans, insetX: rowInsetX)
             return cell
 
         case let .item(itemId, item, _):
             let cell = (tableView.makeView(withIdentifier: Self.rowCellId, owner: self) as? TspPickerRowCell)
                 ?? TspPickerRowCell(identifier: Self.rowCellId)
             let isSelected = (selectedVal == itemId) || (item["selected"]?.boolValue == true)
-            cell.configure(item: item, columns: columns, sans: sans, isSelected: isSelected, snug: isSnug)
+            cell.configure(item: item, columns: columns, sans: sans, isSelected: isSelected, snug: isSnug, insetX: rowInsetX)
             return cell
         }
     }
@@ -900,6 +907,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
 @MainActor
 private final class TspPickerGroupCell: NSView {
     private let label = NSTextField(labelWithString: "")
+    private var insetX: CGFloat = 16
 
     override var isFlipped: Bool { true }
 
@@ -920,7 +928,8 @@ private final class TspPickerGroupCell: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    func configure(text: String, sans: Bool) {
+    func configure(text: String, sans: Bool, insetX: CGFloat) {
+        self.insetX = insetX
         label.font = TspPalette.bodyFont(sans: sans, size: 11.5)
         label.textColor = TspPalette.dim
         label.stringValue = text
@@ -929,10 +938,11 @@ private final class TspPickerGroupCell: NSView {
 
     override func layout() {
         super.layout()
+        let textX = insetX + 8
         label.frame = NSRect(
-            x: TspOptionMenuStyle.contentLeftPadding,
+            x: textX,
             y: 7,
-            width: max(0, bounds.width - TspOptionMenuStyle.contentLeftPadding * 2),
+            width: max(0, bounds.width - textX * 2),
             height: 16
         )
     }
@@ -952,6 +962,7 @@ private final class TspPickerRowCell: NSView {
     private var hasFacts = false
     private var hasDetail = false
     private var isSnug = false
+    private var insetX: CGFloat = 16
     private var currentIconName: String?
 
     override var isFlipped: Bool { true }
@@ -1008,8 +1019,9 @@ private final class TspPickerRowCell: NSView {
         }
     }
 
-    func configure(item: TspValue, columns: [String], sans: Bool, isSelected: Bool, snug: Bool = false) {
+    func configure(item: TspValue, columns: [String], sans: Bool, isSelected: Bool, snug: Bool = false, insetX: CGFloat = 16) {
         isSnug = snug
+        self.insetX = insetX
         currentIconName = item["icon"]?.stringValue
         setSelected(isSelected)
 
@@ -1107,7 +1119,6 @@ private final class TspPickerRowCell: NSView {
         super.layout()
         let w = bounds.width
         let h = bounds.height
-        let insetX: CGFloat = isSnug ? TspOptionMenuStyle.rowInsetX : 8
         highlightBox.frame = NSRect(x: insetX, y: 1, width: max(0, w - insetX * 2), height: max(0, h - 2))
         selectionBar.frame = NSRect(x: insetX, y: 6, width: TspOptionMenuStyle.selectionBarWidth, height: max(0, h - 12))
 

@@ -228,6 +228,53 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tsp_picker_overlay", view: view, window: window)
     }
 
+    func testSnapshotTspModelPickerSnugPopup() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:mpop","mode":"inline","title":"omp"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:mpop","s":1,"ops":[
+          ["add","main","s:mpop",null,{"id":"main","k":"col"}],
+          ["add","layer","s:mpop",null,{"id":"layer","k":"col"}],
+          ["add","p1","layer",null,{"id":"p1","k":"picker","p":{
+            "density":"snug",
+            "noun":"models",
+            "total":549,
+            "placeholder":"Search, @ for roles...",
+            "query":"",
+            "selected":"m1",
+            "columns":[{"id":"speed"},{"id":"price"}],
+            "tabs":[
+              {"id":"anthropic","label":"Anthropic","count":23},
+              {"id":"vertex","label":"Google Vertex AI","count":43},
+              {"id":"openai","label":"OpenAI","count":18}
+            ],
+            "order":[
+              {"group":"recent","label":"Recent","count":18},
+              "m1","m2","m3"
+            ],
+            "items":[
+              {"id":"m1","label":"Gemini 4 Neon","mono":true,"facts":{"speed":"59 · 73","price":"$3·15"}},
+              {"id":"m2","label":"Gemini Helium","mono":true,"facts":{"speed":"55 · 108","price":"$1.5·7.5"}},
+              {"id":"m3","label":"GPT-6.2 Sol","mono":true,"facts":{"speed":"54 · 62","price":"$2·10"}}
+            ],
+            "actions":[
+              {"id":"roles","label":"Task / Main","keys":["alt p"]}
+            ]
+          }}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 860, height: 560, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_model_picker_snug_popup", view: view, window: window)
+    }
+
     /// omp's secret-paste prompt: the masked value (head · censor · tail mono runs in a gapless row)
     /// reads as one token, not three words split by the row's default gap.
     func testSnapshotTspSecretPasteValueIsOneToken() throws {
