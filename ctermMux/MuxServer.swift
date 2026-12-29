@@ -1407,7 +1407,17 @@ nonisolated final class MuxServer: @unchecked Sendable {
             candidate.lazyTspStates.removeValue(forKey: paneID)
             return sendLazyTspUnit(paneID: paneID, updates: [update], to: candidate)
         }
-        if case .blob = kind { return false }
+        if case .blob(let blobID) = kind {
+            guard state.stale == nil,
+                  state.activeTransfer?.needsHeader != true,
+                  !state.sentBlobIDs.contains(blobID),
+                  pane.tspClientNeedsBlob(blobID, loadedChatChildIDs: state.loadedChildIDs) else {
+                return false
+            }
+            let blobUpdates = pane.tspLazyBlobUpdates(for: [blobID], sentBlobIDs: &state.sentBlobIDs)
+            guard !blobUpdates.isEmpty else { return false }
+            return sendLazyTspUnit(paneID: paneID, updates: blobUpdates, to: candidate)
+        }
         if case .open(chat: true) = kind {
             cancelLazyTspTransfer(paneID: paneID, state: state, for: candidate)
             debounceLazyTspReplay(paneID: paneID, state: state, for: candidate)

@@ -603,6 +603,32 @@ final class TspDocument {
         return result
     }
 
+    /// Whether `id` (lowercased 64-char hex) is referenced by any non-`main` node (`dock`, `layer`,
+    /// root) or any `main` child currently loaded on a lazy client.
+    func referencesBlob(_ id: String, loadedMainChildIDs: Set<String>) -> Bool {
+        func contains(_ value: TspValue) -> Bool {
+            switch value {
+            case .string(let string):
+                return string.count == 64 && string.lowercased() == id
+            case .array(let values):
+                return values.contains(where: contains)
+            case .object(let values):
+                return values.values.contains(where: contains)
+            case .null, .bool, .number:
+                return false
+            }
+        }
+        for node in nodes.values {
+            guard node.props.values.contains(where: contains) else { continue }
+            if let mainChildID = topLevelMainChildID(of: node.id) {
+                if loadedMainChildIDs.contains(mainChildID) { return true }
+            } else {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Evict oldest settled direct children of `main` until `totalEstimatedBytes <= budgetBytes` (§6.3).
     func evictSettledMainChildren(budgetBytes: Int) -> [String] {
         guard totalEstimatedBytes > budgetBytes, let main = nodes["main"] else { return [] }

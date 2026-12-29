@@ -3006,22 +3006,32 @@ extension TspSurfaceView {
 
     func resolvedImage(for node: TspNode) -> NSImage? {
         if let blobId = node.props["blob"]?.stringValue, !blobId.isEmpty {
-            if let cached = blobImageCache[blobId] {
+            let key = blobId.lowercased()
+            if let cached = blobImageCache[key] {
                 return cached
             }
-            if let data = session.blobData(for: blobId),
+            if let data = session.blobData(for: key),
                let image = NSImage(data: data),
                image.isValid {
-                blobImageCache[blobId] = image
+                blobImageCache[key] = image
                 return image
             }
         }
-        if let path = node.props["href"]?.stringValue ?? node.props["path"]?.stringValue,
-           !path.isEmpty,
-           path.hasPrefix("/"),
-           let image = NSImage(contentsOfFile: path),
-           image.isValid {
-            return image
+        if let rawPath = node.props["href"]?.stringValue ?? node.props["path"]?.stringValue,
+           !rawPath.isEmpty {
+            let filePath: String?
+            if rawPath.hasPrefix("/") {
+                filePath = rawPath
+            } else if rawPath.hasPrefix("file://"), let url = URL(string: rawPath), url.isFileURL {
+                filePath = url.path
+            } else {
+                filePath = nil
+            }
+            if let filePath,
+               let image = NSImage(contentsOfFile: filePath),
+               image.isValid {
+                return image
+            }
         }
         return nil
     }

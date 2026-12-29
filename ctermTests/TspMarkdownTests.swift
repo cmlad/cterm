@@ -274,6 +274,75 @@ final class TspMarkdownTests: XCTestCase {
         XCTAssertNil(editor.textLayoutManager)
     }
 
+    func testPointerCursorForLinksTextAndEmptySpace() throws {
+        let session = TspSession(writePty: { _ in })
+        let surface = TspSurfaceView(session: session)
+        surface.frame = NSRect(x: 0, y: 0, width: 600, height: 240)
+        surface.isHidden = false
+        surface.setOccluded(false)
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView?.addSubview(surface)
+
+        let text = TspTextFormatter.inlineMarkdown("see [docs](https://fal.ai) now", sans: true, size: 13, weight: .regular, color: TspPalette.fg)
+        let label = TspSelectableLabel(labelWithAttributedString: text)
+        label.isSelectable = true
+        label.allowsEditingTextAttributes = true
+        label.frame = NSRect(x: 20, y: 120, width: 500, height: 24)
+        surface.addSubview(label)
+        surface.layoutSubtreeIfNeeded()
+
+        // Measure exact link and text positions via a temporary layout matching the label cell.
+        let storage = NSTextStorage(attributedString: text)
+        let lm = NSLayoutManager()
+        lm.usesFontLeading = false
+        let tc = NSTextContainer(containerSize: NSSize(width: label.bounds.width, height: .greatestFiniteMagnitude))
+        tc.lineFragmentPadding = 2
+        lm.addTextContainer(tc)
+        storage.addLayoutManager(lm)
+        lm.ensureLayout(for: tc)
+        let titleRect = label.cell!.titleRect(forBounds: label.bounds)
+
+        let plainGlyph = lm.glyphRange(forCharacterRange: NSRange(location: 0, length: 3), actualCharacterRange: nil)
+        let plainRect = lm.boundingRect(forGlyphRange: plainGlyph, in: tc).offsetBy(dx: titleRect.minX, dy: titleRect.minY)
+        let linkStart = ("see " as NSString).length
+        let linkGlyph = lm.glyphRange(forCharacterRange: NSRange(location: linkStart, length: 4), actualCharacterRange: nil)
+        let linkRect = lm.boundingRect(forGlyphRange: linkGlyph, in: tc).offsetBy(dx: titleRect.minX, dy: titleRect.minY)
+
+        let onPlain = label.convert(NSPoint(x: plainRect.midX, y: plainRect.midY), to: nil)
+        let onLink = label.convert(NSPoint(x: linkRect.midX, y: linkRect.midY), to: nil)
+        let onLabelEmptyRight = label.convert(NSPoint(x: label.bounds.maxX - 10, y: titleRect.midY), to: nil)
+        let onBackground = surface.convert(NSPoint(x: 10, y: 20), to: nil)
+
+        // Idle label: link -> pointingHand, text -> iBeam, empty space in label -> arrow, background -> arrow.
+        surface.updatePointerHover(atWindowPoint: onLink)
+        XCTAssertTrue(surface.lastPointerCursor === NSCursor.pointingHand, "hovering link must use pointingHand")
+
+        surface.updatePointerHover(atWindowPoint: onPlain)
+        XCTAssertTrue(surface.lastPointerCursor === NSCursor.iBeam, "hovering text must use iBeam")
+
+        surface.updatePointerHover(atWindowPoint: onLabelEmptyRight)
+        XCTAssertTrue(surface.lastPointerCursor === NSCursor.arrow, "empty space right of text in label must use arrow")
+
+        surface.updatePointerHover(atWindowPoint: onBackground)
+        XCTAssertTrue(surface.lastPointerCursor === NSCursor.arrow, "empty surface background must use arrow")
+
+        // Selected label (active field editor): same cursor rules must hold.
+        label.selectText(nil)
+        XCTAssertNotNil(label.currentEditor())
+
+        surface.updatePointerHover(atWindowPoint: onLink)
+        XCTAssertTrue(surface.lastPointerCursor === NSCursor.pointingHand, "hovering link while selected must use pointingHand")
+
+        surface.updatePointerHover(atWindowPoint: onPlain)
+        XCTAssertTrue(surface.lastPointerCursor === NSCursor.iBeam, "hovering text while selected must use iBeam")
+
+        surface.updatePointerHover(atWindowPoint: onLabelEmptyRight)
+        XCTAssertTrue(surface.lastPointerCursor === NSCursor.arrow, "empty space right of text while selected must use arrow")
+
+        window.makeFirstResponder(nil)
+    }
+
     // MARK: Icons
 
     /// Every icon name omp sends (SpecFindMisc §6.1/§6.2 plus tool-head names) must resolve to an

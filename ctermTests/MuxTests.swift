@@ -2423,4 +2423,107 @@ final class MuxTests: XCTestCase {
             XCTAssertEqual(loadedIDs[idx], "turn-\(idx + 2)")
         }
     }
+
+    func testLazyTspForwardsBlobArrivingAfterFrame() throws {
+        let daemon = try launchIsolatedDaemon()
+        defer {
+            if daemon.process.isRunning { daemon.process.terminate(); daemon.process.waitUntilExit() }
+            try? FileManager.default.removeItem(at: daemon.directory)
+        }
+
+        let (guiFD, dec0, _, rev0) = try openGuiConnection(
+            socketPath: daemon.socketPath,
+            capabilities: [MuxCapability.workspaceSync, MuxCapability.multiClient, MuxCapability.tspWindow],
+            awaitAttachReady: true
+        )
+        var dec = dec0
+        let paneID = MuxPaneID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: UUID(),
+            manifest: manifest(panes: [paneID]),
+            launches: [.init(paneID: paneID, inheritWorkingDirectoryFrom: nil, initialSize: .initial)],
+            destroy: [],
+            baseRevision: rev0
+        ))), fd: guiFD)
+        let bootMsgs = try receiveMessages(fd: guiFD, decoder: &dec) { msg in
+            if case .paneBootstrapEnd(let id, _) = msg { return id == paneID }
+            return false
+        }
+        let bootGen = try XCTUnwrap(bootMsgs.compactMap { msg -> UInt64? in
+            if case .paneBootstrapEnd(let id, let g) = msg, id == paneID { return g }
+            return nil
+        }.last)
+        try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: paneID, generation: bootGen)), fd: guiFD)
+
+        // Small valid 1x1 PNG whose SHA-256 is referenced in a dock frame BEFORE `b` is uploaded.
+        let pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK9sAAAAASUVORK5CYII="
+        let pngData = try XCTUnwrap(Data(base64Encoded: pngBase64))
+        let blobID = "9b2b0a9436b8434f2b82128ef28f522211d7220265f82f4e743836851435897d"
+        // Compute exact SHA-256 in Python to match TspSession.sha256Hex.
+        let scriptPath = daemon.directory.appendingPathComponent("blob_after_frame.py").path
+        let py = """
+        import base64, hashlib, json, os, sys, termios, time, tty
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        tty.setraw(fd)
+        def send_tsp(s):
+            os.write(1, ("\\x1b_tsp;" + s + "\\x1b\\\\").encode("utf-8"))
+        try:
+            b64 = "\(pngBase64)"
+            raw = base64.b64decode(b64)
+            bid = hashlib.sha256(raw).hexdigest()
+            send_tsp('q;{"q":"hello","v":[1],"features":["blobs","dock","settle","scroll"]}')
+            send_tsp('o;{"id":"chat","mode":"inline","chat":true,"listen":true}')
+            # Send the frame referencing `bid` BEFORE uploading the blob.
+            ops = [
+                ["add", "main", "chat", None, {"id": "main", "k": "col"}],
+                ["add", "dock", "chat", None, {"id": "dock", "k": "col", "c": [
+                    {"id": "chip0", "k": "card", "p": {"role": "omp.composer.chip"}, "c": [
+                        {"id": "chip0/img", "k": "image", "p": {"blob": bid, "w": 1, "h": 1}}
+                    ]}
+                ]}]
+            ]
+            send_tsp("f;" + json.dumps({"sf": "chat", "s": 1, "ops": ops}, separators=(",", ":")))
+            time.sleep(0.25)
+            send_tsp("b;mime=image/png;" + b64)
+            time.sleep(5)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        """
+        _ = blobID
+        try py.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+        let cmd = "python3 \(scriptPath)\n"
+        try sendAll(try MuxFrameEncoder.paneBytes(tag: .paneInput, paneID: paneID, bytes: Data(cmd.utf8)), fd: guiFD)
+
+        let mirror = TspSession(role: .mirror) { _ in }
+        var transfers: [String: Data] = [:]
+        var receivedBlobID: String?
+        _ = try receiveMessages(fd: guiFD, decoder: &dec) { msg in
+            guard case .tspApplied(let u) = msg, u.paneID == paneID else { return false }
+            let key = "\(u.paneID.rawValue.uuidString):\(u.updateSequence)"
+            var buf = transfers[key, default: Data()]
+            if buf.count == u.offset {
+                buf.append(u.payload)
+                if u.final {
+                    transfers.removeValue(forKey: key)
+                    mirror.handleAppliedPayload(TspAppliedUpdate(
+                        payload: buf, surfaceID: u.surfaceID, incarnation: u.incarnation,
+                        producerSequence: u.producerSequence, updateSequence: u.updateSequence,
+                        transient: u.transient, reset: u.reset == true,
+                        removedBlobIDs: u.removedBlobIDs ?? [], lazyHeader: u.lazyHeader == true
+                    ))
+                    if let imgNode = mirror.activeSurface?.document.node("chip0/img"),
+                       let bid = imgNode.props["blob"]?.stringValue,
+                       mirror.blobData(for: bid) == pngData {
+                        receivedBlobID = bid
+                        return true
+                    }
+                } else {
+                    transfers[key] = buf
+                }
+            }
+            return false
+        }
+        XCTAssertNotNil(receivedBlobID, "Lazy client must receive blob uploaded after its referencing frame")
+    }
 }

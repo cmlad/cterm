@@ -1,5 +1,6 @@
 import AppKit
 import CoreText
+import CryptoKit
 import Foundation
 import XCTest
 
@@ -392,6 +393,17 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
 
     func test02_RequestComposerStatesAttachmentsSecretsAndAlignment() throws {
         let session = makeSession(surfaceId: "s:req", title: "Request Composer")
+        let previewImg = NSImage(size: NSSize(width: 240, height: 120), flipped: false) { rect in
+            NSColor.systemTeal.setFill()
+            rect.fill()
+            NSColor.systemOrange.setFill()
+            NSBezierPath(ovalIn: rect.insetBy(dx: 70, dy: 20)).fill()
+            return true
+        }
+        let previewPng = try XCTUnwrap(
+            NSBitmapImageRep(data: try XCTUnwrap(previewImg.tiffRepresentation))?.representation(using: .png, properties: [:])
+        )
+        let previewBlobID = SHA256.hash(data: previewPng).map { String(format: "%02x", $0) }.joined()
         let composerText = "\u{F0EB} feature attach \u{F03E} #1 and \u{F15C} #2 plus \u{F008} #3 and check teh wrappng line alignment"
         let composerJson = try jsonEscape(composerText)
         let frame = #"""
@@ -404,6 +416,10 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
           ["add","dock","s:req",null,{"id":"dock","k":"col","c":[
             {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
               {"id":"chips","k":"row","p":{"role":"omp.composer.chips","gap":"sm","wrap":true},"c":[
+                {"id":"chip0","k":"card","p":{"role":"omp.composer.chip","head":[{"t":"\uF03E #1","s":"strong"}]},"c":[
+                  {"id":"chip0/img","k":"image","p":{"blob":"\#(previewBlobID)","w":240,"h":120,"alt":"#1"}},
+                  {"id":"chip0/dim","k":"text","p":{"text":"240x120"}}
+                ]},
                 {"id":"chip1","k":"card","p":{"role":"omp.composer.chip","head":[{"t":"#2","s":"strong"}]},"c":[
                   {"id":"chip1/p","k":"text","p":{"spans":[{"t":"ERROR 2026-12-28 node-tracker admission check failed\nHost: gb200-va11-042\nReason: ib0 link down\nAction: drained for diagnostics","s":"muted"}],"wrap":"none","lines":4}},
                   {"id":"chip1/n","k":"text","p":{"spans":[{"t":"+18 lines","s":"dim"}],"wrap":"none"}}
@@ -437,7 +453,26 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
         let window = makeOffscreenWindow(width: 820, height: 420, contentView: view)
         view.renderNow()
 
+        // Blob arriving AFTER the frame referencing it must be marked needed for lazy clients and
+        // replace the placeholder icon with the actual thumbnail image on re-render.
+        XCTAssertTrue(session.clientNeedsBlob(previewBlobID, loadedChatChildIDs: []))
+        session.handleApcPayload(Data("b;mime=image/png;\(previewPng.base64EncodedString())".utf8))
+        view.renderNow()
+
         try verifyAndSnapshot("suite_02_request_composer_idle", view: view, window: window)
+
+        let imageChip = try XCTUnwrap(findView(tspId: "chip0", in: view))
+        func collectImageViews(_ root: NSView) -> [NSImageView] {
+            ((root as? NSImageView).map { [$0] } ?? []) + root.subviews.flatMap(collectImageViews)
+        }
+        let thumbImageViews = collectImageViews(imageChip)
+        XCTAssertTrue(
+            thumbImageViews.contains { iv in
+                guard let img = iv.image, img.isValid else { return false }
+                return !img.isTemplate && img.size.width >= 200 && img.size.height >= 100
+            },
+            "Image attachment chip must render the actual image preview, not the fallback photo symbol"
+        )
 
         // Deliberate choice: paste attachment chip must NOT collapse to a tiny narrow column.
         let pasteChip = try XCTUnwrap(findView(tspId: "chip1", in: view))

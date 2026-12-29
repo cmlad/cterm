@@ -527,6 +527,22 @@ final class TspSession {
         return appliedUpdateSequence
     }
 
+    /// Whether `id` is referenced by any node currently loaded on a lazy client (any non-chat
+    /// surface, the chat surface's `dock`/`layer`/root, or a loaded `main` child).
+    func clientNeedsBlob(_ id: String, loadedChatChildIDs: Set<String>) -> Bool {
+        let normalized = id.lowercased()
+        for surface in [inlineSurface, screenSurface].compactMap({ $0 }) {
+            if !surface.chat {
+                if surface.document.referencedBlobIDs.contains(normalized) { return true }
+                continue
+            }
+            if surface.document.referencesBlob(normalized, loadedMainChildIDs: loadedChatChildIDs) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Emit `b` updates for any referenced blobs not yet sent to a lazy client.
     func lazyBlobUpdates(for blobIDs: Set<String>, sentBlobIDs: inout Set<String>) -> [TspAppliedUpdate] {
         var result: [TspAppliedUpdate] = []

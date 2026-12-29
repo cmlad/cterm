@@ -1014,6 +1014,39 @@ enum TspSvgRenderer {
 /// Field editor of selectable labels: copies and drags leave out the invisible joiners that keep a
 /// file path on one line (`TspTextFormatter.locationChip`).
 final class TspSelectableFieldEditor: NSTextView {
+    private var enclosingTspSurface: TspSurfaceView? {
+        var v: NSView? = superview
+        while let cur = v {
+            if let surface = cur as? TspSurfaceView { return surface }
+            v = cur.superview
+        }
+        return nil
+    }
+
+    override func resetCursorRects() {
+        if enclosingTspSurface != nil {
+            discardCursorRects()
+            return
+        }
+        super.resetCursorRects()
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if let surface = enclosingTspSurface {
+            surface.cursorUpdate(with: event)
+            return
+        }
+        super.cursorUpdate(with: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        if let surface = enclosingTspSurface {
+            surface.mouseMoved(with: event)
+            return
+        }
+        super.mouseMoved(with: event)
+    }
+
     override func writeSelection(to pboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
         guard super.writeSelection(to: pboard, types: types) else { return false }
         if let text = pboard.string(forType: .string), text.contains(TspTextFormatter.wordJoiner) {
@@ -1181,6 +1214,12 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
     /// strips as it scrolls in, so long replies, code and tool output re-typeset for every strip.
     private var textLayout: (source: NSAttributedString, width: CGFloat, storage: NSTextStorage, manager: NSLayoutManager, container: NSTextContainer)?
 
+    func cachedLayout(for rawValue: NSAttributedString, width: CGFloat) -> (manager: NSLayoutManager, container: NSTextContainer)? {
+        guard let cached = textLayout, cached.width == width,
+              cached.source === rawValue || cached.source.isEqual(to: rawValue) else { return nil }
+        return (cached.manager, cached.container)
+    }
+
     private func drawCachedLayout(withFrame cellFrame: NSRect, in controlView: NSView) -> Bool {
         guard let field = controlView as? NSTextField,
               field.maximumNumberOfLines == 0,
@@ -1190,17 +1229,17 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
               let context = NSGraphicsContext.current else { return false }
         let rect = titleRect(forBounds: cellFrame)
         guard rect.width > 0 else { return false }
-        let value = attributedStringValue // links already stripped while drawing
+        let rawValue = super.attributedStringValue
         let width = wraps ? rect.width : CGFloat.greatestFiniteMagnitude
         let manager: NSLayoutManager
         let container: NSTextContainer
-        if let cached = textLayout, cached.width == width,
-           cached.source === value || cached.source.isEqual(to: value) {
+        if let cached = cachedLayout(for: rawValue, width: width) {
             manager = cached.manager
             container = cached.container
         } else {
-            let text = NSMutableAttributedString(attributedString: value)
+            let text = NSMutableAttributedString(attributedString: rawValue)
             let full = NSRange(location: 0, length: text.length)
+            text.removeAttribute(.link, range: full)
             // Runs without a color draw in the cell's, as `NSTextFieldCell` draws them.
             text.enumerateAttribute(.foregroundColor, in: full) { color, range, _ in
                 if color == nil { text.addAttribute(.foregroundColor, value: textColor ?? .labelColor, range: range) }
@@ -1214,7 +1253,7 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
             container.lineFragmentPadding = 2
             manager.addTextContainer(container)
             storage.addLayoutManager(manager)
-            textLayout = (value, width, storage, manager, container)
+            textLayout = (rawValue, width, storage, manager, container)
         }
         let clip = context.cgContext.boundingBoxOfClipPath
         let visible = clip.isNull || clip.isInfinite ? rect : rect.intersection(clip)
@@ -1314,12 +1353,34 @@ final class TspSelectableLabel: NSTextField, NSTextViewDelegate {
         return super.becomeFirstResponder()
     }
 
-    /// Underlines the `.tspHoverUnderline` run under `point` (label coordinates), clearing any other;
-    /// returns whether any link lies under `point`.
-    func updateLinkHover(at point: NSPoint) -> Bool {
-        guard let hit = linkHit(at: point) else {
+    enum PointerHit: Equatable {
+        case none
+        case text
+        case link
+    }
+
+    override func resetCursorRects() {
+        var v: NSView? = superview
+        while let cur = v {
+            if cur is TspSurfaceView {
+                discardCursorRects()
+                return
+            }
+            v = cur.superview
+        }
+        super.resetCursorRects()
+    }
+
+    /// Classifies `point` (label coordinates) as empty space, regular text, or a link,
+    /// updating the `.tspHoverUnderline` run when over a link.
+    func updatePointerHover(at point: NSPoint) -> PointerHit {
+        guard let hit = characterHit(at: point) else {
             clearLinkHover()
-            return false
+            return .none
+        }
+        guard hit.storage.attribute(.link, at: hit.index, effectiveRange: nil) != nil else {
+            clearLinkHover()
+            return .text
         }
         var range = NSRange(location: NSNotFound, length: 0)
         let marked = hit.storage.attribute(
@@ -1329,7 +1390,13 @@ final class TspSelectableLabel: NSTextField, NSTextViewDelegate {
             in: NSRange(location: 0, length: hit.storage.length)
         ) != nil
         setHoverUnderline(marked ? range : nil)
-        return true
+        return .link
+    }
+
+    /// Underlines the `.tspHoverUnderline` run under `point` (label coordinates), clearing any other;
+    /// returns whether any link lies under `point`.
+    func updateLinkHover(at point: NSPoint) -> Bool {
+        updatePointerHover(at: point) == .link
     }
 
     func clearLinkHover() {
@@ -1518,54 +1585,80 @@ final class TspSelectableLabel: NSTextField, NSTextViewDelegate {
         return NSSize(width: NSView.noIntrinsicMetric, height: height)
     }
 
+    private static let sharedHitTestStorage = NSTextStorage()
+    private static let sharedHitTestContainer: NSTextContainer = {
+        let tc = NSTextContainer(containerSize: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        tc.lineFragmentPadding = 2
+        return tc
+    }()
+    private static let sharedHitTestLayoutManager: NSLayoutManager = {
+        let lm = NSLayoutManager()
+        lm.usesFontLeading = false
+        lm.addTextContainer(sharedHitTestContainer)
+        sharedHitTestStorage.addLayoutManager(lm)
+        return lm
+    }()
+
     /// Whether a `.link` run lies under `point` (label coordinates): the live field editor's layout
-    /// when editing, else the cell's title rect laid out like `measureMultilineHeight`.
+    /// when editing, else the cell's title rect laid out with `usesFontLeading = false`.
     func hasLink(at point: NSPoint) -> Bool {
-        linkHit(at: point) != nil
+        guard let hit = characterHit(at: point) else { return false }
+        return hit.storage.attribute(.link, at: hit.index, effectiveRange: nil) != nil
     }
 
-    /// The `.link` character under `point` and the text it indexes.
-    private func linkHit(at point: NSPoint) -> (storage: NSAttributedString, index: Int)? {
+    /// The character whose glyph lies under `point` (label coordinates), if any.
+    private func characterHit(at point: NSPoint) -> (storage: NSAttributedString, index: Int)? {
         if let editor = currentEditor() as? NSTextView, let storage = editor.textStorage {
             guard let index = editor.tspCharacterIndex(at: editor.convert(point, from: self)),
-                  storage.attribute(.link, at: index, effectiveRange: nil) != nil else { return nil }
+                  index < storage.length else { return nil }
             return (storage, index)
         }
         let attr = attributedStringValue
         guard attr.length > 0, let cell else { return nil }
-        var anyLink = false
-        attr.enumerateAttribute(.link, in: NSRange(location: 0, length: attr.length)) { value, _, stop in
-            if value != nil {
-                anyLink = true
-                stop.pointee = true
-            }
-        }
-        guard anyLink else { return nil }
         let rect = cell.titleRect(forBounds: bounds)
         guard rect.width > 0, rect.contains(point) else { return nil }
-        let storage = Self.sharedMeasureStorage
-        let container = Self.sharedMeasureContainer
-        let layoutManager = Self.sharedMeasureLayoutManager
-        container.containerSize = NSSize(width: rect.width, height: .greatestFiniteMagnitude)
-        storage.setAttributedString(attr)
         let local = NSPoint(x: point.x - rect.minX, y: isFlipped ? point.y - rect.minY : rect.maxY - point.y)
-        return Self.linkIndex(in: storage, layoutManager: layoutManager, container: container, at: local)
-            .map { (attr, $0) }
+        let width = cell.wraps ? rect.width : CGFloat.greatestFiniteMagnitude
+        if let labelCell = cell as? TspSelectableLabelCell,
+           let cached = labelCell.cachedLayout(for: attr, width: width) {
+            return Self.characterIndex(
+                length: attr.length,
+                layoutManager: cached.manager,
+                container: cached.container,
+                at: local
+            ).map { (attr, $0) }
+        }
+        let storage = Self.sharedHitTestStorage
+        let container = Self.sharedHitTestContainer
+        let layoutManager = Self.sharedHitTestLayoutManager
+        container.containerSize = NSSize(width: rect.width, height: .greatestFiniteMagnitude)
+        container.maximumNumberOfLines = maximumNumberOfLines
+        container.lineBreakMode = lineBreakMode
+        storage.setAttributedString(attr)
+        return Self.characterIndex(
+            length: attr.length,
+            layoutManager: layoutManager,
+            container: container,
+            at: local
+        ).map { (attr, $0) }
     }
 
-    private static func linkIndex(
-        in storage: NSTextStorage,
+    private static func characterIndex(
+        length: Int,
         layoutManager: NSLayoutManager,
         container: NSTextContainer,
         at point: NSPoint
     ) -> Int? {
-        guard storage.length > 0 else { return nil }
+        guard length > 0 else { return nil }
         layoutManager.ensureLayout(for: container)
+        let glyphCount = layoutManager.numberOfGlyphs
+        guard glyphCount > 0 else { return nil }
         let glyph = layoutManager.glyphIndex(for: point, in: container, fractionOfDistanceThroughGlyph: nil)
+        guard glyph < glyphCount else { return nil }
         let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
         guard glyphRect.contains(point) else { return nil }
         let char = layoutManager.characterIndexForGlyph(at: glyph)
-        guard char < storage.length, storage.attribute(.link, at: char, effectiveRange: nil) != nil else { return nil }
+        guard char < length else { return nil }
         return char
     }
 

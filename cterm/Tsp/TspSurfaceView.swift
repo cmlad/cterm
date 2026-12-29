@@ -704,14 +704,17 @@ final class TspSurfaceView: NSView {
         }
     }
 
+    private(set) var lastPointerCursor: NSCursor = .arrow
+
     /// The cursor is system-wide: only the active app may change it, so background, `--no-activate`,
     /// and test processes receiving (synthesized) hover events never restyle the user's pointer.
     private func setPointerCursor(_ cursor: NSCursor) {
+        lastPointerCursor = cursor
         guard NSApp.isActive else { return }
         cursor.set()
     }
 
-    private func updatePointerHover(atWindowPoint windowPoint: NSPoint) {
+    func updatePointerHover(atWindowPoint windowPoint: NSPoint) {
         let localPt = convert(windowPoint, from: nil)
         guard bounds.contains(localPt) else {
             clearHoverState()
@@ -745,7 +748,6 @@ final class TspSurfaceView: NSView {
             if v is TspEditorTextView {
                 overTextInput = true
             } else if selectableLabel == nil, let label = v as? TspSelectableLabel, label.isSelectable {
-                overTextInput = true
                 selectableLabel = label
             }
             cur = v.superview
@@ -767,16 +769,15 @@ final class TspSurfaceView: NSView {
             hoveredLinkLabel?.clearLinkHover()
             hoveredLinkLabel = selectableLabel
         }
-        let overLink = selectableLabel.map { $0.updateLinkHover(at: $0.convert(localPt, from: self)) } ?? false
-        let wantsHand = (copyButton != nil) || overLink || (clickableBox != nil && !overTextInput)
-        if wantsHand || clickableBox?.isTextEntry == true {
-            pointerCursorOverridden = true
-            setPointerCursor(wantsHand ? .pointingHand : .iBeam)
-        } else if pointerCursorOverridden {
-            pointerCursorOverridden = false
-            // Leaving a link inside the same label crosses no cursor rect, so restore the I-beam here.
-            setPointerCursor(overTextInput ? .iBeam : .arrow)
-        }
+        let labelHit: TspSelectableLabel.PointerHit = selectableLabel.map {
+            $0.updatePointerHover(at: $0.convert(localPt, from: self))
+        } ?? .none
+        let overLink = labelHit == .link
+        let overText = overTextInput || (labelHit == .text)
+        let wantsHand = (copyButton != nil) || overLink || (clickableBox != nil && !overText)
+        let desired: NSCursor = wantsHand ? .pointingHand : (overText ? .iBeam : .arrow)
+        pointerCursorOverridden = (desired !== NSCursor.arrow)
+        setPointerCursor(desired)
     }
 
     func setupNativeEditor() {

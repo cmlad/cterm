@@ -1233,6 +1233,10 @@ nonisolated final class MuxPane: @unchecked Sendable {
         return (child.updates.map { Self.muxTspApplied($0, paneID: id) }, child.encodedBytes)
     }
 
+    func tspClientNeedsBlob(_ blobID: String, loadedChatChildIDs: Set<String>) -> Bool {
+        tspSession.clientNeedsBlob(blobID, loadedChatChildIDs: loadedChatChildIDs)
+    }
+
     func tspLazyBlobUpdates(
         for blobIDs: Set<String>, sentBlobIDs: inout Set<String>
     ) -> [MuxTspApplied] {

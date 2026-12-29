@@ -112,6 +112,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         didSet {
             tspOverlayView?.isApplyingLazyHeader = isApplyingLazyHeader
             tspOverlayView?.setOccluded(occluded)
+            updateGhosttyOcclusion()
         }
     }
     private(set) var isApplyingCheckpoint = false
@@ -297,6 +298,11 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         let effective = occluded || (tspOverlayView?.isHidden == false)
         guard ghosttyOccluded != effective else { return }
         ghosttyOccluded = effective
+        if effective {
+            mouseIsInside = false
+            if hoveredURL != nil { setHoveredURL(nil) }
+        }
+        window?.invalidateCursorRects(for: self)
         if let surface { ghostty_surface_set_occlusion(surface, !effective) }
     }
 
@@ -431,12 +437,12 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     override func resetCursorRects() {
         discardCursorRects()
-        guard !occluded else { return }
+        guard !ghosttyOccluded else { return }
         addCursorRect(bounds, cursor: mouseVisible ? cursor : .arrow)
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard !occluded else { return }
+        guard !ghosttyOccluded else { return }
         mouseIsInside = true
         updateMousePosition(event)
         window?.invalidateCursorRects(for: self)
@@ -452,7 +458,7 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
     }
 
     override func mouseMoved(with event: NSEvent) {
-        guard !occluded else { return }
+        guard !ghosttyOccluded else { return }
         updateMousePosition(event)
     }
     override func mouseDragged(with event: NSEvent) { updateMousePosition(event) }
