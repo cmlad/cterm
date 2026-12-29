@@ -20,9 +20,30 @@ set -euo pipefail
 ship_start=$SECONDS
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+common_git_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+if [ -n "$common_git_dir" ]; then
+  COMMON_ROOT="$(dirname "$common_git_dir")"
+else
+  COMMON_ROOT="$ROOT"
+fi
+if [ ! -e "$ROOT/Vendor" ] && [ "$COMMON_ROOT" != "$ROOT" ] && [ -d "$COMMON_ROOT/Vendor" ]; then
+  ln -s "$COMMON_ROOT/Vendor" "$ROOT/Vendor"
+fi
+mkdir -p "$ROOT/.build"
 DERIVED="$ROOT/.build/DerivedData-release"
 APP="$DERIVED/Build/Products/Release/cTerm.app"
 INSTALL="/Applications/cTerm.app"
+
+resolve_build_file() {
+  local rel="$1"
+  if [ -f "$ROOT/.build/$rel" ]; then
+    printf '%s\n' "$ROOT/.build/$rel"
+  elif [ "$COMMON_ROOT" != "$ROOT" ] && [ -f "$COMMON_ROOT/.build/$rel" ]; then
+    printf '%s\n' "$COMMON_ROOT/.build/$rel"
+  else
+    printf '%s\n' "$ROOT/.build/$rel"
+  fi
+}
 
 message=""
 fast=0
@@ -79,11 +100,10 @@ if [ "$(cat "$sherpa_source" 2>/dev/null)" != "$(Scripts/build-sherpa-onnx.sh --
   }
 fi
 
-mux_out="$ROOT/.build/linux-mux"
 mux_hash="$(Scripts/build-linux-mux.sh --source-hash)"
 mux_stale=0
 for arch in x86_64 arm64; do
-  binary="$mux_out/cterm-mux-linux-$arch"
+  binary="$(resolve_build_file "linux-mux/cterm-mux-linux-$arch")"
   if [ ! -f "$binary" ] || [ "$(cat "$binary.source" 2>/dev/null)" != "$mux_hash" ]; then
     mux_stale=1
   fi
@@ -99,7 +119,8 @@ elif [ "$mux_stale" = 1 ] && ! command -v docker >/dev/null 2>&1; then
 elif [ "$mux_stale" = 1 ]; then
   protocol="cterm/Mux/MuxProtocol.swift"
   tag="$(grep 'static let daemonBuildTag = ' "$protocol" | cut -d'"' -f2)"
-  if [ "$(cat "$mux_out/cterm-mux-linux-x86_64.version" 2>/dev/null)" = "$tag" ]; then
+  mux_version_file="$(resolve_build_file "linux-mux/cterm-mux-linux-x86_64.version")"
+  if [ "$(cat "$mux_version_file" 2>/dev/null)" = "$tag" ]; then
     build="${tag##*.}"
     new_tag="${tag%.*}.$((build + 1))"
     echo "==> Bumping $tag → $new_tag"
@@ -114,14 +135,17 @@ fi
 net_hash="$(Scripts/build-net.sh --source-hash)"
 net_pid=""
 net_targets=()
+net_is_fresh() {
+  local bin
+  bin="$(resolve_build_file "net/cterm-net-$1")"
+  [ -f "$bin" ] && [ "$(cat "$bin.source" 2>/dev/null || true)" = "$net_hash" ]
+}
 if [ "$fast" = 1 ]; then
-  if [ "$(cat "$ROOT/.build/net/cterm-net-macos.source" 2>/dev/null || true)" != "$net_hash" ]; then
-    net_targets+=(macos)
-  fi
+  net_is_fresh macos || net_targets+=(macos)
 else
-  [ "$(cat "$ROOT/.build/net/cterm-net-macos.source" 2>/dev/null || true)" = "$net_hash" ] || net_targets+=(macos)
-  [ "$(cat "$ROOT/.build/net/cterm-net-linux-x86_64.source" 2>/dev/null || true)" = "$net_hash" ] || net_targets+=(x86_64)
-  [ "$(cat "$ROOT/.build/net/cterm-net-linux-arm64.source" 2>/dev/null || true)" = "$net_hash" ] || net_targets+=(arm64)
+  net_is_fresh macos || net_targets+=(macos)
+  net_is_fresh linux-x86_64 || net_targets+=(x86_64)
+  net_is_fresh linux-arm64 || net_targets+=(arm64)
 fi
 if [ "${#net_targets[@]}" -gt 0 ]; then
   net_flags=()

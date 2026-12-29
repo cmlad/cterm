@@ -15,10 +15,25 @@ set -euo pipefail
 #        Scripts/build-linux-mux.sh --source-hash  (print the hash of the current sources)
 
 root_dir="$(cd "$(dirname "$0")/.." && pwd)"
+common_git_dir="$(git -C "$root_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+if [[ -n "$common_git_dir" ]]; then
+  common_root="$(dirname "$common_git_dir")"
+else
+  common_root="$root_dir"
+fi
 ghostty_commit="83fb95624b0439ee660c2679b43b38c8b63769cd"
 ghostty_worktree="$root_dir/.build/ghostty-source-${ghostty_commit}-v4"
+if [[ ! -d "$ghostty_worktree" && "$common_root" != "$root_dir" && -d "$common_root/.build/ghostty-source-${ghostty_commit}-v4" ]]; then
+  ghostty_worktree="$common_root/.build/ghostty-source-${ghostty_commit}-v4"
+fi
 zig_cache_dir="$root_dir/.build/zig-build-cache-0.17.1"
+if [[ ! -d "$zig_cache_dir" && "$common_root" != "$root_dir" && -d "$common_root/.build/zig-build-cache-0.17.1" ]]; then
+  zig_cache_dir="$common_root/.build/zig-build-cache-0.17.1"
+fi
 system_deps="$root_dir/.build/ghostty-system-deps-${ghostty_commit}-0.17.1"
+if [[ ! -d "$system_deps" && "$common_root" != "$root_dir" && -d "$common_root/.build/ghostty-system-deps-${ghostty_commit}-0.17.1" ]]; then
+  system_deps="$common_root/.build/ghostty-system-deps-${ghostty_commit}-0.17.1"
+fi
 out_dir="$root_dir/.build/linux-mux"
 pkg_dir="$root_dir/.build/linux-mux-pkg"
 docker_image="cterm-swift-static-linux:6.1"
@@ -76,13 +91,25 @@ mkdir -p "$out_dir"
 
 # 1. Cross-compile libghostty-vt.a for each target arch via Zig (skipped when Ghostty is unchanged)
 ghostty_hash="$("$root_dir/Scripts/build-ghostty.sh" --source-hash)"
+resolve_vt_prefix() {
+  local norm_arch="$1"
+  local local_prefix="$root_dir/.build/vt-${norm_arch}-linux-musl"
+  local common_prefix="$common_root/.build/vt-${norm_arch}-linux-musl"
+  if [[ -f "$local_prefix/lib/libghostty-vt.a" && "$(cat "$local_prefix/lib/libghostty-vt.a.source" 2>/dev/null || true)" == "$ghostty_hash" ]]; then
+    printf '%s\n' "$local_prefix"
+  elif [[ "$common_root" != "$root_dir" && -f "$common_prefix/lib/libghostty-vt.a" && "$(cat "$common_prefix/lib/libghostty-vt.a.source" 2>/dev/null || true)" == "$ghostty_hash" ]]; then
+    printf '%s\n' "$common_prefix"
+  else
+    printf '%s\n' "$local_prefix"
+  fi
+}
 for arch in "${archs[@]}"; do
   case "$arch" in
     x86_64|amd64) zig_arch="x86_64"; norm_arch="x86_64" ;;
     arm64|aarch64) zig_arch="aarch64"; norm_arch="arm64" ;;
     *) echo "error: unsupported arch: $arch" >&2; exit 1 ;;
   esac
-  vt_prefix="$root_dir/.build/vt-${norm_arch}-linux-musl"
+  vt_prefix="$(resolve_vt_prefix "$norm_arch")"
   vt_lib="$vt_prefix/lib/libghostty-vt.a"
   if [[ -f "$vt_lib" && "$(cat "$vt_lib.source" 2>/dev/null || true)" == "$ghostty_hash" ]]; then
     continue
@@ -199,6 +226,10 @@ EOF
 
 # 4. Cross-compile static Linux ELF binaries via Swift Static Linux SDK in Docker (in parallel)
 spm_cache_base="$root_dir/.build/linux-mux-spm-cache"
+if [[ ! -d "$spm_cache_base" && "$common_root" != "$root_dir" && -d "$common_root/.build/linux-mux-spm-cache" ]]; then
+  mkdir -p "$root_dir/.build"
+  cp -Rc "$common_root/.build/linux-mux-spm-cache" "$spm_cache_base" 2>/dev/null || cp -R "$common_root/.build/linux-mux-spm-cache" "$spm_cache_base"
+fi
 mkdir -p "$spm_cache_base"
 
 pids=()
@@ -210,7 +241,7 @@ for arch in "${archs[@]}"; do
     *) echo "error: unsupported arch: $arch" >&2; exit 1 ;;
   esac
 
-  vt_prefix="$root_dir/.build/vt-${norm_arch}-linux-musl"
+  vt_prefix="$(resolve_vt_prefix "$norm_arch")"
   spm_cache="$root_dir/.build/linux-mux-spm-cache-${norm_arch}"
   if [[ ! -d "$spm_cache" ]]; then
     cp -Rc "$spm_cache_base" "$spm_cache" 2>/dev/null || cp -R "$spm_cache_base" "$spm_cache"

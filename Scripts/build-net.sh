@@ -20,6 +20,12 @@ set -euo pipefail
 # Needs: rustup (missing targets are added; auto-detects .build/rust), zig for the Linux targets.
 
 root_dir="$(cd "$(dirname "$0")/.." && pwd)"
+common_git_dir="$(git -C "$root_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+if [[ -n "$common_git_dir" ]]; then
+  common_root="$(dirname "$common_git_dir")"
+else
+  common_root="$root_dir"
+fi
 crate_dir="$root_dir/ctermNet"
 out_dir="$root_dir/.build/net"
 
@@ -93,11 +99,8 @@ done
 
 if ! command -v rustup >/dev/null 2>&1; then
   rust_dir="$root_dir/.build/rust"
-  if [[ ! -x "$rust_dir/cargo/bin/rustup" ]]; then
-    common="$(git -C "$root_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
-    if [[ -n "$common" && -x "$(dirname "$common")/.build/rust/cargo/bin/rustup" ]]; then
-      rust_dir="$(dirname "$common")/.build/rust"
-    fi
+  if [[ ! -x "$rust_dir/cargo/bin/rustup" && "$common_root" != "$root_dir" && -x "$common_root/.build/rust/cargo/bin/rustup" ]]; then
+    rust_dir="$common_root/.build/rust"
   fi
   if [[ -x "$rust_dir/cargo/bin/rustup" ]]; then
     export RUSTUP_HOME="$rust_dir/rustup"
@@ -139,6 +142,9 @@ hash="$(source_hash)"
 # `cterm-net version` reports this, so the app can tell a stale remote copy from a current one.
 export CTERM_NET_BUILD="${hash:0:12}"
 mkdir -p "$out_dir"
+if [[ ! -d "$out_dir/target" && "$common_root" != "$root_dir" && -d "$common_root/.build/net/target" ]]; then
+  cp -Rc "$common_root/.build/net/target" "$out_dir/target" 2>/dev/null || true
+fi
 
 source_stamp="$hash"
 cargo_profile="release"

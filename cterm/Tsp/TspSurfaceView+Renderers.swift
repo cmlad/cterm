@@ -4606,7 +4606,7 @@ extension TspSurfaceView {
             || (node.props["spans"]?.arrayValue?.contains(where: { ($0["s"]?.stringValue ?? "").contains("Git") }) == true)
     }
 
-    /// omp's git counts (`*N` unstaged, `+N` staged, `?N` untracked) as colored tokens; tooltip spells them out.
+    /// omp's git counts (`*N` unstaged, `+N` staged, `?N` untracked) as plain muted tokens; tooltip spells them out.
     /// Unrecognized text stays plain. Not clickable: clicks fall through to the footer.
     func buildGitStatus(_ text: String, sans: Bool) -> NSView? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4620,11 +4620,11 @@ extension TspSurfaceView {
         var descriptions: [String] = []
         var unknown: [Substring] = []
         for token in trimmed.split(whereSeparator: \.isWhitespace) {
-            let kind: (color: NSColor, label: String)
+            let label: String
             switch token.first {
-            case "*": kind = (TspPalette.warning, "modified")
-            case "+": kind = (TspPalette.success, "staged")
-            case "?": kind = (TspPalette.muted, "untracked")
+            case "*": label = "modified"
+            case "+": label = "staged"
+            case "?": label = "untracked"
             default: unknown.append(token); continue
             }
             let count = token.dropFirst()
@@ -4633,13 +4633,13 @@ extension TspSurfaceView {
                 continue
             }
             let tokenLabel = makeLabel(
-                NSAttributedString(string: String(token), attributes: [.font: font, .foregroundColor: kind.color]),
+                NSAttributedString(string: String(token), attributes: [.font: font, .foregroundColor: TspPalette.muted]),
                 selectable: false,
                 wraps: false
             )
             tokenLabel.setContentCompressionResistancePriority(.init(230), for: .horizontal)
             row.addArrangedSubview(tokenLabel)
-            descriptions.append("\(count) \(kind.label)")
+            descriptions.append("\(count) \(label)")
         }
         if !unknown.isEmpty {
             let label = makeLabel(
