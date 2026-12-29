@@ -328,7 +328,8 @@ extension TspSurfaceView {
                 lastBodyView = cv
                 arranged = cv
             }
-            if isWorkingRow, let label = arranged as? NSTextField {
+            if (isWorkingRow || (orientation == .horizontal && node.role == "omp.working.stop")),
+               let label = arranged as? NSTextField {
                 // Mixed mono/sans/braille sizes: center each glyph band, not each line box.
                 arranged = Self.inkCenteredWrapper(for: label, kind: child.kind)
             }
@@ -3682,24 +3683,107 @@ extension TspSurfaceView {
         return stack
     }
 
+    private struct InkDeltaKey: Hashable {
+        let fontName: String
+        let pointSize: CGFloat
+        let height: CGFloat
+        let sample: String
+    }
+
+    private static var inkDeltaCache: [InkDeltaKey: CGFloat] = [:]
+
+    /// Measures how far the drawn ink center of `sample` sits below `height / 2` inside a single-line
+    /// borderless `NSTextFieldCell`. Measuring the actual cell draw avoids font-table discrepancies
+    /// (e.g. `Geist-Light` `hhea.ascent` vs `OS/2.sTypoAscender` differing by >1pt).
+    private static func measuredInkCenterDelta(font: NSFont, height: CGFloat, sample: String) -> CGFloat {
+        let key = InkDeltaKey(fontName: font.fontName, pointSize: font.pointSize, height: height, sample: sample)
+        if let cached = inkDeltaCache[key] { return cached }
+
+        let attr = NSAttributedString(string: sample, attributes: [
+            .font: font,
+            .foregroundColor: NSColor.white,
+        ])
+        let probe = NSTextField(labelWithAttributedString: attr)
+        probe.font = font
+        probe.attributedStringValue = attr
+        probe.drawsBackground = false
+        probe.isBordered = false
+        probe.usesSingleLineMode = true
+        probe.cell?.wraps = false
+        probe.cell?.isScrollable = false
+
+        let probeFit = probe.fittingSize
+        let drawSize = NSSize(width: max(ceil(probeFit.width), 4), height: max(ceil(height), 4))
+        let scale: CGFloat = 2
+        let pw = Int(drawSize.width * scale)
+        let ph = Int(drawSize.height * scale)
+
+        var delta: CGFloat = 0
+        if pw > 0, ph > 0,
+           let ctx = CGContext(
+               data: nil,
+               width: pw,
+               height: ph,
+               bitsPerComponent: 8,
+               bytesPerRow: pw,
+               space: CGColorSpaceCreateDeviceGray(),
+               bitmapInfo: CGImageAlphaInfo.none.rawValue
+           ) {
+            ctx.setFillColor(gray: 0, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: pw, height: ph))
+            // Flip to match AppKit's top-down `NSTextFieldCell` drawing coordinates.
+            ctx.translateBy(x: 0, y: CGFloat(ph))
+            ctx.scaleBy(x: scale, y: -scale)
+
+            let host = FlippedView(frame: NSRect(origin: .zero, size: drawSize))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+            probe.cell?.drawInterior(withFrame: NSRect(origin: .zero, size: drawSize), in: host)
+            NSGraphicsContext.restoreGraphicsState()
+
+            if let data = ctx.data {
+                let bytes = data.assumingMemoryBound(to: UInt8.self)
+                var minY = ph
+                var maxY = -1
+                for py in 0..<ph {
+                    let row = py * pw
+                    for px in 0..<pw where bytes[row + px] > 38 {
+                        if py < minY { minY = py }
+                        if py > maxY { maxY = py }
+                        break
+                    }
+                }
+                if maxY >= minY {
+                    let inkCenterFromTop = CGFloat(minY + maxY + 1) / (2 * scale)
+                    delta = inkCenterFromTop - height / 2
+                }
+            }
+        }
+        inkDeltaCache[key] = delta
+        return delta
+    }
+
     /// Wraps a single-line label so its glyph ink band, not its line box, sits at the wrapper's
     /// vertical center: the six-dot braille band every spinner frame draws in (frames change ink;
     /// the full eight-dot cell would center on the empty bottom row and sit the dots high), the digit
-    /// band for elapsed timers, otherwise the cap-height band.
+    /// band for elapsed timers, actual glyph ink for symbol-only separators like `·`, otherwise the
+    /// cap-height band.
     static func inkCenteredWrapper(for label: NSTextField, kind: String) -> NSView {
         let text = label.attributedStringValue
         guard let font = (text.length > 0 ? text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil)
             ?? label.font
         else { return label }
-        var band = CGRect(x: 0, y: 0, width: 0, height: font.capHeight)
-        let sample = kind == "spinner" ? "⠿" : kind == "elapsed" ? "0123456789" : nil
-        if let sample {
-            let line = CTLineCreateWithAttributedString(NSAttributedString(string: sample, attributes: [.font: font]))
-            let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
-            if !ink.isEmpty { band = ink }
+        let sample: String = switch kind {
+        case "spinner": "⠿"
+        case "elapsed": "0"
+        case "text":
+            !text.string.isEmpty && text.string.unicodeScalars.allSatisfy { !CharacterSet.alphanumerics.contains($0) }
+                ? text.string
+                : "H"
+        default: "H"
         }
-        let height = label.fittingSize.height
-        let delta = (label.firstBaselineOffsetFromTop - band.midY) - height / 2
+        let fit = label.fittingSize
+        let delta = measuredInkCenterDelta(font: font, height: fit.height, sample: sample)
         guard abs(delta) >= 0.25 else { return label }
         let wrapper = FlippedView()
         wrapper.translatesAutoresizingMaskIntoConstraints = false

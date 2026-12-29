@@ -5085,5 +5085,99 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertTrue(sent.contains(#""value":"edited paste""#))
     }
 
+    @MainActor
+    func testWorkingRowElementsShareVerticalInkCenter() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:wk","mode":"inline","title":"omp"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:wk","s":1,"ops":[
+          ["add","main","s:wk",null,{"id":"main","k":"col"}],
+          ["add","dock","s:wk",null,{"id":"dock","k":"col"}],
+          ["add","working","dock",null,{"id":"working","k":"row","p":{"role":"omp.working","align":"center","gap":"sm"},"c":[
+            {"id":"w/spin","k":"spinner","p":{"style":"starburst","tone":"accent"}},
+            {"id":"w/elapsed","k":"elapsed","p":{"age":88000,"format":"short"}},
+            {"id":"w/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+            {"id":"w/label","k":"shimmer","p":{"spans":[{"t":"MNNVL"}],"role":"omp.working.label"}},
+            {"id":"w/fill","k":"row","p":{"grow":1}}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 520, height: 200)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func allLabels(in root: NSView) -> [NSTextField] {
+            var out: [NSTextField] = []
+            if let tf = root as? NSTextField { out.append(tf) }
+            for sub in root.subviews { out.append(contentsOf: allLabels(in: sub)) }
+            return out
+        }
+
+        // Measure rendered ink midY of each label in the working row (using full 6-dot braille for spinner).
+        let labels = allLabels(in: view)
+        let spinLabel = try XCTUnwrap(labels.first { $0.stringValue.unicodeScalars.first.map { (0x2800...0x28FF).contains($0.value) } == true })
+        let elapsedLabel = try XCTUnwrap(labels.first { $0.stringValue == "1m 28s" })
+        let sepLabel = try XCTUnwrap(labels.first { $0.stringValue == "·" })
+        let shimmerLabel = try XCTUnwrap(labels.first { $0.stringValue == "MNNVL" })
+
+        // Render full 6-dot braille so spinner ink represents the full 6-dot cell band.
+        let spinAttrs = spinLabel.attributedStringValue.attributes(at: 0, effectiveRange: nil)
+        spinLabel.attributedStringValue = NSAttributedString(string: "⠿", attributes: spinAttrs)
+        view.layoutSubtreeIfNeeded()
+
+        let scale: CGFloat = 2
+        let bounds = view.bounds
+        let pw = Int(bounds.width * scale)
+        let ph = Int(bounds.height * scale)
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pw, pixelsHigh: ph,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        rep.size = bounds.size
+        view.cacheDisplay(in: bounds, to: rep)
+
+        func inkMidY(for label: NSTextField) -> CGFloat {
+            let r = label.convert(label.bounds, to: view)
+            let x0 = max(0, Int(floor(r.minX * scale)))
+            let x1 = min(pw - 1, Int(ceil(r.maxX * scale)))
+            // In NSBitmapImageRep, y=0 is top; view is flipped? Check view.isFlipped.
+            let yStart = max(0, Int(floor((view.isFlipped ? r.minY : (bounds.height - r.maxY)) * scale)) - 2)
+            let yEnd = min(ph - 1, Int(ceil((view.isFlipped ? r.maxY : (bounds.height - r.minY)) * scale)) + 2)
+            var minInkY = ph
+            var maxInkY = -1
+            for py in yStart...yEnd {
+                for px in x0...x1 {
+                    let c = rep.colorAt(x: px, y: py)
+                    let lum = max(c?.redComponent ?? 0, max(c?.greenComponent ?? 0, c?.blueComponent ?? 0))
+                    if lum > 0.15 {
+                        if py < minInkY { minInkY = py }
+                        if py > maxInkY { maxInkY = py }
+                    }
+                }
+            }
+            return CGFloat(minInkY + maxInkY) / (2.0 * scale)
+        }
+
+        let entries: [(String, NSTextField)] = [
+            ("spinner", spinLabel),
+            ("elapsed", elapsedLabel),
+            ("sep", sepLabel),
+            ("shimmer", shimmerLabel),
+        ]
+        var mids: [(String, CGFloat)] = []
+        for (name, lbl) in entries {
+            mids.append((name, inkMidY(for: lbl)))
+        }
+        let values = mids.map(\.1)
+        let spread = (values.max() ?? 0) - (values.min() ?? 0)
+        XCTAssertLessThanOrEqual(spread, 0.5, "Working row elements must share vertical ink center (spread=\(spread)pt): \(mids)")
+    }
+
 }
 
