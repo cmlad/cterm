@@ -1,144 +1,200 @@
-# Multi-Client Session Attachment Design
+# Design: Native `omp` Agents Tray, Work Tape, and Shortcut Forwarding
 
 ## 1. Problem, Goals, and Non-Goals
 
 ### Problem
-Today `cterm-mux` supports multiple concurrent CLI/agent **control** connections, but enforces a strict **single GUI viewer** (`MuxServer.client: Client?`). Whenever a second GUI client attaches to the same `cterm-mux` instance — for example, opening a Mac session from iOS (`ctermIOS`), connecting from a second Mac over SSH or `cterm-net`, or attaching a second viewer to a shared Linux host — the daemon displaces the existing viewer with `.displaced`. Users cannot view or interact with the same pane, tab, or window from multiple clients at once.
+cTerm's native `omp` TSP surface (`TspSurfaceView`) does not yet advertise or render `omp`'s **Agents Tray & Work Tape** (`tray` capability feature, `omp.tray`, `omp.tape`), and its native AppKit composer (`TspEditorTextView`) intercepts keyboard input before Ghostty sees it:
+1. **`Alt+A` prints `å`** — `TspEditorTextView.keyDown(with:)` only intercepts `Option+P`; all other `Option+<key>` chords fall through to `NSTextView` and invoke macOS Option-key character composition.
+2. **`Ctrl+S` does nothing** — `TspEditorTextView.keyDown(with:)` only forwards a 7-key `Ctrl+<char>` allowlist (`c`, `o`, `l`, `r`, `.`, `d`, `f`), so `Ctrl+S` (which opens `omp`'s Agent Hub) is silently swallowed by `NSTextView`.
+3. **No native Agents Tray or Work Tape** — Because `"tray"` is absent from `TspCapabilities.supportedFeatures`, `omp` never emits the docked live subagent/job card strip (`omp.tray`), its inline peek drawer (`omp.tray.peek`), or the full-pane Work Tape timeline (`omp.overlay.tape` / `omp.tape`).
 
 ### Goals
-1. **Simultaneous multi-client attachment:** Multiple GUI clients (macOS local, macOS remote via SSH/`cterm-net`, iOS via `cterm-net`) attach to the same `cterm-mux` daemon concurrently without displacing one another.
-2. **Real-time shared updates:** Every attached GUI client sees live updates to shared panes, tabs, and windows:
-   - Terminal output (`paneDisplayLive`), terminal clears (`paneClearApplied`), process metadata, exit status, and TSP updates (`tspApplied`).
-   - Interactive input (`paneInput`) and TSP interactions (`tspInteraction`) from any attached client take effect in the shared PTY/TSP session and reflect live on all other attached clients.
-   - Structural and shared layout changes (new/closed/split panes, new/closed/reordered/renamed tabs, cross-window tab moves, split ratios, window creation/removal) from any GUI or control client converge live across all attached GUI clients.
-3. **Independent client navigation:** Each attached client preserves its own local viewport navigation (active window, selected tab, focused pane, and window screen frame) unless its selected tab/pane is removed or a control client explicitly requests focus.
-4. **Socket backpressure isolation:** One slow, stalled, or disconnecting client (e.g., iOS over a cellular relay) never blocks socket I/O, corrupts state, or disconnects other attached clients.
-5. **Backward compatibility:** Protocol major version remains `1`. Mixed-version deployments (new client with un-restarted old daemon, or legacy client with new daemon) degrade cleanly to existing single-client displacement semantics.
+- Advertise `"tray"` in TSP `hello` capabilities so `omp` enables its native tray and Work Tape pipeline.
+- Render `omp.tray` as a high-craft, native AppKit docked card strip above the composer with live status indicators, timers, tool counts, overflow/context actions (including per-agent `switchModel`), inline `omp.tray.peek` detail drawer, `omp.composer.to` steering indicator, keyboard navigation (`focus` counter), and multi-select grouped `tray.batch.*` actions.
+- Render `omp.tape` inside `omp.overlay.tape` (`size: "full", modal: true`) as a crisp, interactive native AppKit timeline with agent and job lanes, state-colored spans, nested command bars, live playhead, hover inspection, zoom/follow controls, and click-to-open navigation.
+- Fix keyboard shortcut forwarding in `TspEditorTextView` so `Alt+A`, `Ctrl+S`, and other `omp` `Alt`/`Ctrl` bindings reach `omp` reliably without inserting composed Option characters or breaking standard macOS text editing.
+- Add comprehensive automated UI test coverage (unit/interaction tests and offscreen 2× Retina snapshots with `ViewLayoutAudit`) across wide/narrow panes, tray states, peek/batch modes, and Work Tape.
 
-### Explicit Non-Goals
-- **Per-client scoped attachment / partial-manifest filtering:** GUI clients continue to attach at the workspace level and receive the workspace manifest (iOS already displays a single selected tab/pane locally while tracking the workspace manifest).
-- **Per-client virtual PTY sizing / independent reflow:** A POSIX PTY (`TIOCSWINSZ`) and `MuxPane`'s authoritative `GhosttyTerminal` have one `(rows, columns)` geometry.
-- **Same-app duplicate remote windows, presence UI, or collaborative primitives:** No duplicate remote sessions within one `cTerm.app` instance, no viewer badges/cursors/permissions, and no live syncing of unsent local TSP composer drafts.
-- **New transport or network layers:** Local Unix sockets, SSH `cterm-mux proxy`, and `cterm-net serve` already multiplex concurrent independent connections to `MuxServer`.
-- **User-configurable resize policies:** Ship one deterministic resize ownership model with no extra settings.
+### Non-Goals
+- **No custom Agent Hub renderer (`omp.hub`)**: Verified against `omp v19.8.16`, the Agent Hub opened by `Ctrl+S` / `agents.open` is emitted as a standard `picker` (`size: "lg"` with tabs, scopes, columns, and side preview), which `TspPickerView` already renders once shortcuts reach `omp`.
+- **No changes to `omp` or speculative TSP extensions**: Strictly implement the protocol `omp v19.8.16` already emits.
+- **No other roadmap items**: Out of scope are `media`, `web`, `math`, `menu`, `doc`, `hovercard`, `el`, and `annotate`.
+- **No user-facing configuration**: No new settings, keybinding remappers, or layout toggles beyond what `omp` drives on the wire.
 
 ---
 
-## 2. Recommended Approach & Component Interaction
+## 2. Validated Protocol Contract (`omp v19.8.16`)
 
-`cterm-mux` already has most of the machinery required for multi-client sessions:
-- `MuxServer.Client` already isolates per-client outbound queues, `MuxLiveTransferBudget` backpressure, `CheckpointSpool` state, and bootstrap event buffering.
-- `MuxServer` already manages concurrent `controlClients` with `paneSubscribers` fan-out.
-- Both macOS (`MuxWorkspaceSession.applyWorkspaceSync`) and iOS (`IosWorkspaceSession.reconcileWorkspace`) already converge unsolicited workspace updates via `MuxMessage.workspaceSync` and use `manifestRevision` / `baseRevision` optimistic concurrency.
-- Ghostty's external mirror backend (`ghostty_surface_external_resize`) applies daemon-authoritative grids without emitting a resize-request echo back to the daemon.
+All protocol shapes below were verified directly against the installed `/Users/chris/.bun/bin/omp` (`omp/19.8.16`):
 
-The smallest clean design promotes `MuxServer`'s singular `client: Client?` to a set of attached GUI clients (`guiClients`) and enforces six explicit invariants across the daemon and client boundaries:
-
-```
-  Client A (macOS local)          Client B (iOS / remote Mac)        CLI / Agent
-         │                                    │                           │
-         │ Unix socket                        │ cterm-net / SSH           │ Unix socket
-         ▼                                    ▼                           ▼
-  ┌──────────────────────────────────────────────────────────────────────────────┐
-  │                            cterm-mux (MuxServer)                             │
-  │                                                                              │
-  │  guiClients: [ObjectIdentifier: Client]   controlClients: [...]              │
-  │   - per-client queues, activeSpool (sole bootstrap ACK authority),           │
-  │     focusedPanes, visiblePanes, desiredPaneSizes                             │
-  │                                                                              │
-  │  Shared State & Arbitration Invariants:                                      │
-  │   1. Single revision contract for all shared workspace writes                │
-  │   2. Smallest-visible per-pane sizing -> broadcast paneResizeApplied         │
-  │   3. Aggregated focus & visibility (logical OR across guiClients)            │
-  │   4. Single-target OSC 52 clipboard routing (eligible focused/visible viewer)│
-  │   5. Single monotonic TSP producer watermark; transient reveal/scroll hints  │
-  │   6. Fan-out of display/TSP/clear/metadata/exit/notif/resync to guiClients   │
-  │                                                                              │
-  │  Authoritative State: manifest + manifestRevision, panes: [MuxPaneID:MuxPane]│
-  └──────────────────────────────────────────────────────────────────────────────┘
-```
-
-### Core Flows & Invariants
-
-1. **Attachment, Reconnect, and Legacy Displacement Lifecycle:**
-   - Clients and daemon negotiate `MuxCapability.multiClient` in `clientHello` / `serverHello` (protocol major `1`).
-   - **Normal multi-client attach:** A `multiClient` GUI client connecting with `.attach(kind: .newOrReplace, token:)` is added to `guiClients` without displacing existing `multiClient` viewers, and its `token` is recorded in an in-memory, process-lifetime set of accepted multi-client tokens (not persisted; removed on explicit `.detach`).
-   - **Reconnect / resume after socket loss:** Clients (notably iOS returning from background) close their socket without sending `.detach` and reconnect to the same daemon instance with `.attach(kind: .resume, token:)`. If `token` is in the accepted set, `MuxServer` accepts the resume — replacing any still-open stale socket holding the same `token` — and re-bootstraps the client's mirrors.
-   - **Legacy takeover, resume & detach:** If either the incoming client or an existing attached GUI client lacks `multiClient`, `MuxServer` falls back to single-client semantics: any live displaced clients receive `.displaced`, and the accepted multi-client token set is cleared. Any backgrounded client that missed `.displaced` and later attempts `.resume` with a pre-takeover token is rejected with `attachRejected(code: "displaced")`, forcing an explicit user reattach (`.newOrReplace`). While a legacy client is the sole attached viewer, its own `.resume(token)` (matching the active legacy token) and `.detach(finalManifest)` preserve existing single-client behavior unchanged.
-
-2. **Single Acknowledged Commit Contract for All Shared Workspace Writes:**
-   - **One acknowledged write path:** Route all shared workspace mutations — both structural changes (create/close/split pane, create/close/move tab, create/close window) and discrete shared layout edits (tab rename, tab reorder, settled split-divider ratio) — through the existing acknowledged `structuralCommit` / `structuralResult` path (with empty `launches` and `destroy` for non-structural edits). Continuous gestures (e.g., split-divider dragging) coalesce locally so at most one shared commit is in flight per client. Every shared write therefore has an explicit outcome (accepted with new `manifestRevision`, rebased/retried, or visibly rejected) — never silently dropped.
-   - **Publication & surviving viewers:** On commit acceptance, `MuxServer` increments `manifestRevision`, sends `.structuralResult(..., revision)` to the originator (if still connected), and broadcasts `.workspaceSync(manifest, revision, requestFocus: nil)` to all other attached GUI clients — including when the originator disconnected while pane launch was in flight (surviving viewers converge via `workspaceSync` instead of being disconnected). Newly created panes are queued for bootstrap on all attached GUI clients *after* `workspaceSync` is enqueued; destroyed panes retire across all clients.
-   - **Bounded retry for `staleManifest` and `commitBusy`:** Because a failed competing launch returns an error only to its originator and emits no `workspaceSync`, a losing client receiving `commitBusy` must not wait indefinitely for `workspaceSync`; it retries `staleManifest` and `commitBusy` with a short bounded timer/backoff (or immediately if `workspaceSync` arrives first), recomputing against the latest authoritative manifest.
-   - **Client-local fields across all write paths:** `activeWindowID`, `selectedTabID`, `focusedPaneID`, window `frame` (and `zoomedPaneID` if client-local) are treated as client-local across every write path (including `structuralCommit` and `workspaceSync`): receivers preserve their local navigation unless `requestFocus == true` or the target tab/pane was removed. `layoutUpdate` and `.detach` never overwrite shared workspace state in multi-client mode (they remain solo-client local persistence only).
-   - **Remote single-window projection boundary (`isSingleWindow`):** On macOS remote sessions, flattening multiple host windows into one display window is strictly a local view projection across **every** write path (`attach`, `layoutUpdate`, `structuralCommit`, and `detach`). Shared commits map back to the authoritative `windowID` / `tabID` in `muxClient.manifest` so a remote Mac never collapses a host Mac's multi-window layout.
-
-3. **Workspace-Level Mirror Preservation Across Cross-Window Tab Moves:**
-   - When `workspaceSync` moves a live tab/pane from Window A to Window B (without creating or destroying the pane), macOS must reconcile existing `GhosttySurfaceView` mirrors at the **workspace** level (by `MuxPaneID`) rather than per window — detaching the live surface from Window A and adopting it into Window B without shutting it down. Otherwise, Window A would destroy the mirror and Window B would instantiate an empty mirror that never receives a bootstrap.
-   - The daemon guarantees `workspaceSync` is always enqueued ahead of any bootstrap frames for newly created panes on the same stream.
-
-4. **Smallest-Visible Per-Pane Resize Arbitration & Fresh Attach Sync:**
-   - **Fresh state on every attach/resume:** Because reused macOS mirrors (`canReuseMirrors`) deduplicate `focus`/`visibility` locally and do not re-emit `external_resize_request` without a layout change, every client connection must cache and publish fresh `paneVisibility`, `paneFocus`, and locally measured `paneResize` on attach/resume. On iOS, measure the active pane's viewport and report its visibility and size before presenting the terminal — and wait for that active pane's effective grid rather than waiting for every background pane's `attachReady` — so the first rendered iOS frame is never clipped to a Mac-sized checkpoint.
-   - **Effective grid computation:** `MuxServer` records `desiredPaneSizes[paneID]` on `paneResize` even if `visiblePanes` does not yet contain `paneID` (clients may emit resize before visibility). Whenever `desiredPaneSizes[paneID]` changes, a client toggles `paneVisibility(paneID, ...)`, or a client disconnects, `MuxServer` recomputes across all attached `guiClients` with `visiblePanes.contains(paneID)` that have reported a size:
-     - Shared dimensions: `rows = min(desired.rows)`, `columns = min(desired.columns)`.
-     - If no attached client currently displays the pane, the pane retains its last grid size.
-     - Whenever `(rows, columns)` changes, `MuxServer` calls `pane.resize(effectiveSize)` and broadcasts `paneResizeApplied(paneID, effectiveSize)` to **all** attached GUI clients.
-   - **Shared `(rows, cols)` vs. local display cell metrics:** Separate authoritative `(rows, columns)` from local display cell pixel metrics. Because Ghostty's external mirror derives renderer geometry from supplied cell pixel metrics, each client must apply the daemon's authoritative `(rows, columns)` using its **own** local cell pixel metrics rather than another device's DPI/font pixel size. `MuxPane.resize` uses the constraining client's metrics only for PTY `TIOCSWINSZ` pixel hints and authoritative TSP producer geometry.
-   - **TSP distinction:** Native TSP views still lay out to each client's local viewport width, while `MuxPane.resize` updates the authoritative `TspSession` geometry (`cols`, `cellW`, `cellH`) reported to listening TSP producers. As soon as iOS switches tabs, backgrounds, or disconnects, `MuxServer` recomputes immediately and macOS snaps back to its full dimensions.
-
-5. **Aggregated Focus & Visibility, Single-Consumer Effects, and Bootstrap Isolation:**
-   - **Focus & visibility:** `MuxServer.Client` tracks `focusedPanes` and `visiblePanes`. `MuxPane.setFocus` and `MuxPane.setVisibility` receive the logical OR across all attached GUI clients, invoked only on state transitions.
-   - **OSC 52 clipboard (eligibility vs. authorization):** Never broadcast and never fall back silently to another device's clipboard. Clients implementing clipboard (macOS) advertise `MuxCapability.clipboard` so non-clipboard clients (iOS) are never selected. Keep existing single-viewer behavior when only one GUI client is attached. When multiple GUI clients are attached, route to one eligible clipboard-capable focused/visible viewer, bind `clipboardChunk`/`clipboardResponse` strictly to `(requestID, clientID)`, and deny if no eligible viewer exists or the owner disconnects. For OSC 52 **reads** in multi-viewer mode, force fresh user approval on the selected device whenever the read cannot be attributed to that viewer (do not bypass prompting via a prior `granted` state), or deny the read.
-   - **TSP:** `tspApplied` fans out to all attached GUI clients (respecting each client's bootstrap buffer). Keep one authoritative producer watermark (`lastRenderedUpdateSequence`): any visible viewer's `tspRendered` may advance it without waiting for slower viewers, keeping the producer unblocked. `pendingReveal` and `pendingScroll` are transient delivery hints consumed on first render, not durable state that every late joiner must replay.
-   - **Bootstrap ACKs & resync:** Use each client's `activeSpool` `(paneID, generation)` — with a monotonic server counter assigned per spool — as the sole authority for validating `paneBootstrapReady`, removing the shared `MuxServer.generations[paneID]` check that would otherwise break concurrent bootstraps of the same pane. `onNeedsResync` restarts bootstrap across all attached GUI clients.
-   - **Quick OMP protection (preserving fresh-launch vs. resume):** Do not prune `isQuickOmp` on a generic `0 → 1` viewer transition (which also happens when a sole local Mac loses its socket and resumes). Instead, retire orphaned `isQuickOmp` windows server-side (before sending `.attachManifest`) only on a **fresh** `.newOrReplace` attach when no other GUI viewer is attached, and remove client-side `prunesQuickOmp` entirely — single source of truth, preserving `isQuickOmp` across `.resume` reconnects and never killing another active viewer's Quick OMP pane.
-   - **Per-client pre-commit sizes:** Pre-commit pane size requests (`requestedPaneSizes`) are scoped per client (`desiredPaneSizes`) rather than cleared globally on any single client's disconnect.
-
----
-
-## 3. Key Decisions & Rationale
-
-- **Smallest-visible per-pane sizing (`min(rows)`, `min(cols)`) with local display cell metrics:** Explicitly chosen so iOS always displays the full terminal screen when viewing a pane simultaneously with macOS without clipping, while separating shared `(rows, cols)` from per-device cell pixel metrics so mixed-DPI displays render accurately. Mac recovers full dimensions immediately when iOS hides the pane, backgrounds, or disconnects.
-- **Reuse `structuralCommit` for all shared workspace writes:** Consolidating structural changes and discrete shared layout edits (rename, reorder, settled split drag) onto one acknowledged commit path eliminates silent drops, writer staleness, and dual retry logic with zero new message types.
-- **Workspace-level mirror reconciliation on macOS:** Preserving `GhosttySurfaceView` instances by `MuxPaneID` across windows handles cross-window tab moves cleanly without introducing ad-hoc per-pane rebootstrap messages.
-- **In-memory accepted token set for resume/revocation:** Handles backgrounded socket loss (iOS) and missed-displacement revocation on legacy takeover without a persistent client registry or protocol v2.
-- **Capability negotiation (`multiClient`, `clipboard`) on protocol v1:** Safe rollout against already-running `cterm-mux` daemons until restarted (`File > Restart Server`).
-
----
-
-## 4. Assumptions, Feasibility Gates & Open Questions
-
-### Feasibility Gates (Must Validate Before Implementation)
-1. **Smaller-grid mixed-DPI rendering & hit-testing on macOS (`GhosttySurfaceView`):** We verified `ghostty_surface_external_resize` causes no resize echo loop, but we must validate that Ghostty's Metal renderer and mouse hit-testing/selection behave cleanly when applying smaller authoritative `(rows, cols)` with Mac's local cell pixel metrics inside a larger `NSView` (e.g., 3x Retina iOS and 2x Retina Mac simultaneously viewing the same pane) and recover cleanly when iOS hides or disconnects.
-2. **TSP multi-viewer watermark:** Validate that no TSP producer relies on all attached viewers rendering an update before advancing, and that clearing transient `pendingReveal`/`pendingScroll` on the first viewer's `tspRendered` does not degrade UX on a simultaneously attached second viewer.
-
-### Trade-Offs & Risks
-- **Temporary desktop shrink while co-viewing with a smaller device:** Under smallest-visible sizing, a Mac pane shrinks to the iPhone's `(rows, cols)` while iOS actively displays that pane, snapping back immediately when iOS switches tabs, backgrounds, or disconnects. Native TSP views still lay out to each device's viewport, though producer-side geometry hints reflect the smallest-visible `cols`.
-- **Synchronous checkpoint formatting on shared mux queue:** Per-client queues isolate socket backpressure (a stalled socket cannot block or evict another viewer), but `pane.checkpointSpool()` runs synchronously on `MuxServer`'s queue. A reconnecting client on a pane with large retained scrollback can briefly delay other viewers on that queue. Measure this separately from stalled-socket isolation; do not add an async checkpoint scheduler unless latency measurements prove it necessary.
-- **Full-workspace fan-out:** Sending display updates for all panes in the workspace to every attached GUI client keeps the protocol uniform and minimal, at the cost of extra bandwidth for background panes on mobile connections (unchanged from iOS behavior today).
-- **Daemon restart required:** Enabling multi-client on existing local or remote hosts requires restarting `cterm-mux` (`File > Restart Server`); `daemonBuildTag` flags outdated remote servers with `*`.
-
-### Open Questions
-1. **`zoomedPaneID` scope:** Recommend treating `zoomedPaneID` as client-local (preserving `zoomedLeaf` alongside `selectedTabIndex` and `focusedSurface` in `applyWorkspaceSync` when `requestFocus == false`) so zooming a split on a laptop does not hide splits on an attached desktop monitor; confirm whether mirroring zoom is preferred instead.
-
----
-
-## 5. Minimal Implementation Footprint
-
-Changes stay strictly within four existing boundaries — no new modules, transports, persistence, dependencies, or configuration:
-
-1. **Protocol capability boundary (`MuxProtocol`):** Add `MuxCapability.multiClient` and `MuxCapability.clipboard` on protocol major `1`.
-2. **Daemon server boundary (`MuxServer` / `MuxServer+Control`):** Multi-GUI-client lifecycle (`guiClients`, in-memory accepted resume tokens, legacy takeover invalidation and solo-legacy preservation), fan-out of pane/workspace events, acknowledged `structuralCommit` publication (including surviving-client publication on origin disconnect), smallest-visible per-pane resize recomputation (`min(rows)`, `min(cols)`), logical-OR focus/visibility aggregation, consent-safe single-target clipboard routing, `activeSpool`-authoritative bootstrap ACKs, and fresh-launch-only `isQuickOmp` cleanup.
-3. **macOS client boundary (`MuxClient`, `MuxWorkspaceSession`, `TerminalWindowController`, `GhosttySurfaceView`):** Advertise `multiClient` + `clipboard`, cache and publish fresh visibility/focus/size on every attach/resume (including `canReuseMirrors`), apply authoritative `(rows, cols)` with local cell pixel metrics, route discrete shared layout edits through acknowledged `structuralCommit` (coalescing drags), retry `commitBusy` with bounded backoff alongside `staleManifest`, preserve local navigation (and `zoomedLeaf` if client-local) on non-focus `workspaceSync`, reconcile mirrors at workspace scope across cross-window tab moves, enforce `isSingleWindow` projection on all write paths, and remove obsolete client-side `isQuickOmp` pruning.
-4. **iOS client boundary (`IosWorkspaceSession`):** Advertise `multiClient` (without `clipboard`), measure and report active pane visibility/size before initial presentation (without waiting for background panes' `attachReady`), and publish fresh visibility/focus/size on attach/resume.
-
----
-
-## 6. Validation Matrix
-
-| Scenario | What Must Hold |
+| Area | Wire Contract |
 |---|---|
-| **Concurrent workspace edits + cross-window tab move** | Two clients concurrently split/rename/reorder/close panes (including a failed competing launch producing `commitBusy` with no `workspaceSync`) converge to identical `(manifest, manifestRevision)` with no silent drops or hung retries. Dragging a live tab from Window 1 to Window 2 on Mac A preserves the live mirror on Mac B. A remote `isSingleWindow` Mac editing a tab never collapses a host Mac's multi-window manifest. |
-| **Reconnect after socket loss & legacy displacement** | Backgrounding/foregrounding iOS and reconnecting a sole Mac (preserving its `isQuickOmp` pane) both republish fresh visibility/focus/size and resume without displacement. A legacy attach displaces live viewers, invalidates backgrounded stale `.resume` tokens with `attachRejected(code: "displaced")`, and preserves solo-legacy `.resume`/`.detach` semantics. |
-| **Stalled socket vs. large-history checkpoint** | A client with a blocked/slow socket hitting the 8 MiB `serverQueueBytes` budget during checkpoint spooling or live fan-out is evicted cleanly while healthy viewers suffer zero stalls or disconnects. Separately, measure checkpoint-spool latency on large retained history to verify acceptable queue responsiveness for co-attached viewers. |
-| **Mac + iOS mixed-DPI co-viewing & OSC 52 consent** | iOS measures and displays the active pane at the smallest-visible `(rows, cols)` from its very first rendered frame (zero clipping). Mac renders that smaller `(rows, cols)` using its own local cell pixel metrics cleanly (Metal render + hit-testing feasibility gate) and snaps back immediately when iOS hides, backgrounds, or disconnects. In multi-viewer mode, an unattributed OSC 52 read cannot silently bypass approval via a prior `granted` state, and OSC 52 never wedges when iOS is the only viewer. |
+| **Feature gate** | `omp` enables the tray/tape pipeline when `host.feature("tray") === true`. |
+| **Prop mapping** | `propRef` in `omp` TSX serializes to `"ref"` in TSP JSON props. |
+| **Dock placement** | `omp` mounts `omp.tray` in the dock's `"tray"` slot immediately above `"composer"`. When `omp.tray` is non-empty and not `quiet`, `omp.hud.activity` also receives an `omp.tray.caption` text child (e.g. `"2 agents in the background"`). |
+| **`omp.tray` root (`col`)** | Props: `hub: true`, `batch?: true`, `hidden?: true`, `quiet?: true`, `main?: "idle" \| "working" \| "waiting"`, `focus?: Int` (monotonic counter incremented on `Alt+A` via `focusTray()`), `peek?: String` (currently peeked card `ref`). Children: card nodes + optional `omp.tray.peek` node. |
+| **`omp.tray.card` (`col`)** | Props: `item: "agent" \| "done"`, `ref: String`, `status: "queued" \| "running" \| "done" \| "failed" \| "stopped"`, `tone: "accent" \| "success" \| "error" \| "muted"`, `acted?: Bool`, `waiting?: Bool`, `switchModel?: true`, `look?: false` (omitted when peekable), `count?: Int` (for `done` rollup card), `actions.menu?: [{id, label, danger}]`, `aria: String`. Sub-roles: `omp.tray.head` (`omp.tray.dot`, `omp.tray.name`, `omp.tray.unread`, `omp.tray.time`, `omp.tray.tools`), `omp.tray.doing` (`omp.tray.call`, `omp.tray.outcome`), `omp.tray.meta` (`omp.tray.model`, `omp.tray.stats`), `omp.tray.why`, `omp.tray.acts`. |
+| **`omp.tray.peek` (`col`)** | Props: `ref`. Children: `omp.tray.peek.head` (status dot, name, `omp.tray.peek.meta`, `omp.tray.time`, action buttons: Open / Stop turn / Kill / Dismiss / Close) plus either agent detail (`omp.tray.peek.task`, `omp.tray.tail` of `omp.tray.ev` rows with `state`, `omp.tray.ev.tool`, `omp.tray.ev.text`, `omp.tray.time`) or `omp.tray.done` rollup (`omp.tray.done.item` rows with `ref`, `status`, click `tray.open=<id>`, and `omp.tray.done.more`). |
+| **`omp.composer.to` (`row`)** | Steering target indicator emitted above the composer when steering one or more agents: `ref?`, `status`, `title`, children `omp.composer.to.name` and `omp.composer.to.doing`. |
+| **Tray & Tape actions (`ev: "action"`)** | Single-item: `tray.peek` (`<ref>` or `""` to close), `tray.open`, `tray.thread`, `tray.retry`, `tray.stop`, `tray.kill`, `tray.dismiss`, `tray.dismiss_all`, `tray.model`, `agent.steer`, `agents.open`, `jobs.open`, `fleet.open`, `fleet.tape` (`"on"` / `"off"`). Grouped batch: `tray.batch.steer`, `tray.batch.model`, `tray.batch.stop`, `tray.batch.kill` — `value` is a **JSON-encoded string array** of agent `ref`s (e.g. `["a1","a2"]`), parsed by `omp` with `JSON.parse` and filtered to running/queued agents. |
+| **Work Tape (`omp.overlay.tape` → `omp.tape`)** | Hosted in a modal layer overlay with `{ role: "omp.overlay.tape", size: "full", modal: true }`. Root `omp.tape` (`col`): `start` (epoch ms), `now` (epoch ms), `follow: true`. Children: `omp.tape.lane` (`col`: `ref`, `name`, `kind: "agent" \| "job"`, `status`, `meta?`) → `omp.tape.span` (`row`: `t0`, `t1?` omitted while running, `state: "run" \| "ok" \| "err"`, `label`, `target?`, `tool?`) → optional `omp.tape.cmd` (`row`: `t0`, `t1?`, `state`, `label`). |
+| **Keybindings (`omp` defaults)** | `app.agents.hub` = `alt+a` (calls `showAgentHub({ trayFirst: true })` → focuses tray when `"tray"` is supported and tray has items, else opens hub); `app.session.observe` = `ctrl+s` (opens full Agent Hub directly). |
+
+---
+
+## 3. Recommended Approach & Component Interactions
+
+```
+  omp (TSP producer)
+    │  hello ("tray") / frames (dock: omp.tray, omp.composer.to; layer: omp.overlay.tape -> omp.tape)
+    ▼
+  TspSession  ──(ev: "action", act + value)──▶  omp
+    │
+    ▼
+  TspSurfaceView
+    ├── Dock region (existing dockContainer, 48% cap)
+    │     ├── omp.hud.activity  (renders omp.tray.caption cleanly)
+    │     ├── omp.tray          ──▶ TspTrayRenderer (in TspSurfaceView+Agent / TspTrayView)
+    │     │     ├── Header/toolbar (main status indicator, Work Tape / Hub / Dismiss All)
+    │     │     ├── Horizontal scrollable card strip (omp.tray.card: agent + done rollup)
+    │     │     ├── Contextual multi-select batch bar (tray.batch.{steer,model,stop,kill})
+    │     │     └── Inline peek drawer (omp.tray.peek: event tail or done list)
+    │     ├── omp.composer.to   (steering target pill above editor)
+    │     └── omp.editor        ──▶ TspEditorTextView (fixed Alt/Ctrl shortcut forwarding)
+    │
+    └── Layer region (existing layerHost)
+          └── omp.overlay.tape (new `size: "full"` modal layout)
+                └── omp.tape    ──▶ TspTapeView (native AppKit timeline canvas + lane list)
+```
+
+### 3.1 Capabilities & Wire Layer (`TspSession`)
+- Add `"tray"` to `TspCapabilities.supportedFeatures`.
+- No new wire verbs or parser machinery are required. `TspSession.sendAction(surfaceId:nodeId:rawAction:)` already splits `act=value` and emits `ev: "action"`. For `tray.batch.*`, pass `act` and a JSON-encoded `["ref1","ref2"]` `value` directly (using an explicit `(act, value)` overload or helper so `=` characters inside values cannot mis-split).
+
+### 3.2 Docked Agents Tray (`omp.tray`)
+- **Role routing & state ownership**: Route `omp.tray` (and `omp.composer.to`) through the existing `TspSurfaceView+Agent` role-dispatch boundary (`buildAgentRole`), keeping transient view-local tray state (last seen `focus` counter, whether tray keyboard focus is active, focused card `ref`, multi-selected `ref` set, horizontal strip scroll offset) on `TspAgentUiState` so it survives incremental dock rebuilds without inventing a new session/controller layer.
+- **Visual design & layout**:
+  - When `hidden` is true or there are zero cards and no peek, collapse to zero height cleanly.
+  - **Card strip**: A horizontal, single-row `NSScrollView` (no vertical bounce, subtle auto-hiding scroller, mouse-wheel horizontal scroll support) containing fixed-min/max-width cards (~220–260 pt wide, compact ~76–88 pt height) with subtle dark-aqua elevation, 1 pt semantic border (accent tint when focused/selected, error tint when failed, muted when quiet/done), and crisp typography matching `TspPalette`.
+  - **Card anatomy**:
+    1. *Header*: animated/static status glyph (`omp.tray.dot` — pulsing accent dot when `running && !waiting`, ring when `queued`/`waiting`, check when `done`, triangle when `failed`, square when `stopped`), bold truncated `name`, optional warning `unread` pill, live `elapsed` timer wired into the existing `dockLiveClockUpdaters` loop, and `/N` tool counter with gear icon.
+    2. *Activity line*: `omp.tray.call` (strong tool name + truncated detail) + right-aligned `omp.tray.outcome` (`+N −M` diff counts or `failed`).
+    3. *Footer*: truncated `model` + compact `stats`, plus inline action buttons (`Retry`, `Log`, `Result`) when `omp.tray.acts` is present, and a subtle `⋯` trigger (and right-click context menu) opening the existing `TspOptionMenuPopover` populated from `actions.menu` (which includes `Switch model` when `switchModel: true`, `Steer`, `Stop turn`, `Kill`).
+    4. *Done rollup card (`item: "done"`)*: quieter muted surface showing count and comma-separated names; clicking toggles its `omp.tray.peek` list.
+  - **Compact tray header rail**: A single 22 pt slim strip above the cards showing the `main` activity state badge when relevant (`working` / `waiting`), selection count when multi-selecting, and quiet trailing icon/text buttons for **Work Tape** (`fleet.tape=on`), **Hub** (`agents.open`), and **Clear done** (`tray.dismiss_all`, shown only when dismissible non-running cards exist).
+  - **Inline Peek Drawer (`omp.tray.peek`)**: Docked directly beneath the card strip (above the composer) inside a bordered elevated container with a capped scrollable body (~140–180 pt max height so the dock never crowds out the transcript): header with full metadata + timer + action buttons (`Open`, `Stop turn`/`Kill`, `Dismiss`, `Close`), followed by either the agent's task summary and live tool-event tail (`omp.tray.tail`) or the scrollable `omp.tray.done` finished-agent list.
+  - **Steering pill (`omp.composer.to`)**: Compact tinted pill right above `omp.composer.line` showing the target agent name / count, truncated activity, and `Esc` hint.
+  - **Activity caption (`omp.tray.caption`)**: Styled cleanly in `buildHudActivity` as muted secondary text so it never collides with `omp.hud.status` or `omp.hud.todo`.
+
+### 3.3 Tray Keyboard Navigation & Multi-Select Batch Actions
+- **Focus handoff via `focus` counter**:
+  - When `omp.tray`'s `focus` prop increments beyond `agentUi.lastSeenTrayFocus`, cTerm enters **tray keyboard focus mode** (preserving `focusedRef` if still present, else selecting the first card). Clicking a card's body toggles peek (`tray.peek`); `Cmd+Click` (or `Shift+Click`) toggles multi-select; double-clicking opens (`tray.open` / `tray.thread`).
+  - While tray focus is active, a lightweight local key handler (installed on `TspSurfaceView` / `TspEditorTextView` routing, reusing the existing modal/menu key-routing pattern rather than stealing Ghostty's responder contract) intercepts tray keys:
+    - `←` / `→` (or `h` / `l`): move selection across cards and scroll the focused card into view.
+    - `Space`: toggle multi-select on the focused card (eligible only for `item == "agent"` with `status` in `queued`/`running`).
+    - `Enter`: open (`tray.open` if openable, else `tray.thread`, or toggle peek for `done` rollup).
+    - `p` / `↓` / `↑`: toggle peek drawer (`tray.peek=<ref>` or `tray.peek=`) when `look != false`.
+    - `s`: steer focused agent (`agent.steer`) or batch-steer (`tray.batch.steer`) when selection is non-empty.
+    - `m`: switch model (`tray.model` if `switchModel`, or `tray.batch.model` when all selected cards have `switchModel`).
+    - `x` / `Backspace`: stop turn (`tray.stop` / `tray.batch.stop`) for active items, or `tray.dismiss` for finished items.
+    - `k`: kill (`tray.kill` / `tray.batch.kill`).
+    - `t`: open Work Tape (`fleet.tape=on`).
+    - `a`: open full Agent Hub (`agents.open`).
+    - `Esc`: layered unwind — clear multi-select if non-empty → close peek (`tray.peek=`) if open → exit tray keyboard focus and restore focus to `TspEditorTextView`.
+  - Any regular typing or clicking into `TspEditorTextView` exits tray keyboard focus seamlessly.
+- **Contextual Batch Action Bar**:
+  - Shown only when `omp.tray` has `batch: true` and ≥1 running/queued agent cards are selected (pruning stale refs automatically whenever cards finish or disappear on frame updates).
+  - Displays `"N selected"` + **Steer**, **Switch model** (enabled iff every selected card advertises `switchModel: true`), **Stop turn**, **Kill**, and **Clear**. Clicking any action emits `tray.batch.<op>` with the JSON-encoded array of selected `ref`s and clears the selection.
+
+### 3.4 Work Tape Timeline (`omp.overlay.tape` & `omp.tape`)
+- **Full-pane overlay layout**:
+  - Extend `TspSurfaceView.LayerOverlayLayout` with a `.fullModal` case for overlays with `props["size"] == "full"` (including `omp.overlay.tape`), filling the pane with a balanced inset (e.g. `20–24 pt` margin, clamped to sensible minimums on narrow panes) and a dimmed backdrop. Previously, `size: "full"` fell through to the 320×260 small modal bucket.
+- **Native Timeline View (`TspTapeView`)**:
+  - **Chrome**: Top header bar with title (`Work Tape`), lane/span summary, zoom controls (`−`, `Fit`, `+`), live **Follow** toggle (initialized from `follow: true`, automatically released if the user scrolls left), and Close (`Esc` / `×`, emitting `fleet.tape=off`).
+  - **Two-column synchronized body**:
+    - *Left lane header column* (fixed ~180–220 pt, narrower on compact panes): one row per `omp.tape.lane` (~34–38 pt height) with status dot, lane name, subtle `agent`/`job` kind indicator, and truncated `meta` (duration · cost or job id · type). Clicking a lane emits `fleet.open=<lane.ref>`.
+    - *Right timeline viewport*: synchronized vertical scroll + horizontal scrollable/zoomable Core Graphics canvas drawing:
+      - Crisp top time ruler (`+0s`, `+10s`, `+1m`, …) and subtle vertical gridlines.
+      - Rounded span bars for each `omp.tape.span` mapped linearly from `[start, now]` (with `t1 == nil` extending to the live `now` playhead), tinted by `state` (`run` accent with subtle live highlight, `ok` neutral/success, `err` error), with clipped inline `tool` / `label` text when wide enough.
+      - Nested `omp.tape.cmd` sub-bar drawn along the bottom edge of its parent span when present.
+      - Vertical accent `now` playhead line.
+  - **Hover / Inspector footer**: A quiet 24 pt bottom detail strip that updates on pointer hover over any span/cmd (showing `tool`, `label`, `target`, exact duration, and nested command label) without floating popover flicker; clicking a span emits `fleet.open=<lane.ref>`.
+  - **Live ticks**: Wire `TspTapeView`'s playhead redraw into `TspSurfaceView`'s existing `clockTimer` when any span has `t1 == nil`, updating `now` smoothly in place without rebuilding the overlay tree.
+  - **Empty state**: Clean centered empty message if `lanes` is empty.
+
+### 3.5 Keyboard Shortcut Forwarding (`TspEditorTextView`)
+- **Root cause**: `TspEditorTextView.keyDown(with:)` sits ahead of Ghostty's `GhosttySurfaceView.keyDown(with:)`. Because `NSTextView` interprets `Option+<letter>` as composed Unicode input (`Option+A` → `å`) and ignores unbound `Ctrl+<letter>` chords (`Ctrl+S`), `omp` never receives them.
+- **Forwarding rules** (preserving all standard macOS editing bindings):
+  1. **`Option+<key>` (and `Option+Shift+<key>`)**:
+     - Keep standard macOS text-editing chords inside `NSTextView`: `Option+Left/Right` (word move), `Option+Shift+Left/Right` (word select), `Option+Backspace/Delete` (delete word), `Option+Up/Down` (unless `omp` dequeue is needed — note `Shift+Up` already handles dequeue).
+     - For `omp`'s `Alt` shortcut keys (at minimum: `Alt+A`, `Alt+P`, `Alt+Shift+P`, `Alt+H`, `Alt+N`, `Alt+G`, `Alt+R`, `Alt+I`, `Alt+S`, `Alt+O`, `Alt+/`, `Alt+PageUp`, `Alt+PageDown`), flush acknowledged edits (`whenEditsAcknowledged`) and send the raw ESC-prefixed meta sequence (`0x1B` + ASCII byte) via `onSendRawPty`, reusing the exact proven mechanism already used for `Alt+P` (`0x1B, 0x70`).
+  2. **`Ctrl+<key>` (and `Ctrl+Shift+<key>`)**:
+     - Keep standard Cocoa/Emacs editor cursor & kill bindings inside `NSTextView` (`Ctrl+A`, `Ctrl+E`, `Ctrl+B`, `Ctrl+F` when no ghost text, `Ctrl+N`/`Ctrl+P` when no caret overlay, `Ctrl+K`, `Ctrl+U`, `Ctrl+W`, `Ctrl+H`, `Ctrl+T`, `Ctrl+Y`, `Ctrl+D` when non-empty).
+     - Forward `omp` app shortcuts via `forwardKey(event)`: expand the existing allowlist (`c`, `o`, `l`, `r`, `.`, empty `d`, ghost-text `f`) to include **`s`** (Agent Hub / observe), **`g`** (external editor), **`q`** (follow-up / approve), **`Ctrl+Shift+O`** (cycle tool visibility), and **`Ctrl+Enter`** (follow-up / approve).
+  3. **When a modal overlay (`omp.overlay.tape`, Agent Hub `picker`) is active**:
+     - `TspSurfaceView` already returns first responder to `GhosttySurfaceView` when `session.hasModalLayerOverlay` is true, so `Esc` and overlay shortcuts flow directly to `omp` (with `TspTapeView` also handling `Esc`/zoom/close cleanly if clicked).
+
+### 3.6 UI Test Architecture
+Reuse the existing `XCTest` targets (`ctermTests`) and offscreen snapshot harness (`UiSnapshotTests` + `ViewLayoutAudit` + `ViewSnapshotter`) with zero new test dependencies:
+- **Protocol & Interaction Unit Tests (`TspAgentTests` / `TspTests`)**:
+  - `TspCapabilities.supportedFeatures` advertises `"tray"`.
+  - `TspEditorTextView` shortcut tests: `Option+A` sends `ESC a` via `onSendRawPty` and leaves editor text unchanged (no `å`); `Ctrl+S` invokes `onForwardKey`; `Ctrl+A`/`Ctrl+E` and `Option+Left/Right` still perform native text navigation.
+  - `omp.tray` interaction tests: `focus` counter increment activates tray focus; arrow navigation updates selection; `Space` toggles multi-select (ignoring `done`/`failed` cards); `tray.batch.steer` / `tray.batch.model` / `tray.batch.stop` / `tray.batch.kill` emit JSON-encoded ref arrays; `tray.batch.model` is disabled when any selected card lacks `switchModel`; `Esc` unwinds selection → peek → focus.
+  - `omp.tape` model & interaction tests: span geometry math (including running spans with `t1 == nil`), nested `omp.tape.cmd` placement, lane/span click emitting `fleet.open=<ref>`, Close/`Esc` emitting `fleet.tape=off`.
+- **Offscreen 2× Retina Snapshot & `ViewLayoutAudit` Tests (`UiSnapshotTests`)**:
+  - `tsp_agents_tray_docked_wide` (1040×780): live running/waiting/failed/done cards, unread badge, done rollup card, `omp.tray.caption`, and `omp.composer.to` steering pill.
+  - `tsp_agents_tray_docked_narrow` (560×740): verifies horizontal strip scrolling, truncation, and zero horizontal overflow/clipping under `ViewLayoutAudit`.
+  - `tsp_agents_tray_peek_and_batch` (1040×780): inline `omp.tray.peek` drawer open (with `omp.tray.tail` tool events) + multi-select batch action bar active.
+  - `tsp_work_tape_overlay` (1040×780) and `tsp_work_tape_overlay_narrow` (620×640): `omp.overlay.tape` (`size: "full"`) with multiple agent & job lanes, `run`/`ok`/`err` spans, nested `omp.tape.cmd` bars, and live playhead.
+
+---
+
+## 4. Key Decisions & Rationale
+
+| Decision | Choice | Why |
+|---|---|---|
+| **Where tray & tape renderers live** | Route through existing `TspSurfaceView+Agent` (`buildAgentRole`), adding at most one focused AppKit view file for `TspTrayView` / `TspTapeView` if needed to keep `TspSurfaceView+Agent` readable. | Matches existing subsystem boundaries (`+Agent`, `+Ask`, `+Tools`, `+Usage`, `TspPickerView`). Zero new architectural layers. |
+| **Tray keyboard focus mechanism** | View-local focus mode driven by `omp.tray`'s `focus` counter, intercepting keys inside `TspSurfaceView` / `TspEditorTextView` rather than making each card an `NSResponder`. | Avoids fighting `TspSurfaceView`'s strict first-responder invariant (`nativeEditorView` vs `GhosttySurfaceView`) and survives dock rebuilds without losing focus. |
+| **`Option+<key>` forwarding strategy** | Forward `omp`'s specific `Option+<key>` shortcut set via `onSendRawPty` (`0x1B` + ASCII), rather than unconditionally capturing all `Option+<letter>` keys. | Fixes `Alt+A` (`å`) and every `omp` `Alt` binding regardless of Ghostty's `macos-option-as-alt` setting, while still allowing users to type macOS Option characters on non-`omp` keys if needed. |
+| **Work Tape rendering technology** | Native AppKit + Core Graphics custom timeline view (`TspTapeView`) instead of `WKWebView` or nested `NSStackView`s per span. | Instant offscreen 2× Retina snapshotting (`ViewSnapshotter`), zero WebKit startup latency/memory overhead, crisp sub-pixel gridlines, and smooth live playhead ticks. |
+| **Batch action encoding** | Emit `ev: "action"` with `act: "tray.batch.<op>"` and `value: "<json array of refs>"`. | Matches `omp v19.8.16`'s exact `#y(e, t)` parser (`JSON.parse(t)` expecting `string[]`). |
+
+---
+
+## 5. Assumptions
+
+### Validated (against `omp v19.8.16` and `cterm` source)
+- `omp` gates tray and Work Tape strictly on `features` containing `"tray"`.
+- `propRef` in `omp` is serialized on the TSP wire as `"ref"`.
+- `Alt+A` (`app.agents.hub`) calls `showAgentHub({ trayFirst: true })`, which increments `omp.tray`'s `focus` prop when `"tray"` is supported and items exist, and falls back to opening the Agent Hub `picker` otherwise.
+- `Ctrl+S` (`app.session.observe`) opens the Agent Hub as a standard `picker` (`size: "lg"`), which `TspPickerView` already renders.
+- `tray.batch.*` expects `value` to be a JSON-encoded array of string `ref`s.
+- `omp.overlay.tape` is emitted with `{ role: "omp.overlay.tape", size: "full", modal: true }` and `TspSurfaceView` currently lacks a `"full"` modal sizing case.
+- `TspEditorTextView` currently intercepts only `Option+P` and 7 `Ctrl` keys, directly explaining both `Alt+A → å` and `Ctrl+S` no-op.
+
+### Needs Validation During Implementation
+- **Ghostty `Ctrl+S` PTY encoding**: Verify in live `cterm` + `omp` that `forwardKey(event)` for `Ctrl+S` reaches `omp` cleanly (and is not intercepted by XON/XOFF flow control on the PTY; `omp` puts the PTY in raw mode, which disables IXON, so `forwardKey` should work identically to `Ctrl+O`/`Ctrl+R`).
+- **Dock height budget when tray + peek + working row + composer are all visible simultaneously**: Verify on 780 pt and 640 pt pane heights that the existing 48% `dockMaxHeightConstraint` leaves comfortable room without squeezing `nativeEditorBox` or triggering `ViewLayoutAudit` clipping.
+- **`omp.tape` `t0`/`t1` clock skew**: Verify whether `start`/`now`/`t0`/`t1` are always monotonic epoch-ms from `omp`'s `Date.now()` so live playhead extrapolation (`now + deltaMs`) aligns seamlessly between `omp` refresh ticks.
+
+---
+
+## 6. Trade-offs, Risks, and Open Questions
+
+- **Trade-off — Allowlisted `Option` shortcuts vs. blanket `Option`-as-Alt**: Allowlisting `omp`'s `Alt` bindings preserves macOS Option diacritics on unbound keys, at the cost of needing to add a key if `omp` introduces a brand-new `Alt+<letter>` binding later. If users configure custom `Alt` keybindings in `omp`, we could optionally respect Ghostty's `macos-option-as-alt` setting in the future, though that is not required for this task.
+- **Risk — Dock rebuild churn during live subagent streaming**: `omp` refreshes the tray frequently as subagents emit tool calls. Rebuilding the entire dock on every tick could jitter horizontal scroll position or close an open `TspOptionMenuPopover`.
+  - *Mitigation*: Persist tray scroll offset, focused `ref`, and multi-selection on `TspAgentUiState`; reuse `dockLiveClockUpdaters` for elapsed timers; and preserve open popover state cleanly across non-structural updates.
+- **Risk — Visual density on narrow panes (< 600 pt)**: Cards and Work Tape lane headers can easily clip or overflow in narrow split panes.
+  - *Mitigation*: Enforce strict `ViewLayoutAudit` checks on narrow snapshot fixtures (560–620 pt) for both the docked tray and Work Tape overlay; adapt lane header width and card width cleanly when pane width is tight.
+- **Open Question**: None blocking. All protocol contracts and keybindings are verified against the installed `omp v19.8.16`.
+
+---
+
+## 7. Minimal Implementation Footprint
+
+The smallest set of existing boundaries that must change:
+1. **TSP capabilities & action emission (`TspSession`)**: Advertise `"tray"` in `supportedFeatures`; ensure `sendAction` supports explicit `(act, value)` cleanly for JSON batch payloads.
+2. **Keyboard shortcut forwarding (`TspEditorTextView`)**: Expand `Option+<key>` (`onSendRawPty`) and `Ctrl+<key>` (`forwardKey`) handling for `omp`'s shortcuts (`Alt+A`, `Ctrl+S`, etc.) plus tray-focus key routing when tray keyboard mode is active.
+3. **Full-size modal overlay layout (`TspSurfaceView`)**: Add `.fullModal` handling in `LayerOverlayLayout` for `size: "full"` overlays (`omp.overlay.tape`), and wire `TspTapeView` live playhead updates into the existing `clockTimer`.
+4. **Agents Tray & Work Tape renderers (`TspSurfaceView+Agent` + focused view helper(s) for `TspTrayView` / `TspTapeView`)**: Handle `omp.tray`, `omp.tray.card`, `omp.tray.peek`, `omp.tray.caption` (in `buildHudActivity`), `omp.composer.to`, and `omp.tape` (`omp.tape.lane`, `omp.tape.span`, `omp.tape.cmd`), storing transient tray UI state on `TspAgentUiState`.
+5. **Automated tests (`TspAgentTests`, `TspTests`, `UiSnapshotTests`)**: Unit/interaction tests for capabilities, shortcut forwarding, tray navigation/batching, and tape geometry/actions, plus 2× Retina offscreen snapshots audited by `ViewLayoutAudit`.

@@ -14,7 +14,6 @@ Unsupported TSP features and component kinds in cTerm, baselined against `omp v1
 
 - [x] **Windowed pickers (`window` feature + `range` event)** — Support `picker.p.window = { at, size }` with placeholder rows and `ev: "range"` requests on scroll for fast `/resume` and large pickers.
 - [x] **Editable composer paste chips + chip preview popover** — Support `omp.composer.chip` (`kind: "paste"`, `expansion`) preview/editing popover emitting `ev: "change"`.
-- [ ] **Native `/settings` (`prefs` kind + `aside` feature + `change` event)** — Implement `TspPrefsView` (sidebar pages, search, switches, choices, numbers, text, keybinds, multi-select, actions), `aside` docking, and `ev: "change"`.
 - [ ] **Agents tray & Work Tape (`tray` feature, `omp.tray`, `omp.tape`)** — Docked live subagent/job card strip over the composer with keyboard navigation, peek, per-agent `switchModel`, grouped `tray.batch.*` actions, and `omp.tape` timeline.
 
 ## Medium Priority
