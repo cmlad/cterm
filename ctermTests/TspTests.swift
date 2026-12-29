@@ -807,15 +807,14 @@ final class TspTests: XCTestCase {
         }
 
         let all = labels(in: view)
-        XCTAssertFalse(all.contains { $0.stringValue.contains("*") || $0.stringValue.contains("?") })
         let branch = try XCTUnwrap(all.first { $0.stringValue == "main" })
         XCTAssertEqual(branch.toolTip, "main (click to copy)")
         let branchHit = try XCTUnwrap(hit(branch))
         XCTAssertNotNil(enclosingBox(branchHit)?.onClick, "Branch name must be the copy target")
 
-        let modified = try XCTUnwrap(all.first { $0.stringValue == "2" })
-        let untracked = try XCTUnwrap(all.first { $0.stringValue == "12" })
-        XCTAssertEqual(modified.superview?.superview?.toolTip, "2 modified, 12 untracked")
+        let modified = try XCTUnwrap(all.first { $0.stringValue == "*2" })
+        let untracked = try XCTUnwrap(all.first { $0.stringValue == "?12" })
+        XCTAssertEqual(modified.superview?.toolTip, "2 modified, 12 untracked")
         for count in [modified, untracked] {
             XCTAssertGreaterThan(view.convert(count.bounds, from: count).minX, view.convert(branch.bounds, from: branch).maxX)
             let countHit = try XCTUnwrap(hit(count))
@@ -5323,6 +5322,71 @@ f;{"sf":"s:1","s":1,"ops":[
         session.handleApcPayload(Data(patch.utf8))
         view.renderNow()
         XCTAssertNotNil(findLabel("$25.00(+$101.20)", in: view))
+
+        // Subscription-covered cost (`U+F067A`) renders as normal `$amount` with strikethrough
+        // across the full amount, and toggling to API-billed `$amount` with identical plain text
+        // clears the strikethrough.
+        let subPatch = #"""
+        f;{"sf":"s:1","s":3,"ops":[
+          ["set","bar/u",{"text":"\#("\u{F067A}") 24.84"}]
+        ]}
+        """#
+        session.handleApcPayload(Data(subPatch.utf8))
+        view.renderNow()
+        let subLbl = try XCTUnwrap(findLabel("$24.84", in: view))
+        var effectiveRange = NSRange(location: 0, length: 0)
+        let subStrike = subLbl.attributedStringValue.attribute(.strikethroughStyle, at: 0, effectiveRange: &effectiveRange) as? Int
+        XCTAssertEqual(subStrike, NSUnderlineStyle.single.rawValue)
+        XCTAssertEqual(effectiveRange, NSRange(location: 0, length: "$24.84".utf16.count))
+
+        let apiPatch = #"""
+        f;{"sf":"s:1","s":4,"ops":[
+          ["set","bar/u",{"text":"$24.84"}]
+        ]}
+        """#
+        session.handleApcPayload(Data(apiPatch.utf8))
+        view.renderNow()
+        let apiLbl = try XCTUnwrap(findLabel("$24.84", in: view))
+        XCTAssertNil(apiLbl.attributedStringValue.attribute(.strikethroughStyle, at: 0, effectiveRange: nil))
+    }
+
+    func testCurrencyRunsAndStrikethroughTranslation() {
+        let subRuns = TspTextFormatter.currencyRuns(from: "\u{F067A} 24.84")
+        XCTAssertEqual(subRuns.count, 1)
+        XCTAssertEqual(subRuns[0].text, "$24.84")
+        XCTAssertTrue(subRuns[0].strikethrough)
+
+        let deltaAttr = TspTextFormatter.costUsageAttributedString(
+            "\u{F067A} 24.77(+100.15)",
+            attributes: [.foregroundColor: NSColor.white]
+        )
+        XCTAssertEqual(deltaAttr.string, "$24.77(+$100.15)")
+        var range = NSRange(location: 0, length: 0)
+        XCTAssertEqual(
+            deltaAttr.attribute(.strikethroughStyle, at: 0, effectiveRange: &range) as? Int,
+            NSUnderlineStyle.single.rawValue
+        )
+        XCTAssertEqual(range, NSRange(location: 0, length: deltaAttr.length))
+
+        let ltRuns1 = TspTextFormatter.currencyRuns(from: "\u{F067A} <0.01")
+        XCTAssertEqual(ltRuns1.map(\.text), ["<$0.01"])
+        XCTAssertEqual(ltRuns1.map(\.strikethrough), [true])
+
+        let ltRuns2 = TspTextFormatter.currencyRuns(from: "<\u{F067A}0.01")
+        XCTAssertEqual(ltRuns2.map(\.text), ["<$0.01"])
+        XCTAssertEqual(ltRuns2.map(\.strikethrough), [true])
+
+        let nerdDollarRuns = TspTextFormatter.currencyRuns(from: "\u{F155} 0.18")
+        XCTAssertEqual(nerdDollarRuns.map(\.text), ["$0.18"])
+        XCTAssertEqual(nerdDollarRuns.map(\.strikethrough), [false])
+
+        let embeddedRuns = TspTextFormatter.currencyRuns(from: "12.3k · \u{F067A} 24.84 · 4.2s")
+        XCTAssertEqual(embeddedRuns.map(\.text), ["12.3k · ", "$24.84", " · 4.2s"])
+        XCTAssertEqual(embeddedRuns.map(\.strikethrough), [false, true, false])
+
+        let standaloneRuns = TspTextFormatter.currencyRuns(from: "\u{F067A}")
+        XCTAssertEqual(standaloneRuns.map(\.text), ["$"])
+        XCTAssertEqual(standaloneRuns.map(\.strikethrough), [true])
     }
 
 }

@@ -120,6 +120,38 @@ enum TspTextFormatter {
         font: TspFont,
         iconColor: TspColor? = nil
     ) -> NSAttributedString {
+        let hasCurrency = containsCurrencyGlyph(text)
+        let hasNerd = text.unicodeScalars.contains(where: { nerdSymbolNames[$0.value] != nil })
+        guard hasCurrency || hasNerd else {
+            return NSAttributedString(string: text, attributes: attributes)
+        }
+        if hasCurrency {
+            let out = NSMutableAttributedString()
+            for run in currencyRuns(from: text) {
+                var runAttrs = attributes
+                if run.strikethrough {
+                    runAttrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                    if let fg = attributes[.foregroundColor] {
+                        runAttrs[.strikethroughColor] = fg
+                    }
+                }
+                if hasNerd {
+                    out.append(replacingNerdGlyphs(run.text, attributes: runAttrs, font: font, iconColor: iconColor))
+                } else {
+                    out.append(NSAttributedString(string: run.text, attributes: runAttrs))
+                }
+            }
+            return out
+        }
+        return replacingNerdGlyphs(text, attributes: attributes, font: font, iconColor: iconColor)
+    }
+
+    private static func replacingNerdGlyphs(
+        _ text: String,
+        attributes: [NSAttributedString.Key: Any],
+        font: TspFont,
+        iconColor: TspColor?
+    ) -> NSAttributedString {
         guard text.unicodeScalars.contains(where: { nerdSymbolNames[$0.value] != nil }) else {
             return NSAttributedString(string: text, attributes: attributes)
         }
@@ -2662,10 +2694,152 @@ extension TspTextFormatter {
         }
     }
 
+    static let subscriptionDollarScalar: UInt32 = 0xF067A
+    static let nerdDollarScalar: UInt32 = 0xF155
+
+    static func containsCurrencyGlyph(_ raw: String) -> Bool {
+        raw.unicodeScalars.contains { $0.value == subscriptionDollarScalar || $0.value == nerdDollarScalar }
+    }
+
+    /// Translates Nerd Font PUA currency glyphs emitted by `omp`:
+    /// - `U+F155` (`nf-fa-dollar`) → plain `$`
+    /// - `U+F067A` (`nf-md-currency_usd_off`, subscription/plan-covered usage) → plain `$` with
+    ///   `strikethrough: true` covering the full `$amount` (including leading `<` and optional
+    ///   parenthesized subagent delta such as `(+$100.15)`).
+    static func currencyRuns(from raw: String) -> [(text: String, strikethrough: Bool)] {
+        guard containsCurrencyGlyph(raw) else { return [(raw, false)] }
+        var runs: [(text: String, strikethrough: Bool)] = []
+        var plain = ""
+        let end = raw.endIndex
+        var i = raw.startIndex
+
+        func flushPlain() {
+            if !plain.isEmpty {
+                runs.append((plain, false))
+                plain.removeAll(keepingCapacity: true)
+            }
+        }
+
+        while i < end {
+            let ch = raw[i]
+            let scalars = ch.unicodeScalars
+            if scalars.count == 1, let v = scalars.first?.value {
+                if v == nerdDollarScalar {
+                    var next = raw.index(after: i)
+                    if next < end, raw[next] == " " {
+                        let afterSpace = raw.index(after: next)
+                        if afterSpace < end, raw[afterSpace].isASCII && (raw[afterSpace].isNumber || raw[afterSpace] == "<") {
+                            next = afterSpace
+                        }
+                    }
+                    if next < end, raw[next] == "<" {
+                        let afterLt = raw.index(after: next)
+                        if afterLt < end, raw[afterLt].isASCII && raw[afterLt].isNumber {
+                            plain.append("<$")
+                            i = afterLt
+                            continue
+                        }
+                    }
+                    plain.append("$")
+                    i = next
+                    continue
+                }
+                if v == subscriptionDollarScalar {
+                    var prefix = ""
+                    if plain.last == "<" {
+                        plain.removeLast()
+                        prefix = "<"
+                    }
+                    flushPlain()
+                    var next = raw.index(after: i)
+                    if next < end, raw[next] == " " {
+                        let afterSpace = raw.index(after: next)
+                        if afterSpace < end, raw[afterSpace].isASCII && (raw[afterSpace].isNumber || raw[afterSpace] == "<") {
+                            next = afterSpace
+                        }
+                    }
+                    if prefix.isEmpty, next < end, raw[next] == "<" {
+                        let afterLt = raw.index(after: next)
+                        if afterLt < end, raw[afterLt].isASCII && raw[afterLt].isNumber {
+                            prefix = "<"
+                            next = afterLt
+                        }
+                    }
+                    var struck = prefix + "$"
+                    let numStart = next
+                    while next < end {
+                        let c = raw[next]
+                        if c.isASCII && (c.isNumber || c == "." || c == ",") {
+                            next = raw.index(after: next)
+                        } else {
+                            break
+                        }
+                    }
+                    if next > numStart {
+                        struck.append(contentsOf: raw[numStart..<next])
+                        var deltaScan = next
+                        if deltaScan < end, raw[deltaScan] == " " {
+                            deltaScan = raw.index(after: deltaScan)
+                        }
+                        if deltaScan < end, raw[deltaScan] == "(" {
+                            var p = raw.index(after: deltaScan)
+                            if p < end, raw[p] == "+" || raw[p] == "-" {
+                                p = raw.index(after: p)
+                                if p < end, raw[p] == "$" { p = raw.index(after: p) }
+                                let dStart = p
+                                while p < end, raw[p].isASCII && (raw[p].isNumber || raw[p] == "." || raw[p] == ",") {
+                                    p = raw.index(after: p)
+                                }
+                                if p > dStart, p < end, raw[p] == ")" {
+                                    let afterClose = raw.index(after: p)
+                                    struck.append(contentsOf: raw[next..<afterClose])
+                                    next = afterClose
+                                }
+                            }
+                        }
+                    }
+                    runs.append((struck, true))
+                    i = next
+                    continue
+                }
+            }
+            plain.append(ch)
+            i = raw.index(after: i)
+        }
+        flushPlain()
+        return runs
+    }
+
+    /// Formats cost/usage text: normalizes delta costs (`$24.77(+100.15)` → `$24.77(+$100.15)`)
+    /// and translates Nerd Font PUA currency glyphs (`U+F067A` → struck-through `$amount`,
+    /// `U+F155` → plain `$`).
+    static func costUsageAttributedString(
+        _ raw: String,
+        attributes: [NSAttributedString.Key: Any]
+    ) -> NSAttributedString {
+        let formatted = formatCostUsageText(raw)
+        let runs = currencyRuns(from: formatted)
+        if runs.count == 1, !runs[0].strikethrough {
+            return NSAttributedString(string: runs[0].text, attributes: attributes)
+        }
+        let out = NSMutableAttributedString()
+        for run in runs {
+            var runAttrs = attributes
+            if run.strikethrough {
+                runAttrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                if let fg = attributes[.foregroundColor] {
+                    runAttrs[.strikethroughColor] = fg
+                }
+            }
+            out.append(NSAttributedString(string: run.text, attributes: runAttrs))
+        }
+        return out
+    }
+
     /// Formats currency delta costs such as `$24.77(+100.15)` as `$24.77(+$100.15)`.
     static func formatCostUsageText(_ raw: String) -> String {
         guard raw.contains("(+"),
-              raw.contains("$") || raw.unicodeScalars.contains(where: { $0.value == 0xF067A || $0.value == 0xF155 })
+              raw.contains("$") || containsCurrencyGlyph(raw)
         else {
             return raw
         }

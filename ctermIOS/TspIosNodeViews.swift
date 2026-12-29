@@ -1053,16 +1053,14 @@ private struct TspIosComposerCardView: View {
                 }
 
                 if let usageNode {
-                    let usageText = TspTextFormatter.formatCostUsageText(
-                        TspIosPalette.normalizeCurrencyGlyphs(
-                            TspIosNodeView.plainText(of: usageNode).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawUsage = TspIosNodeView.plainText(of: usageNode).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !rawUsage.isEmpty {
+                        TspIosPalette.richText(
+                            TspTextFormatter.formatCostUsageText(rawUsage),
+                            font: TspIosPalette.digitFont(size: 12, weight: .regular),
+                            color: TspIosPalette.muted
                         )
-                    )
-                    if !usageText.isEmpty {
-                        Text(usageText)
-                            .font(TspIosPalette.digitFont(size: 12, weight: .regular))
-                            .foregroundStyle(TspIosPalette.muted)
-                            .lineLimit(1)
+                        .lineLimit(1)
                     }
                 }
 

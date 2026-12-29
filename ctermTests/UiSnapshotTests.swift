@@ -1342,8 +1342,9 @@ final class UiSnapshotTests: XCTestCase {
             )
         }
 
-        let gitIcons = findAll(TspAlignedIconView.self, in: barRow)
-        XCTAssertEqual(gitIcons.count, 3, "expected modified, staged, and untracked git icons")
+        XCTAssertNotNil(footerLabels.first { $0.stringValue == "*1" }, "expected *1 modified token")
+        XCTAssertNotNil(footerLabels.first { $0.stringValue == "+2" }, "expected +2 staged token")
+        XCTAssertNotNil(footerLabels.first { $0.stringValue == "?12" }, "expected ?12 untracked token")
 
         // Measure rendered vertical ink centers at both 2x (Retina) and 1x (non-Retina).
         for scale in [CGFloat(2.0), CGFloat(1.0)] {
@@ -1381,13 +1382,11 @@ final class UiSnapshotTests: XCTestCase {
 
             let mainLbl = try XCTUnwrap(footerLabels.first { $0.stringValue == "main" })
             let modelLbl = try XCTUnwrap(footerLabels.first { $0.stringValue == "Gemini 4 Neon" })
-            let count12 = try XCTUnwrap(footerLabels.first { $0.stringValue == "12" })
+            let count12 = try XCTUnwrap(footerLabels.first { $0.stringValue == "?12" })
             let refMidY = inkMidY(of: count12)
             XCTAssertGreaterThan(refMidY, 0)
             XCTAssertEqual(inkMidY(of: modelLbl), inkMidY(of: mainLbl), accuracy: 1.0, "model and branch ink centers must align at \(scale)x")
-            for icon in gitIcons {
-                XCTAssertEqual(inkMidY(of: icon), refMidY, accuracy: 1.0, "git status icon must vertically align with count at \(scale)x")
-            }
+            XCTAssertEqual(refMidY, inkMidY(of: mainLbl), accuracy: 1.0, "git status tokens must vertically align with branch at \(scale)x")
         }
     }
 

@@ -34,8 +34,20 @@ final class RecentHostButton: NSButton {
 
     override func becomeFirstResponder() -> Bool {
         guard super.becomeFirstResponder() else { return false }
+        scrollToVisible(bounds)
         onFocus?(host)
         return true
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self,
+           event.type == .keyDown,
+           event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+           event.keyCode == 36 || event.keyCode == 76 {
+            press()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -50,7 +62,7 @@ final class RecentHostButton: NSButton {
 }
 
 /// Live-updating `File › Connect to Server…` panel: shows Local, all serving swarm peers
-/// (updating in place on `RemoteAccess.swarmDidChangeNotification`), recent SSH hosts (`⌘1–⌘9`),
+/// (`⌘1–⌘9`, updating in place on `RemoteAccess.swarmDidChangeNotification`), recent SSH hosts,
 /// `~/.ssh/config` combo box, and "Join Swarm…".
 @MainActor
 final class ConnectToServerWindowController: NSWindowController, NSWindowDelegate {
@@ -197,7 +209,7 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
         window?.center()
         showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
-        window?.makeFirstResponder(combo)
+        focusFirstServerOrCombo()
         Task { await access.refreshSwarmStatus(refresh: true) }
     }
 
@@ -206,7 +218,19 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
         reloadSsh()
         reloadPeers()
         window?.contentView?.layoutSubtreeIfNeeded()
+        focusFirstServerOrCombo()
         Task { await access.refreshSwarmStatus(refresh: true) }
+    }
+
+    private func focusFirstServerOrCombo() {
+        window?.recalculateKeyViewLoop()
+        if let firstPeer = peersStack.arrangedSubviews.first as? RecentHostButton {
+            window?.makeFirstResponder(firstPeer)
+        } else if let firstSsh = sshStack.arrangedSubviews.first as? RecentHostButton {
+            window?.makeFirstResponder(firstSsh)
+        } else {
+            window?.makeFirstResponder(combo)
+        }
     }
 
     func currentStateForTesting() -> [String: Any] {
@@ -238,8 +262,8 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
             combo.stringValue = first
         }
         renderedSshTitles = []
-        for (index, host) in recent.prefix(9).enumerated() {
-            let button = RecentHostButton(host: host, shortcut: index + 1)
+        for host in recent.prefix(9) {
+            let button = RecentHostButton(host: host, shortcut: nil)
             button.widthAnchor.constraint(equalToConstant: Self.panelWidth).isActive = true
             button.onFocus = { [weak combo] h in combo?.stringValue = h }
             button.onPress = { [weak self] h in
@@ -251,6 +275,7 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
         }
         sshStack.isHidden = renderedSshTitles.isEmpty
         fitWindow()
+        window?.recalculateKeyViewLoop()
     }
 
     static func sortedPeers(_ peers: [MuxPeerHost]) -> [MuxPeerHost] {
@@ -262,12 +287,17 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
     }
 
     func reloadPeers() {
+        let focusedPeerButton = window?.firstResponder as? RecentHostButton
+        let wasPeerFocused = focusedPeerButton?.isDescendant(of: peersStack) == true
+        let previouslyFocusedPeerName = wasPeerFocused ? focusedPeerButton?.host : nil
+
         for view in peersStack.arrangedSubviews { view.removeFromSuperview() }
         let peers = Self.sortedPeers(access.pairedHosts)
         renderedPeerTitles = []
-        for peer in peers {
-            let button = RecentHostButton(host: peer.name, shortcut: nil)
-            button.title = "⇄   \(peer.name)"
+        for (index, peer) in peers.enumerated() {
+            let shortcut = index < 9 ? index + 1 : nil
+            let button = RecentHostButton(host: peer.name, shortcut: shortcut)
+            button.title = shortcut.map { "⌘\($0)   ⇄   \(peer.name)" } ?? "⇄   \(peer.name)"
             button.toolTip = "Mesh host \(peer.name) (\(peer.id.prefix(12))…)"
             button.widthAnchor.constraint(equalToConstant: Self.panelWidth).isActive = true
             button.onPress = { [weak self] _ in
@@ -307,6 +337,17 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
             joinSwarmButton.isEnabled = true
         }
         fitWindow()
+        window?.recalculateKeyViewLoop()
+        if wasPeerFocused {
+            let match = peersStack.arrangedSubviews
+                .compactMap { $0 as? RecentHostButton }
+                .first { $0.host == previouslyFocusedPeerName }
+            if let target = match ?? (peersStack.arrangedSubviews.first as? RecentHostButton) {
+                window?.makeFirstResponder(target)
+            } else {
+                focusFirstServerOrCombo()
+            }
+        }
     }
 
     private func fitWindow() {

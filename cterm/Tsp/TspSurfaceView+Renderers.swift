@@ -1722,22 +1722,23 @@ extension TspSurfaceView {
         }
         // 6. Cost / usage
         if let usageNode {
-            let usageText = TspTextFormatter.formatCostUsageText(plainText(of: usageNode))
-            if !usageText.isEmpty {
+            let rawUsage = plainText(of: usageNode)
+            if !rawUsage.isEmpty {
                 let usageAttrs: [NSAttributedString.Key: Any] = [
                     .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
                     .foregroundColor: TspPalette.footerFg,
                 ]
-                let usageLbl = makeLabel(NSAttributedString(string: usageText, attributes: usageAttrs), selectable: false, wraps: false)
+                let usageAttr = TspTextFormatter.costUsageAttributedString(rawUsage, attributes: usageAttrs)
+                let usageLbl = makeLabel(usageAttr, selectable: false, wraps: false)
                 if let tooltip = usageNode.props["title"]?.stringValue, !tooltip.isEmpty {
                     usageLbl.toolTip = tooltip
                 }
                 if isBuildingDock && !usageNode.id.isEmpty {
                     dockTextUpdaters[usageNode.id] = { [weak self, weak usageLbl] updatedNode in
                         guard let self, let usageLbl else { return }
-                        let next = TspTextFormatter.formatCostUsageText(self.plainText(of: updatedNode))
-                        if usageLbl.stringValue != next {
-                            usageLbl.attributedStringValue = NSAttributedString(string: next, attributes: usageAttrs)
+                        let nextAttr = TspTextFormatter.costUsageAttributedString(self.plainText(of: updatedNode), attributes: usageAttrs)
+                        if !usageLbl.attributedStringValue.isEqual(to: nextAttr) {
+                            usageLbl.attributedStringValue = nextAttr
                         }
                         if let tip = updatedNode.props["title"]?.stringValue, !tip.isEmpty {
                             usageLbl.toolTip = tip
@@ -2000,10 +2001,10 @@ extension TspSurfaceView {
             let itemView: NSView
             var isPaddedIcon = false
             if child.kind == "text" {
-                let text = TspTextFormatter.formatCostUsageText(plainText(of: child))
-                guard !text.isEmpty else { continue }
-                let isSeparator = text == "·" || text == "•"
-                let lbl = makeLabel(NSAttributedString(string: text, attributes: [
+                let rawText = plainText(of: child)
+                guard !rawText.isEmpty else { continue }
+                let isSeparator = rawText == "·" || rawText == "•"
+                let lbl = makeLabel(TspTextFormatter.costUsageAttributedString(rawText, attributes: [
                     .font: metaFont,
                     .foregroundColor: metaColor,
                 ]), selectable: !isSeparator, wraps: false)
@@ -4590,7 +4591,7 @@ extension TspSurfaceView {
             || (node.props["spans"]?.arrayValue?.contains(where: { ($0["s"]?.stringValue ?? "").contains("Git") }) == true)
     }
 
-    /// omp's git counts (`*N` unstaged, `+N` staged, `?N` untracked) as icon + count pairs; tooltip spells them out.
+    /// omp's git counts (`*N` unstaged, `+N` staged, `?N` untracked) as colored tokens; tooltip spells them out.
     /// Unrecognized text stays plain. Not clickable: clicks fall through to the footer.
     func buildGitStatus(_ text: String, sans: Bool) -> NSView? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4600,35 +4601,29 @@ extension TspSurfaceView {
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 7
+        row.spacing = 6
         var descriptions: [String] = []
         var unknown: [Substring] = []
         for token in trimmed.split(whereSeparator: \.isWhitespace) {
-            let kind: (symbol: String, color: NSColor, label: String)
+            let kind: (color: NSColor, label: String)
             switch token.first {
-            case "*": kind = ("pencil.circle", TspPalette.warning, "modified")
-            case "+": kind = ("checkmark.circle", TspPalette.success, "staged")
-            case "?": kind = ("plus.circle", TspPalette.muted, "untracked")
+            case "*": kind = (TspPalette.warning, "modified")
+            case "+": kind = (TspPalette.success, "staged")
+            case "?": kind = (TspPalette.muted, "untracked")
             default: unknown.append(token); continue
             }
             let count = token.dropFirst()
-            guard !count.isEmpty, count.allSatisfy(\.isNumber),
-                  let icon = agentSymbol(kind.symbol, size: 11.5, color: kind.color, weight: .regular) else {
+            guard !count.isEmpty, count.allSatisfy(\.isNumber) else {
                 unknown.append(token)
                 continue
             }
-            (icon as? TspAlignedIconView)?.verticalNudge = 0
-            let countLabel = makeLabel(
-                NSAttributedString(string: String(count), attributes: [.font: font, .foregroundColor: kind.color]),
+            let tokenLabel = makeLabel(
+                NSAttributedString(string: String(token), attributes: [.font: font, .foregroundColor: kind.color]),
                 selectable: false,
                 wraps: false
             )
-            countLabel.setContentCompressionResistancePriority(.init(230), for: .horizontal)
-            let pair = NSStackView(views: [icon, countLabel])
-            pair.orientation = .horizontal
-            pair.alignment = .centerY
-            pair.spacing = 3
-            row.addArrangedSubview(pair)
+            tokenLabel.setContentCompressionResistancePriority(.init(230), for: .horizontal)
+            row.addArrangedSubview(tokenLabel)
             descriptions.append("\(count) \(kind.label)")
         }
         if !unknown.isEmpty {

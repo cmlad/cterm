@@ -124,34 +124,49 @@ enum TspIosPalette {
             .replacingOccurrences(of: "\u{F155}", with: "$")
     }
 
-    /// Renders text while replacing Nerd Font PUA codepoints (`TspPalette.nerdSymbolNames`) with
-    /// native SF Symbols so omp icons never appear as `[?]` tofu boxes on iOS.
+    /// Renders text while translating Nerd Font PUA currency glyphs (`U+F067A` → struck-through
+    /// `$amount`, `U+F155` → `$`) and replacing `TspPalette.nerdSymbolNames` with native SF Symbols
+    /// so omp icons never appear as `[?]` tofu boxes on iOS.
     static func richText(
         _ raw: String,
         font: Font = bodyFont(),
         color: Color = fg
     ) -> Text {
-        let normalized = normalizeCurrencyGlyphs(raw)
-        guard normalized.unicodeScalars.contains(where: { TspPalette.nerdSymbolNames[$0.value] != nil }) else {
-            return Text(normalized).font(font).foregroundStyle(color)
+        let runs = TspTextFormatter.currencyRuns(from: raw)
+        let hasNerd = raw.unicodeScalars.contains(where: { TspPalette.nerdSymbolNames[$0.value] != nil })
+        if runs.count == 1, !runs[0].strikethrough, !hasNerd {
+            return Text(runs[0].text).font(font).foregroundStyle(color)
         }
         var result = Text("")
-        var buffer = ""
-        for ch in normalized {
-            let scalars = ch.unicodeScalars
-            if scalars.count == 1, let v = scalars.first?.value, let sym = TspPalette.nerdSymbolNames[v] {
-                if !buffer.isEmpty {
-                    result = result + Text(buffer).font(font).foregroundStyle(color)
-                    buffer.removeAll(keepingCapacity: true)
+        for run in runs {
+            let styled: (String) -> Text = { segment in
+                var t = Text(segment).font(font).foregroundStyle(color)
+                if run.strikethrough {
+                    t = t.strikethrough(true, color: color)
                 }
-                let iconColor = (v == 0xF0EB) ? skill : color
-                result = result + Text(Image(systemName: sym)).font(font).foregroundStyle(iconColor)
-            } else {
-                buffer.append(ch)
+                return t
             }
-        }
-        if !buffer.isEmpty {
-            result = result + Text(buffer).font(font).foregroundStyle(color)
+            guard hasNerd else {
+                result = result + styled(run.text)
+                continue
+            }
+            var buffer = ""
+            for ch in run.text {
+                let scalars = ch.unicodeScalars
+                if scalars.count == 1, let v = scalars.first?.value, let sym = TspPalette.nerdSymbolNames[v] {
+                    if !buffer.isEmpty {
+                        result = result + styled(buffer)
+                        buffer.removeAll(keepingCapacity: true)
+                    }
+                    let iconColor = (v == 0xF0EB) ? skill : color
+                    result = result + Text(Image(systemName: sym)).font(font).foregroundStyle(iconColor)
+                } else {
+                    buffer.append(ch)
+                }
+            }
+            if !buffer.isEmpty {
+                result = result + styled(buffer)
+            }
         }
         return result
     }
@@ -216,7 +231,8 @@ enum TspIosPalette {
     ) -> Text {
         let baseFont = bodyFont(size: size, weight: weight)
         guard !raw.isEmpty else { return Text("") }
-        if raw.unicodeScalars.contains(where: { TspPalette.nerdSymbolNames[$0.value] != nil }) {
+        if TspTextFormatter.containsCurrencyGlyph(raw)
+            || raw.unicodeScalars.contains(where: { TspPalette.nerdSymbolNames[$0.value] != nil }) {
             return richText(raw, font: baseFont, color: color)
         }
         if var attributed = try? AttributedString(
