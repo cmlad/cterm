@@ -225,9 +225,8 @@ final class ControlServerTests: XCTestCase {
                 _ = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "quit"])
                 usleep(250_000)
             }
-            if appProc.isRunning { appProc.terminate() }
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
+            if appProc.isRunning { appProc.terminate(); appProc.waitUntilExit() }
+            Self.stopIsolatedMux(socketPath: muxSock, process: muxProc)
             unlink(ctrlSock)
             unlink(markerPath)
             unlink(keyReadyPath)
@@ -483,8 +482,7 @@ final class ControlServerTests: XCTestCase {
                 if app.isRunning { app.terminate() }
                 unlink(ctrl)
             }
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
+            Self.stopIsolatedMux(socketPath: muxSock, process: muxProc)
             try? FileManager.default.removeItem(atPath: netStateDir)
         }
         func launchApp(_ generation: Int) throws -> String {
@@ -588,8 +586,7 @@ final class ControlServerTests: XCTestCase {
                 if app.isRunning { app.terminate() }
                 unlink(ctrl)
             }
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
+            Self.stopIsolatedMux(socketPath: muxSock, process: muxProc)
             try? FileManager.default.removeItem(atPath: netStateDir)
         }
         func launchApp(_ generation: Int) throws -> String {
@@ -720,9 +717,11 @@ final class ControlServerTests: XCTestCase {
         app.standardOutput = FileHandle.nullDevice
         app.standardError = FileHandle.nullDevice
         defer {
-            if app.isRunning { app.terminate() }
-            for mux in muxes where mux.isRunning { mux.terminate() }
-            for path in [muxSock, peerSock, ctrlSock, argsPath, markerPath, fakeNet] { unlink(path) }
+            if app.isRunning { app.terminate(); app.waitUntilExit() }
+            for (idx, mux) in muxes.enumerated() {
+                Self.stopIsolatedMux(socketPath: idx == 0 ? muxSock : peerSock, process: mux)
+            }
+            for path in [ctrlSock, argsPath, markerPath, fakeNet] { unlink(path) }
             try? FileManager.default.removeItem(atPath: netStateDir)
         }
         guard Self.waitForFile(muxSock, timeoutSeconds: 5.0), Self.waitForFile(peerSock, timeoutSeconds: 5.0) else {
@@ -849,6 +848,102 @@ final class ControlServerTests: XCTestCase {
         )
     }
 
+    /// Closes all live panes on an isolated `cterm-mux` coordinator via its control plane
+    /// before terminating the coordinator, and cleans up `<socketPath>{,.lock,.state.json,.h}`.
+    private static func stopIsolatedMux(socketPath: String, process: Process) {
+        if process.isRunning {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            if fd >= 0 {
+                defer { close(fd) }
+                var addr = sockaddr_un()
+                addr.sun_family = sa_family_t(AF_UNIX)
+                let pathBytes = Array(socketPath.utf8CString)
+                if pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) {
+                    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                        ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dst in
+                            for (i, b) in pathBytes.enumerated() { dst[i] = b }
+                        }
+                    }
+                    let offset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path) ?? MemoryLayout<sa_family_t>.size
+                    let connected = withUnsafePointer(to: addr) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            Darwin.connect(fd, $0, socklen_t(offset + pathBytes.count))
+                        }
+                    }
+                    if connected == 0 {
+                        func sendFrame(_ msg: MuxMessage) -> Bool {
+                            guard let data = try? MuxFrameEncoder.control(msg) else { return false }
+                            return data.withUnsafeBytes { raw in
+                                guard let base = raw.baseAddress else { return false }
+                                var sent = 0
+                                while sent < data.count {
+                                    let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+                                    if n > 0 { sent += n }
+                                    else if n < 0 && errno == EINTR { continue }
+                                    else { return false }
+                                }
+                                return true
+                            }
+                        }
+                        var dec = MuxFrameDecoder()
+                        var buf = [UInt8](repeating: 0, count: 16 * 1024)
+                        func recvUntil(_ pred: (MuxMessage) -> Bool) -> [MuxMessage] {
+                            var out: [MuxMessage] = []
+                            let deadline = Date().addingTimeInterval(1.5)
+                            while Date() < deadline {
+                                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                                guard poll(&pfd, 1, 100) > 0 else { continue }
+                                let n = Darwin.recv(fd, &buf, buf.count, 0)
+                                guard n > 0 else { break }
+                                guard let frames = try? dec.append(Data(bytes: buf, count: n)) else { break }
+                                for f in frames where f.tag == MuxFrameTag.control.rawValue {
+                                    if let msg = try? MuxFrameEncoder.decodeControl(f.payload) {
+                                        out.append(msg)
+                                        if pred(msg) { return out }
+                                    }
+                                }
+                            }
+                            return out
+                        }
+                        if sendFrame(.clientHello(major: MuxProtocolVersion.major)) {
+                            _ = recvUntil { if case .serverHello = $0 { return true }; return false }
+                            let attachID = UUID()
+                            if sendFrame(.controlAttach(requestID: attachID)) {
+                                _ = recvUntil { if case .controlOk(let id, _) = $0 { return id == attachID }; return false }
+                                let listID = UUID()
+                                if sendFrame(.controlList(requestID: listID)) {
+                                    let msgs = recvUntil { if case .controlListResult(let id, _, _) = $0 { return id == listID }; return false }
+                                    var paneIDs: [MuxPaneID] = []
+                                    for m in msgs {
+                                        if case .controlListResult(let id, _, let summaries) = m, id == listID {
+                                            paneIDs = summaries.map { $0.paneID }
+                                        }
+                                    }
+                                    if !paneIDs.isEmpty {
+                                        let closeID = UUID()
+                                        if sendFrame(.controlClose(requestID: closeID, paneIDs: paneIDs)) {
+                                            _ = recvUntil {
+                                                if case .controlOk(let id, _) = $0 { return id == closeID }
+                                                if case .controlError(let id, _) = $0 { return id == closeID }
+                                                return false
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            process.terminate()
+            process.waitUntilExit()
+        }
+        unlink(socketPath)
+        unlink(socketPath + ".lock")
+        unlink(socketPath + ".state.json")
+        try? FileManager.default.removeItem(atPath: socketPath + ".h")
+    }
+
     private struct IsolatedCliDaemon {
         let appBin: URL
         let muxBin: URL
@@ -858,8 +953,7 @@ final class ControlServerTests: XCTestCase {
         let runID: String
 
         func stop() {
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
+            ControlServerTests.stopIsolatedMux(socketPath: muxSock, process: muxProc)
         }
     }
 
@@ -2545,9 +2639,8 @@ final class ControlServerTests: XCTestCase {
 
         defer {
             if netServe.isRunning { netServe.terminate() }
-            if remoteMux.isRunning { remoteMux.terminate() }
+            Self.stopIsolatedMux(socketPath: remoteSock, process: remoteMux)
             if relayProc.isRunning { relayProc.terminate() }
-            unlink(remoteSock)
             unlink(genesisPath)
             try? FileManager.default.removeItem(atPath: relayDir)
             try? FileManager.default.removeItem(atPath: serverState)
@@ -3050,9 +3143,8 @@ final class ControlServerTests: XCTestCase {
         appProc.standardError = FileHandle.nullDevice
 
         defer {
-            if appProc.isRunning { appProc.terminate() }
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
+            if appProc.isRunning { appProc.terminate(); appProc.waitUntilExit() }
+            Self.stopIsolatedMux(socketPath: muxSock, process: muxProc)
             unlink(ctrlSock)
             try? FileManager.default.removeItem(atPath: stateDir)
             try? FileManager.default.removeItem(atPath: fakeNet)
@@ -3237,9 +3329,8 @@ final class ControlServerTests: XCTestCase {
                 _ = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "quit"])
                 usleep(250_000)
             }
-            if appProc.isRunning { appProc.terminate() }
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
+            if appProc.isRunning { appProc.terminate(); appProc.waitUntilExit() }
+            Self.stopIsolatedMux(socketPath: muxSock, process: muxProc)
             unlink(ctrlSock)
             try? FileManager.default.removeItem(atPath: netStateDir)
         }
@@ -3371,9 +3462,8 @@ final class ControlServerTests: XCTestCase {
                 _ = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "quit"])
                 usleep(250_000)
             }
-            if appProc.isRunning { appProc.terminate() }
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
+            if appProc.isRunning { appProc.terminate(); appProc.waitUntilExit() }
+            Self.stopIsolatedMux(socketPath: muxSock, process: muxProc)
             unlink(ctrlSock)
             unlink(envDumpPath)
             try? FileManager.default.removeItem(atPath: netStateDir)
@@ -3569,8 +3659,7 @@ final class ControlServerTests: XCTestCase {
         muxProc.standardError = FileHandle.nullDevice
         try muxProc.run()
         defer {
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
+            Self.stopIsolatedMux(socketPath: muxSock, process: muxProc)
         }
 
         let socketDeadline = Date().addingTimeInterval(5)
@@ -3725,9 +3814,8 @@ final class ControlServerTests: XCTestCase {
                 _ = try? Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "quit"])
                 usleep(250_000)
             }
-            if appProc.isRunning { appProc.terminate() }
-            if muxProc.isRunning { muxProc.terminate() }
-            unlink(muxSock)
+            if appProc.isRunning { appProc.terminate(); appProc.waitUntilExit() }
+            Self.stopIsolatedMux(socketPath: muxSock, process: muxProc)
             unlink(ctrlSock)
             try? FileManager.default.removeItem(atPath: netStateDir)
         }
@@ -3814,7 +3902,7 @@ final class ControlServerTests: XCTestCase {
         mux.standardError = FileHandle.nullDevice
         try mux.run()
         defer {
-            if mux.isRunning { mux.terminate(); mux.waitUntilExit() }
+            Self.stopIsolatedMux(socketPath: muxSock, process: mux)
             try? FileManager.default.removeItem(at: workDir)
         }
         XCTAssertTrue(Self.waitForFile(muxSock, timeoutSeconds: 5.0), "cterm-mux failed to bind socket")
@@ -3929,7 +4017,7 @@ final class ControlServerTests: XCTestCase {
         mux.standardError = FileHandle.nullDevice
         try mux.run()
         defer {
-            if mux.isRunning { mux.terminate(); mux.waitUntilExit() }
+            Self.stopIsolatedMux(socketPath: muxSock, process: mux)
             try? FileManager.default.removeItem(at: workDir)
         }
         XCTAssertTrue(Self.waitForFile(muxSock, timeoutSeconds: 5.0), "cterm-mux failed to bind socket")

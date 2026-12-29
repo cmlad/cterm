@@ -71,6 +71,7 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         var outboundIndex = 0
         var outboundBytes = 0
         var writeArmed = false
+        var pendingCancels = 2
         var closed = false
         var closeWhenDrained = false
 
@@ -268,9 +269,9 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
                 guard let self, let conn else { return }
                 self.readReady(conn)
             }
-            readSource.setCancelHandler { [weak conn] in
-                guard let conn else { return }
-                if conn.writeSource == nil { close(conn.fd) }
+            readSource.setCancelHandler { [conn] in
+                conn.pendingCancels -= 1
+                if conn.pendingCancels == 0 { close(clientFD) }
             }
 
             let writeSource = DispatchSource.makeWriteSource(fileDescriptor: clientFD, queue: queue)
@@ -279,8 +280,9 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
                 guard let self, let conn else { return }
                 self.writeReady(conn)
             }
-            writeSource.setCancelHandler {
-                close(clientFD)
+            writeSource.setCancelHandler { [conn] in
+                conn.pendingCancels -= 1
+                if conn.pendingCancels == 0 { close(clientFD) }
             }
 
             let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -638,24 +640,24 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         var peerErr: Int32 = 0
         let peerUID = cterm_socket_peer_uid(conn.fd, &peerErr)
         guard peerErr == 0, peerUID == getuid() else {
-            sendEvent(.helloRejected(reason: "peer UID mismatch"), to: conn)
             conn.closeWhenDrained = true
+            sendEvent(.helloRejected(reason: "peer UID mismatch"), to: conn)
             return
         }
         guard let negotiated = MuxHolderProtocolVersion.negotiate(
             coordinatorCurrent: protocolVersion,
             coordinatorMin: minVersion
         ) else {
+            conn.closeWhenDrained = true
             sendEvent(.helloRejected(
                 reason: "incompatible holder protocol version \(protocolVersion) (min \(minVersion))"
             ), to: conn)
-            conn.closeWhenDrained = true
             return
         }
         let canonicalReq = (reqEndpointPath as NSString).standardizingPath
         if let expectedEndpoint = self.endpointPath, expectedEndpoint != canonicalReq {
-            sendEvent(.helloRejected(reason: "endpoint mismatch"), to: conn)
             conn.closeWhenDrained = true
+            sendEvent(.helloRejected(reason: "endpoint mismatch"), to: conn)
             return
         }
 
@@ -845,27 +847,32 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             guard let self else { return }
             switch result {
             case .success(let stagedPane):
-                guard !self.terminating else {
-                    stagedPane.onReaped = { [weak self] in self?.finishExit() }
-                    stagedPane.terminate()
+                guard !self.terminating, let conn, self.activeConnection === conn else {
+                    // Coordinator disconnected or holder is terminating before `.stageResult` could
+                    // be delivered; terminate the unpublished pane immediately so it never orphans.
+                    self.pane = stagedPane
+                    if self.terminating {
+                        stagedPane.onReaped = { [weak self] in self?.finishExit() }
+                        stagedPane.terminate()
+                    } else {
+                        self.beginTermination()
+                    }
                     return
                 }
                 self.pane = stagedPane
                 self.installPaneCallbacks(stagedPane)
                 self.recordBaselineState(stagedPane)
-                if let conn, self.activeConnection === conn {
-                    self.sendEvent(
-                        .stageResult(ok: true, error: nil, state: self.makeState(stagedPane)),
-                        to: conn
-                    )
-                }
+                self.sendEvent(
+                    .stageResult(ok: true, error: nil, state: self.makeState(stagedPane)),
+                    to: conn
+                )
             case .failure(let error):
                 if let conn, self.activeConnection === conn {
+                    conn.closeWhenDrained = true
                     self.sendEvent(
                         .stageResult(ok: false, error: error.localizedDescription, state: nil),
                         to: conn
                     )
-                    conn.closeWhenDrained = true
                 }
                 self.queue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
                     self?.beginTermination()

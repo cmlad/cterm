@@ -239,16 +239,16 @@ nonisolated final class MuxPaneStagingOperation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var connectedFD: Int32 = -1
-    private var finished = false
 
     func cancel() {
         lock.lock()
         cancelled = true
         let fd = connectedFD
-        connectedFD = -1
         lock.unlock()
+        // Unblock any in-flight poll/recv/send on the staging thread WITHOUT closing the FD;
+        // the staging thread remains the sole owner responsible for closing `connectedFD`.
         if fd >= 0 {
-            HolderBlockingIO.sendTerminateAndClose(fd)
+            _ = shutdown(fd, Int32(SHUT_RDWR))
         }
     }
 
@@ -275,7 +275,6 @@ nonisolated final class MuxPaneStagingOperation: @unchecked Sendable {
         defer { lock.unlock() }
         let fd = connectedFD
         connectedFD = -1
-        finished = true
         return fd
     }
 }
@@ -414,8 +413,16 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
     private var fd: Int32
     private var decoder: MuxFrameDecoder
     private var initialFrames: [MuxFrame]
+    private final class SocketCancelTracker: @unchecked Sendable {
+        let fd: Int32
+        var remaining = 2
+        var onClosed: (() -> Void)?
+        init(fd: Int32) { self.fd = fd }
+    }
+
     private var readSource: DispatchSourceRead?
     private var writeSource: DispatchSourceWrite?
+    private var socketCancelTracker: SocketCancelTracker?
     private var writeArmed = false
     private var outbound: [Data] = []
     private var outboundIndex = 0
@@ -615,6 +622,27 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
                 deadline: handshakeDeadline
             )
             let finalFD = operation.takeFD()
+            if operation.isCancelled {
+                if finalFD >= 0 { close(finalFD) }
+                // Connect fresh to terminate the holder cleanly since `cancel()` shut down `finalFD`.
+                if case .connected(let termFD) = HolderBlockingIO.connect(path: socketPath) {
+                    var termDec = MuxFrameDecoder()
+                    var termPending: [MuxFrame] = []
+                    if case .success = HolderBlockingIO.performHello(
+                        fd: termFD,
+                        endpointPath: endpointPath,
+                        decoder: &termDec,
+                        pendingFrames: &termPending,
+                        deadline: .now() + .milliseconds(500)
+                    ) {
+                        HolderBlockingIO.sendTerminateAndClose(termFD)
+                    } else {
+                        close(termFD)
+                    }
+                }
+                queue.async { completion(.failure(HandleError.cancelled)) }
+                return
+            }
             guard finalFD >= 0 else {
                 queue.async { completion(.failure(HandleError.cancelled)) }
                 return
@@ -794,63 +822,65 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
         let socketPath = self.socketPath
         let endpointPath = self.endpointPath
         let paneID = self.id
-        cancelSourcesWithoutClosingFD()
-        fd = -1
-        closeAllReceivedFDs()
-        clearReassemblers()
-        outbound.removeAll(keepingCapacity: false)
-        outboundIndex = 0
-        outboundOffset = 0
-        outboundBytes = 0
-        failAllPendingRPCs(HandleError.disconnected)
 
-        DispatchQueue.global(qos: .userInitiated).async {
-            if currentFD >= 0 {
-                if atFrameBoundary,
-                   let frame = try? MuxHolderFrameCodec.encodeCommand(.terminate),
-                   HolderBlockingIO.writeAll(currentFD, data: frame, deadline: .now() + .milliseconds(50)) {
-                    _ = shutdown(currentFD, Int32(SHUT_WR))
-                    close(currentFD)
-                    return
-                }
-                // Either mid-frame partial write or write failed: close so holder discards
-                // any partial frame, then reconnect cleanly to deliver `.terminate`.
-                close(currentFD)
+        // Fast-path: if connected at a clean frame boundary, attempt an immediate non-blocking
+        // `.terminate` + SHUT_WR before cancelling DispatchSources (so the FD stays valid until
+        // both cancel handlers run and close it safely).
+        var sentFastPath = false
+        if currentFD >= 0 && atFrameBoundary,
+           let frame = try? MuxHolderFrameCodec.encodeCommand(.terminate) {
+            let written: Int = frame.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return 0 }
+                return handleSocketSend(currentFD, base, frame.count)
             }
+            if written == frame.count {
+                _ = shutdown(currentFD, Int32(SHUT_WR))
+                sentFastPath = true
+            } else {
+                _ = shutdown(currentFD, Int32(SHUT_RDWR))
+            }
+        } else if currentFD >= 0 {
+            _ = shutdown(currentFD, Int32(SHUT_RDWR))
+        }
 
-            // Ordered, retryable termination path (also covers panes closed while reconnecting).
-            let deadline = DispatchTime.now() + .seconds(2)
-            let canonicalEndpoint = (endpointPath as NSString).standardizingPath
-            while DispatchTime.now() < deadline {
-                switch HolderBlockingIO.connect(path: socketPath) {
-                case .connected(let freshFD):
-                    var dec = MuxFrameDecoder()
-                    var pending: [MuxFrame] = []
-                    switch HolderBlockingIO.performHello(
-                        fd: freshFD,
-                        endpointPath: canonicalEndpoint,
-                        decoder: &dec,
-                        pendingFrames: &pending,
-                        deadline: deadline
-                    ) {
-                    case .success(let hello):
-                        if hello.paneID == nil || hello.paneID == paneID {
-                            HolderBlockingIO.sendTerminateAndClose(freshFD)
-                        } else {
+        let startFallbackTerminate: () -> Void = {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let deadline = DispatchTime.now() + .seconds(2)
+                let canonicalEndpoint = (endpointPath as NSString).standardizingPath
+                while DispatchTime.now() < deadline {
+                    switch HolderBlockingIO.connect(path: socketPath) {
+                    case .connected(let freshFD):
+                        var dec = MuxFrameDecoder()
+                        var pending: [MuxFrame] = []
+                        switch HolderBlockingIO.performHello(
+                            fd: freshFD,
+                            endpointPath: canonicalEndpoint,
+                            decoder: &dec,
+                            pendingFrames: &pending,
+                            deadline: deadline
+                        ) {
+                        case .success(let hello):
+                            if hello.paneID == nil || hello.paneID == paneID {
+                                HolderBlockingIO.sendTerminateAndClose(freshFD)
+                            } else {
+                                close(freshFD)
+                            }
+                            return
+                        case .failure:
                             close(freshFD)
+                            usleep(50_000)
                         }
+                    case .dead:
                         return
-                    case .failure:
-                        close(freshFD)
+                    case .failed:
                         usleep(50_000)
                     }
-                case .dead:
-                    return
-                case .failed:
-                    usleep(50_000)
                 }
             }
         }
+
+        teardownSocket(onClosed: sentFastPath ? nil : startFallbackTerminate)
+        failAllPendingRPCs(HandleError.disconnected)
     }
 
     // MARK: - Coordinator-Facing Commands
@@ -1138,38 +1168,63 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
     // MARK: - Socket I/O
 
     private func installSocketSources(for sockFD: Int32) {
+        let tracker = SocketCancelTracker(fd: sockFD)
+        socketCancelTracker = tracker
+
         let rSource = DispatchSource.makeReadSource(fileDescriptor: sockFD, queue: queue)
         readSource = rSource
         rSource.setEventHandler { [weak self] in self?.readReady() }
+        rSource.setCancelHandler { [tracker] in
+            tracker.remaining -= 1
+            if tracker.remaining == 0 {
+                close(tracker.fd)
+                tracker.onClosed?()
+                tracker.onClosed = nil
+            }
+        }
 
         let wSource = DispatchSource.makeWriteSource(fileDescriptor: sockFD, queue: queue)
         writeSource = wSource
         wSource.setEventHandler { [weak self] in self?.writeReady() }
+        wSource.setCancelHandler { [tracker] in
+            tracker.remaining -= 1
+            if tracker.remaining == 0 {
+                close(tracker.fd)
+                tracker.onClosed?()
+                tracker.onClosed = nil
+            }
+        }
         writeArmed = false
 
         rSource.resume()
     }
 
-    private func cancelSourcesWithoutClosingFD() {
-        readSource?.cancel()
-        readSource = nil
-        if let wSource = writeSource {
-            if !writeArmed {
-                wSource.resume()
-                writeArmed = true
-            }
-            wSource.cancel()
-            writeSource = nil
-        }
-        writeArmed = false
-        sourcesAttached = false
-    }
-
-    private func teardownSocket() {
+    private func teardownSocket(onClosed: (() -> Void)? = nil) {
         let currentFD = fd
-        cancelSourcesWithoutClosingFD()
+        let hadSources = sourcesAttached
+        let tracker = socketCancelTracker
+        socketCancelTracker = nil
         fd = -1
-        if currentFD >= 0 { close(currentFD) }
+
+        if hadSources, let tracker {
+            tracker.onClosed = onClosed
+            readSource?.cancel()
+            readSource = nil
+            if let wSource = writeSource {
+                if !writeArmed {
+                    wSource.resume()
+                    writeArmed = true
+                }
+                wSource.cancel()
+                writeSource = nil
+            }
+            writeArmed = false
+            sourcesAttached = false
+        } else {
+            if currentFD >= 0 { close(currentFD) }
+            onClosed?()
+        }
+
         closeAllReceivedFDs()
         clearReassemblers()
         outbound.removeAll(keepingCapacity: false)

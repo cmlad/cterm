@@ -852,7 +852,7 @@ ssize_t cterm_socket_send_with_fd(int sock_fd, const void *buf, size_t len, int 
     cmsg->cmsg_type = SCM_RIGHTS;
     cmsg->cmsg_len = CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(cmsg), &fd_to_send, sizeof(int));
-    msg.msg_controllen = cmsg->cmsg_len;
+    msg.msg_controllen = CMSG_SPACE(sizeof(int));
 
     return sendmsg(sock_fd, &msg, flags);
 }

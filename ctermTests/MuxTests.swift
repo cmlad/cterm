@@ -1734,8 +1734,9 @@ final class MuxTests: XCTestCase {
         let okFrameSize = try MuxFrameEncoder.control(.controlOk(requestID: UUID(), outputSeq: 0)).count
 
         // Stop reading ctrlAFD and saturate its server outbound queue right up to the edge
-        // (kernel AF_UNIX SO_SNDBUF absorbs 8192 bytes before EAGAIN).
-        let targetTotalBytes = MuxLimits.serverQueueBytes + 8192 - 200
+        // (kernel AF_UNIX SO_SNDBUF absorbs 8192 bytes before EAGAIN; leave 120 bytes so
+        // 120 + (remaining % okFrameSize) <= 199 < 3 * controlPaneClosed (~279 bytes)).
+        let targetTotalBytes = MuxLimits.serverQueueBytes + 8192 - 120
         let listCount = targetTotalBytes / listFrameSize
         let remaining = targetTotalBytes - listCount * listFrameSize
         let okCount = remaining / okFrameSize
@@ -3326,15 +3327,68 @@ final class MuxTests: XCTestCase {
             XCTAssertEqual(count, 1, "gui2 checkpoint+live stream must contain \(tok) exactly once (got \(count))")
         }
 
-        // Also verify controlSubscribe(includeScreen: true) returns the screen cleanly.
-        let (ctrlFD, ctrlDec0) = try openControlConnection(socketPath: daemon.socketPath)
-        defer { close(ctrlFD) }
-        var ctrlDec = ctrlDec0
-        let subReq = UUID()
-        try sendAll(try MuxFrameEncoder.control(.controlSubscribe(requestID: subReq, paneID: pane1, includeScreen: true)), fd: ctrlFD)
-        _ = try receiveMessages(fd: ctrlFD, decoder: &ctrlDec) {
-            if case .controlSubscribeResult(let id, _, _, _, _, _, _) = $0 { return id == subReq }
+        // Also verify controlSubscribe(includeScreen: true) delivers continuous screen + live
+        // `.display` frames without gaps or duplicates on a second active stream.
+        let pane2 = MuxPaneID()
+        let commit2 = UUID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: commit2,
+            manifest: manifest(panes: [pane1, pane2]),
+            launches: [.init(paneID: pane2, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/usr/bin/python3", scriptPath])],
+            destroy: [],
+            baseRevision: revAfter1
+        ))), fd: guiFD)
+        _ = try receiveMessages(fd: guiFD, decoder: &dec) { msg in
+            if case .structuralResult(let id, _, _, let r) = msg, id == commit2, let r { revAfter1 = r }
+            if case .paneBootstrapEnd(let id, let gen) = msg, id == pane2 {
+                try? sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: id, generation: gen)), fd: guiFD)
+                return true
+            }
             return false
+        }
+        usleep(120_000)
+
+        let ctrlFD = try connectUnixSocket(path: daemon.socketPath, timeout: 5.0)
+        defer { close(ctrlFD) }
+        var ctrlRawDecoder = MuxFrameDecoder()
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)), fd: ctrlFD)
+        let ctrlAttachReq = UUID()
+        let subReq = UUID()
+        var ctrlAttached = false
+        var ctrlSubscribed = false
+        var ctrlDisplayBytes = Data()
+        var ctrlDisplayText = ""
+        let ctrlDeadline = Date().addingTimeInterval(5.0)
+        while Date() < ctrlDeadline && !ctrlDisplayText.contains("SNAP_END") {
+            var pfd = pollfd(fd: ctrlFD, events: Int16(POLLIN), revents: 0)
+            guard poll(&pfd, 1, 100) > 0 else { continue }
+            let n = recv(ctrlFD, &readBuf, readBuf.count, 0)
+            guard n > 0 else { break }
+            let frames = try ctrlRawDecoder.append(Data(bytes: readBuf, count: n))
+            for frame in frames {
+                if frame.tag == MuxFrameTag.paneDisplayLive.rawValue {
+                    let (pid, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
+                    if pid == pane2 {
+                        ctrlDisplayBytes.append(bytes)
+                        ctrlDisplayText = String(decoding: ctrlDisplayBytes, as: UTF8.self)
+                    }
+                } else if frame.tag == MuxFrameTag.control.rawValue,
+                          let msg = try? MuxFrameEncoder.decodeControl(frame.payload) {
+                    if case .serverHello = msg, !ctrlAttached {
+                        ctrlAttached = true
+                        try sendAll(try MuxFrameEncoder.control(.controlAttach(requestID: ctrlAttachReq)), fd: ctrlFD)
+                    } else if case .controlOk(let id, _) = msg, id == ctrlAttachReq, !ctrlSubscribed {
+                        ctrlSubscribed = true
+                        try sendAll(try MuxFrameEncoder.control(.controlSubscribe(requestID: subReq, paneID: pane2, includeScreen: true)), fd: ctrlFD)
+                    }
+                }
+            }
+        }
+        XCTAssertTrue(ctrlDisplayText.contains("SNAP_END"), "controlSubscribe(includeScreen: true) stream must receive SNAP_END")
+        // Verify tail markers from the live portion after subscribe appear continuously without gaps.
+        for i in 40...60 {
+            let tok = String(format: "SNAP_%04d", i)
+            XCTAssertTrue(ctrlDisplayText.contains(tok), "controlSubscribe stream missing \(tok)")
         }
 
         // Subcase B: Make daemon directory read-only so state persistence fails -> staged holder must roll back.
@@ -3343,7 +3397,7 @@ final class MuxTests: XCTestCase {
         let badCommitID = UUID()
         try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
             id: badCommitID,
-            manifest: manifest(panes: [pane1, rollbackPane]),
+            manifest: manifest(panes: [pane1, pane2, rollbackPane]),
             launches: [.init(paneID: rollbackPane, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"])],
             destroy: [],
             baseRevision: revAfter1
@@ -3355,7 +3409,7 @@ final class MuxTests: XCTestCase {
         _ = chmod(daemon.directory.path, 0o700)
         XCTAssertTrue(rollbackMsgs.contains {
             if case .structuralResult(let id, let m, let err, let r) = $0, id == badCommitID {
-                return err?.code == "statePersist" && m.paneIDs == [pane1] && r == revAfter1
+                return err?.code == "statePersist" && m.paneIDs == [pane1, pane2] && r == revAfter1
             }
             return false
         }, "failed state persistence must reject commit with statePersist and preserve authoritative manifest")
