@@ -2275,8 +2275,10 @@ final class TspSurfaceView: NSView {
     static func isIntrinsicWidthLeaf(_ node: TspNode) -> Bool {
         switch node.kind {
         case "image", "icon", "badge", "kbd", "button", "spinner", "elapsed", "rate", "shimmer", "spacer":
-
             return true
+        case "chart":
+            let kind = node.props["kind"]?.stringValue
+            return kind == "spark" || kind == "heatmap"
         default:
             return false
         }

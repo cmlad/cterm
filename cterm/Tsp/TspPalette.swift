@@ -332,6 +332,7 @@ enum TspPalette {
         case "download": return "arrow.down.circle"
         case "lightbulb", "skill": return "lightbulb"
         case "warning", "warn": return "exclamationmark.triangle"
+        case "error": return "xmark.circle"
         case "info": return "info.circle"
         case "octagon-alert": return "exclamationmark.octagon"
         case "gear", "settings": return "gearshape"

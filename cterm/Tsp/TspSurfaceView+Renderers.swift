@@ -571,11 +571,14 @@ extension TspSurfaceView {
             let icon = buildIcon(iconNode, overrideColor: iconColor, pointSize: 12)
             icon.translatesAutoresizingMaskIntoConstraints = false
             row.addSubview(icon)
-            NSLayoutConstraint.activate([
+            var iconConstraints = [
                 icon.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 8),
                 icon.topAnchor.constraint(equalTo: row.topAnchor, constant: 2),
-                icon.widthAnchor.constraint(equalToConstant: 14),
-            ])
+            ]
+            if icon is NSImageView {
+                iconConstraints.append(icon.widthAnchor.constraint(equalToConstant: 14))
+            }
+            NSLayoutConstraint.activate(iconConstraints)
             textLeading += 19
         }
         NSLayoutConstraint.activate([
@@ -959,7 +962,7 @@ extension TspSurfaceView {
         }
         let inputNodes = visible.filter {
             let r = $0.role ?? ""
-            return !(r == "omp.composer.mode" || r.hasPrefix("omp.composer.mode-"))
+            return !(r == "omp.composer.mode" || r.hasPrefix("omp.composer.mode-") || r == "omp.composer.dictation")
         }
 
         let parsedTitle = resolvedSessionAndPr(surface: surface)
@@ -5294,18 +5297,27 @@ final class TspGridTableView: NSView {
             return label
         }
 
-        natural = columns.map { column in
-            hasHeader ? ceil(column.header?.size().width ?? 0) + 4 : 0
+        func singleLineWidth(_ label: NSTextField, fallback: NSAttributedString?) -> CGFloat {
+            let cellWidth = label.cell?.cellSize(
+                forBounds: NSRect(x: 0, y: 0, width: 100_000, height: 100_000)
+            ).width
+            let measured = cellWidth ?? ((fallback?.size().width ?? 0) + 4)
+            return ceil(measured) + 1
         }
-        headerLabels = columns.map { column in
+
+        natural = Array(repeating: 0, count: columns.count)
+        headerLabels = columns.enumerated().map { c, column in
             guard hasHeader else { return nil }
-            return makeCell(column.header ?? NSAttributedString(), column: column)
+            let label = makeCell(column.header ?? NSAttributedString(), column: column)
+            natural[c] = max(natural[c], singleLineWidth(label, fallback: column.header))
+            return label
         }
         cellLabels = rows.map { row in
             columns.indices.map { c in
                 let text = c < row.count ? row[c] : NSAttributedString()
-                natural[c] = max(natural[c], ceil(text.size().width) + 4)
-                return makeCell(text, column: columns[c])
+                let label = makeCell(text, column: columns[c])
+                natural[c] = max(natural[c], singleLineWidth(label, fallback: text))
+                return label
             }
         }
         let ruleCount = rows.isEmpty ? 0 : (hasHeader ? rows.count : rows.count - 1)
