@@ -65,6 +65,12 @@ final class TabBarView: NSView {
     private let serverRouteIcon: NSImageView
     private let serverUpdateIcon: NSImageView
     private static let serverIconSize: CGFloat = 13
+    private static let serverBadgeColor = NSColor(
+        srgbRed: 0x88 / 255.0,
+        green: 0x88 / 255.0,
+        blue: 0x88 / 255.0,
+        alpha: 1.0
+    )
     /// Shows each tab's cmd+option+number shortcut next to its close button.
     var showsShortcutHints = false {
         didSet {
@@ -146,20 +152,20 @@ final class TabBarView: NSView {
     override init(frame frameRect: NSRect) {
         serverLabel = NSTextField(labelWithString: "")
         serverLabel.font = .boldSystemFont(ofSize: 12)
-        serverLabel.textColor = .white
+        serverLabel.textColor = Self.serverBadgeColor
         serverLabel.lineBreakMode = .byClipping
         serverLabel.isHidden = true
         serverRouteIcon = ServerBadgeImageView()
         serverRouteIcon.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
-        serverRouteIcon.contentTintColor = .white
+        serverRouteIcon.contentTintColor = Self.serverBadgeColor
         serverRouteIcon.imageScaling = .scaleProportionallyDown
         serverRouteIcon.isHidden = true
         serverUpdateIcon = ServerBadgeImageView()
-        serverUpdateIcon.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
-        serverUpdateIcon.contentTintColor = .white
+        serverUpdateIcon.symbolConfiguration = .init(pointSize: 10, weight: .regular)
+        serverUpdateIcon.contentTintColor = Self.serverBadgeColor
         serverUpdateIcon.imageScaling = .scaleProportionallyDown
         serverUpdateIcon.image = NSImage(
-            systemSymbolName: "chevron.up.2",
+            systemSymbolName: "arrow.up.circle",
             accessibilityDescription: "Server update available"
         )
         serverUpdateIcon.isHidden = true
