@@ -373,8 +373,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         alert.alertStyle = .warning
         alert.messageText = "Restart the Terminal Server on \(host)?"
         alert.informativeText = """
-        All terminals on \(host) and the processes running in them will be closed, and \(host) \
-        starts \(MuxProtocolVersion.daemonBuildTag). Local and other remote sessions are not affected.
+        Running terminals on \(host) stay open while the server restarts to \
+        \(MuxProtocolVersion.daemonBuildTag). New tabs and splits will use the updated server. \
+        (Restarting from an older server prior to 1.16 closes its terminals once.)
         """
         alert.addButton(withTitle: "Restart")
         alert.addButton(withTitle: "Cancel")
@@ -390,15 +391,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
-    /// Restarts the local `cterm-mux` daemon so it runs the installed app's build. Every local
-    /// terminal and its processes end; the workspace reopens with one fresh window.
+    /// Restarts the local `cterm-mux` coordinator so it runs the installed app's build while
+    /// preserving running pane holders. New tabs and splits launch on the updated build.
     @IBAction func restartLocalServer(_ sender: Any?) {
         guard let session = localSession, session.muxClient.isDefaultLocal else { return }
         if !noActivate {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "Restart the Terminal Server?"
-            alert.informativeText = "All local terminals and the processes running in them will be closed. Remote sessions are not affected."
+            alert.informativeText = """
+            Running local terminals stay open while the server restarts to \
+            \(MuxProtocolVersion.daemonBuildTag). New tabs and splits will use the updated server. \
+            (Restarting from an older server prior to 1.16 closes its terminals once.)
+            """
             alert.addButton(withTitle: "Restart")
             alert.addButton(withTitle: "Cancel")
             NSApp.activate(ignoringOtherApps: true)

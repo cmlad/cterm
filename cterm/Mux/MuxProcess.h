@@ -59,9 +59,28 @@ int cterm_spawn_detached_mux_socket(
     const char *socket_path,
     pid_t *out_pid
 );
+int cterm_spawn_detached_mux_holder(
+    const char *executable_path,
+    const char *socket_path,
+    pid_t *out_pid
+);
 int cterm_proxy_stdio_to_socket(int sock_fd);
 /// PID of the process on the other end of a connected Unix socket, or -1 with errno set.
 pid_t cterm_socket_peer_pid(int sock_fd);
+/// Effective UID of the peer on a connected Unix socket, or `(uid_t)-1` with `*out_err` set.
+uid_t cterm_socket_peer_uid(int sock_fd, int *out_err);
+/// Sends `buf` (`len >= 1`) with an optional `SCM_RIGHTS` descriptor (`fd_to_send >= 0`).
+ssize_t cterm_socket_send_with_fd(int sock_fd, const void *buf, size_t len, int fd_to_send);
+/// Receives bytes and any attached `SCM_RIGHTS` descriptors (`FD_CLOEXEC` set).
+/// On `MSG_CTRUNC` or overflow beyond `max_fds`, closes all received FDs, sets `errno = EMSGSIZE`, and returns -1.
+ssize_t cterm_socket_recv_with_fds(
+    int sock_fd,
+    void *buf,
+    size_t len,
+    int *out_fds,
+    size_t max_fds,
+    size_t *out_fd_count
+);
 int cterm_spawn_ssh_proxy(
     const char *host,
     const char *remote_command,

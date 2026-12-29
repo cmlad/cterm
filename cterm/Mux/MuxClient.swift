@@ -253,8 +253,9 @@ final class MuxClient {
     }
 
     #if os(macOS)
-    /// Stops the default local daemon serving this connection (ending every pane it owns) and
-    /// reconnects once it has exited, which starts a fresh daemon from the current app bundle.
+    /// Stops the default local coordinator serving this connection (preserving committed pane
+    /// holders) and reconnects once it has exited, starting a fresh coordinator from the current
+    /// app bundle.
     func restartLocalDaemon() async throws {
         guard isDefaultLocal, fd >= 0 else {
             throw NSError(domain: "cterm.mux", code: Int(ENOTCONN), userInfo: [
@@ -297,8 +298,9 @@ final class MuxClient {
         }
     }
 
-    /// Upgrades (if outdated) and restarts the remote `cterm-mux` daemon serving this connection
-    /// (ending every pane it owns) and reconnects so the window attaches to the new build.
+    /// Upgrades (if outdated) and restarts the remote `cterm-mux` coordinator serving this
+    /// connection (preserving committed pane holders) and reconnects so the window resumes on
+    /// the new build.
     func restartRemoteDaemon() async throws {
         switch transport {
         case .ssh(let host):

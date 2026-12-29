@@ -75,7 +75,10 @@ nonisolated final class MuxStagedPane: @unchecked Sendable {
 }
 
 nonisolated final class MuxWorkspaceTransaction: @unchecked Sendable {
-    typealias Launch = @Sendable (MuxPaneLaunch, @escaping @Sendable (Result<MuxStagedPane, Error>) -> Void) -> Void
+    typealias Launch = @Sendable (
+        MuxPaneLaunch,
+        @escaping @Sendable (Result<MuxStagedPane, Error>) -> Void
+    ) -> (@Sendable () -> Void)?
     typealias Completion = @Sendable (Result<[MuxStagedPane], Error>) -> Void
 
     private let queue: DispatchQueue
@@ -85,6 +88,7 @@ nonisolated final class MuxWorkspaceTransaction: @unchecked Sendable {
     private let launch: Launch
     private let completion: Completion
     private var staged: [MuxPaneID: MuxStagedPane] = [:]
+    private var cancelStaging: [MuxPaneID: @Sendable () -> Void] = [:]
     private var remaining = 0
     private var finished = false
 
@@ -129,13 +133,26 @@ nonisolated final class MuxWorkspaceTransaction: @unchecked Sendable {
             return
         }
         for item in commit.launches {
-            launch(item) { [self] result in
+            if let cancelFn = launch(item, { [self] result in
                 self.queue.async { self.didStage(item.paneID, result: result) }
+            }) {
+                cancelStaging[item.paneID] = cancelFn
             }
         }
     }
 
+    func cancel() {
+        guard !finished else { return }
+        finished = true
+        let cancels = Array(cancelStaging.values)
+        cancelStaging.removeAll()
+        for fn in cancels { fn() }
+        for pane in staged.values { pane.rollback() }
+        staged.removeAll()
+    }
+
     private func didStage(_ paneID: MuxPaneID, result: Result<MuxStagedPane, Error>) {
+        cancelStaging.removeValue(forKey: paneID)
         guard !finished else {
             if case .success(let pane) = result { pane.rollback() }
             return
@@ -143,6 +160,9 @@ nonisolated final class MuxWorkspaceTransaction: @unchecked Sendable {
         switch result {
         case .failure(let error):
             finished = true
+            let cancels = Array(cancelStaging.values)
+            cancelStaging.removeAll()
+            for fn in cancels { fn() }
             for pane in staged.values { pane.rollback() }
             staged.removeAll()
             completion(.failure(error))
@@ -150,6 +170,9 @@ nonisolated final class MuxWorkspaceTransaction: @unchecked Sendable {
             guard pane.id == paneID, staged[paneID] == nil else {
                 pane.rollback()
                 finished = true
+                let cancels = Array(cancelStaging.values)
+                cancelStaging.removeAll()
+                for fn in cancels { fn() }
                 for prior in staged.values { prior.rollback() }
                 staged.removeAll()
                 completion(.failure(MuxManifestValidationError.paneSetMismatch))
@@ -159,6 +182,7 @@ nonisolated final class MuxWorkspaceTransaction: @unchecked Sendable {
             remaining -= 1
             if remaining == 0 {
                 finished = true
+                cancelStaging.removeAll()
                 completion(.success(commit.launches.compactMap { staged[$0.paneID] }))
             }
         }

@@ -324,7 +324,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
     private var reportExitWhenReaped = false
     private var pendingWrites = MuxWriteQueue()
     private var statusBytes = Data()
-    private var published = false
+    private(set) var published = false
     private var closed = false
     private var awaitingContinuationResync = false
     private var clipboardResponseBytes: [UUID: [Int: Data]] = [:]
@@ -342,6 +342,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
     var onNotification: (@Sendable (MuxPaneID, String, String) -> Void)?
     var onRetainedCapacityRequest: ((Int, TspReclaimProtection) -> Bool)?
     var onNeedsResync: (@Sendable (MuxPaneID) -> Void)?
+    var onReaped: (@Sendable () -> Void)?
 
     var lastOutputAgeMs: Int {
         let now = DispatchTime.now().uptimeNanoseconds
@@ -617,13 +618,17 @@ nonisolated final class MuxPane: @unchecked Sendable {
         source.resume()
     }
 
-    func publish(replayPrePublishTo: ((Data) -> Void)? = nil) {
+    func publish(
+        replayPrePublishTo: ((Data) -> Void)? = nil,
+        onPublishComplete: (() -> Void)? = nil
+    ) {
         published = true
         if !prePublishBuffer.isEmpty {
             let buffered = prePublishBuffer
             prePublishBuffer.removeAll(keepingCapacity: false)
             replayPrePublishTo?(buffered)
         }
+        onPublishComplete?()
         if let status = exitedStatus, reportExitWhenReaped {
             onExit?(id, status)
         }
@@ -1648,7 +1653,10 @@ nonisolated final class MuxPane: @unchecked Sendable {
         reapTimer?.cancel(); reapTimer = nil
         tspSession.handleProcessExit()
         if published, reportExitWhenReaped { onExit?(id, status) }
+        let reaped = onReaped
+        onReaped = nil
         reapKeepAlive = nil
+        reaped?()
         return true
     }
 

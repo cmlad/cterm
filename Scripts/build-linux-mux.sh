@@ -46,6 +46,9 @@ mux_swift_sources=(
   ctermMux/MuxServer.swift
   ctermMux/MuxServer+Control.swift
   ctermMux/MuxPane.swift
+  ctermMux/MuxHolderProtocol.swift
+  ctermMux/MuxPaneHolder.swift
+  ctermMux/MuxPaneHandle.swift
   ctermMux/MuxWorkspaceTransaction.swift
   cterm/Mux/MuxProtocol.swift
   cterm/Mux/MuxTerminalProfile.swift

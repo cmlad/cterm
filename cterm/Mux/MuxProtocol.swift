@@ -32,6 +32,8 @@ nonisolated enum MuxLimits {
     static let tspMessageBytes = 24 * 1024 * 1024
     static let serverQueueBytes = 8 * 1024 * 1024
     static let clientQueueBytes = 16 * 1024 * 1024
+    static let holderOutboundQueueBytes = 8 * 1024 * 1024
+    static let holderChunkBytes = dataChunkBytes / 2
     static let paneWriteQueueBytes = 1024 * 1024
     // User input cannot consume the final 64 KiB, preserving headroom for
     // parser, device, and TSP replies even when a child stops reading.
@@ -126,6 +128,7 @@ nonisolated struct MuxEndpoint: Equatable, Sendable {
     var path: String { socketPath }
     var parentDirectory: String { (socketPath as NSString).deletingLastPathComponent }
     var lockPath: String { socketPath + ".lock" }
+    var statePath: String { socketPath + ".state.json" }
 
     private static var defaultHomeDirectory: String {
         #if os(iOS)

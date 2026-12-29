@@ -64,9 +64,25 @@ extension MuxServer {
             )
             return
         }
+        let nextRevision = manifestRevision &+ 1
+        do {
+            try commitDurableState(
+                manifest: next,
+                revision: nextRevision,
+                ephemeralPaneIDs: activeEphemeralPaneIDs.subtracting(retiring)
+            )
+        } catch {
+            sendControlError(
+                requestID: requestID,
+                code: "statePersist",
+                message: error.localizedDescription,
+                to: candidate
+            )
+            return
+        }
         withControlDrainDeferred {
             manifest = next
-            manifestRevision &+= 1
+            manifestRevision = nextRevision
             if !retiring.isEmpty {
                 _ = retirePanes(retiring)
             }
@@ -178,12 +194,13 @@ extension MuxServer {
     }
 
     func drainPendingControlWork() {
-        guard inFlightTransaction == nil, !deferControlDrain else { return }
-        while inFlightTransaction == nil && !deferControlDrain {
+        guard !shuttingDown, inFlightTransaction == nil, !deferControlDrain else { return }
+        while !shuttingDown && inFlightTransaction == nil && !deferControlDrain {
             if !pendingEphemeralRetirements.isEmpty {
                 let toRetire = pendingEphemeralRetirements.intersection(Set(panes.keys))
                 pendingEphemeralRetirements.removeAll()
                 if !toRetire.isEmpty {
+                    // Purely ephemeral panes are already excluded from durable state; skip disk rewrite.
                     deferControlDrain = true
                     manifest = manifest.removing(paneIDs: toRetire)
                     manifestRevision &+= 1
@@ -335,7 +352,7 @@ extension MuxServer {
 
     private func commitControlCreatedPane(
         requestID: UUID,
-        pane: MuxPane,
+        pane: MuxPaneHandle,
         windowID: MuxWindowID,
         tabID: MuxTabID,
         committedManifest: MuxWorkspaceManifest?,
@@ -385,9 +402,30 @@ extension MuxServer {
             return
         }
 
+        let nextRevision = manifestRevision &+ 1
+        let proposedEphemeral = ephemeral
+            ? activeEphemeralPaneIDs.union([pane.id])
+            : activeEphemeralPaneIDs
+        do {
+            try commitDurableState(
+                manifest: committedManifest,
+                revision: nextRevision,
+                ephemeralPaneIDs: proposedEphemeral
+            )
+        } catch {
+            pane.terminate()
+            sendControlError(
+                requestID: requestID,
+                code: "statePersist",
+                message: error.localizedDescription,
+                to: candidate
+            )
+            return
+        }
+
         installCallbacks(for: pane)
         manifest = committedManifest
-        manifestRevision &+= 1
+        manifestRevision = nextRevision
         if subscribe {
             paneSubscribers[pane.id, default: []].insert(ObjectIdentifier(candidate))
             candidate.subscribedPanes.insert(pane.id)
@@ -414,10 +452,10 @@ extension MuxServer {
             gui.bootstrapQueue.append(pane.id)
             startNextBootstrap(for: gui)
         }
-        pane.publish { [weak self, weak candidate] buffered in
-            guard let self, let candidate, !candidate.closed, subscribe else { return }
+        pane.publish(replayPrePublishTo: subscribe ? { [weak self, weak candidate] buffered in
+            guard let self, let candidate, !candidate.closed else { return }
             self.queueLiveEvent(.display(pane.id, buffered), to: candidate)
-        }
+        } : nil)
     }
 
     private func executeControlCreateTab(
@@ -687,23 +725,40 @@ extension MuxServer {
             sendControlError(requestID: requestID, code: "paneExited", message: "pane process has exited", to: candidate)
             return
         }
-        let seqBeforeSend = pane.outputSequence
         if data.isEmpty {
-            send(.controlOk(requestID: requestID, outputSeq: seqBeforeSend), to: candidate)
+            send(.controlOk(requestID: requestID, outputSeq: pane.outputSequence), to: candidate)
             return
         }
-        switch pane.input(data) {
-        case .accepted:
-            send(.controlOk(requestID: requestID, outputSeq: seqBeforeSend), to: candidate)
-        case .backpressured:
-            sendControlError(
-                requestID: requestID,
-                code: "paneInputBackpressure",
-                message: "pane input queue is full; input was rejected",
-                to: candidate
-            )
-        case .closed:
-            sendControlError(requestID: requestID, code: "paneExited", message: "pane process has exited", to: candidate)
+        pane.controlSend(data) { [weak self, weak candidate] result in
+            guard let self, let candidate, !candidate.closed else { return }
+            switch result {
+            case .success(let reply):
+                switch reply.status {
+                case "accepted":
+                    self.send(.controlOk(requestID: requestID, outputSeq: reply.outputSequence), to: candidate)
+                case "backpressured":
+                    self.sendControlError(
+                        requestID: requestID,
+                        code: "paneInputBackpressure",
+                        message: "pane input queue is full; input was rejected",
+                        to: candidate
+                    )
+                default:
+                    self.sendControlError(
+                        requestID: requestID,
+                        code: "paneExited",
+                        message: "pane process has exited",
+                        to: candidate
+                    )
+                }
+            case .failure:
+                self.sendControlError(
+                    requestID: requestID,
+                    code: "paneExited",
+                    message: "pane process has exited",
+                    to: candidate
+                )
+            }
         }
     }
 
@@ -719,32 +774,44 @@ extension MuxServer {
             sendControlError(requestID: requestID, code: "notFound", message: "pane not found", to: candidate)
             return
         }
-        do {
-            let screen = try pane.readScreen(format: format, scrollback: scrollback, lines: lines)
-            let frame = try MuxFrameEncoder.control(.controlReadScreenResult(
-                requestID: requestID,
-                paneID: paneID,
-                data: screen.data,
-                rows: screen.rows,
-                columns: screen.columns,
-                scrollbackRows: screen.scrollbackRows,
-                exitedStatus: pane.exitedStatus
-            ))
-            queueLiveEvent(.control(frame), to: candidate)
-        } catch MuxPane.PaneError.screenTooLarge, MuxProtocolError.oversizedFrame {
-            sendControlError(
-                requestID: requestID,
-                code: "screenTooLarge",
-                message: "screen output exceeds protocol frame limit",
-                to: candidate
-            )
-        } catch {
-            sendControlError(
-                requestID: requestID,
-                code: "readScreen",
-                message: error.localizedDescription,
-                to: candidate
-            )
+        pane.readScreen(format: format, scrollback: scrollback, lines: lines) { [weak self, weak candidate] result in
+            guard let self, let candidate, !candidate.closed else { return }
+            switch result {
+            case .success(let screen):
+                do {
+                    let frame = try MuxFrameEncoder.control(.controlReadScreenResult(
+                        requestID: requestID,
+                        paneID: paneID,
+                        data: screen.data,
+                        rows: screen.rows,
+                        columns: screen.columns,
+                        scrollbackRows: screen.scrollbackRows,
+                        exitedStatus: screen.exitedStatus
+                    ))
+                    self.queueLiveEvent(.control(frame), to: candidate)
+                } catch MuxProtocolError.oversizedFrame {
+                    self.sendControlError(
+                        requestID: requestID,
+                        code: "screenTooLarge",
+                        message: "screen output exceeds protocol frame limit",
+                        to: candidate
+                    )
+                } catch {
+                    self.sendControlError(
+                        requestID: requestID,
+                        code: "readScreen",
+                        message: error.localizedDescription,
+                        to: candidate
+                    )
+                }
+            case .failure(let error):
+                self.sendControlError(
+                    requestID: requestID,
+                    code: error.code,
+                    message: error.message,
+                    to: candidate
+                )
+            }
         }
     }
 
@@ -758,27 +825,68 @@ extension MuxServer {
             sendControlError(requestID: requestID, code: "notFound", message: "pane not found", to: candidate)
             return
         }
-        paneSubscribers[paneID, default: []].insert(ObjectIdentifier(candidate))
-        candidate.subscribedPanes.insert(paneID)
-        send(.controlSubscribeResult(
-            requestID: requestID,
-            paneID: paneID,
-            exitedStatus: pane.exitedStatus,
-            atPrompt: pane.atPrompt,
-            lastOutputAgeMs: pane.lastOutputAgeMs,
-            awaitingOutputAfterInput: pane.awaitingOutputAfterInput,
-            outputSeq: pane.outputSequence
-        ), to: candidate)
-        if includeScreen,
-           let screen = try? pane.readScreen(format: .vt, scrollback: false, lines: nil),
-           !screen.data.isEmpty {
-            queueLiveEvent(.display(paneID, screen.data), to: candidate)
+        if !includeScreen {
+            paneSubscribers[paneID, default: []].insert(ObjectIdentifier(candidate))
+            candidate.subscribedPanes.insert(paneID)
+            send(.controlSubscribeResult(
+                requestID: requestID,
+                paneID: paneID,
+                exitedStatus: pane.exitedStatus,
+                atPrompt: pane.atPrompt,
+                lastOutputAgeMs: pane.lastOutputAgeMs,
+                awaitingOutputAfterInput: pane.awaitingOutputAfterInput,
+                outputSeq: pane.outputSequence
+            ), to: candidate)
+            if let status = pane.exitedStatus {
+                send(
+                    .paneExit(paneID: paneID, status: status, keepOpen: pane.shouldRetainInViewerOnExit ? true : nil),
+                    to: candidate
+                )
+            }
+            return
         }
-        if let status = pane.exitedStatus {
-            send(
-                .paneExit(paneID: paneID, status: status, keepOpen: pane.shouldRetainInViewerOnExit ? true : nil),
-                to: candidate
-            )
+        // Request the screen boundary before inserting into `paneSubscribers` so pre-capture
+        // live events are ignored and post-capture live events flow strictly after the screen.
+        pane.controlSubscribeBoundary(includeScreen: true) { [weak self, weak candidate, weak pane] result in
+            guard let self, let candidate, !candidate.closed else { return }
+            guard let pane, self.panes[paneID] === pane else {
+                self.sendControlError(requestID: requestID, code: "notFound", message: "pane not found", to: candidate)
+                return
+            }
+            switch result {
+            case .success(let boundary):
+                self.send(.controlSubscribeResult(
+                    requestID: requestID,
+                    paneID: paneID,
+                    exitedStatus: boundary.state.exitedStatus,
+                    atPrompt: boundary.state.atPrompt,
+                    lastOutputAgeMs: boundary.state.lastOutputAgeMs,
+                    awaitingOutputAfterInput: boundary.state.awaitingOutputAfterInput,
+                    outputSeq: boundary.state.outputSequence
+                ), to: candidate)
+                if let screenData = boundary.screenData, !screenData.isEmpty {
+                    self.queueLiveEvent(.display(paneID, screenData), to: candidate)
+                }
+                if let status = boundary.state.exitedStatus {
+                    self.send(
+                        .paneExit(
+                            paneID: paneID,
+                            status: status,
+                            keepOpen: boundary.state.shouldRetainInViewerOnExit ? true : nil
+                        ),
+                        to: candidate
+                    )
+                }
+                self.paneSubscribers[paneID, default: []].insert(ObjectIdentifier(candidate))
+                candidate.subscribedPanes.insert(paneID)
+            case .failure(let error):
+                self.sendControlError(
+                    requestID: requestID,
+                    code: "subscribe",
+                    message: error.localizedDescription,
+                    to: candidate
+                )
+            }
         }
     }
 }

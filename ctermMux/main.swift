@@ -1,5 +1,6 @@
 #if canImport(Darwin)
 import Darwin
+import MachO
 #elseif canImport(Musl)
 import CMuxProcess
 import Musl
@@ -12,13 +13,14 @@ import Foundation
 private enum MuxCommand {
     case version
     case serve(endpoint: MuxEndpoint, autoStarted: Bool)
+    case hold(socketPath: String)
     case proxy(endpoint: MuxEndpoint)
     case stop(endpoint: MuxEndpoint)
 
     init(arguments: [String], environment: [String: String]) throws {
         guard arguments.count >= 2 else {
             throw MuxProtocolError.invalidEndpoint(
-                "usage: cterm-mux <serve|proxy|stop|version> [--socket PATH] [--auto-started]"
+                "usage: cterm-mux <serve|hold|proxy|stop|version> [--socket PATH] [--auto-started]"
             )
         }
         let subcommand = arguments[1]
@@ -26,9 +28,31 @@ private enum MuxCommand {
             self = .version
             return
         }
+        if subcommand == "hold" {
+            var socketPath: String?
+            var index = 2
+            while index < arguments.count {
+                switch arguments[index] {
+                case "--socket":
+                    guard index + 1 < arguments.count else {
+                        throw MuxProtocolError.invalidEndpoint("--socket requires a path")
+                    }
+                    socketPath = arguments[index + 1]
+                    index += 2
+                default:
+                    throw MuxProtocolError.invalidEndpoint("unknown argument: \(arguments[index])")
+                }
+            }
+            guard let socketPath else {
+                throw MuxProtocolError.invalidEndpoint("cterm-mux hold requires --socket PATH")
+            }
+            try MuxEndpoint.validateSocketPath(socketPath)
+            self = .hold(socketPath: socketPath)
+            return
+        }
         guard ["serve", "proxy", "stop"].contains(subcommand) else {
             throw MuxProtocolError.invalidEndpoint(
-                "usage: cterm-mux <serve|proxy|stop|version> [--socket PATH] [--auto-started]"
+                "usage: cterm-mux <serve|hold|proxy|stop|version> [--socket PATH] [--auto-started]"
             )
         }
         var endpointArguments = [arguments[0]]
@@ -93,11 +117,31 @@ private func connectUnixSocket(path: String) -> (fd: Int32, err: Int32) {
 }
 
 private func resolvedExecutablePath() -> String {
-    #if os(Linux)
+    #if canImport(Darwin)
+    var size: UInt32 = 4096
+    var rawPath = [CChar](repeating: 0, count: Int(size))
+    if _NSGetExecutablePath(&rawPath, &size) != 0 {
+        rawPath = [CChar](repeating: 0, count: Int(size))
+        _ = _NSGetExecutablePath(&rawPath, &size)
+    }
+    let resolved = rawPath.withUnsafeBufferPointer { buf -> String? in
+        guard let base = buf.baseAddress else { return nil }
+        if let real = realpath(base, nil) {
+            defer { free(real) }
+            return String(cString: real)
+        }
+        return String(cString: base)
+    }
+    if let resolved, !resolved.isEmpty { return resolved }
+    #elseif os(Linux)
     var buffer = [CChar](repeating: 0, count: 4096)
     let count = readlink("/proc/self/exe", &buffer, buffer.count - 1)
     if count > 0 {
-        return String(decoding: buffer.prefix(Int(count)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        var path = String(decoding: buffer.prefix(Int(count)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        if path.hasSuffix(" (deleted)") {
+            path.removeLast(" (deleted)".count)
+        }
+        return path
     }
     #endif
     let arg0 = CommandLine.arguments.first ?? "cterm-mux"
@@ -136,7 +180,8 @@ private func spawnBackgroundDaemon(endpoint: MuxEndpoint) throws {
     }
 }
 
-/// Stops the daemon serving `endpoint` (ending every pane it owns): SIGTERM, then SIGKILL after 3s.
+/// Stops the coordinator serving `endpoint` without terminating committed pane holders:
+/// sends SIGTERM, then SIGKILL after 3s if the coordinator does not exit.
 private func runStop(endpoint: MuxEndpoint) throws {
     let attempt = connectUnixSocket(path: endpoint.path)
     guard attempt.fd >= 0 else {
@@ -204,19 +249,45 @@ do {
     case .serve(let endpoint, let autoStarted):
         if !autoStarted { signal(SIGHUP, SIG_IGN) }
         #if canImport(Darwin)
+        // Reap exited detached holder children automatically on macOS (Linux uses double-fork).
+        var sa = sigaction()
+        sa.__sigaction_u.__sa_handler = SIG_IGN
+        sa.sa_flags = SA_NOCLDWAIT
+        sigemptyset(&sa.sa_mask)
+        _ = sigaction(SIGCHLD, &sa, nil)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1"
         #else
         let version = String(MuxProtocolVersion.daemonBuildTag.dropFirst("cterm-mux ".count))
         #endif
-        let server = MuxServer(endpoint: endpoint, autoStarted: autoStarted, programVersion: version)
-        // SIGTERM (File > Restart Server, launchctl) ends panes and releases the endpoint cleanly.
+        let server = MuxServer(
+            endpoint: endpoint,
+            autoStarted: autoStarted,
+            programVersion: version,
+            executablePath: resolvedExecutablePath()
+        )
+        // SIGTERM (File > Restart Server, launchctl, systemctl) stops the coordinator
+        // non-destructively, preserving committed pane holders.
         signal(SIGTERM, SIG_IGN)
         let terminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
         // `@Sendable`: top-level code is main-actor isolated, but this runs on a global queue.
-        terminate.setEventHandler { @Sendable in server.stop(terminatePanes: true) }
+        terminate.setEventHandler { @Sendable in server.stop() }
         terminate.resume()
         try server.run()
         terminate.cancel()
+    case .hold(let socketPath):
+        signal(SIGHUP, SIG_IGN)
+        let holder = MuxPaneHolder(socketPath: socketPath)
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        let sigterm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+        let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+        sigterm.setEventHandler { @Sendable in holder.stopAndTerminate() }
+        sigint.setEventHandler { @Sendable in holder.stopAndTerminate() }
+        sigterm.resume()
+        sigint.resume()
+        try holder.run()
+        sigterm.cancel()
+        sigint.cancel()
     case .proxy(let endpoint):
         try runProxy(endpoint: endpoint)
     case .stop(let endpoint):

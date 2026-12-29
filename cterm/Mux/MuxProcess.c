@@ -666,31 +666,15 @@ int cterm_proc_info(
     return 0;
 }
 
-int cterm_spawn_detached_mux(
+static int spawn_detached_argv(
     const char *executable_path,
-    pid_t *out_pid
-) {
-    return cterm_spawn_detached_mux_socket(executable_path, NULL, out_pid);
-}
-
-int cterm_spawn_detached_mux_socket(
-    const char *executable_path,
-    const char *socket_path,
+    char *const argv[],
+    bool double_fork_linux,
     pid_t *out_pid
 ) {
     if (!executable_path || !out_pid) return EINVAL;
-    char *argv[6];
-    size_t a = 0;
-    argv[a++] = (char *)executable_path;
-    argv[a++] = "serve";
-    argv[a++] = "--auto-started";
-    if (socket_path && *socket_path) {
-        argv[a++] = "--socket";
-        argv[a++] = (char *)socket_path;
-    }
-    argv[a] = NULL;
-
 #ifdef __APPLE__
+    (void)double_fork_linux;
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attrs;
     int result = posix_spawn_file_actions_init(&actions);
@@ -729,6 +713,11 @@ done:
     if (child == 0) {
         (void)setsid();
         signal(SIGHUP, SIG_IGN);
+        if (double_fork_linux) {
+            pid_t grandchild = fork();
+            if (grandchild < 0) _exit(127);
+            if (grandchild > 0) _exit(0);
+        }
         int null_fd = open(_PATH_DEVNULL, O_RDWR);
         if (null_fd >= 0) {
             dup2(null_fd, STDIN_FILENO);
@@ -742,9 +731,55 @@ done:
         execv(executable_path, argv);
         _exit(127);
     }
-    *out_pid = child;
+    if (double_fork_linux) {
+        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+        *out_pid = 0;
+    } else {
+        *out_pid = child;
+    }
     return 0;
 #endif
+}
+
+int cterm_spawn_detached_mux(
+    const char *executable_path,
+    pid_t *out_pid
+) {
+    return cterm_spawn_detached_mux_socket(executable_path, NULL, out_pid);
+}
+
+int cterm_spawn_detached_mux_socket(
+    const char *executable_path,
+    const char *socket_path,
+    pid_t *out_pid
+) {
+    if (!executable_path || !out_pid) return EINVAL;
+    char *argv[6];
+    size_t a = 0;
+    argv[a++] = (char *)executable_path;
+    argv[a++] = "serve";
+    argv[a++] = "--auto-started";
+    if (socket_path && *socket_path) {
+        argv[a++] = "--socket";
+        argv[a++] = (char *)socket_path;
+    }
+    argv[a] = NULL;
+    return spawn_detached_argv(executable_path, argv, false, out_pid);
+}
+
+int cterm_spawn_detached_mux_holder(
+    const char *executable_path,
+    const char *socket_path,
+    pid_t *out_pid
+) {
+    if (!executable_path || !socket_path || !*socket_path || !out_pid) return EINVAL;
+    char *argv[5];
+    argv[0] = (char *)executable_path;
+    argv[1] = "hold";
+    argv[2] = "--socket";
+    argv[3] = (char *)socket_path;
+    argv[4] = NULL;
+    return spawn_detached_argv(executable_path, argv, true, out_pid);
 }
 
 pid_t cterm_socket_peer_pid(int sock_fd) {
@@ -759,6 +794,150 @@ pid_t cterm_socket_peer_pid(int sock_fd) {
     if (getsockopt(sock_fd, SOL_SOCKET, SO_PEERCRED, &cred, &length) != 0) return -1;
     return cred.pid;
 #endif
+}
+
+uid_t cterm_socket_peer_uid(int sock_fd, int *out_err) {
+#ifdef __APPLE__
+    uid_t euid = 0;
+    gid_t egid = 0;
+    if (getpeereid(sock_fd, &euid, &egid) != 0) {
+        if (out_err) *out_err = errno;
+        return (uid_t)-1;
+    }
+    if (out_err) *out_err = 0;
+    return euid;
+#else
+    struct ucred cred;
+    socklen_t length = sizeof(cred);
+    if (getsockopt(sock_fd, SOL_SOCKET, SO_PEERCRED, &cred, &length) != 0) {
+        if (out_err) *out_err = errno;
+        return (uid_t)-1;
+    }
+    if (out_err) *out_err = 0;
+    return cred.uid;
+#endif
+}
+
+ssize_t cterm_socket_send_with_fd(int sock_fd, const void *buf, size_t len, int fd_to_send) {
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    if (fd_to_send < 0) {
+        return send(sock_fd, buf, len, flags);
+    }
+    if (!buf || len == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct iovec iov;
+    iov.iov_base = (void *)buf;
+    iov.iov_len = len;
+
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } control;
+    memset(&control, 0, sizeof(control));
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.buf;
+    msg.msg_controllen = sizeof(control.buf);
+
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &fd_to_send, sizeof(int));
+    msg.msg_controllen = cmsg->cmsg_len;
+
+    return sendmsg(sock_fd, &msg, flags);
+}
+
+ssize_t cterm_socket_recv_with_fds(
+    int sock_fd,
+    void *buf,
+    size_t len,
+    int *out_fds,
+    size_t max_fds,
+    size_t *out_fd_count
+) {
+    if (out_fd_count) *out_fd_count = 0;
+    if (!buf || len == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct iovec iov;
+    iov.iov_base = buf;
+    iov.iov_len = len;
+
+    enum { CONTROL_MAX_FDS = 8 };
+    union {
+        char buf[CMSG_SPACE(sizeof(int) * CONTROL_MAX_FDS)];
+        struct cmsghdr align;
+    } control;
+    memset(&control, 0, sizeof(control));
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.buf;
+    msg.msg_controllen = sizeof(control.buf);
+
+    int flags = 0;
+#ifdef MSG_CMSG_CLOEXEC
+    flags |= MSG_CMSG_CLOEXEC;
+#endif
+    ssize_t received = recvmsg(sock_fd, &msg, flags);
+    if (received < 0) return -1;
+
+    int extracted[CONTROL_MAX_FDS * 2];
+    size_t count = 0;
+    bool overflowed = (msg.msg_flags & MSG_CTRUNC) != 0;
+
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+         cmsg != NULL;
+         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+            continue;
+        }
+        if (cmsg->cmsg_len < CMSG_LEN(0)) continue;
+        size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
+        size_t fd_count = data_len / sizeof(int);
+        const unsigned char *data = CMSG_DATA(cmsg);
+        for (size_t i = 0; i < fd_count; ++i) {
+            int fd = -1;
+            memcpy(&fd, data + i * sizeof(int), sizeof(int));
+            if (fd < 0) continue;
+#ifndef MSG_CMSG_CLOEXEC
+            int fd_flags = fcntl(fd, F_GETFD);
+            if (fd_flags >= 0) (void)fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+#endif
+            if (count < sizeof(extracted) / sizeof(extracted[0])) {
+                extracted[count++] = fd;
+            } else {
+                close(fd);
+                overflowed = true;
+            }
+        }
+    }
+
+    if (overflowed || count > max_fds || (count > 0 && !out_fds)) {
+        for (size_t i = 0; i < count; ++i) close(extracted[i]);
+        if (out_fd_count) *out_fd_count = 0;
+        errno = EMSGSIZE;
+        return -1;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        out_fds[i] = extracted[i];
+    }
+    if (out_fd_count) *out_fd_count = count;
+    return received;
 }
 
 int cterm_proxy_stdio_to_socket(int sock_fd) {

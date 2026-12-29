@@ -276,6 +276,7 @@ final class MuxTests: XCTestCase {
                 } else {
                     finish(.failure(NSError(domain: "test", code: 1)))
                 }
+                return nil
             },
             completion: { result in
                 if case .success = result { XCTFail("transaction should fail") }
@@ -310,7 +311,7 @@ final class MuxTests: XCTestCase {
                 oldManifest: old,
                 existingPaneIDs: [oldPane],
                 commit: commit,
-                launch: { launch, completion in delayed.store(launch.paneID, completion: completion) },
+                launch: { launch, completion in delayed.store(launch.paneID, completion: completion); return nil },
                 completion: { result in
                     guard case .success(let panes) = result else {
                         XCTFail("expected delayed success")
@@ -353,7 +354,7 @@ final class MuxTests: XCTestCase {
                 oldManifest: old,
                 existingPaneIDs: [oldPane],
                 commit: commit,
-                launch: { launch, completion in delayed.store(launch.paneID, completion: completion) },
+                launch: { launch, completion in delayed.store(launch.paneID, completion: completion); return nil },
                 completion: { result in
                     if case .success = result { XCTFail("expected delayed failure") }
                     finished.fulfill()
@@ -397,10 +398,7 @@ final class MuxTests: XCTestCase {
         process.standardError = errorPipe
         try process.run()
         defer {
-            if process.isRunning {
-                process.terminate()
-                process.waitUntilExit()
-            }
+            stopIsolatedDaemonClosingPanes(socketPath: socketPath, process: process)
         }
 
         let fd: Int32
@@ -1032,21 +1030,18 @@ final class MuxTests: XCTestCase {
         XCTAssertThrowsError(try MuxHostStore.load(stateDirectory: dir.path))
     }
 
-    private func launchIsolatedDaemon() throws -> (process: Process, socketPath: String, directory: URL) {
+    private func muxExecutablePath() throws -> String {
         let products = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
         let candidates = [
             products.appendingPathComponent("cterm-mux-products/cterm-mux").path,
             products.appendingPathComponent("cTerm.app/Contents/MacOS/cterm-mux").path,
         ]
-        let executable = try XCTUnwrap(candidates.first {
+        return try XCTUnwrap(candidates.first {
             FileManager.default.isExecutableFile(atPath: $0)
         })
-        let directory = URL(
-            fileURLWithPath: "/tmp/cterm-mux-rev-\(UUID().uuidString.prefix(8))",
-            isDirectory: true
-        )
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let socketPath = directory.appendingPathComponent("mux.sock").path
+    }
+
+    private func launchDaemon(executable: String, socketPath: String) throws -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = ["serve", "--socket", socketPath]
@@ -1054,7 +1049,58 @@ final class MuxTests: XCTestCase {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()
+        return process
+    }
+
+    private func launchIsolatedDaemon() throws -> (process: Process, socketPath: String, directory: URL) {
+        let executable = try muxExecutablePath()
+        let directory = URL(
+            fileURLWithPath: "/tmp/cterm-mux-rev-\(UUID().uuidString.prefix(8))",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let socketPath = directory.appendingPathComponent("mux.sock").path
+        let process = try launchDaemon(executable: executable, socketPath: socketPath)
         return (process, socketPath, directory)
+    }
+
+    /// Closes all live panes on an isolated coordinator via the control plane before stopping
+    /// the coordinator so detached per-pane holder processes never leak across tests.
+    private func stopIsolatedDaemonClosingPanes(socketPath: String, process: Process) {
+        if process.isRunning, let (ctrlFD, initialDec) = try? openControlConnection(socketPath: socketPath) {
+            var dec = initialDec
+            defer { close(ctrlFD) }
+            let listID = UUID()
+            if let frame = try? MuxFrameEncoder.control(.controlList(requestID: listID)),
+               (try? sendAll(frame, fd: ctrlFD)) != nil,
+               let msgs = try? receiveMessages(fd: ctrlFD, decoder: &dec, until: {
+                   if case .controlListResult(let id, _, _) = $0 { return id == listID }
+                   return false
+               }) {
+                var paneIDs: [MuxPaneID] = []
+                for msg in msgs {
+                    if case .controlListResult(let id, _, let summaries) = msg, id == listID {
+                        paneIDs = summaries.map { $0.paneID }
+                    }
+                }
+                if !paneIDs.isEmpty {
+                    let closeID = UUID()
+                    if let closeFrame = try? MuxFrameEncoder.control(
+                        .controlClose(requestID: closeID, paneIDs: paneIDs)
+                    ), (try? sendAll(closeFrame, fd: ctrlFD)) != nil {
+                        _ = try? receiveMessages(fd: ctrlFD, decoder: &dec) {
+                            if case .controlOk(let id, _) = $0 { return id == closeID }
+                            if case .controlError(let id, _) = $0 { return id == closeID }
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        if process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+        }
     }
 
     private func openControlConnection(socketPath: String) throws -> (fd: Int32, decoder: TestMuxReceiver) {
@@ -1109,7 +1155,7 @@ final class MuxTests: XCTestCase {
     func testStaleGuiStructuralCommitRejectedAndRecomputedPreservesCliRename() throws {
         let daemon = try launchIsolatedDaemon()
         defer {
-            if daemon.process.isRunning { daemon.process.terminate(); daemon.process.waitUntilExit() }
+            stopIsolatedDaemonClosingPanes(socketPath: daemon.socketPath, process: daemon.process)
             try? FileManager.default.removeItem(at: daemon.directory)
         }
 
@@ -1218,7 +1264,7 @@ final class MuxTests: XCTestCase {
     func testOversizedManifestMutationRejectedWithoutCorruptingWorkspace() throws {
         let daemon = try launchIsolatedDaemon()
         defer {
-            if daemon.process.isRunning { daemon.process.terminate(); daemon.process.waitUntilExit() }
+            stopIsolatedDaemonClosingPanes(socketPath: daemon.socketPath, process: daemon.process)
             try? FileManager.default.removeItem(at: daemon.directory)
         }
 
@@ -1376,7 +1422,7 @@ final class MuxTests: XCTestCase {
     func testControlConnectionCannotSwitchToGuiRoleOrLeakEphemeralLease() throws {
         let daemon = try launchIsolatedDaemon()
         defer {
-            if daemon.process.isRunning { daemon.process.terminate(); daemon.process.waitUntilExit() }
+            stopIsolatedDaemonClosingPanes(socketPath: daemon.socketPath, process: daemon.process)
             try? FileManager.default.removeItem(at: daemon.directory)
         }
 
@@ -1456,7 +1502,7 @@ final class MuxTests: XCTestCase {
     func testLegacyGuiAttachRejectedDuringActiveEphemeralLeaseAndModernGuiSyncsOnDisconnect() throws {
         let daemon = try launchIsolatedDaemon()
         defer {
-            if daemon.process.isRunning { daemon.process.terminate() }
+            stopIsolatedDaemonClosingPanes(socketPath: daemon.socketPath, process: daemon.process)
             try? FileManager.default.removeItem(at: daemon.directory)
         }
 
@@ -1568,7 +1614,7 @@ final class MuxTests: XCTestCase {
     func testBackpressuredSubscriberDuringRetirementDoesNotReenterHalfAppliedCommit() throws {
         let daemon = try launchIsolatedDaemon()
         defer {
-            if daemon.process.isRunning { daemon.process.terminate() }
+            stopIsolatedDaemonClosingPanes(socketPath: daemon.socketPath, process: daemon.process)
             try? FileManager.default.removeItem(at: daemon.directory)
         }
 
@@ -1853,8 +1899,7 @@ final class MuxTests: XCTestCase {
     func testMultiClientCoAttachSyncAndSharedInput() throws {
         let (process, socketPath, dir) = try launchIsolatedDaemon()
         defer {
-            process.terminate()
-            process.waitUntilExit()
+            stopIsolatedDaemonClosingPanes(socketPath: socketPath, process: process)
             try? FileManager.default.removeItem(at: dir)
         }
 
@@ -1967,8 +2012,7 @@ final class MuxTests: XCTestCase {
     func testMultiClientSmallestVisibleResize() throws {
         let (process, socketPath, dir) = try launchIsolatedDaemon()
         defer {
-            process.terminate()
-            process.waitUntilExit()
+            stopIsolatedDaemonClosingPanes(socketPath: socketPath, process: process)
             try? FileManager.default.removeItem(at: dir)
         }
 
@@ -2069,8 +2113,7 @@ final class MuxTests: XCTestCase {
     func testMultiClientResumeAfterSocketLossAndLegacyDisplacement() throws {
         let (process, socketPath, dir) = try launchIsolatedDaemon()
         defer {
-            process.terminate()
-            process.waitUntilExit()
+            stopIsolatedDaemonClosingPanes(socketPath: socketPath, process: process)
             try? FileManager.default.removeItem(at: dir)
         }
 
@@ -2140,7 +2183,7 @@ final class MuxTests: XCTestCase {
     func testLazyReplayAcksOneCreditProducerWithoutClientRender() throws {
         let daemon = try launchIsolatedDaemon()
         defer {
-            if daemon.process.isRunning { daemon.process.terminate(); daemon.process.waitUntilExit() }
+            stopIsolatedDaemonClosingPanes(socketPath: daemon.socketPath, process: daemon.process)
             try? FileManager.default.removeItem(at: daemon.directory)
         }
 
@@ -2241,7 +2284,7 @@ final class MuxTests: XCTestCase {
     func testLazyHistoryLoadAndSearchInterleavedWithLiveMutation() throws {
         let daemon = try launchIsolatedDaemon()
         defer {
-            if daemon.process.isRunning { daemon.process.terminate(); daemon.process.waitUntilExit() }
+            stopIsolatedDaemonClosingPanes(socketPath: daemon.socketPath, process: daemon.process)
             try? FileManager.default.removeItem(at: daemon.directory)
         }
 
@@ -2427,7 +2470,7 @@ final class MuxTests: XCTestCase {
     func testLazyTspForwardsBlobArrivingAfterFrame() throws {
         let daemon = try launchIsolatedDaemon()
         defer {
-            if daemon.process.isRunning { daemon.process.terminate(); daemon.process.waitUntilExit() }
+            stopIsolatedDaemonClosingPanes(socketPath: daemon.socketPath, process: daemon.process)
             try? FileManager.default.removeItem(at: daemon.directory)
         }
 
@@ -2525,5 +2568,718 @@ final class MuxTests: XCTestCase {
             return false
         }
         XCTAssertNotNil(receivedBlobID, "Lazy client must receive blob uploaded after its referencing frame")
+    }
+
+    // MARK: - Per-Pane Holder & Non-Destructive Coordinator Restart Tests
+
+    private func makePatchedMuxBinary(
+        from sourcePath: String,
+        to destPath: String,
+        buildTag: String
+    ) throws {
+        let originalTag = Data(MuxProtocolVersion.daemonBuildTag.utf8)
+        let replacementTag = Data(buildTag.utf8)
+        XCTAssertEqual(originalTag.count, replacementTag.count, "patched build tag must have identical byte length")
+        var data = try Data(contentsOf: URL(fileURLWithPath: sourcePath))
+        var replacements = 0
+        var searchStart = data.startIndex
+        while let range = data.range(of: originalTag, in: searchStart..<data.endIndex) {
+            data.replaceSubrange(range, with: replacementTag)
+            replacements += 1
+            searchStart = range.upperBound
+        }
+        XCTAssertGreaterThan(replacements, 0, "expected daemonBuildTag in cterm-mux binary")
+        try data.write(to: URL(fileURLWithPath: destPath))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destPath)
+        let codesign = Process()
+        codesign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        codesign.arguments = ["--force", "--sign", "-", destPath]
+        codesign.standardOutput = FileHandle.nullDevice
+        codesign.standardError = FileHandle.nullDevice
+        try codesign.run()
+        codesign.waitUntilExit()
+        XCTAssertEqual(codesign.terminationStatus, 0, "ad-hoc codesign failed for \(destPath)")
+    }
+
+    private func holderProcessCommand(forSocketPath holderSocket: String) -> String? {
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-eo", "command="]
+        let pipe = Pipe()
+        ps.standardOutput = pipe
+        ps.standardError = FileHandle.nullDevice
+        guard (try? ps.run()) != nil else { return nil }
+        let out = pipe.fileHandleForReading.readDataToEndOfFile()
+        ps.waitUntilExit()
+        let text = String(decoding: out, as: UTF8.self)
+        for line in text.split(separator: "\n") {
+            if line.contains("hold --socket \(holderSocket)") {
+                return String(line)
+            }
+        }
+        return nil
+    }
+
+    private func encodeHolderPaneFilename(_ paneID: MuxPaneID) -> String {
+        let uuid = paneID.rawValue.uuid
+        let bytes = withUnsafeBytes(of: uuid) { Data($0) }
+        let encoded = bytes.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return encoded + ".s"
+    }
+
+    func testTwoBuildCoordinatorRestartPreservesActivePtyTspAndQuickOmp() throws {
+        let sourceBin = try muxExecutablePath()
+        let dir = URL(fileURLWithPath: "/tmp/cterm-mux-2bld-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let binA = dir.appendingPathComponent("cterm-mux-A").path
+        let binB = dir.appendingPathComponent("cterm-mux-B").path
+        try makePatchedMuxBinary(from: sourceBin, to: binA, buildTag: "cterm-mux 1.98")
+        try makePatchedMuxBinary(from: sourceBin, to: binB, buildTag: "cterm-mux 1.99")
+
+        let socketPath = dir.appendingPathComponent("mux.sock").path
+        var activeProcess = try launchDaemon(executable: binA, socketPath: socketPath)
+        defer {
+            stopIsolatedDaemonClosingPanes(socketPath: socketPath, process: activeProcess)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // 1. Connect to build A and verify hello + instance.
+        let tokenA = UUID()
+        let caps = [MuxCapability.workspaceSync, MuxCapability.multiClient, MuxCapability.tspWindow]
+        let fd1 = try connectUnixSocket(path: socketPath, timeout: 5.0)
+        var dec1 = TestMuxReceiver()
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major, capabilities: caps)), fd: fd1)
+        let hello1 = try receiveMessages(fd: fd1, decoder: &dec1) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        var instance1: UUID?
+        var build1: String?
+        for msg in hello1 {
+            if case .serverHello(_, let inst, let b, _) = msg {
+                instance1 = inst
+                build1 = b
+            }
+        }
+        XCTAssertEqual(build1, "cterm-mux 1.98")
+        let savedInstance = try XCTUnwrap(instance1)
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: tokenA)), fd: fd1)
+        var rev: UInt64 = 0
+        _ = try receiveMessages(fd: fd1, decoder: &dec1) { msg in
+            if case .attachManifest(_, let r) = msg { rev = r ?? 0; return true }
+            return false
+        }
+
+        // 2. Create a 2-tab normal window + a Quick OMP window.
+        let pane1 = MuxPaneID()
+        let pane2 = MuxPaneID()
+        let quickPane = MuxPaneID()
+        let tab1 = MuxTabManifest(id: MuxTabID(), customTitle: "Stream", root: .pane(pane1), focusedPaneID: pane1, zoomedPaneID: nil)
+        let tab2 = MuxTabManifest(id: MuxTabID(), customTitle: "Shell", root: .pane(pane2), focusedPaneID: pane2, zoomedPaneID: nil)
+        let quickTab = MuxTabManifest(id: MuxTabID(), customTitle: nil, root: .pane(quickPane), focusedPaneID: quickPane, zoomedPaneID: nil)
+        let winNormal = MuxWindowManifest(id: MuxWindowID(), frame: .init(x: 0, y: 0, width: 800, height: 600), tabs: [tab1, tab2], selectedTabID: tab1.id, isQuickOmp: nil)
+        let winQuick = MuxWindowManifest(id: MuxWindowID(), frame: .init(x: 50, y: 50, width: 500, height: 400), tabs: [quickTab], selectedTabID: quickTab.id, isQuickOmp: true)
+        let wsManifest = MuxWorkspaceManifest(windows: [winNormal, winQuick], activeWindowID: winNormal.id)
+
+        let scriptPath = dir.appendingPathComponent("stream_and_tsp.py").path
+        let pyScript = """
+        import json, os, sys, time
+        def send_tsp(s):
+            os.write(1, ("\\x1b_tsp;" + s + "\\x1b\\\\").encode("utf-8"))
+        send_tsp('q;{"q":"hello","v":[1],"features":["blobs","dock","settle","scroll"]}')
+        send_tsp('o;{"id":"chat","mode":"inline","chat":true,"listen":true}')
+        ops = [
+            ["add", "main", "chat", None, {"id": "main", "k": "col"}],
+            ["add", "t1", "main", None, {"id": "t1", "k": "card", "c": [{"id": "t1/m", "k": "md", "p": {"text": "SURVIVED_RESTART_TSP"}}]}]
+        ]
+        send_tsp("f;" + json.dumps({"sf": "chat", "s": 1, "ops": ops}, separators=(",", ":")))
+        for i in range(1, 51):
+            sys.stdout.write(f"LINE_{i:04d}\\r\\n")
+            sys.stdout.flush()
+            time.sleep(0.03)
+        sys.stdout.write("STREAM_DONE\\r\\n")
+        sys.stdout.flush()
+        time.sleep(15)
+        """
+        try pyScript.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: UUID(),
+            manifest: wsManifest,
+            launches: [
+                .init(paneID: pane1, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/usr/bin/python3", scriptPath]),
+                .init(paneID: pane2, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+                .init(paneID: quickPane, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+            ],
+            destroy: [],
+            baseRevision: rev
+        ))), fd: fd1)
+
+        var bootstrapped = Set<MuxPaneID>()
+        _ = try receiveMessages(fd: fd1, decoder: &dec1) { msg in
+            if case .paneBootstrapEnd(let id, let gen) = msg {
+                try? sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: id, generation: gen)), fd: fd1)
+                bootstrapped.insert(id)
+                return bootstrapped.count == 3
+            }
+            return false
+        }
+
+        // Let the script produce some output before restarting the coordinator.
+        usleep(250_000)
+
+        let holder1Socket = dir.appendingPathComponent("mux.sock.h/\(encodeHolderPaneFilename(pane1))").path
+        let cmdBefore = try XCTUnwrap(holderProcessCommand(forSocketPath: holder1Socket))
+        XCTAssertTrue(cmdBefore.contains("cterm-mux-A"), "pane1 holder should run build A: \(cmdBefore)")
+
+        // 3. SIGTERM build A coordinator (non-destructive) and start build B coordinator.
+        close(fd1)
+        activeProcess.terminate()
+        activeProcess.waitUntilExit()
+        activeProcess = try launchDaemon(executable: binB, socketPath: socketPath)
+
+        // 4. Reconnect with .resume on build B; verify instance preserved, Quick OMP preserved, TSP restored.
+        let fd2 = try connectUnixSocket(path: socketPath, timeout: 5.0)
+        defer { close(fd2) }
+        var dec2 = TestMuxReceiver()
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major, capabilities: caps)), fd: fd2)
+        let hello2 = try receiveMessages(fd: fd2, decoder: &dec2) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        var instance2: UUID?
+        var build2: String?
+        for msg in hello2 {
+            if case .serverHello(_, let inst, let b, _) = msg {
+                instance2 = inst
+                build2 = b
+            }
+        }
+        XCTAssertEqual(build2, "cterm-mux 1.99")
+        XCTAssertEqual(instance2, savedInstance, "workspaceInstance must be persisted across restart")
+
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .resume, token: tokenA)), fd: fd2)
+        var resumedManifest: MuxWorkspaceManifest?
+        var sawTspPayload = false
+        var resumedBootstrapped = Set<MuxPaneID>()
+        _ = try receiveMessages(fd: fd2, decoder: &dec2) { msg in
+            switch msg {
+            case .attachManifest(let m, _):
+                resumedManifest = m
+            case .paneBootstrapEnd(let id, let gen):
+                try? sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: id, generation: gen)), fd: fd2)
+                resumedBootstrapped.insert(id)
+            case .tspApplied(let u):
+                if u.paneID == pane1, String(decoding: u.payload, as: UTF8.self).contains("SURVIVED_RESTART_TSP") {
+                    sawTspPayload = true
+                }
+            default:
+                break
+            }
+            return resumedBootstrapped.count == 3 && sawTspPayload
+        }
+
+        let manifestAfter = try XCTUnwrap(resumedManifest)
+        XCTAssertEqual(Set(manifestAfter.paneIDs), Set([pane1, pane2, quickPane]))
+        XCTAssertTrue(manifestAfter.windows.contains { $0.isQuickOmp == true }, "Quick OMP window must survive restart")
+        XCTAssertTrue(sawTspPayload, "TSP document must be restored after coordinator restart")
+
+        // 5. Wait for STREAM_DONE and verify zero output gaps or duplicates in scrollback.
+        let (ctrlFD, ctrlDec0) = try openControlConnection(socketPath: socketPath)
+        defer { close(ctrlFD) }
+        var ctrlDec = ctrlDec0
+        var fullScreen = ""
+        let deadline = Date().addingTimeInterval(6.0)
+        while Date() < deadline {
+            let reqID = UUID()
+            try sendAll(try MuxFrameEncoder.control(.controlReadScreen(
+                requestID: reqID, paneID: pane1, format: .plain, scrollback: true, lines: nil
+            )), fd: ctrlFD)
+            let msgs = try receiveMessages(fd: ctrlFD, decoder: &ctrlDec) {
+                if case .controlReadScreenResult(let id, _, _, _, _, _, _) = $0 { return id == reqID }
+                return false
+            }
+            for msg in msgs {
+                if case .controlReadScreenResult(let id, _, let data, _, _, _, _) = msg, id == reqID {
+                    fullScreen = String(decoding: data, as: UTF8.self)
+                }
+            }
+            if fullScreen.contains("STREAM_DONE") { break }
+            usleep(100_000)
+        }
+        XCTAssertTrue(fullScreen.contains("STREAM_DONE"), "pane1 script should finish across restart")
+        for i in 1...50 {
+            let token = String(format: "LINE_%04d", i)
+            let occurrences = fullScreen.components(separatedBy: token).count - 1
+            XCTAssertEqual(occurrences, 1, "expected exactly 1 occurrence of \(token), got \(occurrences)")
+        }
+
+        // 6. Split pane1 on build B: new split must run build B while pane1 stays on build A.
+        let splitPane = MuxPaneID()
+        let splitReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlSplitPane(
+            requestID: splitReq,
+            targetPaneID: pane1,
+            axis: .sideBySide,
+            ratio: 0.5,
+            launch: .init(paneID: splitPane, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+            focus: false,
+            subscribe: false,
+            ephemeral: false
+        )), fd: ctrlFD)
+        _ = try receiveMessages(fd: ctrlFD, decoder: &ctrlDec) {
+            if case .controlCreateResult(let id, _, _, _) = $0 { return id == splitReq }
+            return false
+        }
+
+        let holder1CmdAfter = try XCTUnwrap(holderProcessCommand(forSocketPath: holder1Socket))
+        let holderSplitSocket = dir.appendingPathComponent("mux.sock.h/\(encodeHolderPaneFilename(splitPane))").path
+        let holderSplitCmd = try XCTUnwrap(holderProcessCommand(forSocketPath: holderSplitSocket))
+        XCTAssertTrue(holder1CmdAfter.contains("cterm-mux-A"), "existing pane1 must remain on build A: \(holder1CmdAfter)")
+        XCTAssertTrue(holderSplitCmd.contains("cterm-mux-B"), "new split must launch on build B: \(holderSplitCmd)")
+    }
+
+    func testIosResumeAndLegacyTakeoverTokenInvalidationAcrossRestart() throws {
+        let executable = try muxExecutablePath()
+        let daemon = try launchIsolatedDaemon()
+        var activeProcess = daemon.process
+        defer {
+            stopIsolatedDaemonClosingPanes(socketPath: daemon.socketPath, process: activeProcess)
+            try? FileManager.default.removeItem(at: daemon.directory)
+        }
+
+        let iosToken = UUID()
+        let (fdIos1, decIos1Raw, _, rev0) = try openMultiClientGui(
+            socketPath: daemon.socketPath,
+            token: iosToken,
+            kind: .newOrReplace
+        )
+        var decIos1 = decIos1Raw
+        let paneID = MuxPaneID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: UUID(),
+            manifest: manifest(panes: [paneID]),
+            launches: [.init(paneID: paneID, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"])],
+            destroy: [],
+            baseRevision: rev0
+        ))), fd: fdIos1)
+        _ = try receiveMessages(fd: fdIos1, decoder: &decIos1) {
+            if case .paneBootstrapEnd(let id, _) = $0 { return id == paneID }
+            return false
+        }
+        close(fdIos1)
+
+        // Restart coordinator and verify iOS-style .resume succeeds with persisted token.
+        activeProcess.terminate()
+        activeProcess.waitUntilExit()
+        activeProcess = try launchDaemon(executable: executable, socketPath: daemon.socketPath)
+
+        let (fdIos2, decIos2Raw, resumedManifest, _) = try openMultiClientGui(
+            socketPath: daemon.socketPath,
+            token: iosToken,
+            kind: .resume
+        )
+        var decIos2 = decIos2Raw
+        defer { close(fdIos2) }
+        XCTAssertEqual(resumedManifest.paneIDs, [paneID])
+
+        // Perform a real legacy takeover (no multiClient capability).
+        let legacyToken = UUID()
+        let fdLegacy1 = try connectUnixSocket(path: daemon.socketPath, timeout: 5.0)
+        var decLegacy1 = TestMuxReceiver()
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync])), fd: fdLegacy1)
+        _ = try receiveMessages(fd: fdLegacy1, decoder: &decLegacy1) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: legacyToken)), fd: fdLegacy1)
+        _ = try receiveMessages(fd: fdLegacy1, decoder: &decLegacy1) {
+            if case .attachManifest = $0 { return true }
+            return false
+        }
+        let displacedMsgs = try receiveMessages(fd: fdIos2, decoder: &decIos2) {
+            if case .displaced = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(displacedMsgs.contains { if case .displaced = $0 { return true }; return false })
+        close(fdLegacy1)
+
+        // Restart coordinator again: old iOS token must remain invalidated; legacy token must resume.
+        activeProcess.terminate()
+        activeProcess.waitUntilExit()
+        activeProcess = try launchDaemon(executable: executable, socketPath: daemon.socketPath)
+
+        let fdIos3 = try connectUnixSocket(path: daemon.socketPath, timeout: 5.0)
+        defer { close(fdIos3) }
+        var decIos3 = TestMuxReceiver()
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync, MuxCapability.multiClient])), fd: fdIos3)
+        _ = try receiveMessages(fd: fdIos3, decoder: &decIos3) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .resume, token: iosToken)), fd: fdIos3)
+        let rejected = try receiveMessages(fd: fdIos3, decoder: &decIos3) {
+            if case .attachRejected = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(rejected.contains {
+            if case .attachRejected(let err) = $0 { return err.code == "displaced" }
+            return false
+        }, "invalidated multiClient token must stay displaced across restart")
+
+        let fdLegacy2 = try connectUnixSocket(path: daemon.socketPath, timeout: 5.0)
+        defer { close(fdLegacy2) }
+        var decLegacy2 = TestMuxReceiver()
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major, capabilities: [MuxCapability.workspaceSync])), fd: fdLegacy2)
+        _ = try receiveMessages(fd: fdLegacy2, decoder: &decLegacy2) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.attach(kind: .resume, token: legacyToken)), fd: fdLegacy2)
+        let legacyResumed = try receiveMessages(fd: fdLegacy2, decoder: &decLegacy2) {
+            if case .attachManifest = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(legacyResumed.contains {
+            if case .attachManifest(let m, _) = $0 { return m.paneIDs == [paneID] }
+            return false
+        })
+    }
+
+    func testStartupRecoverySafeStateHandlingAndEndpointIsolation() throws {
+        let executable = try muxExecutablePath()
+        let d1 = try launchIsolatedDaemon()
+        let d2 = try launchIsolatedDaemon()
+        var proc1 = d1.process
+        let proc2 = d2.process
+
+        // Also prepare an endpoint with a long path (> 78 chars so <endpoint>.h/<22>.s >= 104) to exercise /tmp holder fallback.
+        let longDir = URL(
+            fileURLWithPath: "/tmp/cterm-long-socket-path-fallback-\(UUID().uuidString.prefix(8))-abcdefghijklmnopqrstuvwxyz01",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: longDir, withIntermediateDirectories: true)
+        let longSocketPath = longDir.appendingPathComponent("m.sock").path
+        XCTAssertGreaterThan(longSocketPath.utf8.count, 78)
+        XCTAssertLessThan(longSocketPath.utf8.count, 104)
+        var procLong = try launchDaemon(executable: executable, socketPath: longSocketPath)
+
+        defer {
+            stopIsolatedDaemonClosingPanes(socketPath: d1.socketPath, process: proc1)
+            stopIsolatedDaemonClosingPanes(socketPath: d2.socketPath, process: proc2)
+            stopIsolatedDaemonClosingPanes(socketPath: longSocketPath, process: procLong)
+            try? FileManager.default.removeItem(at: d1.directory)
+            try? FileManager.default.removeItem(at: d2.directory)
+            try? FileManager.default.removeItem(at: longDir)
+        }
+
+        // Create durable pane1 + ephemeral ephem1 on d1, durable pane2 on d2, durable paneLong on longSocketPath.
+        let (ctrl1, dec1Raw) = try openControlConnection(socketPath: d1.socketPath)
+        var dec1 = dec1Raw
+        let pane1 = MuxPaneID()
+        let req1 = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
+            requestID: req1, windowID: nil, title: "D1",
+            launch: .init(paneID: pane1, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+            focus: true, subscribe: false, ephemeral: false
+        )), fd: ctrl1)
+        _ = try receiveMessages(fd: ctrl1, decoder: &dec1) {
+            if case .controlCreateResult(let id, _, _, _) = $0 { return id == req1 }
+            return false
+        }
+        let ephem1 = MuxPaneID()
+        let reqEph = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
+            requestID: reqEph, windowID: nil, title: "Eph",
+            launch: .init(paneID: ephem1, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+            focus: false, subscribe: false, ephemeral: true
+        )), fd: ctrl1)
+        _ = try receiveMessages(fd: ctrl1, decoder: &dec1) {
+            if case .controlCreateResult(let id, _, _, _) = $0 { return id == reqEph }
+            return false
+        }
+
+        let (ctrl2, dec2Raw) = try openControlConnection(socketPath: d2.socketPath)
+        defer { close(ctrl2) }
+        var dec2 = dec2Raw
+        let pane2 = MuxPaneID()
+        let req2 = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
+            requestID: req2, windowID: nil, title: "D2",
+            launch: .init(paneID: pane2, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+            focus: true, subscribe: false, ephemeral: false
+        )), fd: ctrl2)
+        _ = try receiveMessages(fd: ctrl2, decoder: &dec2) {
+            if case .controlCreateResult(let id, _, _, _) = $0 { return id == req2 }
+            return false
+        }
+
+        let (ctrlLong, decLongRaw) = try openControlConnection(socketPath: longSocketPath)
+        var decLong = decLongRaw
+        let paneLong = MuxPaneID()
+        let reqLong = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
+            requestID: reqLong, windowID: nil, title: "Long",
+            launch: .init(paneID: paneLong, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+            focus: true, subscribe: false, ephemeral: false
+        )), fd: ctrlLong)
+        _ = try receiveMessages(fd: ctrlLong, decoder: &decLong) {
+            if case .controlCreateResult(let id, _, _, _) = $0 { return id == reqLong }
+            return false
+        }
+        close(ctrlLong)
+
+        // Restart long-socket coordinator and verify paneLong survives via /tmp fallback.
+        procLong.terminate()
+        procLong.waitUntilExit()
+        procLong = try launchDaemon(executable: executable, socketPath: longSocketPath)
+        let (ctrlLong2, decLong2Raw) = try openControlConnection(socketPath: longSocketPath)
+        defer { close(ctrlLong2) }
+        var decLong2 = decLong2Raw
+        let listLong = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlList(requestID: listLong)), fd: ctrlLong2)
+        let longMsgs = try receiveMessages(fd: ctrlLong2, decoder: &decLong2) {
+            if case .controlListResult(let id, _, _) = $0 { return id == listLong }
+            return false
+        }
+        XCTAssertTrue(longMsgs.contains {
+            if case .controlListResult(let id, let m, _) = $0, id == listLong { return m.paneIDs == [paneLong] }
+            return false
+        })
+
+        // Stop d1 while keeping ctrl1 open so ephem1 holder stays alive as an orphan on disk.
+        proc1.terminate()
+        proc1.waitUntilExit()
+        close(ctrl1)
+
+        let statePath = d1.socketPath + ".state.json"
+        let savedStateData = try Data(contentsOf: URL(fileURLWithPath: statePath))
+        let holder1Socket = d1.directory.appendingPathComponent("mux.sock.h/\(encodeHolderPaneFilename(pane1))").path
+        let ephem1Socket = d1.directory.appendingPathComponent("mux.sock.h/\(encodeHolderPaneFilename(ephem1))").path
+        XCTAssertNotNil(holderProcessCommand(forSocketPath: holder1Socket))
+
+        // Subcase A: Corrupt state file -> coordinator must refuse startup and NEVER kill live holders.
+        try Data("{not valid json".utf8).write(to: URL(fileURLWithPath: statePath))
+        let corruptProc = try launchDaemon(executable: executable, socketPath: d1.socketPath)
+        corruptProc.waitUntilExit()
+        XCTAssertNotEqual(corruptProc.terminationStatus, 0, "corrupt state file must fail startup")
+        XCTAssertNotNil(holderProcessCommand(forSocketPath: holder1Socket), "live holder must not be killed on corrupt state")
+
+        // Subcase B: Missing state file + stale dead socket -> starts empty, unlinks dead socket, keeps live holder.
+        try FileManager.default.removeItem(atPath: statePath)
+        let staleDeadSocket = d1.directory.appendingPathComponent("mux.sock.h/stale_dead_socket_test.s").path
+        let deadFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        var deadAddr = sockaddr_un()
+        deadAddr.sun_family = sa_family_t(AF_UNIX)
+        let deadBytes = Array(staleDeadSocket.utf8CString)
+        withUnsafeMutablePointer(to: &deadAddr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: deadBytes.count) { dst in
+                for (i, b) in deadBytes.enumerated() { dst[i] = b }
+            }
+        }
+        let pathOffset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path) ?? MemoryLayout<sa_family_t>.size
+        _ = withUnsafePointer(to: deadAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(deadFD, $0, socklen_t(pathOffset + deadBytes.count))
+            }
+        }
+        close(deadFD) // Closed without listening -> ECONNREFUSED.
+
+        let missingProc = try launchDaemon(executable: executable, socketPath: d1.socketPath)
+        let (ctrlMissing, decMissingRaw) = try openControlConnection(socketPath: d1.socketPath)
+        var decMissing = decMissingRaw
+        let listMissing = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlList(requestID: listMissing)), fd: ctrlMissing)
+        let missingMsgs = try receiveMessages(fd: ctrlMissing, decoder: &decMissing) {
+            if case .controlListResult(let id, _, _) = $0 { return id == listMissing }
+            return false
+        }
+        XCTAssertTrue(missingMsgs.contains {
+            if case .controlListResult(let id, let m, _) = $0, id == listMissing { return m.paneIDs.isEmpty }
+            return false
+        })
+        close(ctrlMissing)
+        missingProc.terminate()
+        missingProc.waitUntilExit()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleDeadSocket), "stale ECONNREFUSED socket should be unlinked")
+        XCTAssertNotNil(holderProcessCommand(forSocketPath: holder1Socket), "live holder must survive missing-state startup")
+
+        // Subcase C: Restore valid state + inject a confirmed-dead pane -> adopts pane1, prunes deadPane, kills orphan ephem1, leaves d2 untouched.
+        var jsonObj = try XCTUnwrap(JSONSerialization.jsonObject(with: savedStateData) as? [String: Any])
+        let deadPane = MuxPaneID()
+        let deadTab = MuxTabManifest(id: MuxTabID(), customTitle: "Dead", root: .pane(deadPane), focusedPaneID: deadPane, zoomedPaneID: nil)
+        let decodedManifest = try JSONDecoder().decode(
+            MuxWorkspaceManifest.self,
+            from: JSONSerialization.data(withJSONObject: try XCTUnwrap(jsonObj["manifest"]))
+        )
+        var augmented = decodedManifest
+        augmented.windows[0].tabs.append(deadTab)
+        jsonObj["manifest"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(augmented))
+        try JSONSerialization.data(withJSONObject: jsonObj).write(to: URL(fileURLWithPath: statePath))
+
+        proc1 = try launchDaemon(executable: executable, socketPath: d1.socketPath)
+        let (ctrlRecovered, decRecRaw) = try openControlConnection(socketPath: d1.socketPath)
+        defer { close(ctrlRecovered) }
+        var decRec = decRecRaw
+        let listRec = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlList(requestID: listRec)), fd: ctrlRecovered)
+        let recMsgs = try receiveMessages(fd: ctrlRecovered, decoder: &decRec) {
+            if case .controlListResult(let id, _, _) = $0 { return id == listRec }
+            return false
+        }
+        XCTAssertTrue(recMsgs.contains {
+            if case .controlListResult(let id, let m, _) = $0, id == listRec { return m.paneIDs == [pane1] }
+            return false
+        }, "dead pane must be pruned and live pane1 adopted")
+
+        // Orphan ephemeral holder should be terminated.
+        let orphanDeadline = Date().addingTimeInterval(2.0)
+        while Date() < orphanDeadline && holderProcessCommand(forSocketPath: ephem1Socket) != nil {
+            usleep(50_000)
+        }
+        XCTAssertNil(holderProcessCommand(forSocketPath: ephem1Socket), "orphan ephemeral holder must be terminated")
+
+        // Endpoint 2 must be completely untouched.
+        let list2 = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlList(requestID: list2)), fd: ctrl2)
+        let msgs2 = try receiveMessages(fd: ctrl2, decoder: &dec2) {
+            if case .controlListResult(let id, _, _) = $0 { return id == list2 }
+            return false
+        }
+        XCTAssertTrue(msgs2.contains {
+            if case .controlListResult(let id, let m, _) = $0, id == list2 { return m.paneIDs == [pane2] }
+            return false
+        })
+    }
+
+    func testSnapshotToLiveBoundaryAndFailedStatePersistenceRollback() throws {
+        let daemon = try launchIsolatedDaemon()
+        defer {
+            _ = chmod(daemon.directory.path, 0o700)
+            stopIsolatedDaemonClosingPanes(socketPath: daemon.socketPath, process: daemon.process)
+            try? FileManager.default.removeItem(at: daemon.directory)
+        }
+
+        let (guiFD, dec0, _, rev0) = try openMultiClientGui(socketPath: daemon.socketPath)
+        defer { close(guiFD) }
+        var dec = dec0
+
+        // Subcase A: Continuous PTY output across SCM_RIGHTS snapshot boundary + controlSubscribe(includeScreen: true).
+        let scriptPath = daemon.directory.appendingPathComponent("snap_stream.py").path
+        let py = """
+        import sys, time
+        for i in range(1, 61):
+            sys.stdout.write(f"SNAP_{i:04d}\\r\\n")
+            sys.stdout.flush()
+            time.sleep(0.015)
+        sys.stdout.write("SNAP_END\\r\\n")
+        sys.stdout.flush()
+        time.sleep(15)
+        """
+        try py.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+
+        let pane1 = MuxPaneID()
+        let baseManifest = manifest(panes: [pane1])
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: UUID(),
+            manifest: baseManifest,
+            launches: [.init(paneID: pane1, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/usr/bin/python3", scriptPath])],
+            destroy: [],
+            baseRevision: rev0
+        ))), fd: guiFD)
+        var revAfter1: UInt64 = rev0
+        _ = try receiveMessages(fd: guiFD, decoder: &dec) { msg in
+            if case .structuralResult(_, _, _, let r) = msg, let r { revAfter1 = r }
+            if case .paneBootstrapEnd(let id, let gen) = msg, id == pane1 {
+                try? sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: id, generation: gen)), fd: guiFD)
+                return true
+            }
+            return false
+        }
+
+        usleep(120_000)
+
+        // Attach a second GUI mid-stream to exercise SCM_RIGHTS checkpoint + buffered live handoff.
+        let (gui2FD, dec2Raw, _, _) = try openMultiClientGui(socketPath: daemon.socketPath)
+        defer { close(gui2FD) }
+        var dec2 = dec2Raw
+        var sawSnapEndOnGui2 = false
+        _ = try receiveMessages(fd: gui2FD, decoder: &dec2) { msg in
+            if case .paneBootstrapEnd(let id, let gen) = msg, id == pane1 {
+                try? sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: id, generation: gen)), fd: gui2FD)
+                return true
+            }
+            return false
+        }
+        // Check controlSubscribe(includeScreen: true) mid/post-stream.
+        let (ctrlFD, ctrlDec0) = try openControlConnection(socketPath: daemon.socketPath)
+        defer { close(ctrlFD) }
+        var ctrlDec = ctrlDec0
+        let subReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlSubscribe(requestID: subReq, paneID: pane1, includeScreen: true)), fd: ctrlFD)
+        _ = try receiveMessages(fd: ctrlFD, decoder: &ctrlDec) {
+            if case .controlSubscribeResult(let id, _, _, _, _, _, _) = $0 { return id == subReq }
+            return false
+        }
+        let readReq = UUID()
+        let waitDeadline = Date().addingTimeInterval(4.0)
+        var screenText = ""
+        while Date() < waitDeadline {
+            let r = UUID()
+            try sendAll(try MuxFrameEncoder.control(.controlReadScreen(requestID: r, paneID: pane1, format: .plain, scrollback: true, lines: nil)), fd: ctrlFD)
+            let msgs = try receiveMessages(fd: ctrlFD, decoder: &ctrlDec) {
+                if case .controlReadScreenResult(let id, _, _, _, _, _, _) = $0 { return id == r }
+                return false
+            }
+            for msg in msgs {
+                if case .controlReadScreenResult(let id, _, let data, _, _, _, _) = msg, id == r {
+                    screenText = String(decoding: data, as: UTF8.self)
+                }
+            }
+            if screenText.contains("SNAP_END") {
+                sawSnapEndOnGui2 = true
+                break
+            }
+            usleep(50_000)
+        }
+        _ = readReq
+        XCTAssertTrue(sawSnapEndOnGui2)
+        for i in 1...60 {
+            let tok = String(format: "SNAP_%04d", i)
+            XCTAssertEqual(screenText.components(separatedBy: tok).count - 1, 1, "expected exactly 1 \(tok)")
+        }
+
+        // Subcase B: Make daemon directory read-only so state persistence fails -> staged holder must roll back.
+        XCTAssertEqual(chmod(daemon.directory.path, 0o500), 0)
+        let rollbackPane = MuxPaneID()
+        let badCommitID = UUID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: badCommitID,
+            manifest: manifest(panes: [pane1, rollbackPane]),
+            launches: [.init(paneID: rollbackPane, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"])],
+            destroy: [],
+            baseRevision: revAfter1
+        ))), fd: guiFD)
+        let rollbackMsgs = try receiveMessages(fd: guiFD, decoder: &dec) {
+            if case .structuralResult(let id, _, _, _) = $0 { return id == badCommitID }
+            return false
+        }
+        _ = chmod(daemon.directory.path, 0o700)
+        XCTAssertTrue(rollbackMsgs.contains {
+            if case .structuralResult(let id, let m, let err, let r) = $0, id == badCommitID {
+                return err?.code == "statePersist" && m.paneIDs == [pane1] && r == revAfter1
+            }
+            return false
+        }, "failed state persistence must reject commit with statePersist and preserve authoritative manifest")
+
+        let rollbackHolderSocket = daemon.directory.appendingPathComponent("mux.sock.h/\(encodeHolderPaneFilename(rollbackPane))").path
+        let rollbackDeadline = Date().addingTimeInterval(2.0)
+        while Date() < rollbackDeadline && holderProcessCommand(forSocketPath: rollbackHolderSocket) != nil {
+            usleep(50_000)
+        }
+        XCTAssertNil(holderProcessCommand(forSocketPath: rollbackHolderSocket), "staged holder must be terminated on rollback")
     }
 }
