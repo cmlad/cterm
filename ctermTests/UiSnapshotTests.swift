@@ -1276,6 +1276,121 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertLessThanOrEqual(todoRect.maxX, view.dockContainer.bounds.maxX + 0.5, "todo pill must stay inside dock")
     }
 
+    /// Composer footer bar: every text item (model, effort, rate, cwd, branch, git counts, context, usage)
+    /// must share one consistent font size and align vertically with git status icons on both 2x and 1x displays.
+    func testSnapshotComposerFooterConsistentFontAndIconAlignment() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:footer","mode":"inline","title":"omp","font":"sans"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:footer","s":1,"ops":[
+          ["add","main","s:footer",null,{"id":"main","k":"col"}],
+          ["add","dock","s:footer",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"ctx","k":"meter","p":{"role":"omp.composer.context","value":0.32,"label":"32%","total":"200k"}},
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+              ]},
+              {"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+                {"id":"bar/m","k":"row","p":{"role":"omp.composer.model"},"c":[{"id":"bar/m/t","k":"text","p":{"spans":[{"t":"Gemini 4 Neon"}]}}]},
+                {"id":"bar/e","k":"row","p":{"role":"omp.composer.effort"},"c":[{"id":"bar/e/t","k":"text","p":{"text":"high"}}]},
+                {"id":"bar/r","k":"rate","p":{"role":"omp.composer.rate","value":84.2,"unit":"tok/s"}},
+                {"id":"bar/ex","k":"row","p":{"role":"omp.composer.extras"},"c":[
+                  {"id":"bar/ex/git","k":"seg","p":{"icon":"branch","spans":[{"t":"main","s":"statusLineGit"},{"t":" *1 +2 ?12","s":"dim"}]}}
+                ]},
+                {"id":"bar/u","k":"text","p":{"role":"omp.composer.usage","text":"$4.20"}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        view.workingDirectoryProvider = { "/home/swarm/src/aitechv2" }
+        let window = makeOffscreenWindow(width: 960, height: 180, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_composer_footer_alignment", view: view, window: window)
+
+        func findAll<T: NSView>(_ type: T.Type, in root: NSView) -> [T] {
+            var out: [T] = []
+            if let v = root as? T { out.append(v) }
+            for sub in root.subviews { out.append(contentsOf: findAll(type, in: sub)) }
+            return out
+        }
+
+        let barRow = try XCTUnwrap(findAll(TspComposerBarRow.self, in: view.dockContainer).first)
+        let footerLabels = findAll(NSTextField.self, in: barRow).filter { !$0.isHiddenOrHasHiddenAncestor && !$0.stringValue.isEmpty }
+        XCTAssertGreaterThanOrEqual(footerLabels.count, 8, "expected model, effort, rate, cwd, branch, 3 git counts, context, usage")
+        let expectedFont = TspPalette.bodyFont(sans: true, size: TspSurfaceView.composerFooterFontSize)
+        for lbl in footerLabels {
+            let font = (lbl.attributedStringValue.length > 0
+                ? lbl.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+                : nil) ?? lbl.font
+            XCTAssertEqual(
+                font?.pointSize ?? 0,
+                TspSurfaceView.composerFooterFontSize,
+                accuracy: 0.01,
+                "footer label '\(lbl.stringValue)' must use consistent \(TspSurfaceView.composerFooterFontSize)pt font"
+            )
+            XCTAssertEqual(
+                font?.fontName,
+                expectedFont.fontName,
+                "footer label '\(lbl.stringValue)' must use consistent bodyFont (no tabular digitFont)"
+            )
+        }
+
+        let gitIcons = findAll(TspAlignedIconView.self, in: barRow)
+        XCTAssertEqual(gitIcons.count, 3, "expected modified, staged, and untracked git icons")
+
+        // Measure rendered vertical ink centers at both 2x (Retina) and 1x (non-Retina).
+        for scale in [CGFloat(2.0), CGFloat(1.0)] {
+            let bounds = barRow.bounds
+            let pw = max(1, Int(ceil(bounds.width * scale)))
+            let ph = max(1, Int(ceil(bounds.height * scale)))
+            let rep = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: pw, pixelsHigh: ph,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ))
+            rep.size = bounds.size
+            barRow.cacheDisplay(in: bounds, to: rep)
+
+            func inkMidY(of subview: NSView) -> CGFloat {
+                let r = subview.convert(subview.bounds, to: barRow)
+                let x0 = max(0, Int(floor(r.minX * scale)))
+                let x1 = min(pw - 1, Int(ceil(r.maxX * scale)))
+                let y0 = max(0, Int(floor((barRow.isFlipped ? r.minY : (bounds.height - r.maxY)) * scale)))
+                let y1 = min(ph - 1, Int(ceil((barRow.isFlipped ? r.maxY : (bounds.height - r.minY)) * scale)))
+                var minY = ph
+                var maxY = -1
+                for py in y0...y1 {
+                    for px in x0...x1 {
+                        let c = rep.colorAt(x: px, y: py)
+                        let lum = max(c?.redComponent ?? 0, max(c?.greenComponent ?? 0, c?.blueComponent ?? 0))
+                        if lum > 0.12 {
+                            if py < minY { minY = py }
+                            if py > maxY { maxY = py }
+                        }
+                    }
+                }
+                return maxY >= minY ? CGFloat(minY + maxY) / (2.0 * scale) : -1
+            }
+
+            let mainLbl = try XCTUnwrap(footerLabels.first { $0.stringValue == "main" })
+            let modelLbl = try XCTUnwrap(footerLabels.first { $0.stringValue == "Gemini 4 Neon" })
+            let count12 = try XCTUnwrap(footerLabels.first { $0.stringValue == "12" })
+            let refMidY = inkMidY(of: count12)
+            XCTAssertGreaterThan(refMidY, 0)
+            XCTAssertEqual(inkMidY(of: modelLbl), inkMidY(of: mainLbl), accuracy: 1.0, "model and branch ink centers must align at \(scale)x")
+            for icon in gitIcons {
+                XCTAssertEqual(inkMidY(of: icon), refMidY, accuracy: 1.0, "git status icon must vertically align with count at \(scale)x")
+            }
+        }
+    }
+
     /// Composer dictation: idle shows a full mic button to the right of the input box (nothing in footer);
     /// active recording pins the waveform + clock + Stop block to the far right of the footer.
     func testComposerDictationIdleAndRecordingSnapshots() throws {

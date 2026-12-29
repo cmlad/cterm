@@ -1441,7 +1441,7 @@ extension TspSurfaceView {
             row.addArrangedSubview(wave)
 
             let clockLbl = makeLabel(NSAttributedString(string: "0:00", attributes: [
-                .font: TspPalette.digitFont(size: 13.5, weight: .regular),
+                .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
                 .foregroundColor: TspPalette.error,
             ]), selectable: false, wraps: false)
             clockLbl.setContentHuggingPriority(.required, for: .horizontal)
@@ -1515,6 +1515,10 @@ extension TspSurfaceView {
         ])
         return pill
     }
+
+    /// Single consistent font size for every item in the composer footer bar (`omp.composer.bar`)
+    /// so model, effort, rate, cwd, git branch/status, PR link, context, and cost share one baseline.
+    static let composerFooterFontSize: CGFloat = 13
 
     /// Composer metadata bar: model name, effort, cwd before git branch, session name, context % / total, usage.
     /// Suppresses the Enter icon and deduplicates Stop when `omp.working.stop` is shown above the box.
@@ -1606,7 +1610,7 @@ extension TspSurfaceView {
         // while streaming so each new reading does not rebuild the dock.
         if let rateNode {
             let rateAttrs: [NSAttributedString.Key: Any] = [
-                .font: TspPalette.digitFont(size: 13.5, weight: .regular),
+                .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
                 .foregroundColor: TspPalette.footerFg,
             ]
             let rateLbl = makeLabel(
@@ -1631,7 +1635,7 @@ extension TspSurfaceView {
         if !cwdText.isEmpty {
             let cwdChip = buildCopyableFooterChip(
                 display: NSAttributedString(string: cwdText, attributes: [
-                    .font: TspPalette.bodyFont(sans: sans, size: 13.5),
+                    .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
                     .foregroundColor: TspPalette.footerFg,
                 ]),
                 copyText: cwdText,
@@ -1721,7 +1725,7 @@ extension TspSurfaceView {
             let usageText = TspTextFormatter.formatCostUsageText(plainText(of: usageNode))
             if !usageText.isEmpty {
                 let usageAttrs: [NSAttributedString.Key: Any] = [
-                    .font: TspPalette.bodyFont(sans: sans, size: 13.5),
+                    .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
                     .foregroundColor: TspPalette.footerFg,
                 ]
                 let usageLbl = makeLabel(NSAttributedString(string: usageText, attributes: usageAttrs), selectable: false, wraps: false)
@@ -1786,7 +1790,7 @@ extension TspSurfaceView {
         label.setContentCompressionResistancePriority(.init(compressionPriority), for: .horizontal)
         label.setContentHuggingPriority(.required, for: .vertical)
         if display.length > 0 {
-            label.font = display.attribute(.font, at: 0, effectiveRange: nil) as? NSFont ?? TspPalette.bodyFont(size: 13.5)
+            label.font = display.attribute(.font, at: 0, effectiveRange: nil) as? NSFont ?? TspPalette.bodyFont(size: Self.composerFooterFontSize)
             label.textColor = display.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor ?? TspPalette.footerFg
         }
         box.addSubview(label)
@@ -1866,7 +1870,7 @@ extension TspSurfaceView {
         label.isBordered = false
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
-        label.font = TspPalette.bodyFont(sans: sans, size: 13.5)
+        label.font = TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize)
         label.textColor = url != nil ? TspPalette.accent : TspPalette.footerFg
         label.toolTip = url?.absoluteString ?? text
         label.setContentCompressionResistancePriority(.init(compressionPriority), for: .horizontal)
@@ -1899,7 +1903,7 @@ extension TspSurfaceView {
         let value = node.props["value"]?.numberValue ?? 0
         let color: NSColor = value > 0.85 ? TspPalette.error : (value > 0.65 ? TspPalette.warning : TspPalette.footerFg)
         let lbl = makeLabel(NSAttributedString(string: text, attributes: [
-            .font: TspPalette.bodyFont(sans: sans, size: 13.5),
+            .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
             .foregroundColor: color,
         ]), selectable: false, wraps: false)
         if let tooltip = node.props["title"]?.stringValue, !tooltip.isEmpty {
@@ -1931,7 +1935,7 @@ extension TspSurfaceView {
             let name = plainText(of: textNode)
             guard !name.isEmpty else { continue }
             let lbl = makeLabel(NSAttributedString(string: name, attributes: [
-                .font: TspPalette.bodyFont(sans: sans, size: 13),
+                .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
                 .foregroundColor: TspPalette.fg,
             ]), selectable: false, wraps: false)
             row.addArrangedSubview(lbl)
@@ -1959,7 +1963,7 @@ extension TspSurfaceView {
             ?? children.first(where: { $0.kind == "effort" })?.props["level"]?.stringValue.map(Self.effortGlyphText)
             ?? ""
         return makeLabel(NSAttributedString(string: textLabel, attributes: [
-            .font: TspPalette.bodyFont(sans: sans, size: 13, weight: .regular),
+            .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
             .foregroundColor: TspPalette.accent,
         ]), selectable: false, wraps: false)
     }
@@ -4246,7 +4250,7 @@ extension TspSurfaceView {
     func buildEffort(_ node: TspNode) -> NSView {
         let level = Self.effortGlyphText(node.props["level"]?.stringValue ?? "")
         return makeLabel(NSAttributedString(string: level, attributes: [
-            .font: TspPalette.bodyFont(size: 13),
+            .font: TspPalette.bodyFont(size: Self.composerFooterFontSize),
             .foregroundColor: TspPalette.accent,
         ]), selectable: false, wraps: false)
     }
@@ -4528,7 +4532,7 @@ extension TspSurfaceView {
             if !branchName.isEmpty {
                 let chip = buildCopyableFooterChip(
                     display: NSAttributedString(string: branchName, attributes: [
-                        .font: TspPalette.bodyFont(sans: sans, size: 13.5),
+                        .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
                         .foregroundColor: TspPalette.footerFg,
                     ]),
                     copyText: branchName,
@@ -4591,7 +4595,7 @@ extension TspSurfaceView {
     func buildGitStatus(_ text: String, sans: Bool) -> NSView? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let font = TspPalette.digitFont(size: 12, weight: .regular)
+        let font = TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize)
         let row = NSStackView()
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
@@ -4602,17 +4606,18 @@ extension TspSurfaceView {
         for token in trimmed.split(whereSeparator: \.isWhitespace) {
             let kind: (symbol: String, color: NSColor, label: String)
             switch token.first {
-            case "*": kind = ("pencil", TspPalette.warning, "modified")
-            case "+": kind = ("checkmark", TspPalette.success, "staged")
-            case "?": kind = ("plus", TspPalette.muted, "untracked")
+            case "*": kind = ("pencil.circle", TspPalette.warning, "modified")
+            case "+": kind = ("checkmark.circle", TspPalette.success, "staged")
+            case "?": kind = ("plus.circle", TspPalette.muted, "untracked")
             default: unknown.append(token); continue
             }
             let count = token.dropFirst()
             guard !count.isEmpty, count.allSatisfy(\.isNumber),
-                  let icon = agentSymbol(kind.symbol, size: 10, color: kind.color, weight: .semibold) else {
+                  let icon = agentSymbol(kind.symbol, size: 11.5, color: kind.color, weight: .regular) else {
                 unknown.append(token)
                 continue
             }
+            (icon as? TspAlignedIconView)?.verticalNudge = 0
             let countLabel = makeLabel(
                 NSAttributedString(string: String(count), attributes: [.font: font, .foregroundColor: kind.color]),
                 selectable: false,
@@ -4622,14 +4627,14 @@ extension TspSurfaceView {
             let pair = NSStackView(views: [icon, countLabel])
             pair.orientation = .horizontal
             pair.alignment = .centerY
-            pair.spacing = 2
+            pair.spacing = 3
             row.addArrangedSubview(pair)
             descriptions.append("\(count) \(kind.label)")
         }
         if !unknown.isEmpty {
             let label = makeLabel(
                 NSAttributedString(string: unknown.joined(separator: " "), attributes: [
-                    .font: TspPalette.bodyFont(sans: sans, size: 12.5),
+                    .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
                     .foregroundColor: TspPalette.dim,
                 ]),
                 selectable: false,
