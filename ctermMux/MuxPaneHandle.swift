@@ -65,56 +65,69 @@ private enum HolderBlockingIO {
         }
         let pathOffset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path) ?? MemoryLayout<sa_family_t>.size
         let length = socklen_t(pathOffset + bytes.count)
-        let rc = withUnsafePointer(to: address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                DarwinOrPosixConnect(fd, $0, length)
+        while true {
+            let rc = withUnsafePointer(to: address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    DarwinOrPosixConnect(fd, $0, length)
+                }
             }
-        }
-        if rc == 0 {
-            return .connected(fd)
-        }
-        let err = errno
-        if err == EINPROGRESS || err == EAGAIN {
-            while true {
-                let remaining = remainingMs(until: deadline)
-                guard remaining > 0 else {
+            if rc == 0 {
+                return .connected(fd)
+            }
+            let err = errno
+            if err == EINTR { continue }
+            if err == EAGAIN {
+                // Nonblocking AF_UNIX returns EAGAIN when the listener backlog is saturated;
+                // retry until `deadline` rather than polling an unconnected socket.
+                guard remainingMs(until: deadline) > 0 else {
                     close(fd)
                     return .failed(ETIMEDOUT)
                 }
-                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                let ready = poll(&pfd, 1, remaining)
-                if ready < 0 {
-                    if errno == EINTR { continue }
-                    let pollErr = errno
-                    close(fd)
-                    return .failed(pollErr)
-                }
-                if ready == 0 {
-                    close(fd)
-                    return .failed(ETIMEDOUT)
-                }
-                var soErr: Int32 = 0
-                var soLen = socklen_t(MemoryLayout<Int32>.size)
-                if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 {
-                    let gErr = errno
-                    close(fd)
-                    return .failed(gErr)
-                }
-                if soErr == 0 {
-                    return .connected(fd)
-                }
-                close(fd)
-                if soErr == ENOENT || soErr == ECONNREFUSED {
-                    return .dead(soErr)
-                }
-                return .failed(soErr)
+                usleep(5_000)
+                continue
             }
+            if err == EINPROGRESS {
+                while true {
+                    let remaining = remainingMs(until: deadline)
+                    guard remaining > 0 else {
+                        close(fd)
+                        return .failed(ETIMEDOUT)
+                    }
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let ready = poll(&pfd, 1, remaining)
+                    if ready < 0 {
+                        if errno == EINTR { continue }
+                        let pollErr = errno
+                        close(fd)
+                        return .failed(pollErr)
+                    }
+                    if ready == 0 {
+                        close(fd)
+                        return .failed(ETIMEDOUT)
+                    }
+                    var soErr: Int32 = 0
+                    var soLen = socklen_t(MemoryLayout<Int32>.size)
+                    if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 {
+                        let gErr = errno
+                        close(fd)
+                        return .failed(gErr)
+                    }
+                    if soErr == 0 {
+                        return .connected(fd)
+                    }
+                    close(fd)
+                    if soErr == ENOENT || soErr == ECONNREFUSED {
+                        return .dead(soErr)
+                    }
+                    return .failed(soErr)
+                }
+            }
+            close(fd)
+            if err == ENOENT || err == ECONNREFUSED {
+                return .dead(err)
+            }
+            return .failed(err)
         }
-        close(fd)
-        if err == ENOENT || err == ECONNREFUSED {
-            return .dead(err)
-        }
-        return .failed(err)
     }
 
     private static func DarwinOrPosixConnect(
@@ -338,12 +351,12 @@ nonisolated final class MuxPaneStagingOperation: @unchecked Sendable {
         return true
     }
 
-    fileprivate func takeFD() -> Int32 {
+    fileprivate func takeFD(handoff: Bool = true) -> Int32 {
         lock.lock()
         defer { lock.unlock() }
         let fd = connectedFD
         connectedFD = -1
-        if fd >= 0 { handedOff = true }
+        if fd >= 0 && handoff { handedOff = true }
         return fd
     }
 
@@ -683,8 +696,8 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
             case .success(let response):
                 if response.staged {
                     // Connected to an already-staged holder (race with an existing live pane);
-                    // close without terminating it.
-                    let fd = operation.takeFD()
+                    // close without terminating it (and without marking `handedOff`).
+                    let fd = operation.takeFD(handoff: false)
                     if fd >= 0 { close(fd) }
                     queue.async {
                         completion(.failure(HandleError.stageFailed("pane holder is already staged")))
@@ -693,7 +706,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
                 }
                 hello = response
             case .failure(let error):
-                let fd = operation.takeFD()
+                let fd = operation.takeFD(handoff: false)
                 if fd >= 0 { HolderBlockingIO.sendTerminateAndClose(fd) }
                 queue.async { completion(.failure(error)) }
                 return
@@ -1005,7 +1018,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
         if !queued {
             // Preserve atomic accept/reject per client frame: send unqueued input as one frame
             // (every valid client `.paneInput` frame fits within `MuxLimits.frameBytes`).
-            guard data.count <= MuxLimits.frameBytes - 8 else {
+            guard data.count <= MuxLimits.frameBytes - 9 else {
                 if originatorID != 0 {
                     onInputRejected?(id, originatorID, "backpressured")
                 }

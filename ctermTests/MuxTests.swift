@@ -2776,6 +2776,17 @@ final class MuxTests: XCTestCase {
 
         let (ctrlPreFD, ctrlPreDec0) = try openControlConnection(socketPath: socketPath)
         var ctrlPreDec = ctrlPreDec0
+        let preListReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlList(requestID: preListReq)), fd: ctrlPreFD)
+        var preRestartPane1PID: Int32?
+        _ = try receiveMessages(fd: ctrlPreFD, decoder: &ctrlPreDec) {
+            if case .controlListResult(let id, _, let panes) = $0, id == preListReq {
+                preRestartPane1PID = panes.first(where: { $0.paneID == pane1 })?.foregroundPID
+                return true
+            }
+            return false
+        }
+        let pidBeforeRestart = try XCTUnwrap(preRestartPane1PID, "pane1 must report a live childPID before restart")
         let preRestartSplit = MuxPaneID()
         let preSplitReq = UUID()
         try sendAll(try MuxFrameEncoder.control(.controlSplitPane(
@@ -2877,15 +2888,31 @@ final class MuxTests: XCTestCase {
         XCTAssertEqual(Set(manifestAfter.paneIDs), Set([pane1, pane2, quickPane, preRestartSplit]))
         XCTAssertTrue(manifestAfter.windows.contains { $0.isQuickOmp == true }, "Quick OMP window must survive restart")
         XCTAssertEqual(
+            mirror.activeSurface?.document.node("t1/m")?.props["text"]?.stringValue,
+            "SURVIVED_RESTART_TSP",
+            "pre-restart TSP marker must be restored in mirror after coordinator restart"
+        )
+        XCTAssertEqual(
             mirror.activeSurface?.document.node("t_50/m")?.props["text"]?.stringValue,
             "TSP_STEP_50",
             "active TSP producer must continue mutating state across coordinator restart"
         )
 
-        // 5. Wait for STREAM_DONE and verify zero output gaps or duplicates in scrollback.
+        // 5. Verify pane1's child PID is unchanged across restart, wait for STREAM_DONE, and verify zero gaps/duplicates.
         let (ctrlFD, ctrlDec0) = try openControlConnection(socketPath: socketPath)
         defer { close(ctrlFD) }
         var ctrlDec = ctrlDec0
+        let postListReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlList(requestID: postListReq)), fd: ctrlFD)
+        var postRestartPane1PID: Int32?
+        _ = try receiveMessages(fd: ctrlFD, decoder: &ctrlDec) {
+            if case .controlListResult(let id, _, let panes) = $0, id == postListReq {
+                postRestartPane1PID = panes.first(where: { $0.paneID == pane1 })?.foregroundPID
+                return true
+            }
+            return false
+        }
+        XCTAssertEqual(postRestartPane1PID, pidBeforeRestart, "pane1 child PID must be identical across coordinator restart")
         var fullScreen = ""
         let deadline = Date().addingTimeInterval(6.0)
         while Date() < deadline {

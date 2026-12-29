@@ -567,6 +567,9 @@ nonisolated struct MuxCoordinatorState: Codable, Equatable, Sendable {
         } catch {
             throw StateError.io("could not encode coordinator state: \(error.localizedDescription)")
         }
+        guard encoded.count <= 4 * 1024 * 1024 else {
+            throw StateError.io("coordinator state exceeds 4 MiB limit (\(encoded.count) bytes)")
+        }
 
         let tmpPath = "\(path).tmp.\(getpid()).\(UUID().uuidString)"
         let fd = open(tmpPath, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)

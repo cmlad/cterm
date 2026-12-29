@@ -1926,6 +1926,18 @@ nonisolated final class MuxServer: @unchecked Sendable {
               candidate.lazyTspStates[paneID] === state {
             let (nextUpdate, nextKind) = state.pendingLiveUpdates.removeFirst()
             state.pendingLiveBytes = max(0, state.pendingLiveBytes - nextUpdate.payload.count)
+            if nextUpdate.reset == true {
+                // Preserve updates queued *after* this `.reset` (e.g. a subsequent `.open` and its
+                // initial frames) so `bumpEpoch()` only discards stale pre-reset RPCs.
+                let trailingAfterReset = state.pendingLiveUpdates
+                state.pendingLiveUpdates.removeAll(keepingCapacity: false)
+                state.pendingLiveBytes = 0
+                processLazyPaneTsp(nextUpdate, kind: nextKind, pane: pane, state: state, to: candidate)
+                for (postResetUpdate, postResetKind) in trailingAfterReset where !candidate.closed {
+                    sendLazyPaneTsp(postResetUpdate, kind: postResetKind, pane: pane, to: candidate)
+                }
+                return
+            }
             processLazyPaneTsp(nextUpdate, kind: nextKind, pane: pane, state: state, to: candidate)
         }
     }
@@ -2131,28 +2143,21 @@ nonisolated final class MuxServer: @unchecked Sendable {
         var resolvedTargetChildren = Set<String>()
         var remainingTargets = targets.count
 
-        let finishOrDeduplicate: (MuxTspWindow?) -> Void = { [weak self, weak candidate, weak pane, weak state] window in
-            guard let self, let candidate, let pane, let state,
+        let finishOrDeduplicate: (MuxTspWindow?) -> Void = { [weak self, weak candidate, weak state] window in
+            guard let self, let candidate, let state,
                   !candidate.closed,
                   candidate.lazyTspStates[paneID] === state,
                   state.epoch == epoch else { return }
             if !allTargetChildren.isEmpty {
-                let alreadyCaptured = allTargetChildren.filter { cid in
+                let overlapsCapturedChild = allTargetChildren.contains { cid in
                     if let cap = state.childCapturedThroughSequence[cid] {
                         return update.updateSequence <= cap
                     }
                     return false
                 }
-                if !alreadyCaptured.isEmpty {
-                    if alreadyCaptured.count == allTargetChildren.count && additions.isEmpty {
-                        // Every target child snapshot already reflects this update; skip duplicate replay.
-                        if let window { self.sendLazyTspWindow(window, to: candidate) }
-                        state.inFlightRPC = false
-                        self.drainPendingLiveTsp(paneID: paneID, pane: pane, state: state, to: candidate)
-                        self.drainLazyTransfers(for: candidate)
-                        return
-                    }
-                    // Mixed frame straddling captured and non-captured targets: trigger clean resync.
+                if overlapsCapturedChild {
+                    // `navigationTargets` does not list every mutated node in a frame; trigger a clean
+                    // resync rather than risking either duplicate application or dropped non-target edits.
                     state.inFlightRPC = false
                     self.markLazyTspOverflow(paneID: paneID, for: candidate)
                     self.syncAggregatedVisibility(for: paneID)
