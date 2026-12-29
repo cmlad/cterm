@@ -12,6 +12,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         shared = controller
         controller.isWindowOpen = true
         controller.updatedMemberIDs.removeAll()
+        controller.outdatedMemberIDs.removeAll()
+        controller.probedMemberIDs.removeAll()
         controller.relayUpdated = false
         controller.refresh(refreshRemoteStatus: true)
         controller.window?.center()
@@ -30,6 +32,19 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let view = controller.window!.contentView!
         view.layoutSubtreeIfNeeded()
         return view
+    }
+
+    static func refreshUpdatesForInspection() async {
+        let controller = shared ?? RemoteAccessWindowController()
+        shared = controller
+        controller.updatedMemberIDs.removeAll()
+        controller.outdatedMemberIDs.removeAll()
+        controller.probedMemberIDs.removeAll()
+        controller.relayUpdated = false
+        _ = await controller.access.ensureBundledNetVersion()
+        await controller.access.refreshSwarmStatus(refresh: true)
+        await controller.probeMemberUpdatesAsync(forceAll: true)
+        controller.refreshMembersOnly(probeNewMembers: false)
     }
 
     private static let width: CGFloat = 440
@@ -102,6 +117,10 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private var updatingMemberIDs: Set<String> = []
     private var removingMemberIDs: Set<String> = []
     private var updatedMemberIDs: Set<String> = []
+    private var outdatedMemberIDs: Set<String> = []
+    private var probedMemberIDs: Set<String> = []
+    private var versionProbeGeneration: UInt64 = 0
+    private var versionProbeTask: Task<Void, Never>?
     private var relayUpdated = false
 
     private init() {
@@ -356,8 +375,9 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         // Configured relay card
         relayCard.isHidden = !hasRelayOrMesh
         relayAddressLabel.stringValue = relayURL ?? "Configured"
-        updateRelayButton.isHidden = relayUpdated
-        updateRelayButton.isEnabled = activeButton !== updateRelayButton
+        let isUpdatingRelay = (activeButton === updateRelayButton)
+        updateRelayButton.isHidden = relayUpdated || (!access.isRelayOutdated && !isUpdatingRelay)
+        updateRelayButton.isEnabled = !isUpdatingRelay
         relayUpdatedLabel.isHidden = !relayUpdated
         removeRelayButton.title = enrolled ? "Leave…" : "Forget…"
         removeRelayButton.isEnabled = activeButton !== removeRelayButton
@@ -387,19 +407,103 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func refresh(refreshRemoteStatus: Bool) {
-        refreshMembersOnly()
+        let willRefreshRemote = refreshRemoteStatus && access.isSwarmEnabled
+        refreshMembersOnly(probeNewMembers: !willRefreshRemote)
 
-        if refreshRemoteStatus && access.isSwarmEnabled {
-            Task {
-                await access.refreshSwarmStatus(refresh: true)
-                if let warning = await access.reconcileJoin() {
-                    setStatus(joinStatus, warning)
+        if willRefreshRemote {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.access.ensureBundledNetVersion()
+                await self.access.refreshSwarmStatus(refresh: true)
+                self.probeMemberUpdates(forceAll: true)
+                if let warning = await self.access.reconcileJoin() {
+                    self.setStatus(self.joinStatus, warning)
                 }
             }
         }
     }
 
-    private func refreshMembersOnly() {
+    private func probeMemberUpdates(forceAll: Bool) {
+        guard access.isSwarmEnabled else { return }
+        let status = access.latestSwarmStatus
+        let selfID = status?.self_id
+        let linuxMemberIDs = (status?.members ?? [])
+            .filter { $0.id != selfID && $0.role != "admin" && $0.serves }
+            .map(\.id)
+        let linuxSet = Set(linuxMemberIDs)
+        outdatedMemberIDs.formIntersection(linuxSet)
+        probedMemberIDs.formIntersection(linuxSet)
+
+        if forceAll {
+            versionProbeTask?.cancel()
+            versionProbeGeneration &+= 1
+            probedMemberIDs.removeAll()
+        }
+        let toProbe = linuxMemberIDs.filter { !probedMemberIDs.contains($0) }
+        guard !toProbe.isEmpty else { return }
+        probedMemberIDs.formUnion(toProbe)
+
+        let gen = versionProbeGeneration
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runMemberUpdateProbes(toProbe, generation: gen)
+        }
+        if forceAll {
+            versionProbeTask = task
+        }
+    }
+
+    private func probeMemberUpdatesAsync(forceAll: Bool) async {
+        guard access.isSwarmEnabled else { return }
+        let status = access.latestSwarmStatus
+        let selfID = status?.self_id
+        let linuxMemberIDs = (status?.members ?? [])
+            .filter { $0.id != selfID && $0.role != "admin" && $0.serves }
+            .map(\.id)
+        let linuxSet = Set(linuxMemberIDs)
+        outdatedMemberIDs.formIntersection(linuxSet)
+        probedMemberIDs.formIntersection(linuxSet)
+        if forceAll {
+            versionProbeTask?.cancel()
+            versionProbeGeneration &+= 1
+            probedMemberIDs.removeAll()
+        }
+        let toProbe = linuxMemberIDs.filter { !probedMemberIDs.contains($0) }
+        guard !toProbe.isEmpty else { return }
+        probedMemberIDs.formUnion(toProbe)
+        await runMemberUpdateProbes(toProbe, generation: versionProbeGeneration)
+    }
+
+    private func runMemberUpdateProbes(_ toProbe: [String], generation gen: UInt64) async {
+        let access = self.access
+        guard let bundled = await access.ensureBundledNetVersion(), !bundled.isEmpty else { return }
+        await withTaskGroup(of: (String, Bool).self) { group in
+            for id in toProbe {
+                group.addTask {
+                    do {
+                        let info = try await access.fetchPeerInfo(peerID: id)
+                        return (id, info.can_upgrade && info.net_version != bundled)
+                    } catch {
+                        return (id, RemoteAccess.isAdminUnsupportedError(error))
+                    }
+                }
+            }
+            for await (id, needsUpdate) in group {
+                guard self.versionProbeGeneration == gen, !Task.isCancelled else { return }
+                let changed: Bool
+                if needsUpdate {
+                    changed = self.outdatedMemberIDs.insert(id).inserted
+                } else {
+                    changed = self.outdatedMemberIDs.remove(id) != nil
+                }
+                if changed {
+                    self.refreshMembersOnly(probeNewMembers: false)
+                }
+            }
+        }
+    }
+
+    private func refreshMembersOnly(probeNewMembers: Bool = true) {
         updateEnrollmentControls()
         for view in membersStack.arrangedSubviews { view.removeFromSuperview() }
         guard access.isSwarmEnabled else {
@@ -489,7 +593,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                         label.textColor = .systemGreen
                         label.setContentHuggingPriority(.required, for: .horizontal)
                         actionButtons.append(label)
-                    } else {
+                    } else if isUpdating || outdatedMemberIDs.contains(member.id) {
                         let update = NSButton(title: isUpdating ? "Updating…" : "Update", target: self, action: #selector(updateMemberNet(_:)))
                         update.identifier = NSUserInterfaceItemIdentifier(member.id)
                         update.toolTip = "Update cterm-net on \(member.label)"
@@ -532,6 +636,9 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         membersHeaderRow.isHidden = members.isEmpty
         membersCard.isHidden = members.isEmpty
         fitWindow()
+        if isWindowOpen && probeNewMembers {
+            probeMemberUpdates(forceAll: false)
+        }
     }
 
     private func fitWindow() {
@@ -698,6 +805,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 self.updateRelayButton.isEnabled = true
                 self.updateRelayButton.title = "Update"
                 self.relayUpdated = true
+                await self.access.refreshSwarmStatus(refresh: true)
                 self.refresh(refreshRemoteStatus: false)
                 self.setStatus(self.meshSetupStatus, message, tone: .success)
             } catch {
@@ -746,10 +854,14 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func refreshClicked() {
         updatedMemberIDs.removeAll()
+        outdatedMemberIDs.removeAll()
+        probedMemberIDs.removeAll()
         relayUpdated = false
         run(refreshButton, status: hostingStatus) { [access] _ in
             if access.isSwarmEnabled {
+                _ = await access.ensureBundledNetVersion()
                 await access.refreshSwarmStatus(refresh: true)
+                self.probeMemberUpdates(forceAll: true)
                 if let warning = await access.reconcileJoin() {
                     self.setStatus(self.joinStatus, warning)
                 }
@@ -914,6 +1026,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             do {
                 let message = try await self.access.upgradeAndRestartPeerNet(peer)
                 self.updatingMemberIDs.remove(id)
+                self.outdatedMemberIDs.remove(id)
                 self.updatedMemberIDs.insert(id)
                 self.refreshMembersOnly()
                 self.setStatus(self.membersStatus, message, tone: .success)
@@ -963,6 +1076,9 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         isWindowOpen = false
         offerGeneration &+= 1
+        versionProbeGeneration &+= 1
+        versionProbeTask?.cancel()
+        versionProbeTask = nil
         pairingTask?.cancel()
         pairingTask = nil
         let closingSecret = pairingCode.flatMap(Self.parseSecret)

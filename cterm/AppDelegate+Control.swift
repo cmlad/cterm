@@ -89,7 +89,9 @@ extension AppDelegate {
         do {
             switch command["op"] as? String {
             case "status":
-                if command["refresh"] as? Bool == true {
+                if command["probe_updates"] as? Bool == true {
+                    await RemoteAccessWindowController.refreshUpdatesForInspection()
+                } else if command["refresh"] as? Bool == true {
                     await access.refreshSwarmStatus(refresh: true)
                 } else if access.isSwarmEnabled && access.latestSwarmStatus == nil {
                     await access.refreshSwarmStatus(refresh: false)
@@ -1014,12 +1016,20 @@ extension AppDelegate {
     }
 
     private func handleControlViewTree(_ command: [String: Any]) -> [String: Any] {
+        let target = (command["target"] as? String) ?? "content"
+        let maxDepth = max(1, min(20, (command["max_depth"] as? NSNumber)?.intValue ?? 8))
+        if target == "remote_access" {
+            let view = RemoteAccessWindowController.contentForInspection(pairingCode: command["pairing_code"] as? String)
+            return [
+                "ok": true,
+                "target": target,
+                "tree": ViewTreeDumper.dump(view, maxDepth: maxDepth),
+            ]
+        }
         guard let controller = resolveWindowController(command),
               let window = controller.window else {
             return ["ok": false, "error": "no matching window"]
         }
-        let target = (command["target"] as? String) ?? "content"
-        let maxDepth = max(1, min(20, (command["max_depth"] as? NSNumber)?.intValue ?? 8))
         guard let rootView = resolveTargetView(target: target, command: command, controller: controller, window: window) else {
             return ["ok": false, "error": "unknown or missing target '\(target)'"]
         }

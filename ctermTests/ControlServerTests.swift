@@ -2743,6 +2743,173 @@ final class ControlServerTests: XCTestCase {
         }
     }
 
+    func testConfigureMeshUpdateButtonsOnlyWhenOutdated() throws {
+        let daemon = try launchIsolatedCliDaemon(tag: "mesh-updates")
+        defer { daemon.stop() }
+        let dir = URL(fileURLWithPath: "/tmp/cterm-mesh-updates-\(daemon.runID)")
+        let state = dir.appendingPathComponent("node").path
+        let sock = dir.appendingPathComponent("control.sock").path
+        let fakeNet = dir.appendingPathComponent("fake-net.sh").path
+        try FileManager.default.createDirectory(
+            atPath: state,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let selfID = "988713ce95c166dd" + String(repeating: "0", count: 48)
+        let currentBoxID = "19141a984e933ec0" + String(repeating: "1", count: 48)
+        let outdatedBoxID = "29141a984e933ec0" + String(repeating: "2", count: 48)
+        let legacyBoxID = "39141a984e933ec0" + String(repeating: "3", count: 48)
+        let offlineBoxID = "49141a984e933ec0" + String(repeating: "4", count: 48)
+        try "stub\n".write(
+            toFile: (state as NSString).appendingPathComponent("swarm.log"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let currentVer = "cterm-net 0.1.0 abc1234"
+        let oldVer = "cterm-net 0.1.0 old0000"
+
+        func writeStatus(relayVersion: String) throws {
+            let statusObj: [String: Any] = [
+                "enabled": true,
+                "stale": false,
+                "swarm_id": selfID,
+                "epoch": 10,
+                "self_id": selfID,
+                "self_role": "admin",
+                "self_serves": true,
+                "relay_version": relayVersion,
+                "members": [
+                    ["id": currentBoxID, "label": "box-current", "role": "member", "serves": true, "addrs": [] as [String]],
+                    ["id": outdatedBoxID, "label": "box-outdated", "role": "member", "serves": true, "addrs": [] as [String]],
+                    ["id": legacyBoxID, "label": "box-legacy", "role": "member", "serves": true, "addrs": [] as [String]],
+                    ["id": offlineBoxID, "label": "box-offline", "role": "member", "serves": true, "addrs": [] as [String]],
+                    ["id": selfID, "label": "cMBP Work", "role": "admin", "serves": true, "addrs": [] as [String]],
+                ],
+                "servers": [],
+            ]
+            try JSONSerialization.data(withJSONObject: statusObj).write(
+                to: URL(fileURLWithPath: (state as NSString).appendingPathComponent("status.json")),
+                options: .atomic
+            )
+        }
+        try writeStatus(relayVersion: currentVer)
+
+        let script = """
+        #!/bin/sh
+        STATE=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --state-dir) STATE="$2"; shift 2 ;;
+            *) break ;;
+          esac
+        done
+        if [ "$1" = "version" ]; then
+          echo "\(currentVer)"
+          exit 0
+        fi
+        if [ "$1" = "id" ]; then
+          echo "\(selfID)"
+          exit 0
+        fi
+        if [ "$1" = "swarm" ] && [ "$2" = "status" ]; then
+          cat "$STATE/status.json"
+          exit 0
+        fi
+        if [ "$1" = "swarm" ] && [ "$2" = "watch" ]; then
+          cat "$STATE/status.json"
+          printf '\\n'
+          sleep 60
+          exit 0
+        fi
+        if [ "$1" = "peer-info" ]; then
+          case "$2" in
+            \(currentBoxID))
+              printf '{"os":"linux","arch":"x86_64","net_version":"\(currentVer)","mux_version":null,"can_upgrade":true}\\n'
+              exit 0
+              ;;
+            \(outdatedBoxID))
+              printf '{"os":"linux","arch":"x86_64","net_version":"\(oldVer)","mux_version":null,"can_upgrade":true}\\n'
+              exit 0
+              ;;
+            \(legacyBoxID))
+              echo "cterm-net: peer doesn't support any known protocol (ALPN)" >&2
+              exit 1
+              ;;
+            \(offlineBoxID))
+              echo "cterm-net: timed out dialing peer" >&2
+              exit 3
+              ;;
+          esac
+        fi
+        exit 0
+        """
+        try script.write(toFile: fakeNet, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeNet)
+
+        let env = Self.cliBaseEnvironment(netStateDir: state, netPath: fakeNet)
+        let app = Process()
+        defer { if app.isRunning { app.terminate(); app.waitUntilExit() } }
+        app.executableURL = daemon.appBin
+        app.arguments = ["--mux-socket", daemon.muxSock, "--control-socket", sock, "--no-activate"]
+        app.environment = env
+        try app.run()
+        XCTAssertTrue(Self.waitForFile(sock, timeoutSeconds: 8))
+
+        func visibleUpdateButtons() throws -> [(id: String?, title: String)] {
+            let res = try Self.sendControl(socketPath: sock, command: [
+                "cmd": "view_tree", "target": "remote_access", "max_depth": 12,
+            ])
+            XCTAssertEqual(res["ok"] as? Bool, true, "\(res)")
+            var found: [(String?, String)] = []
+            func walk(_ node: [String: Any]) {
+                if node["hidden"] as? Bool == true { return }
+                let cls = node["class"] as? String ?? ""
+                let text = node["text"] as? String ?? ""
+                if cls.contains("NSButton"), text == "Update" {
+                    found.append((node["id"] as? String, text))
+                }
+                for child in (node["children"] as? [[String: Any]] ?? []) {
+                    walk(child)
+                }
+            }
+            if let tree = res["tree"] as? [String: Any] { walk(tree) }
+            return found
+        }
+
+        // 1. Relay up to date: only box-outdated and box-legacy show Update; relay, box-current, box-offline do not.
+        let probe1 = try Self.sendControl(socketPath: sock, command: [
+            "cmd": "remote_access", "op": "status", "probe_updates": true,
+        ])
+        XCTAssertEqual(probe1["ok"] as? Bool, true, "\(probe1)")
+        let buttons1 = try visibleUpdateButtons()
+        let ids1 = Set(buttons1.compactMap(\.id))
+        XCTAssertEqual(buttons1.count, 2, "Expected only outdated + legacy member Update buttons, got: \(buttons1)")
+        XCTAssertTrue(ids1.contains(outdatedBoxID))
+        XCTAssertTrue(ids1.contains(legacyBoxID))
+        XCTAssertFalse(ids1.contains(currentBoxID))
+        XCTAssertFalse(ids1.contains(offlineBoxID))
+
+        // 2. Relay outdated (old version): relay Update button now appears alongside outdated + legacy members.
+        try writeStatus(relayVersion: oldVer)
+        let probe2 = try Self.sendControl(socketPath: sock, command: [
+            "cmd": "remote_access", "op": "status", "probe_updates": true,
+        ])
+        XCTAssertEqual(probe2["ok"] as? Bool, true, "\(probe2)")
+        let buttons2 = try visibleUpdateButtons()
+        XCTAssertEqual(buttons2.count, 3, "Expected relay + outdated + legacy Update buttons, got: \(buttons2)")
+
+        // 3. Relay running legacy build (empty relay_version): relay Update button still appears.
+        try writeStatus(relayVersion: "")
+        let probe3 = try Self.sendControl(socketPath: sock, command: [
+            "cmd": "remote_access", "op": "status", "probe_updates": true,
+        ])
+        XCTAssertEqual(probe3["ok"] as? Bool, true, "\(probe3)")
+        let buttons3 = try visibleUpdateButtons()
+        XCTAssertEqual(buttons3.count, 3, "Expected legacy relay + outdated + legacy member Update buttons, got: \(buttons3)")
+    }
+
     /// Verifies that an open Connect to Server panel on a non-hosting Mac updates live in place
     /// when swarm peers are added and removed, while keeping SSH hosts visible.
     func testConnectToServerLiveSwarmRosterUpdate() throws {

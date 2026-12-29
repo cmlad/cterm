@@ -384,10 +384,10 @@ async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
             let timeout = Duration::from_millis(
                 args.get("timeout").map_or(Ok(3000), str::parse).context("--timeout")?,
             );
-            let (verified, stale) = if refresh {
+            let (verified, stale, relay_version) = if refresh {
                 let client = ControlClient::from_swarm(&state, &local)?;
-                match client.pull(&state, timeout).await {
-                    Ok(v) => (v, false),
+                match client.pull_with_relay_version(&state, timeout).await {
+                    Ok((v, rv)) => (v, false, Some(rv.unwrap_or_default())),
                     Err(ControlError::Revoked(msg)) => {
                         eprintln!("cterm-net: revoked from swarm: {msg}");
                         return Ok(ExitCode::from(2));
@@ -397,18 +397,21 @@ async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
                             eprintln!("cterm-net: relay refresh failed: {err}");
                             return Ok(ExitCode::from(3));
                         }
-                        (local, true)
+                        (local, true, None)
                     }
                 }
             } else {
-                (local, false)
+                (local, false, None)
             };
             let self_id = state.node_key()?.public();
             if !verified.is_member(&self_id) {
                 eprintln!("cterm-net: this device has been revoked from the swarm");
                 return Ok(ExitCode::from(2));
             }
-            println!("{}", swarm::status_json(&state, &verified, stale)?);
+            println!(
+                "{}",
+                swarm::status_json_with_relay_version(&state, &verified, stale, relay_version.as_deref())?
+            );
         }
         "add-linux" => {
             let id: EndpointId = args

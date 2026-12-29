@@ -33,6 +33,7 @@ nonisolated struct SwarmStatus: Codable, Equatable, Sendable {
     let self_serves: Bool?
     let members: [SwarmMember]?
     let servers: [SwarmServer]?
+    let relay_version: String?
 
     var peerHosts: [MuxPeerHost] {
         (servers ?? []).map { MuxPeerHost(id: $0.id, name: $0.name, addrs: $0.addrs, sshHost: nil) }
@@ -82,6 +83,7 @@ final class RemoteAccess {
     private var watcherTask: Task<Void, Never>?
 
     private(set) var latestSwarmStatus: SwarmStatus?
+    private(set) var latestRelayVersion: String?
     private(set) var lastSwarmError: String?
     private(set) var bundledNetVersion: String?
     private var loadingBundledNetVersion = false
@@ -193,6 +195,9 @@ final class RemoteAccess {
            newEpoch < curEpoch {
             return
         }
+        if let relayVersion = incoming.relay_version {
+            latestRelayVersion = relayVersion
+        }
         latestSwarmStatus = incoming
         lastSwarmError = nil
         NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
@@ -229,6 +234,7 @@ final class RemoteAccess {
 
     private func handleSwarmRevoked(_ message: String) {
         latestSwarmStatus = nil
+        latestRelayVersion = nil
         lastSwarmError = message
         NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
     }
@@ -263,6 +269,7 @@ final class RemoteAccess {
             guard let self else { return }
             if let version = try? await self.net(["version"]), !version.isEmpty {
                 self.bundledNetVersion = version
+                NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
             }
         }
     }
@@ -272,6 +279,7 @@ final class RemoteAccess {
         if let existing = bundledNetVersion, !existing.isEmpty { return existing }
         if let version = try? await net(["version"]), !version.isEmpty {
             bundledNetVersion = version
+            NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
             return version
         }
         return nil
@@ -290,6 +298,14 @@ final class RemoteAccess {
         let running = (try? String(contentsOfFile: statePath("serve-ready"), encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return running != bundled
+    }
+
+    var isRelayOutdated: Bool {
+        guard let relayVersion = latestRelayVersion,
+              let bundled = bundledNetVersion, !bundled.isEmpty else {
+            return false
+        }
+        return relayVersion != bundled
     }
 
     func startSwarmWatcher() {
@@ -410,6 +426,7 @@ final class RemoteAccess {
         }
         relayAdminHost = nil
         latestSwarmStatus = nil
+        latestRelayVersion = nil
         lastSwarmError = nil
         NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
     }

@@ -109,6 +109,8 @@ struct LogResp {
     tip_hash: String,
     entries: Vec<SignedEntry>,
     has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_version: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -787,6 +789,14 @@ impl ControlClient {
         state: &StateDir,
         timeout: Duration,
     ) -> Result<VerifiedSwarm, ControlError> {
+        self.pull_with_relay_version(state, timeout).await.map(|(verified, _)| verified)
+    }
+
+    pub async fn pull_with_relay_version(
+        &self,
+        state: &StateDir,
+        timeout: Duration,
+    ) -> Result<(VerifiedSwarm, Option<String>), ControlError> {
         let deadline = Instant::now() + timeout;
         let local = load_state_swarm(state)?
             .ok_or_else(|| anyhow!("swarm mode is not enabled on this machine"))?;
@@ -799,8 +809,11 @@ impl ControlClient {
             )));
         }
         let resp: LogResp = serde_json::from_slice(&body).context("parsing log response")?;
-        self.catch_up_from(state, local, resp.entries, resp.epoch, &resp.tip_hash, resp.has_more, deadline)
-            .await
+        let relay_version = resp.relay_version;
+        let verified = self
+            .catch_up_from(state, local, resp.entries, resp.epoch, &resp.tip_hash, resp.has_more, deadline)
+            .await?;
+        Ok((verified, relay_version))
     }
 
     /// Synchronous nonced freshness check returning `(verified, sent_at)` where `sent_at` is
@@ -2798,7 +2811,13 @@ pub mod server {
                 let Some((epoch, tip_hash, entries, has_more)) = store.entries_since(caller, since).await? else {
                     return write_json_response(&mut tls, 403, "Forbidden", b"{\"error\":\"not an active member\"}").await;
                 };
-                let resp = serde_json::to_vec(&LogResp { epoch, tip_hash, entries, has_more })?;
+                let resp = serde_json::to_vec(&LogResp {
+                    epoch,
+                    tip_hash,
+                    entries,
+                    has_more,
+                    relay_version: Some(crate::build_version()),
+                })?;
                 write_json_response(&mut tls, 200, "OK", &resp).await
             }
             ("POST", "/v1/swarm/freshness") => {

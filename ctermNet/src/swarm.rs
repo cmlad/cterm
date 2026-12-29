@@ -648,6 +648,17 @@ pub fn status_json(
     verified: &VerifiedSwarm,
     stale: bool,
 ) -> Result<serde_json::Value> {
+    status_json_with_relay_version(state, verified, stale, None)
+}
+
+/// Canonical JSON projection for `cterm-net swarm status`, optionally including the live relay
+/// build version (`""` when a reachable relay predates `relay_version` reporting).
+pub fn status_json_with_relay_version(
+    state: &StateDir,
+    verified: &VerifiedSwarm,
+    stale: bool,
+    relay_version: Option<&str>,
+) -> Result<serde_json::Value> {
     let self_id = state.node_key()?.public();
     let addrs_map = state.addresses().unwrap_or_default();
     let self_member = verified.members.get(&self_id);
@@ -677,7 +688,7 @@ pub fn status_json(
         }
     }
 
-    Ok(serde_json::json!({
+    let mut obj = serde_json::json!({
         "enabled": true,
         "stale": stale,
         "swarm_id": verified.swarm_id.to_string(),
@@ -687,7 +698,13 @@ pub fn status_json(
         "self_serves": self_serves,
         "members": members,
         "servers": servers,
-    }))
+    });
+    if let Some(rv) = relay_version
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("relay_version".into(), serde_json::Value::String(rv.to_string()));
+    }
+    Ok(obj)
 }
 
 #[cfg(test)]
@@ -974,5 +991,26 @@ mod tests {
         let local_id = state.node_key().unwrap().public();
         assert!(install_verified_log_expecting(&state, &bytes, Some(local_id)).is_err());
         assert!(!state.path("swarm.log").exists());
+    }
+
+    #[test]
+    fn status_json_includes_relay_version_only_when_provided() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::open(dir.path().join("remote")).unwrap();
+        let key = state.node_key().unwrap();
+        let verified = create_genesis(&key, "mac1", true, test_relay(), vec![]).unwrap();
+
+        let without = status_json(&state, &verified, false).unwrap();
+        assert!(without.get("relay_version").is_none());
+
+        let legacy = status_json_with_relay_version(&state, &verified, false, Some("")).unwrap();
+        assert_eq!(legacy.get("relay_version").and_then(|v| v.as_str()), Some(""));
+
+        let versioned =
+            status_json_with_relay_version(&state, &verified, false, Some("cterm-net 0.1.0 abc")).unwrap();
+        assert_eq!(
+            versioned.get("relay_version").and_then(|v| v.as_str()),
+            Some("cterm-net 0.1.0 abc")
+        );
     }
 }
