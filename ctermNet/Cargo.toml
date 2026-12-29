@@ -45,8 +45,8 @@ tempfile = "3"
 
 [profile.release]
 strip = true
-lto = "thin"
+lto = false
+incremental = true
 
 [profile.release-fast]
 inherits = "release"
-lto = false

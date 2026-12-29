@@ -74,7 +74,8 @@ fi
 
 mkdir -p "$out_dir"
 
-# 1. Cross-compile libghostty-vt.a for each target arch via Zig
+# 1. Cross-compile libghostty-vt.a for each target arch via Zig (skipped when Ghostty is unchanged)
+ghostty_hash="$("$root_dir/Scripts/build-ghostty.sh" --source-hash)"
 for arch in "${archs[@]}"; do
   case "$arch" in
     x86_64|amd64) zig_arch="x86_64"; norm_arch="x86_64" ;;
@@ -82,6 +83,10 @@ for arch in "${archs[@]}"; do
     *) echo "error: unsupported arch: $arch" >&2; exit 1 ;;
   esac
   vt_prefix="$root_dir/.build/vt-${norm_arch}-linux-musl"
+  vt_lib="$vt_prefix/lib/libghostty-vt.a"
+  if [[ -f "$vt_lib" && "$(cat "$vt_lib.source" 2>/dev/null || true)" == "$ghostty_hash" ]]; then
+    continue
+  fi
   echo "==> Building libghostty-vt.a for ${zig_arch}-linux-musl..."
   (
     cd "$ghostty_worktree"
@@ -94,7 +99,8 @@ for arch in "${archs[@]}"; do
       -Doptimize=ReleaseFast \
       --prefix "$vt_prefix"
   )
-  test -f "$vt_prefix/lib/libghostty-vt.a"
+  test -f "$vt_lib"
+  echo "$ghostty_hash" > "$vt_lib.source"
 done
 
 # 2. Ensure Docker builder image with Swift 6.1 + Static Linux SDK exists
@@ -109,31 +115,57 @@ EOF
   docker build -t "$docker_image" "$docker_ctx"
 fi
 
-# 3. Stage SwiftPM package in .build/linux-mux-pkg (preserving incremental .build-* caches)
-rm -rf "$pkg_dir/Sources"
+# 3. Stage SwiftPM package in .build/linux-mux-pkg incrementally (preserving mtimes for unchanged files)
 mkdir -p "$pkg_dir/Sources/CMuxProcess/include" \
          "$pkg_dir/Sources/GhosttyVt" \
          "$pkg_dir/Sources/cterm-mux"
 
-cp "$root_dir/cterm/Mux/MuxProcess.h" "$pkg_dir/Sources/CMuxProcess/include/MuxProcess.h"
-cp "$root_dir/cterm/Mux/MuxProcess.c" "$pkg_dir/Sources/CMuxProcess/MuxProcess.c"
+sync_file() {
+  local src="$1" dst="$2"
+  if [[ ! -f "$dst" ]] || ! cmp -s "$src" "$dst"; then
+    cp "$src" "$dst"
+  fi
+}
 
-cat > "$pkg_dir/Sources/GhosttyVt/module.modulemap" <<'EOF'
+sync_content() {
+  local dst="$1" tmp="${1}.tmp.$$"
+  cat > "$tmp"
+  if [[ ! -f "$dst" ]] || ! cmp -s "$tmp" "$dst"; then
+    mv "$tmp" "$dst"
+  else
+    rm -f "$tmp"
+  fi
+}
+
+sync_file "$root_dir/cterm/Mux/MuxProcess.h" "$pkg_dir/Sources/CMuxProcess/include/MuxProcess.h"
+sync_file "$root_dir/cterm/Mux/MuxProcess.c" "$pkg_dir/Sources/CMuxProcess/MuxProcess.c"
+
+sync_content "$pkg_dir/Sources/GhosttyVt/module.modulemap" <<'EOF'
 module GhosttyVt [system] {
     header "shim.h"
     link "ghostty-vt"
     export *
 }
 EOF
-cat > "$pkg_dir/Sources/GhosttyVt/shim.h" <<'EOF'
+sync_content "$pkg_dir/Sources/GhosttyVt/shim.h" <<'EOF'
 #include <ghostty/vt.h>
 EOF
 
+expected_names=""
 for f in "${mux_swift_sources[@]}"; do
-  cp "$root_dir/$f" "$pkg_dir/Sources/cterm-mux/$(basename "$f")"
+  base="$(basename "$f")"
+  expected_names="${expected_names}${base}"$'\n'
+  sync_file "$root_dir/$f" "$pkg_dir/Sources/cterm-mux/$base"
+done
+for existing in "$pkg_dir/Sources/cterm-mux"/*.swift; do
+  [[ -e "$existing" ]] || continue
+  base="$(basename "$existing")"
+  if ! printf '%s' "$expected_names" | grep -qxF "$base"; then
+    rm -f "$existing"
+  fi
 done
 
-cat > "$pkg_dir/Package.swift" <<'EOF'
+sync_content "$pkg_dir/Package.swift" <<'EOF'
 // swift-tools-version: 6.0
 import PackageDescription
 
@@ -165,10 +197,12 @@ let package = Package(
 )
 EOF
 
-# 4. Cross-compile static Linux ELF binaries via Swift Static Linux SDK in Docker
-spm_cache="$root_dir/.build/linux-mux-spm-cache"
-mkdir -p "$spm_cache"
+# 4. Cross-compile static Linux ELF binaries via Swift Static Linux SDK in Docker (in parallel)
+spm_cache_base="$root_dir/.build/linux-mux-spm-cache"
+mkdir -p "$spm_cache_base"
 
+pids=()
+arch_list=()
 for arch in "${archs[@]}"; do
   case "$arch" in
     x86_64|amd64) swift_sdk="x86_64-swift-linux-musl"; norm_arch="x86_64" ;;
@@ -177,39 +211,59 @@ for arch in "${archs[@]}"; do
   esac
 
   vt_prefix="$root_dir/.build/vt-${norm_arch}-linux-musl"
+  spm_cache="$root_dir/.build/linux-mux-spm-cache-${norm_arch}"
+  if [[ ! -d "$spm_cache" ]]; then
+    cp -Rc "$spm_cache_base" "$spm_cache" 2>/dev/null || cp -R "$spm_cache_base" "$spm_cache"
+  fi
   echo "==> Building static cterm-mux for ${swift_sdk}..."
-  docker run --rm \
-    -v "$pkg_dir:/work" \
-    -v "$vt_prefix:/vt:ro" \
-    -v "$spm_cache:/spm-cache" \
-    -v "$out_dir:/out" \
-    -w /work \
-    "$docker_image" \
-    bash -ceu "
-      swift build -c release \
-        --cache-path /spm-cache \
-        --scratch-path /work/.build-${norm_arch} \
-        --swift-sdk ${swift_sdk} \
-        -Xcc -I/vt/include \
-        -Xlinker -L/vt/lib \
-        -Xlinker -lghostty-vt \
-        -Xlinker --strip-all
-      bin=\$(swift build -c release \
-        --cache-path /spm-cache \
-        --scratch-path /work/.build-${norm_arch} \
-        --swift-sdk ${swift_sdk} \
-        -Xcc -I/vt/include \
-        -Xlinker -L/vt/lib \
-        -Xlinker -lghostty-vt \
-        -Xlinker --strip-all \
-        --show-bin-path)/cterm-mux
-      cp \"\$bin\" /out/cterm-mux-linux-${norm_arch}
-      chmod 755 /out/cterm-mux-linux-${norm_arch}
-    "
-  file "$out_dir/cterm-mux-linux-${norm_arch}"
-  ls -lh "$out_dir/cterm-mux-linux-${norm_arch}"
-  echo "$mux_version" > "$out_dir/cterm-mux-linux-${norm_arch}.version"
-  echo "$mux_source_hash" > "$out_dir/cterm-mux-linux-${norm_arch}.source"
+  (
+    docker run --rm \
+      -v "$pkg_dir:/work" \
+      -v "$vt_prefix:/vt:ro" \
+      -v "$spm_cache:/spm-cache" \
+      -v "$out_dir:/out" \
+      -w /work \
+      "$docker_image" \
+      bash -ceu "
+        swift build -c release \
+          --cache-path /spm-cache \
+          --scratch-path /work/.build-${norm_arch} \
+          --swift-sdk ${swift_sdk} \
+          -Xcc -I/vt/include \
+          -Xlinker -L/vt/lib \
+          -Xlinker -lghostty-vt \
+          -Xlinker --strip-all
+        bin=/work/.build-${norm_arch}/${swift_sdk}/release/cterm-mux
+        if [ ! -f \"\$bin\" ]; then
+          bin=\$(swift build -c release \
+            --cache-path /spm-cache \
+            --scratch-path /work/.build-${norm_arch} \
+            --swift-sdk ${swift_sdk} \
+            -Xcc -I/vt/include \
+            -Xlinker -L/vt/lib \
+            -Xlinker -lghostty-vt \
+            -Xlinker --strip-all \
+            --show-bin-path)/cterm-mux
+        fi
+        cp \"\$bin\" /out/cterm-mux-linux-${norm_arch}
+        chmod 755 /out/cterm-mux-linux-${norm_arch}
+      "
+    file "$out_dir/cterm-mux-linux-${norm_arch}"
+    ls -lh "$out_dir/cterm-mux-linux-${norm_arch}"
+    echo "$mux_version" > "$out_dir/cterm-mux-linux-${norm_arch}.version"
+    echo "$mux_source_hash" > "$out_dir/cterm-mux-linux-${norm_arch}.source"
+  ) &
+  pids+=("$!")
+  arch_list+=("$norm_arch")
 done
+
+failed=0
+for i in "${!pids[@]}"; do
+  if ! wait "${pids[$i]}"; then
+    echo "error: cterm-mux build failed for ${arch_list[$i]}" >&2
+    failed=1
+  fi
+done
+[[ "$failed" == 0 ]] || exit 1
 
 echo "==> Done. Built Linux binaries in $out_dir"

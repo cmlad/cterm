@@ -2,11 +2,12 @@
 set -euo pipefail
 
 # Commit, rebase, push, Release build, and install into /Applications.
-# Usage: Scripts/ship.sh [--fast] [-m <commit message>]
-#   -m      stage every change (`git add -A`) and commit it with this message first.
-#           Without -m the working tree must already be clean.
-#   --fast  local-only fast install: native macOS cterm-net (LTO off), incremental Swift,
-#           skip Linux cterm-mux/cterm-net rebuilds, separate DerivedData-release-fast.
+# Usage: Scripts/ship.sh [--fast] [--wmo] [--universal] [-m <commit message>]
+#   -m           stage every change (`git add -A`) and commit it with this message first.
+#                Without -m the working tree must already be clean.
+#   --fast       local-only install: skip Linux cterm-mux and Linux cterm-net rebuilds.
+#   --wmo        build Swift with whole-module optimization (slower; default is incremental -O).
+#   --universal  build universal macOS cterm-net and allow non-active archs in Xcode.
 # Rebases onto origin/<branch> when it exists; on a feature branch also onto origin/main
 # (feature branches are then force-pushed with lease). Never quits or relaunches the running cTerm.
 # Rebuilds GhosttyKit/GhosttyVt (Scripts/build-ghostty.sh) when that script or
@@ -16,6 +17,7 @@ set -euo pipefail
 # Without Docker, omits Linux cterm-mux if it needs a rebuild.
 # Rebuilds cterm-net (ctermNet/, Rust) when its sources changed since the last build.
 
+ship_start=$SECONDS
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 DERIVED="$ROOT/.build/DerivedData-release"
@@ -24,17 +26,17 @@ INSTALL="/Applications/cTerm.app"
 
 message=""
 fast=0
+wmo=0
+universal=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -m) message="${2:?commit message required}"; shift 2 ;;
     --fast) fast=1; shift ;;
+    --wmo) wmo=1; shift ;;
+    --universal) universal=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
-if [ "$fast" = 1 ]; then
-  DERIVED="$ROOT/.build/DerivedData-release-fast"
-  APP="$DERIVED/Build/Products/Release/cTerm.app"
-fi
 
 branch="$(git branch --show-current)"
 [ -n "$branch" ] || { echo "Detached HEAD; check out a branch first" >&2; exit 1; }
@@ -87,14 +89,13 @@ for arch in x86_64 arm64; do
   fi
 done
 mux_skipped=0
+mux_pid=""
 if [ "$fast" = 1 ] && [ "$mux_stale" = 1 ]; then
   echo "==> Fast mode; skipping Linux cterm-mux rebuild"
   mux_skipped=1
 elif [ "$mux_stale" = 1 ] && ! command -v docker >/dev/null 2>&1; then
   echo "==> Docker is unavailable; continuing without bundled Linux cterm-mux"
   mux_skipped=1
-  DERIVED="$DERIVED-no-linux-mux"
-  APP="$DERIVED/Build/Products/Release/cTerm.app"
 elif [ "$mux_stale" = 1 ]; then
   protocol="cterm/Mux/MuxProtocol.swift"
   tag="$(grep 'static let daemonBuildTag = ' "$protocol" | cut -d'"' -f2)"
@@ -106,58 +107,78 @@ elif [ "$mux_stale" = 1 ]; then
     git commit -m "chore(mux): bump to $new_tag" -- "$protocol"
   fi
   echo "==> Building Linux cterm-mux"
-  Scripts/build-linux-mux.sh >"$ROOT/.build/ship-linux-mux.log" 2>&1 || {
-    tail -20 "$ROOT/.build/ship-linux-mux.log" >&2
-    echo "Linux cterm-mux build failed; full log: $ROOT/.build/ship-linux-mux.log" >&2
-    exit 1
-  }
+  Scripts/build-linux-mux.sh >"$ROOT/.build/ship-linux-mux.log" 2>&1 &
+  mux_pid=$!
 fi
 
 net_hash="$(Scripts/build-net.sh --source-hash)"
+net_pid=""
+net_targets=()
 if [ "$fast" = 1 ]; then
-  macos_stamp="$(cat "$ROOT/.build/net/cterm-net-macos.source" 2>/dev/null || true)"
-  if [ "$macos_stamp" != "$net_hash" ] && [ "$macos_stamp" != "fast:$net_hash" ]; then
-    echo "==> Building cterm-net (fast, native macOS)"
-    Scripts/build-net.sh --fast macos >"$ROOT/.build/ship-net.log" 2>&1 || {
-      tail -20 "$ROOT/.build/ship-net.log" >&2
-      echo "cterm-net build failed; full log: $ROOT/.build/ship-net.log" >&2
-      exit 1
-    }
+  if [ "$(cat "$ROOT/.build/net/cterm-net-macos.source" 2>/dev/null || true)" != "$net_hash" ]; then
+    net_targets+=(macos)
   fi
 else
-  for name in macos linux-x86_64 linux-arm64; do
-    if [ "$(cat "$ROOT/.build/net/cterm-net-$name.source" 2>/dev/null)" != "$net_hash" ]; then
-      echo "==> Building cterm-net"
-      Scripts/build-net.sh >"$ROOT/.build/ship-net.log" 2>&1 || {
-        tail -20 "$ROOT/.build/ship-net.log" >&2
-        echo "cterm-net build failed; full log: $ROOT/.build/ship-net.log" >&2
-        exit 1
-      }
-      break
-    fi
-  done
+  [ "$(cat "$ROOT/.build/net/cterm-net-macos.source" 2>/dev/null || true)" = "$net_hash" ] || net_targets+=(macos)
+  [ "$(cat "$ROOT/.build/net/cterm-net-linux-x86_64.source" 2>/dev/null || true)" = "$net_hash" ] || net_targets+=(x86_64)
+  [ "$(cat "$ROOT/.build/net/cterm-net-linux-arm64.source" 2>/dev/null || true)" = "$net_hash" ] || net_targets+=(arm64)
+fi
+if [ "${#net_targets[@]}" -gt 0 ]; then
+  net_flags=()
+  [ "$universal" = 1 ] && net_flags+=(--universal)
+  echo "==> Building cterm-net (${net_targets[*]})"
+  Scripts/build-net.sh ${net_flags[@]+"${net_flags[@]}"} "${net_targets[@]}" >"$ROOT/.build/ship-net.log" 2>&1 &
+  net_pid=$!
 fi
 
+push_log="$ROOT/.build/ship-push.log"
 echo "==> Pushing $branch"
 if [ "$branch" = main ]; then
-  git push origin main
+  git push origin main >"$push_log" 2>&1 &
 else
-  git push --force-with-lease -u origin "$branch"
+  git push --force-with-lease -u origin "$branch" >"$push_log" 2>&1 &
+fi
+push_pid=$!
+
+if [ -n "$mux_pid" ]; then
+  if ! wait "$mux_pid"; then
+    tail -20 "$ROOT/.build/ship-linux-mux.log" >&2
+    echo "Linux cterm-mux build failed; full log: $ROOT/.build/ship-linux-mux.log" >&2
+    exit 1
+  fi
+fi
+if [ -n "$net_pid" ]; then
+  if ! wait "$net_pid"; then
+    tail -20 "$ROOT/.build/ship-net.log" >&2
+    echo "cterm-net build failed; full log: $ROOT/.build/ship-net.log" >&2
+    exit 1
+  fi
 fi
 
 echo "==> Building Release"
 log="$ROOT/.build/ship-build.log"
 xcode_extra=()
-if [ "$fast" = 1 ]; then
-  xcode_extra+=(SWIFT_COMPILATION_MODE=incremental ONLY_ACTIVE_ARCH=YES)
+if [ "$wmo" = 1 ]; then
+  xcode_extra+=(SWIFT_COMPILATION_MODE=wholemodule)
+else
+  xcode_extra+=(SWIFT_COMPILATION_MODE=incremental)
 fi
-xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Release \
+if [ "$universal" = 0 ]; then
+  xcode_extra+=(ONLY_ACTIVE_ARCH=YES)
+fi
+CTERM_NET_SOURCE_HASH="$net_hash" xcodebuild -project cterm.xcodeproj -scheme cterm -configuration Release \
   -derivedDataPath "$DERIVED" CTERM_SKIP_LINUX_MUX="$mux_skipped" \
   ${xcode_extra[@]+"${xcode_extra[@]}"} build >"$log" 2>&1 || {
   grep -E "error:" "$log" | tail -20 >&2
   echo "Build failed; full log: $log" >&2
   exit 1
 }
+
+if ! wait "$push_pid"; then
+  cat "$push_log" >&2
+  echo "git push failed; full log: $push_log" >&2
+  exit 1
+fi
 
 echo "==> Installing to $INSTALL"
 rsync -a --delete "$APP/" "$INSTALL/"
@@ -166,7 +187,7 @@ mkdir -p "$HOME/.local/bin"
 if [ ! -e "$HOME/.local/bin/cterm" ] || [ -L "$HOME/.local/bin/cterm" ]; then
   ln -sf "$INSTALL/Contents/Helpers/cterm" "$HOME/.local/bin/cterm"
 fi
-echo "==> Installed $(git rev-parse --short HEAD) ($branch); relaunch cTerm to use it"
+echo "==> Installed $(git rev-parse --short HEAD) ($branch) in $((SECONDS - ship_start))s; relaunch cTerm to use it"
 if [ "$mux_skipped" = 1 ]; then
   echo "==> No Linux cterm-mux bundled; Linux hosts need a compatible cterm-mux already installed"
 elif [ "$mux_stale" = 1 ]; then

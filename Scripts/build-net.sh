@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Build cterm-net (ctermNet/, Rust) for the app bundle and for Linux hosts / the relay box.
-#   macOS: universal arm64 + x86_64, without the relay server (the app never runs one).
+#   macOS: native host arch by default (pass --universal for arm64 + x86_64), without the
+#          relay server (the app never runs one).
 #   Linux: static musl ELFs with the relay server. Zig compiles the C dependencies (ring,
 #          blake3) and rust-lld links; zig as the linker trips on duplicate crt objects.
 #
@@ -12,9 +13,9 @@ set -euo pipefail
 #   .build/net/cterm-net-linux-arm64
 #   .build/net/<binary>.source   (hash of the sources it was built from)
 #
-# Usage: Scripts/build-net.sh [--fast] [macos] [x86_64] [arm64] [ios]
+# Usage: Scripts/build-net.sh [--fast] [--universal] [macos] [x86_64] [arm64] [ios]
 #                                                        (default: macos x86_64 arm64;
-#                                                         with --fast: native macos only, LTO off)
+#                                                         with --fast: native macos only)
 #        Scripts/build-net.sh --source-hash              (print the hash of the current sources)
 # Needs: rustup (missing targets are added; auto-detects .build/rust), zig for the Linux targets.
 
@@ -36,10 +37,12 @@ if [[ "${1:-}" == "--source-hash" ]]; then
 fi
 
 fast=0
+universal=0
 builds=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --fast) fast=1; shift ;;
+    --universal) universal=1; shift ;;
     *) builds+=("$1"); shift ;;
   esac
 done
@@ -64,10 +67,10 @@ for build in "${builds[@]}"; do
   case "$build" in
     macos)
       has_macos=1
-      if [[ "$fast" == 1 ]]; then
-        targets+=("$macos_native_target")
-      else
+      if [[ "$universal" == 1 ]]; then
         targets+=("aarch64-apple-darwin" "x86_64-apple-darwin")
+      else
+        targets+=("$macos_native_target")
       fi
       ;;
     ios)
@@ -139,10 +142,6 @@ mkdir -p "$out_dir"
 
 source_stamp="$hash"
 cargo_profile="release"
-if [[ "$fast" == 1 ]]; then
-  cargo_profile="release-fast"
-  source_stamp="fast:$hash"
-fi
 
 cargo_build() {
   (cd "$crate_dir" && cargo build --profile "$cargo_profile" --locked "$@")
@@ -150,17 +149,17 @@ cargo_build() {
 
 if [[ "$has_macos" == 1 ]]; then
   name="cterm-net-macos"
-  if [[ "$fast" == 1 ]]; then
-    echo "==> cterm-net for macOS ($macos_native_target, fast)"
-    MACOSX_DEPLOYMENT_TARGET=13.0 cargo_build --bin cterm-net --no-default-features --target "$macos_native_target"
-    cp -f "$CARGO_TARGET_DIR/$macos_native_target/$cargo_profile/cterm-net" "$out_dir/$name"
-  else
+  if [[ "$universal" == 1 ]]; then
     echo "==> cterm-net for macOS (arm64 + x86_64)"
     MACOSX_DEPLOYMENT_TARGET=13.0 cargo_build --bin cterm-net --no-default-features \
       --target aarch64-apple-darwin --target x86_64-apple-darwin
     lipo -create -output "$out_dir/$name" \
       "$CARGO_TARGET_DIR/aarch64-apple-darwin/$cargo_profile/cterm-net" \
       "$CARGO_TARGET_DIR/x86_64-apple-darwin/$cargo_profile/cterm-net"
+  else
+    echo "==> cterm-net for macOS ($macos_native_target)"
+    MACOSX_DEPLOYMENT_TARGET=13.0 cargo_build --bin cterm-net --no-default-features --target "$macos_native_target"
+    cp -f "$CARGO_TARGET_DIR/$macos_native_target/$cargo_profile/cterm-net" "$out_dir/$name"
   fi
   chmod 755 "$out_dir/$name"
   echo "$source_stamp" >"$out_dir/$name.source"
