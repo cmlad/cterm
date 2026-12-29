@@ -3371,13 +3371,26 @@ final class MuxTests: XCTestCase {
         }
 
         // Also verify controlSubscribe(includeScreen: true) delivers continuous screen + live
-        // `.display` frames without gaps or duplicates on a second active stream.
+        // `.display` frames without gaps across a bursty producer (1ms spacing) on the first subscriber.
+        let burstScriptPath = daemon.directory.appendingPathComponent("burst_stream.py").path
+        let burstPy = """
+        import sys, time
+        for i in range(1, 201):
+            sys.stdout.write(f"BURST_{i:04d}\\r\\n")
+            sys.stdout.flush()
+            time.sleep(0.002)
+        sys.stdout.write("BURST_END\\r\\n")
+        sys.stdout.flush()
+        time.sleep(15)
+        """
+        try burstPy.write(toFile: burstScriptPath, atomically: true, encoding: .utf8)
+
         let pane2 = MuxPaneID()
         let commit2 = UUID()
         try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
             id: commit2,
             manifest: manifest(panes: [pane1, pane2]),
-            launches: [.init(paneID: pane2, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/usr/bin/python3", scriptPath])],
+            launches: [.init(paneID: pane2, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/usr/bin/python3", burstScriptPath])],
             destroy: [],
             baseRevision: revAfter1
         ))), fd: guiFD)
@@ -3389,7 +3402,7 @@ final class MuxTests: XCTestCase {
             }
             return false
         }
-        usleep(120_000)
+        usleep(40_000)
 
         let ctrlFD = try connectUnixSocket(path: daemon.socketPath, timeout: 5.0)
         defer { close(ctrlFD) }
@@ -3402,7 +3415,7 @@ final class MuxTests: XCTestCase {
         var ctrlDisplayBytes = Data()
         var ctrlDisplayText = ""
         let ctrlDeadline = Date().addingTimeInterval(5.0)
-        while Date() < ctrlDeadline && !ctrlDisplayText.contains("SNAP_END") {
+        while Date() < ctrlDeadline && !ctrlDisplayText.contains("BURST_END") {
             var pfd = pollfd(fd: ctrlFD, events: Int16(POLLIN), revents: 0)
             guard poll(&pfd, 1, 100) > 0 else { continue }
             let n = recv(ctrlFD, &readBuf, readBuf.count, 0)
@@ -3427,11 +3440,14 @@ final class MuxTests: XCTestCase {
                 }
             }
         }
-        XCTAssertTrue(ctrlDisplayText.contains("SNAP_END"), "controlSubscribe(includeScreen: true) stream must receive SNAP_END")
-        // Verify tail markers from the live portion after subscribe appear continuously without gaps.
-        for i in 40...60 {
-            let tok = String(format: "SNAP_%04d", i)
-            XCTAssertTrue(ctrlDisplayText.contains(tok), "controlSubscribe stream missing \(tok)")
+        XCTAssertTrue(ctrlDisplayText.contains("BURST_END"), "controlSubscribe(includeScreen: true) stream must receive BURST_END")
+        // Verify ZERO gaps across the screen-capture -> live-stream boundary from the first
+        // visible marker all the way to BURST_0200!
+        let firstMarker = (1...200).first { ctrlDisplayText.contains(String(format: "BURST_%04d", $0)) }
+        let startIdx = try XCTUnwrap(firstMarker, "controlSubscribe stream must contain burst markers")
+        for i in startIdx...200 {
+            let tok = String(format: "BURST_%04d", i)
+            XCTAssertTrue(ctrlDisplayText.contains(tok), "controlSubscribe stream dropped \(tok) after capture boundary (started at \(startIdx))")
         }
 
         // Subcase B: Make daemon directory read-only so state persistence fails -> staged holder must roll back.

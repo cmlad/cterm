@@ -377,42 +377,6 @@ nonisolated enum MuxHolderFrameCodec {
         }
         return chunks
     }
-
-    static func chunkTspApplied(
-        _ update: MuxTspApplied,
-        chunkSize: Int = MuxLimits.holderChunkBytes
-    ) -> [MuxTspApplied] {
-        let step = max(1, chunkSize)
-        if update.payload.count <= step {
-            var single = update
-            single.offset = 0
-            single.final = true
-            return [single]
-        }
-        var result: [MuxTspApplied] = []
-        result.reserveCapacity((update.payload.count + step - 1) / step)
-        var offset = 0
-        while offset < update.payload.count {
-            let end = min(update.payload.count, offset + step)
-            let isFinal = end == update.payload.count
-            result.append(MuxTspApplied(
-                paneID: update.paneID,
-                surfaceID: update.surfaceID,
-                incarnation: update.incarnation,
-                producerSequence: update.producerSequence,
-                updateSequence: update.updateSequence,
-                offset: offset,
-                final: isFinal,
-                transient: update.transient,
-                payload: update.payload.subdata(in: offset..<end),
-                reset: offset == 0 ? update.reset : false,
-                removedBlobIDs: isFinal ? update.removedBlobIDs : [],
-                lazyHeader: offset == 0 ? update.lazyHeader : nil
-            ))
-            offset = end
-        }
-        return result
-    }
 }
 
 nonisolated struct MuxHolderPaths: Equatable, Sendable {

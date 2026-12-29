@@ -231,6 +231,19 @@ private enum HolderBlockingIO {
             return .failure(error)
         }
     }
+
+    static func performHelloTerminateAndClose(fd: Int32, endpointPath: String) {
+        var decoder = MuxFrameDecoder()
+        var pending: [MuxFrame] = []
+        _ = performHello(
+            fd: fd,
+            endpointPath: endpointPath,
+            decoder: &decoder,
+            pendingFrames: &pending,
+            deadline: DispatchTime.now() + .milliseconds(500)
+        )
+        sendTerminateAndClose(fd)
+    }
 }
 
 // MARK: - Staging Operation
@@ -257,11 +270,11 @@ nonisolated final class MuxPaneStagingOperation: @unchecked Sendable {
         return cancelled
     }
 
-    fileprivate func attachFD(_ fd: Int32) -> Bool {
+    fileprivate func attachFD(_ fd: Int32, endpointPath: String) -> Bool {
         lock.lock()
         if cancelled {
             lock.unlock()
-            HolderBlockingIO.sendTerminateAndClose(fd)
+            HolderBlockingIO.performHelloTerminateAndClose(fd: fd, endpointPath: endpointPath)
             return false
         }
         connectedFD = fd
@@ -563,7 +576,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
                     let cancelDeadline = DispatchTime.now() + .milliseconds(200)
                     while DispatchTime.now() < cancelDeadline {
                         if case .connected(let fd) = HolderBlockingIO.connect(path: socketPath) {
-                            HolderBlockingIO.sendTerminateAndClose(fd)
+                            HolderBlockingIO.performHelloTerminateAndClose(fd: fd, endpointPath: endpointPath)
                             break
                         }
                         usleep(10_000)
@@ -586,7 +599,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
                 queue.async { completion(.failure(HandleError.timeout)) }
                 return
             }
-            guard operation.attachFD(connectedFD) else {
+            guard operation.attachFD(connectedFD, endpointPath: endpointPath) else {
                 queue.async { completion(.failure(HandleError.cancelled)) }
                 return
             }
@@ -1426,6 +1439,10 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
                         self.linkState = .connected
                         self.attachSources()
                         self.onHolderReconnected?(self.id)
+                        if let status = self.exitedStatus, !self.exitEmitted {
+                            self.exitEmitted = true
+                            self.onExit?(self.id, status)
+                        }
                     }
                     return
                 default:

@@ -127,6 +127,7 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
     private var pane: MuxPane?
     private var isVisible = false
     private var ptyOutputEnabled = false
+    private var stagingInFlight = false
     private var terminating = false
     private var finished = false
 
@@ -866,10 +867,11 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
     }
 
     private func handleStage(_ request: MuxHolderStageRequest, from conn: Connection) {
-        guard pane == nil else {
+        guard pane == nil, !stagingInFlight else {
             sendEvent(.stageResult(ok: false, error: "holder is already staged", state: nil), to: conn)
             return
         }
+        stagingInFlight = true
         unstagedTimer?.cancel()
         unstagedTimer = nil
         endpointPath = (request.endpointPath as NSString).standardizingPath
@@ -885,6 +887,7 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             queue: queue
         ) { [weak self, weak conn] result in
             guard let self else { return }
+            self.stagingInFlight = false
             switch result {
             case .success(let stagedPane):
                 guard !self.terminating, let conn, self.activeConnection === conn else {
@@ -907,6 +910,10 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
                     to: conn
                 )
             case .failure(let error):
+                if self.terminating {
+                    self.finishExit()
+                    return
+                }
                 if let conn, self.activeConnection === conn {
                     conn.closeWhenDrained = true
                     self.sendEvent(
@@ -1475,7 +1482,7 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         if let pane, pane.exitedStatus == nil {
             pane.onReaped = { [weak self] in self?.finishExit() }
             pane.terminate()
-        } else {
+        } else if !stagingInFlight {
             finishExit()
         }
     }
