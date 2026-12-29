@@ -266,11 +266,15 @@ extension TspSurfaceView {
             return flow
         }
 
+        let isHudStatusRow = orientation == .horizontal
+            && (isWorkingRow || node.role == "omp.hud.status" || node.role == "omp.working.stop")
         let stack = NSStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = orientation
         stack.spacing = gapPoints(node.props["gap"]?.stringValue)
-        stack.setClippingResistancePriority(.init(1), for: .horizontal)
+        // Working / HUD status rows truncate their long label (`…`) rather than overflowing past
+        // their trailing edge onto the adjacent todo pill or outside the dock.
+        stack.setClippingResistancePriority(isHudStatusRow ? .init(999) : .init(1), for: .horizontal)
         stack.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         // A row hugging its children at `.required` squeezes every child down to the shortest one
         // (e.g. 13.5pt labels clipped to an 11.5pt mono timer); stay below label compression (750).
@@ -344,6 +348,18 @@ extension TspSurfaceView {
                 } else if grows {
                     cv.setContentHuggingPriority(.init(1), for: .horizontal)
                     cv.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+                } else if isHudStatusRow && (child.role == "omp.working.label" || child.kind == "shimmer") {
+                    cv.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+                    cv.setContentCompressionResistancePriority(.init(50), for: .horizontal)
+                    arranged.setContentCompressionResistancePriority(.init(50), for: .horizontal)
+                } else if isHudStatusRow && (child.role == "omp.working.stop"
+                    || child.kind == "spinner"
+                    || child.kind == "elapsed"
+                    || child.role == "omp.working.sep"
+                    || node.role == "omp.working.stop") {
+                    cv.setContentHuggingPriority(.required, for: .horizontal)
+                    cv.setContentCompressionResistancePriority(.required, for: .horizontal)
+                    arranged.setContentCompressionResistancePriority(.required, for: .horizontal)
                 } else {
                     cv.setContentHuggingPriority(.defaultHigh, for: .horizontal)
                     let existingComp = cv.contentCompressionResistancePriority(for: .horizontal).rawValue
@@ -3046,7 +3062,7 @@ extension TspSurfaceView {
     ) -> NSView {
         let visibleChildren = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
         if node.props["kind"]?.stringValue == "paste" || node.props["expansion"]?.stringValue != nil {
-            return buildComposerPasteChip(node, visibleChildren: visibleChildren, surface: surface, sans: sans)
+            return buildComposerPasteChip(node, visibleChildren: visibleChildren, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         }
         guard let imageNode = visibleChildren.first(where: { $0.kind == "image" }) else {
             return buildCard(node, isOverlay: false, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
@@ -3167,31 +3183,32 @@ extension TspSurfaceView {
     private func buildComposerPasteChip(
         _ node: TspNode,
         visibleChildren: [TspNode],
+        doc: TspDocument,
         surface: TspSurface,
-        sans: Bool
+        sans: Bool,
+        nowMs: Double
     ) -> NSView {
         let chip = TspInteractiveBox()
         chip.translatesAutoresizingMaskIntoConstraints = false
         chip.wantsLayer = true
-        chip.layer?.backgroundColor = TspPalette.cardBg.cgColor
+        let tone = node.props["tone"]?.stringValue
+        chip.layer?.backgroundColor = TspPalette.cardBackground(forTone: tone).cgColor
         chip.layer?.cornerRadius = 8
         chip.layer?.borderWidth = 1
-        chip.layer?.borderColor = TspPalette.border.cgColor
-        chip.setContentHuggingPriority(.required, for: .horizontal)
-        chip.setContentCompressionResistancePriority(.init(240), for: .horizontal)
+        chip.layer?.borderColor = TspPalette.cardBorder(forTone: tone).cgColor
 
-        let icon = NSImageView()
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        if let sym = NSImage(systemSymbolName: "doc.text", accessibilityDescription: "Paste") {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
-            icon.image = sym.withSymbolConfiguration(cfg) ?? sym
-            icon.contentTintColor = TspPalette.accent
-        }
+        let hPad: CGFloat = 9
+        let stack = NSStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        stack.edgeInsets = NSEdgeInsets(top: 6, left: hPad, bottom: 6, right: hPad)
 
         let headText: NSAttributedString
         if let headSpans = node.props["head"]?.arrayValue, !headSpans.isEmpty {
             let attr = NSMutableAttributedString(attributedString: TspTextFormatter.attributedString(
-                forSpans: headSpans, sans: sans, baseSize: 12.5, baseColor: TspPalette.fg
+                forSpans: headSpans, sans: sans, baseSize: 12, baseColor: TspPalette.fg
             ))
             let full = NSRange(location: 0, length: attr.length)
             attr.removeAttribute(.underlineStyle, range: full)
@@ -3200,45 +3217,37 @@ extension TspSurfaceView {
         } else {
             let headStr = node.props["head"]?.stringValue ?? "Paste"
             headText = NSAttributedString(string: headStr.isEmpty ? "Paste" : headStr, attributes: [
-                .font: TspPalette.bodyFont(sans: sans, size: 12.5, weight: .medium),
+                .font: TspPalette.bodyFont(sans: sans, size: 12, weight: .semibold),
                 .foregroundColor: TspPalette.fg,
             ])
         }
         let headLbl = makeLabel(headText, selectable: false, wraps: false)
         headLbl.lineBreakMode = .byTruncatingTail
-
-        let subParts = visibleChildren.map(plainText).filter { !$0.isEmpty }
-        let metaText = node.props["meta"]?.textValue
-        let detail = [metaText, subParts.isEmpty ? nil : subParts.joined(separator: " · ")]
-            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-
-        let stack = NSStackView()
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 1
         stack.addArrangedSubview(headLbl)
-        if !detail.isEmpty {
-            let subLbl = makeLabel(NSAttributedString(string: detail, attributes: [
+        headLbl.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -(hPad * 2)).isActive = true
+
+        let bodyChildren = visibleChildren.filter { hasVisibleContent($0, in: doc) }
+        for child in bodyChildren {
+            let cv = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            stack.addArrangedSubview(cv)
+            pinVerticalChildWidth(cv, node: child, to: stack, inset: hPad * 2)
+        }
+        if bodyChildren.isEmpty, let metaText = node.props["meta"]?.textValue, !metaText.isEmpty {
+            let metaLbl = makeLabel(NSAttributedString(string: metaText, attributes: [
                 .font: TspPalette.bodyFont(sans: sans, size: 11),
                 .foregroundColor: TspPalette.muted,
             ]), selectable: false, wraps: false)
-            subLbl.lineBreakMode = .byTruncatingTail
-            stack.addArrangedSubview(subLbl)
+            metaLbl.lineBreakMode = .byTruncatingTail
+            stack.addArrangedSubview(metaLbl)
+            metaLbl.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -(hPad * 2)).isActive = true
         }
 
-        chip.addSubview(icon)
         chip.addSubview(stack)
         NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 9),
-            icon.centerYAnchor.constraint(equalTo: chip.centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 15),
-            icon.heightAnchor.constraint(equalToConstant: 15),
-            stack.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
-            stack.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -10),
-            stack.topAnchor.constraint(equalTo: chip.topAnchor, constant: 6),
-            stack.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -6),
-            chip.widthAnchor.constraint(lessThanOrEqualToConstant: 240),
+            stack.leadingAnchor.constraint(equalTo: chip.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: chip.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: chip.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: chip.bottomAnchor),
         ])
 
         if let expansion = node.props["expansion"]?.stringValue {

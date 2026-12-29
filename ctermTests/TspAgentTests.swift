@@ -181,6 +181,46 @@ final class TspAgentTests: XCTestCase {
     }
 
     @MainActor
+    func testLongWorkingLabelTruncatesWithoutOverlappingHudTodoPill() throws {
+        let longStatus = "Waiting for 3 background jobs: AstraStep3NvmeTiersRackAnd404, AstraStep3S3GatewayAndWarmup, AstraStep3PackBlocksAndInline (3 agents: AstraStep3S3GatewayAndWarmup)"
+        let longTask = "Wait for 3 agents: AstraStep3S3GatewayAndWarmup, AstraStep3PackBlocksAndInline, AstraStep3NvmeTiersRackAnd404"
+        let (view, _) = makeView(#"""
+        ["add","act","dock",null,{"id":"act","k":"row","p":{"role":"omp.hud.activity","align":"center","gap":"sm"},"c":[
+          {"id":"st","k":"col","p":{"role":"omp.hud.status"},"c":[
+            {"id":"wk","k":"row","p":{"role":"omp.working","align":"center","gap":"sm"},"c":[
+              {"id":"wk/spin","k":"spinner","p":{"style":"starburst","tone":"accent"}},
+              {"id":"wk/age","k":"elapsed","p":{"age":2714000,"format":"short"}},
+              {"id":"wk/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+              {"id":"wk/lbl","k":"shimmer","p":{"spans":[{"t":"\#(longStatus)"}],"role":"omp.working.label"}},
+              {"id":"wk/fill","k":"row","p":{"grow":1}},
+              {"id":"wk/stop","k":"row","p":{"role":"omp.working.stop","gap":"xs","align":"center"},"c":[
+                {"id":"wk/stop/k","k":"kbd","p":{"keys":["esc"]}},
+                {"id":"wk/stop/t","k":"text","p":{"text":"Stop"}}
+              ]}
+            ]}
+          ]},
+          {"id":"hud.todo","k":"checklist","p":{"mode":"hud","role":"omp.hud.todo","phases":[{"id":"p1","title":"Step 3","items":[
+            {"id":"1","text":"Done item","status":"done"},
+            {"id":"2","text":"\#(longTask)","status":"active"}
+          ]}]}}
+        ]}]
+        """#, width: 900, height: 400)
+        view.layoutSubtreeIfNeeded()
+
+        let statusLabel = try XCTUnwrap(label("Waiting for 3 background jobs", in: view.dockContainer))
+        let stopLabel = try XCTUnwrap(label("Stop", in: view.dockContainer))
+        let todoLabel = try XCTUnwrap(label("Wait for 3 agents", in: view.dockContainer))
+
+        let statusFrame = view.dockContainer.convert(statusLabel.bounds, from: statusLabel)
+        let stopFrame = view.dockContainer.convert(stopLabel.bounds, from: stopLabel)
+        let todoFrame = view.dockContainer.convert(todoLabel.bounds, from: todoLabel)
+
+        XCTAssertLessThanOrEqual(statusFrame.maxX, stopFrame.minX + 0.5, "working label must truncate before Stop")
+        XCTAssertLessThanOrEqual(stopFrame.maxX, todoFrame.minX + 0.5, "working row must not overlap the HUD todo pill")
+        XCTAssertLessThanOrEqual(todoFrame.maxX, view.dockContainer.bounds.maxX + 0.5, "HUD todo pill must stay inside dock")
+    }
+
+    @MainActor
     func testHudSummaryFallsBackToPendingThenAllDone() {
         let node = TspNode(id: "c", kind: "checklist", props: ["phases": .array([.object(["id": .string("p"), "items": .array([
             .object(["id": .string("1"), "text": .string("one"), "status": .string("done")]),

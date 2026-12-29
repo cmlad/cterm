@@ -1156,6 +1156,126 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tsp_wrapping_paste_chips", view: view, window: window)
     }
 
+    /// Editable paste chips (`kind:"paste"` / `expansion`) with an inline `\uF15C` icon in `head`
+    /// must not duplicate the document icon, indent text, or collapse multiline previews to one clipped line.
+    func testSnapshotEditablePasteChipMultiline() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:epaste","mode":"inline","title":"omp"}"#.utf8))
+        let expansion = "workflowz check each file for length and each function within each file for length and cyclomatic complexity and report findings\nLine two of the pasted instructions\nLine three with final details"
+        let frame = #"""
+        f;{"sf":"s:epaste","s":1,"ops":[
+          ["add","main","s:epaste",null,{"id":"main","k":"col"}],
+          ["add","dock","s:epaste",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"chips","k":"row","p":{"role":"omp.composer.chips","gap":"sm","wrap":true},"c":[
+                {"id":"chip1","k":"card","p":{"role":"omp.composer.chip","kind":"paste","head":[{"t":"\uF15C #1","s":"strong"}],"expansion":"\#(expansion.replacingOccurrences(of: "\n", with: "\\n"))"},"c":[
+                  {"id":"chip1/p","k":"text","p":{"spans":[{"t":"\#(expansion.replacingOccurrences(of: "\n", with: "\\n"))","s":"muted"}],"wrap":"none","lines":4}}
+                ]}
+              ]},
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+              ]}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        view.workingDirectoryProvider = { "/Users/chris/src/cterm" }
+        let window = makeOffscreenWindow(width: 820, height: 260, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_editable_paste_chip", view: view, window: window)
+
+        func findAll<T: NSView>(_ type: T.Type, in root: NSView) -> [T] {
+            var out: [T] = []
+            if let v = root as? T { out.append(v) }
+            for sub in root.subviews { out.append(contentsOf: findAll(type, in: sub)) }
+            return out
+        }
+        let chip = try XCTUnwrap(findAll(NSView.self, in: view.dockContainer).first { $0.identifier?.rawValue == "tsp:chip1" })
+        XCTAssertTrue(chip is TspInteractiveBox, "editable paste chip must remain clickable")
+        XCTAssertTrue(findAll(NSImageView.self, in: chip).isEmpty, "must not duplicate doc.text icon beside headSpans")
+        let labels = findAll(NSTextField.self, in: chip)
+        let head = try XCTUnwrap(labels.first { $0.stringValue.contains("#1") })
+        let preview = try XCTUnwrap(labels.first { $0.stringValue.hasPrefix("workflowz") })
+        XCTAssertFalse(preview.usesSingleLineMode, "multiline preview must render all lines")
+        let headX = chip.convert(head.bounds, from: head).minX
+        let previewX = chip.convert(preview.bounds, from: preview).minX
+        XCTAssertEqual(headX, previewX, accuracy: 1.0, "header and preview lines must align on the same leading edge")
+    }
+
+    /// Long working status text beside a long HUD todo pill must truncate cleanly with `…`
+    /// without overlapping the todo pill or pushing `esc Stop` outside the dock.
+    func testSnapshotHudActivityLongWorkingAndTodoNoOverlap() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:hudlong","mode":"inline","title":"omp"}"#.utf8))
+        let longStatus = "Waiting for 3 background jobs: AstraStep3NvmeTiersRackAnd404, AstraStep3S3GatewayAndWarmup, AstraStep3PackBlocksAndInline (3 agents: AstraStep3S3GatewayAndWarmup)"
+        let longTask = "Wait for 3 agents: AstraStep3S3GatewayAndWarmup, AstraStep3PackBlocksAndInline, AstraStep3NvmeTiersRackAnd404"
+        let frame = #"""
+        f;{"sf":"s:hudlong","s":1,"ops":[
+          ["add","main","s:hudlong",null,{"id":"main","k":"col"}],
+          ["add","dock","s:hudlong",null,{"id":"dock","k":"col","c":[
+            {"id":"act","k":"row","p":{"role":"omp.hud.activity","align":"center","gap":"sm"},"c":[
+              {"id":"st","k":"col","p":{"role":"omp.hud.status"},"c":[
+                {"id":"wk","k":"row","p":{"role":"omp.working","align":"center","gap":"sm"},"c":[
+                  {"id":"wk/spin","k":"spinner","p":{"style":"starburst","tone":"accent"}},
+                  {"id":"wk/age","k":"elapsed","p":{"age":2714000,"format":"short"}},
+                  {"id":"wk/sep","k":"text","p":{"text":"·","role":"omp.working.sep"}},
+                  {"id":"wk/lbl","k":"shimmer","p":{"spans":[{"t":"\#(longStatus)"}],"role":"omp.working.label"}},
+                  {"id":"wk/fill","k":"row","p":{"grow":1}},
+                  {"id":"wk/stop","k":"row","p":{"role":"omp.working.stop","gap":"xs","align":"center"},"c":[
+                    {"id":"wk/stop/k","k":"kbd","p":{"keys":["esc"]}},
+                    {"id":"wk/stop/t","k":"text","p":{"text":"Stop"}}
+                  ]}
+                ]}
+              ]},
+              {"id":"hud.todo","k":"checklist","p":{"mode":"hud","role":"omp.hud.todo","phases":[{"id":"p1","title":"Step 3","items":[
+                {"id":"1","text":"Done item","status":"done"},
+                {"id":"2","text":"\#(longTask)","status":"active"}
+              ]}]}}
+            ]},
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        view.workingDirectoryProvider = { "/Users/chris/src/cterm" }
+        let window = makeOffscreenWindow(width: 960, height: 220, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_hud_activity_long_no_overlap", view: view, window: window)
+
+        func findAll<T: NSView>(_ type: T.Type, in root: NSView) -> [T] {
+            var out: [T] = []
+            if let v = root as? T { out.append(v) }
+            for sub in root.subviews { out.append(contentsOf: findAll(type, in: sub)) }
+            return out
+        }
+        let labels = findAll(NSTextField.self, in: view.dockContainer)
+        let statusLbl = try XCTUnwrap(labels.first { $0.stringValue.hasPrefix("Waiting for 3 background jobs") })
+        let stopLbl = try XCTUnwrap(labels.first { $0.stringValue == "Stop" })
+        let todoLbl = try XCTUnwrap(labels.first { $0.stringValue.hasPrefix("Wait for 3 agents") })
+        let statusRect = view.dockContainer.convert(statusLbl.bounds, from: statusLbl)
+        let stopRect = view.dockContainer.convert(stopLbl.bounds, from: stopLbl)
+        let todoRect = view.dockContainer.convert(todoLbl.bounds, from: todoLbl)
+        XCTAssertLessThanOrEqual(statusRect.maxX, stopRect.minX + 0.5, "working status must truncate before Stop")
+        XCTAssertLessThanOrEqual(stopRect.maxX, todoRect.minX + 0.5, "working row must not overlap todo pill")
+        XCTAssertLessThanOrEqual(todoRect.maxX, view.dockContainer.bounds.maxX + 0.5, "todo pill must stay inside dock")
+    }
+
     /// Composer dictation: idle shows a full mic button to the right of the input box (nothing in footer);
     /// active recording pins the waveform + clock + Stop block to the far right of the footer.
     func testComposerDictationIdleAndRecordingSnapshots() throws {

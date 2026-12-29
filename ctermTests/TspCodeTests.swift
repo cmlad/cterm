@@ -44,6 +44,22 @@ final class TspCodeTests: XCTestCase {
         XCTAssertLessThan(preview.frame.height, lineHeight * 6, "the long first line truncates instead of wrapping")
     }
 
+    func testEditablePasteChipWithExpansionRendersMultilinePreviewWithoutDuplicateIcon() {
+        let view = render([
+            ##"["add","chip","main",null,{"id":"chip","k":"card","p":{"role":"omp.composer.chip","kind":"paste","head":[{"t":"\uF15C #1","s":"strong"}],"expansion":"line one\nline two\nline three"},"c":[{"id":"chip/p","k":"text","p":{"spans":[{"t":"line one\nline two\nline three","s":"muted"}],"wrap":"none","lines":4}}]}]"##,
+        ], width: 600)
+        guard let chip = all(NSView.self, in: view).first(where: { $0.identifier?.rawValue == "tsp:chip" }) else {
+            return XCTFail("paste chip missing")
+        }
+        XCTAssertTrue(chip is TspInteractiveBox, "editable paste chip remains clickable")
+        XCTAssertTrue(all(NSImageView.self, in: chip).isEmpty, "must not add a second NSImageView icon beside headSpans' inline doc icon")
+        guard let preview = all(NSTextField.self, in: chip).first(where: { $0.stringValue.hasPrefix("line one") }) else {
+            return XCTFail("paste preview label missing")
+        }
+        XCTAssertFalse(preview.usesSingleLineMode, "multiline paste preview must not use single-line mode")
+        XCTAssertEqual(preview.stringValue, "line one\nline two\nline three")
+    }
+
     func testPastePreviewChipTakesHalfTheChipsRow() {
         let view = render([
             ##"["add","chips","main",null,{"id":"chips","k":"row","p":{"role":"omp.composer.chips"},"c":[{"id":"chip","k":"card","p":{"role":"omp.composer.chip","head":[{"t":"#1","s":"strong"}]},"c":[{"id":"chip/p","k":"text","p":{"spans":[{"t":"P1 only one line\r\nP2 another","s":"muted"}],"wrap":"none","lines":4}},{"id":"chip/n","k":"text","p":{"spans":[{"t":"+8 lines","s":"dim"}],"wrap":"none"}}]}]}]"##,
