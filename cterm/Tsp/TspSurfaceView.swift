@@ -327,6 +327,7 @@ final class TspSurfaceView: NSView {
         if let imageViewerKeyMonitor {
             NSEvent.removeMonitor(imageViewerKeyMonitor)
         }
+        agentUi.removeHudPopoverMonitors()
     }
 
     func installSelectionCopySupport() {
@@ -564,6 +565,7 @@ final class TspSurfaceView: NSView {
             nativeEditorView.unregisterDraggedTypes()
             stopClockTimer()
             stopNativeDictationClockTimer()
+            closeChecklistPopover()
             clearHoverState()
             pendingRenderWorkItem?.cancel()
             pendingRenderWorkItem = nil

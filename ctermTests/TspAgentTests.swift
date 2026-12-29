@@ -116,7 +116,7 @@ final class TspAgentTests: XCTestCase {
 
     @MainActor
     func testHudChecklistIsOnePillInTheActivityRowAndClickActivates() throws {
-        let (view, _) = makeView(#"""
+        let (view, session) = makeView(#"""
         ["add","act","dock",null,{"id":"act","k":"row","p":{"role":"omp.hud.activity","align":"center","gap":"sm"},"c":[
           {"id":"hud.todo","k":"checklist","p":{"mode":"hud","role":"omp.hud.todo","phases":[{"id":"p1","title":"Mail","items":[
             {"id":"1","text":"Trace the request","status":"done"},
@@ -126,6 +126,20 @@ final class TspAgentTests: XCTestCase {
           ]}]}}
         ]}]
         """#)
+        let window = NSWindow(
+            contentRect: NSRect(x: -20000, y: -20000, width: 900, height: 700),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = view
+        window.orderBack(nil)
+        view.layoutSubtreeIfNeeded()
+        defer {
+            view.closeChecklistPopover()
+            window.orderOut(nil)
+        }
+
         XCTAssertNotNil(label("Add new-mail notifications", in: view.dockContainer))
         XCTAssertNotNil(label("2/4", in: view.dockContainer))
         XCTAssertNil(label("Goldens", in: view.dockContainer), "the HUD shows only the current item")
@@ -133,7 +147,37 @@ final class TspAgentTests: XCTestCase {
         events.removeAll()
         try click("Add new-mail notifications", in: view.dockContainer)
         XCTAssertTrue(events.contains { $0.contains(#""ev":"activate""#) && $0.contains(#""item":"hud""#) })
-        view.agentUi.hudPopover?.close()
+        XCTAssertEqual(view.agentUi.hudPopover?.isShown, true)
+        XCTAssertEqual(view.agentUi.hudPopover?.behavior, .applicationDefined)
+        XCTAssertEqual(view.agentUi.hudPopoverNodeId, "hud.todo")
+
+        // A dock rebuild while open must keep the popover open in place without closing/reopening.
+        events.removeAll()
+        send(session, view, seq: 2, #"""
+        ["set","hud.todo",{"phases":[{"id":"p1","title":"Mail","items":[
+          {"id":"1","text":"Trace the request","status":"done"},
+          {"id":"2","text":"Diagnose the refusal","status":"done"},
+          {"id":"3","text":"Add new-mail notifications","status":"done"},
+          {"id":"4","text":"Goldens","status":"active"}
+        ]}]}]
+        """#)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(view.agentUi.hudPopover?.isShown, true)
+        XCTAssertEqual(view.agentUi.hudPopoverNodeId, "hud.todo")
+        XCTAssertFalse(
+            events.contains { $0.contains(#""ev":"activate""#) },
+            "rebuilding the dock must not close and re-activate the open HUD popover"
+        )
+        if let popoverView = view.agentUi.hudPopover?.contentViewController?.view {
+            XCTAssertNotNil(label("Goldens", in: popoverView))
+        }
+
+        // Clicking the pill a second time must hide the popover cleanly instead of flickering/reopening.
+        events.removeAll()
+        try click("Goldens", in: view.dockContainer)
+        XCTAssertEqual(view.agentUi.hudPopover?.isShown, false)
+        XCTAssertNil(view.agentUi.hudPopoverNodeId)
+        XCTAssertEqual(events.filter { $0.contains(#""ev":"activate""#) && $0.contains(#""item":"hud""#) }.count, 1)
     }
 
     @MainActor

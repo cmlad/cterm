@@ -64,7 +64,7 @@ final class TabBarView: NSView {
     private let serverLabel: NSTextField
     private let serverRouteIcon: NSImageView
     private let serverUpdateIcon: NSImageView
-    private static let serverIconSize: CGFloat = 13
+    private static let serverIconSize: CGFloat = 14
     private static let serverBadgeColor = NSColor(
         srgbRed: 0x88 / 255.0,
         green: 0x88 / 255.0,
@@ -156,12 +156,12 @@ final class TabBarView: NSView {
         serverLabel.lineBreakMode = .byClipping
         serverLabel.isHidden = true
         serverRouteIcon = ServerBadgeImageView()
-        serverRouteIcon.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
+        serverRouteIcon.symbolConfiguration = .init(pointSize: 11.5, weight: .semibold)
         serverRouteIcon.contentTintColor = Self.serverBadgeColor
         serverRouteIcon.imageScaling = .scaleProportionallyDown
         serverRouteIcon.isHidden = true
         serverUpdateIcon = ServerBadgeImageView()
-        serverUpdateIcon.symbolConfiguration = .init(pointSize: 10, weight: .regular)
+        serverUpdateIcon.symbolConfiguration = .init(pointSize: 10.5, weight: .regular)
         serverUpdateIcon.contentTintColor = Self.serverBadgeColor
         serverUpdateIcon.imageScaling = .scaleProportionallyDown
         serverUpdateIcon.image = NSImage(
@@ -294,7 +294,7 @@ final class TabBarView: NSView {
             )
             var cursorX = serverLabel.frame.maxX
             let iconSize = Self.serverIconSize
-            let iconY = floor((bounds.height - iconSize) / 2)
+            let iconY = floor((bounds.height - iconSize) / 2) - 1
             if !serverRouteIcon.isHidden {
                 serverRouteIcon.frame = NSRect(x: cursorX + 4, y: iconY, width: iconSize, height: iconSize)
                 cursorX = serverRouteIcon.frame.maxX

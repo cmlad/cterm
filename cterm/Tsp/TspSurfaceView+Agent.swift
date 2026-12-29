@@ -13,7 +13,26 @@ final class TspAgentUiState {
 
     var hudPopover: NSPopover?
     var hudPopoverNodeId: String?
+    weak var hudPopoverAnchor: NSView?
     var hudPopoverDelegate: TspPopoverCloseDelegate?
+    var hudPopoverMouseMonitor: Any?
+    var hudPopoverKeyMonitor: Any?
+    var hudPopoverAppResignObserver: NSObjectProtocol?
+
+    func removeHudPopoverMonitors() {
+        if let m = hudPopoverMouseMonitor {
+            NSEvent.removeMonitor(m)
+            hudPopoverMouseMonitor = nil
+        }
+        if let m = hudPopoverKeyMonitor {
+            NSEvent.removeMonitor(m)
+            hudPopoverKeyMonitor = nil
+        }
+        if let o = hudPopoverAppResignObserver {
+            NotificationCenter.default.removeObserver(o)
+            hudPopoverAppResignObserver = nil
+        }
+    }
 
     var toastSurfaceKey: String?
     /// Last shown `(text, sub, tone, ttl, action, label)` per toast node id.
@@ -1204,16 +1223,20 @@ extension TspSurfaceView {
         pill.onClick = { [weak self, weak pill] _ in
             guard let self, let pill else { return }
             if self.agentUi.hudPopover?.isShown == true && self.agentUi.hudPopoverNodeId == node.id {
-                self.agentUi.hudPopover?.performClose(nil)
+                self.closeChecklistPopover()
             } else {
                 self.session.sendActivate(surfaceId: surface.id, nodeId: node.id, item: .string("hud"))
                 self.showChecklistPopover(node, doc: doc, surface: surface, sans: sans, anchor: pill)
             }
         }
-        // A rebuild while the list is open re-anchors it on the fresh pill with fresh content.
+        // A rebuild while the list is open updates content and positioning in place without
+        // closing/reopening the popover (which is anchored to the persistent `dockContainer`).
         if agentUi.hudPopover?.isShown == true && agentUi.hudPopoverNodeId == node.id {
+            agentUi.hudPopoverAnchor = pill
             DispatchQueue.main.async { [weak self, weak pill] in
-                guard let self, let pill, pill.window != nil else { return }
+                guard let self, let pill, pill.window != nil,
+                      self.agentUi.hudPopover?.isShown == true,
+                      self.agentUi.hudPopoverNodeId == node.id else { return }
                 self.showChecklistPopover(node, doc: doc, surface: surface, sans: sans, anchor: pill)
             }
         }
@@ -1252,10 +1275,67 @@ extension TspSurfaceView {
         return controller
     }
 
+    func closeChecklistPopover() {
+        agentUi.removeHudPopoverMonitors()
+        if agentUi.hudPopover?.isShown == true {
+            agentUi.hudPopover?.close()
+        } else {
+            agentUi.hudPopoverNodeId = nil
+            agentUi.hudPopoverAnchor = nil
+        }
+    }
+
+    private func installHudPopoverMonitors() {
+        agentUi.removeHudPopoverMonitors()
+        agentUi.hudPopoverMouseMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            guard let self,
+                  let popover = self.agentUi.hudPopover,
+                  popover.isShown else { return event }
+            if let popoverWindow = popover.contentViewController?.view.window,
+               event.window === popoverWindow {
+                return event
+            }
+            if let anchor = self.agentUi.hudPopoverAnchor,
+               let anchorWindow = anchor.window,
+               event.window === anchorWindow {
+                let localPt = anchor.convert(event.locationInWindow, from: nil)
+                if anchor.bounds.contains(localPt) {
+                    // Let `pill.onClick` toggle the popover closed without a close-then-reopen flicker.
+                    return event
+                }
+            }
+            self.closeChecklistPopover()
+            return event
+        }
+        agentUi.hudPopoverKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self,
+                  let popover = self.agentUi.hudPopover,
+                  popover.isShown,
+                  event.keyCode == 0x35 else { return event } // Esc
+            let popoverWindow = popover.contentViewController?.view.window
+            guard event.window === self.window || event.window === popoverWindow else { return event }
+            self.closeChecklistPopover()
+            self.restoreAppropriateFirstResponder()
+            return nil
+        }
+        agentUi.hudPopoverAppResignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.closeChecklistPopover()
+            }
+        }
+    }
+
     func showChecklistPopover(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, anchor: NSView) {
         let popover = agentUi.hudPopover ?? {
             let created = NSPopover()
-            created.behavior = .transient
+            created.behavior = .applicationDefined
+            created.animates = false
             created.appearance = NSAppearance(named: .darkAqua)
             let delegate = TspPopoverCloseDelegate()
             created.delegate = delegate
@@ -1264,16 +1344,32 @@ extension TspSurfaceView {
             return created
         }()
         agentUi.hudPopoverDelegate?.onClose = { [weak self] in
-            guard let self, let id = self.agentUi.hudPopoverNodeId else { return }
+            guard let self else { return }
+            self.agentUi.removeHudPopoverMonitors()
+            self.agentUi.hudPopoverAnchor = nil
+            guard let id = self.agentUi.hudPopoverNodeId else { return }
             self.agentUi.hudPopoverNodeId = nil
             self.session.sendActivate(surfaceId: surface.id, nodeId: id, item: .string("hud"))
         }
         agentUi.hudPopoverNodeId = node.id
+        agentUi.hudPopoverAnchor = anchor
         let content = TspPalette.withSizeBump(0) { checklistPopoverContent(node, doc: doc, sans: sans) }
         popover.contentViewController = content
         popover.contentSize = content.preferredContentSize
-        guard anchor.window != nil else { return }
-        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: anchor.isFlipped ? .minY : .maxY)
+        guard anchor.window != nil, dockContainer.window != nil else { return }
+        let anchorRect = dockContainer.convert(anchor.bounds, from: anchor)
+        if popover.isShown {
+            if !anchorRect.isEmpty {
+                popover.positioningRect = anchorRect
+            }
+        } else {
+            popover.show(
+                relativeTo: anchorRect,
+                of: dockContainer,
+                preferredEdge: dockContainer.isFlipped ? .minY : .maxY
+            )
+            installHudPopoverMonitors()
+        }
     }
 
     /// The activity line: the working row flexes on the left, the todo pill hugs its content on the right.
@@ -1858,7 +1954,7 @@ extension TspSurfaceView {
     /// already present when a surface (re)opens are recorded without popping up.
     func reconcileToasts(surface: TspSurface, doc: TspDocument, sans: Bool) {
         if let popoverId = agentUi.hudPopoverNodeId, doc.node(popoverId) == nil {
-            agentUi.hudPopover?.close()
+            closeChecklistPopover()
         }
         let surfaceKey = "\(surface.id)#\(surface.incarnation)"
         let quiet = agentUi.toastSurfaceKey != surfaceKey
