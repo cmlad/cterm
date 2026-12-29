@@ -850,7 +850,13 @@ extension MuxServer {
         // Request the screen boundary before inserting into `paneSubscribers` so pre-capture
         // live events are ignored and post-capture live events flow strictly after the screen.
         pane.controlSubscribeBoundary(includeScreen: true) { [weak self, weak candidate, weak pane] result in
-            guard let self, let candidate, !candidate.closed else { return }
+            guard let self else { return }
+            guard let candidate, !candidate.closed else {
+                // Holder armed ptyOutputEnabled at capture; turn it back off if no subscribers remain.
+                self.panePtyOutputEnabled[paneID] = true
+                self.syncPtyOutputSubscription(for: paneID)
+                return
+            }
             guard let pane, self.panes[paneID] === pane else {
                 self.sendControlError(requestID: requestID, code: "notFound", message: "pane not found", to: candidate)
                 return
@@ -881,8 +887,11 @@ extension MuxServer {
                 }
                 self.paneSubscribers[paneID, default: []].insert(ObjectIdentifier(candidate))
                 candidate.subscribedPanes.insert(paneID)
-                self.syncPtyOutputSubscription(for: paneID)
+                // Holder already armed ptyOutputEnabled at the exact capture boundary.
+                self.panePtyOutputEnabled[paneID] = true
             case .failure(let error):
+                self.panePtyOutputEnabled.removeValue(forKey: paneID)
+                self.syncPtyOutputSubscription(for: paneID)
                 self.sendControlError(
                     requestID: requestID,
                     code: "subscribe",

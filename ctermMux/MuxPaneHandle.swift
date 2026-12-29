@@ -243,13 +243,12 @@ nonisolated final class MuxPaneStagingOperation: @unchecked Sendable {
     func cancel() {
         lock.lock()
         cancelled = true
-        let fd = connectedFD
-        lock.unlock()
-        // Unblock any in-flight poll/recv/send on the staging thread WITHOUT closing the FD;
-        // the staging thread remains the sole owner responsible for closing `connectedFD`.
-        if fd >= 0 {
-            _ = shutdown(fd, Int32(SHUT_RDWR))
+        // Hold `lock` across `shutdown` so `takeFD()` cannot hand off and close the FD
+        // concurrently (preventing `shutdown` on a recycled descriptor).
+        if connectedFD >= 0 {
+            _ = shutdown(connectedFD, Int32(SHUT_RDWR))
         }
+        lock.unlock()
     }
 
     fileprivate var isCancelled: Bool {
@@ -361,6 +360,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
         let kind: MuxHolderTspKind
         let hasTspState: Bool
         let chatSurfaceInfo: MuxHolderChatSurfaceInfo?
+        let clearChatSurface: Bool?
         var payload: Data
     }
 
@@ -446,8 +446,8 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
     private var pendingSubscribeBoundaries: [UUID: (Result<SubscribeBoundaryResult, Error>) -> Void] = [:]
     private var pendingSnapshots: [UUID: (Result<SnapshotResult, Error>) -> Void] = [:]
     private var pendingLegacyTspNext: [UUID: (Result<MuxTspApplied?, Error>) -> Void] = [:]
-    private var pendingLazyHeaders: [UUID: (Result<(updates: [MuxTspApplied], chatSurfaceID: String?, chatIncarnation: UInt64?, addedSentBlobIDs: [String]), Error>) -> Void] = [:]
-    private var pendingLazyChildren: [UUID: (Result<(updates: [MuxTspApplied], encodedBytes: Int, addedSentBlobIDs: [String])?, Error>) -> Void] = [:]
+    private var pendingLazyHeaders: [UUID: (Result<(updates: [MuxTspApplied], chatSurfaceID: String?, chatIncarnation: UInt64?, addedSentBlobIDs: [String], capturedThroughSequence: UInt64?), Error>) -> Void] = [:]
+    private var pendingLazyChildren: [UUID: (Result<(updates: [MuxTspApplied], encodedBytes: Int, addedSentBlobIDs: [String], capturedThroughSequence: UInt64?)?, Error>) -> Void] = [:]
     private var pendingLazyBlobs: [UUID: (Result<(updates: [MuxTspApplied], addedSentBlobIDs: [String]), Error>) -> Void] = [:]
     private var pendingTopLevelChildIDs: [UUID: (Result<String?, Error>) -> Void] = [:]
     private var pendingSearches: [UUID: (Result<(total: Int, hits: [MuxTspSearchHit]), Error>) -> Void] = [:]
@@ -538,6 +538,15 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
             retainAfterExit: retainAfterExit
         )
         DispatchQueue.global(qos: .userInitiated).async {
+            // Never spawn or send `.terminate` against an already-active holder socket (e.g. pane ID reuse).
+            if case .connected(let existingFD) = HolderBlockingIO.connect(path: socketPath) {
+                close(existingFD)
+                queue.async {
+                    completion(.failure(HandleError.stageFailed("pane holder socket is already active")))
+                }
+                return
+            }
+
             var spawnedPID: pid_t = 0
             let spawnErr = cterm_spawn_detached_mux_holder(executablePath, socketPath, &spawnedPID)
             guard spawnErr == 0 else {
@@ -595,6 +604,16 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
             let hello: HolderBlockingIO.HelloResponse
             switch helloResult {
             case .success(let response):
+                if response.staged {
+                    // Connected to an already-staged holder (race with an existing live pane);
+                    // close without terminating it.
+                    let fd = operation.takeFD()
+                    if fd >= 0 { close(fd) }
+                    queue.async {
+                        completion(.failure(HandleError.stageFailed("pane holder is already staged")))
+                    }
+                    return
+                }
                 hello = response
             case .failure(let error):
                 let fd = operation.takeFD()
@@ -889,7 +908,6 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
         replayPrePublishTo: ((Data) -> Void)? = nil,
         onComplete: (() -> Void)? = nil
     ) {
-        published = true
         let requestID = UUID()
         pendingPrePublish[requestID] = (replay: replayPrePublishTo, onComplete: onComplete)
         sendCommand(.publish(requestID: requestID, replayPrePublish: replayPrePublishTo != nil))
@@ -1050,7 +1068,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
 
     func tspLazyRestoreHeader(
         sentBlobIDs: Set<String>,
-        completion: @escaping (Result<(updates: [MuxTspApplied], chatSurfaceID: String?, chatIncarnation: UInt64?, addedSentBlobIDs: [String]), Error>) -> Void
+        completion: @escaping (Result<(updates: [MuxTspApplied], chatSurfaceID: String?, chatIncarnation: UInt64?, addedSentBlobIDs: [String], capturedThroughSequence: UInt64?), Error>) -> Void
     ) {
         guard linkState == .connected else {
             completion(.failure(HandleError.disconnected))
@@ -1067,7 +1085,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
         childID: String,
         beforeID: String?,
         sentBlobIDs: Set<String>,
-        completion: @escaping (Result<(updates: [MuxTspApplied], encodedBytes: Int, addedSentBlobIDs: [String])?, Error>) -> Void
+        completion: @escaping (Result<(updates: [MuxTspApplied], encodedBytes: Int, addedSentBlobIDs: [String], capturedThroughSequence: UInt64?)?, Error>) -> Void
     ) {
         guard linkState == .connected else {
             completion(.failure(HandleError.disconnected))
@@ -1525,6 +1543,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
             }
 
         case .publishAck(let requestID):
+            published = true
             if let entry = pendingPrePublish.removeValue(forKey: requestID) {
                 entry.onComplete?()
             }
@@ -1622,13 +1641,13 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
                 pendingClipboard[requestID] = assembly
             }
 
-        case .tspAppliedChunk(let transferID, let chunk, let kind, let newHasTsp, let newChatInfo):
+        case .tspAppliedChunk(let transferID, let chunk, let kind, let newHasTsp, let newChatInfo, let clearChat):
             if chunk.offset == 0 && chunk.final {
-                if let newHasTsp {
-                    hasTspState = newHasTsp
-                    tspChatSurfaceInfo = newChatInfo.map {
-                        ($0.surfaceID, $0.incarnation, $0.mainChildIDs)
-                    }
+                if let newHasTsp { hasTspState = newHasTsp }
+                if clearChat == true {
+                    tspChatSurfaceInfo = nil
+                } else if let newChatInfo {
+                    tspChatSurfaceInfo = (newChatInfo.surfaceID, newChatInfo.incarnation, newChatInfo.mainChildIDs)
                 }
                 onTspApplied?(chunk, kind ?? .other)
                 return
@@ -1643,6 +1662,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
                     kind: kind ?? .other,
                     hasTspState: newHasTsp ?? hasTspState,
                     chatSurfaceInfo: newChatInfo,
+                    clearChatSurface: clearChat,
                     payload: chunk.payload
                 )
             } else {
@@ -1662,8 +1682,10 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
                     full.payload = assembly.payload
                     full.removedBlobIDs = chunk.removedBlobIDs
                     hasTspState = assembly.hasTspState
-                    tspChatSurfaceInfo = assembly.chatSurfaceInfo.map {
-                        ($0.surfaceID, $0.incarnation, $0.mainChildIDs)
+                    if assembly.clearChatSurface == true {
+                        tspChatSurfaceInfo = nil
+                    } else if let info = assembly.chatSurfaceInfo {
+                        tspChatSurfaceInfo = (info.surfaceID, info.incarnation, info.mainChildIDs)
                     }
                     onTspApplied?(full, assembly.kind)
                 } else {
@@ -1822,25 +1844,27 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
             }
             pendingLazyTransfers[requestID] = transfer
 
-        case .tspLazyRestoreHeaderDone(let requestID, let chatSurfaceID, let chatIncarnation, let added):
+        case .tspLazyRestoreHeaderDone(let requestID, let chatSurfaceID, let chatIncarnation, let added, let capturedSeq):
             let updates = pendingLazyTransfers.removeValue(forKey: requestID)?.completed ?? []
             if let completion = pendingLazyHeaders.removeValue(forKey: requestID) {
                 completion(.success((
                     updates: updates,
                     chatSurfaceID: chatSurfaceID,
                     chatIncarnation: chatIncarnation,
-                    addedSentBlobIDs: added
+                    addedSentBlobIDs: added,
+                    capturedThroughSequence: capturedSeq
                 )))
             }
 
-        case .tspLazyRestoreMainChildDone(let requestID, let found, let encodedBytes, let added):
+        case .tspLazyRestoreMainChildDone(let requestID, let found, let encodedBytes, let added, let capturedSeq):
             let updates = pendingLazyTransfers.removeValue(forKey: requestID)?.completed ?? []
             if let completion = pendingLazyChildren.removeValue(forKey: requestID) {
                 if found {
                     completion(.success((
                         updates: updates,
                         encodedBytes: encodedBytes,
-                        addedSentBlobIDs: added
+                        addedSentBlobIDs: added,
+                        capturedThroughSequence: capturedSeq
                     )))
                 } else {
                     completion(.success(nil))

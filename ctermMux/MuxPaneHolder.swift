@@ -33,7 +33,13 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
     }
 
     private enum TspTransferTarget {
-        case live(transferID: UUID, kind: MuxHolderTspKind, hasTspState: Bool, chatSurfaceInfo: MuxHolderChatSurfaceInfo?)
+        case live(
+            transferID: UUID,
+            kind: MuxHolderTspKind,
+            hasTspState: Bool,
+            chatSurfaceInfo: MuxHolderChatSurfaceInfo?,
+            clearChatSurface: Bool?
+        )
         case snapshot(snapshotID: UUID)
         case lazy(requestID: UUID)
     }
@@ -130,6 +136,10 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
     private var lastReportedAwaitingOutput = false
     private var lastReportedOutputSeq: UInt64 = 0
     private var lastReportedMetadata: MuxProcessMetadata?
+    private var lastReportedChatInfo: MuxHolderChatSurfaceInfo?
+    private var lastTspUpdateSequence: UInt64 = 0
+    private var boundSocketDev: dev_t = 0
+    private var boundSocketIno: ino_t = 0
     private var legacyRestoreIterators: [UUID: AnyIterator<MuxTspApplied>] = [:]
 
     init(socketPath: String) {
@@ -152,20 +162,11 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
 
     private func openListener() throws {
         try MuxEndpoint.validateSocketPath(socketPath)
-        _ = unlink(socketPath)
-        let fd = socket(AF_UNIX, holderStreamSocketType, 0)
-        guard fd >= 0 else {
-            throw MuxServer.ServerError.socket(errno)
-        }
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-        let flags = fcntl(fd, F_GETFL)
-        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
 
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(socketPath.utf8CString)
         guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
-            close(fd)
             throw MuxProtocolError.invalidEndpoint("holder socket path is too long")
         }
         withUnsafeMutablePointer(to: &address.sun_path) { pointer in
@@ -175,6 +176,39 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         }
         let pathOffset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path) ?? MemoryLayout<sa_family_t>.size
         let length = socklen_t(pathOffset + bytes.count)
+
+        // Never replace a live listener at `socketPath`; only unlink confirmed-dead ECONNREFUSED sockets.
+        var existingStat = stat()
+        if lstat(socketPath, &existingStat) == 0 {
+            guard (existingStat.st_mode & S_IFMT) == S_IFSOCK else {
+                throw MuxServer.ServerError.endpoint("holder socket path exists and is not a socket: \(socketPath)")
+            }
+            let probeFD = socket(AF_UNIX, holderStreamSocketType, 0)
+            if probeFD >= 0 {
+                defer { close(probeFD) }
+                let rc = withUnsafePointer(to: address) { pointer in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        connect(probeFD, $0, length)
+                    }
+                }
+                if rc == 0 || errno != ECONNREFUSED {
+                    throw MuxServer.ServerError.endpoint("holder socket is already active: \(socketPath)")
+                }
+            }
+            guard unlink(socketPath) == 0 || errno == ENOENT else {
+                throw MuxServer.ServerError.socket(errno)
+            }
+        } else if errno != ENOENT {
+            throw MuxServer.ServerError.socket(errno)
+        }
+
+        let fd = socket(AF_UNIX, holderStreamSocketType, 0)
+        guard fd >= 0 else {
+            throw MuxServer.ServerError.socket(errno)
+        }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        let flags = fcntl(fd, F_GETFL)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
 
         let oldMask = umask(0o177)
         let bound = withUnsafePointer(to: address) { pointer in
@@ -189,10 +223,15 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             throw MuxServer.ServerError.socket(bindErr)
         }
         _ = chmod(socketPath, 0o600)
+        var boundStat = stat()
+        if lstat(socketPath, &boundStat) == 0 {
+            boundSocketDev = boundStat.st_dev
+            boundSocketIno = boundStat.st_ino
+        }
         guard listen(fd, 8) == 0 else {
             let err = errno
             close(fd)
-            _ = unlink(socketPath)
+            unlinkOwnedSocket()
             throw MuxServer.ServerError.socket(err)
         }
 
@@ -450,14 +489,15 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
                     )
                     let event: MuxHolderEvent
                     switch target {
-                    case .live(let transferID, let kind, let hasTsp, let chatInfo):
+                    case .live(let transferID, let kind, let hasTsp, let chatInfo, let clearChat):
                         let isFirst = payloadOffset == 0
                         event = .tspAppliedChunk(
                             transferID: transferID,
                             update: chunkUpdate,
                             kind: isFirst ? kind : nil,
                             hasTspState: isFirst ? hasTsp : nil,
-                            chatSurfaceInfo: isFirst ? chatInfo : nil
+                            chatSurfaceInfo: isFirst ? chatInfo : nil,
+                            clearChatSurface: isFirst ? clearChat : nil
                         )
                     case .snapshot(let snapshotID):
                         event = .snapshotTspChunk(snapshotID: snapshotID, update: chunkUpdate, done: false)
@@ -1009,6 +1049,9 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             state: makeState(pane),
             hasScreen: hasScreen
         ), to: conn)
+        // Arm raw PTY forwarding at the exact capture boundary so bytes emitted between
+        // screen capture and coordinator reply are never lost.
+        ptyOutputEnabled = true
     }
 
     private func handleRequestSnapshot(
@@ -1108,13 +1151,15 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
                 requestID: requestID,
                 chatSurfaceID: nil,
                 chatIncarnation: nil,
-                addedSentBlobIDs: []
+                addedSentBlobIDs: [],
+                capturedThroughSequence: lastTspUpdateSequence
             ), to: conn)
             return
         }
         let initial = Set(sentBlobIDs)
         var sent = initial
         let header = pane.tspLazyRestoreHeader(sentBlobIDs: &sent)
+        let capturedSeq = lastTspUpdateSequence
         enqueueLazyUpdates(
             header.updates,
             requestID: requestID,
@@ -1122,7 +1167,8 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
                 requestID: requestID,
                 chatSurfaceID: header.chatSurfaceID,
                 chatIncarnation: header.chatIncarnation,
-                addedSentBlobIDs: Array(sent.subtracting(initial))
+                addedSentBlobIDs: Array(sent.subtracting(initial)),
+                capturedThroughSequence: capturedSeq
             ),
             to: conn
         )
@@ -1142,12 +1188,14 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
                 requestID: requestID,
                 found: false,
                 encodedBytes: 0,
-                addedSentBlobIDs: []
+                addedSentBlobIDs: [],
+                capturedThroughSequence: lastTspUpdateSequence
             ), to: conn)
             return
         }
         let initial = Set(sentBlobIDs)
         var sent = initial
+        let capturedSeq = lastTspUpdateSequence
         guard let child = pane.tspLazyRestoreMainChild(
             surfaceID: surfaceID,
             incarnation: incarnation,
@@ -1159,7 +1207,8 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
                 requestID: requestID,
                 found: false,
                 encodedBytes: 0,
-                addedSentBlobIDs: []
+                addedSentBlobIDs: [],
+                capturedThroughSequence: capturedSeq
             ), to: conn)
             return
         }
@@ -1170,7 +1219,8 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
                 requestID: requestID,
                 found: true,
                 encodedBytes: child.encodedBytes,
-                addedSentBlobIDs: Array(sent.subtracting(initial))
+                addedSentBlobIDs: Array(sent.subtracting(initial)),
+                capturedThroughSequence: capturedSeq
             ),
             to: conn
         )
@@ -1260,17 +1310,23 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         }
         pane.onTspAppliedWithDelivery = { [weak self] update, appliedKind in
             guard let self, let pane = self.pane else { return false }
+            self.lastTspUpdateSequence = max(self.lastTspUpdateSequence, update.updateSequence)
             guard let conn = self.activeConnection else { return false }
             let transferID = UUID()
             let kind = MuxHolderTspKind(appliedKind)
             let hasTsp = pane.hasTspState
-            let chatInfo = self.makeChatSurfaceInfo(pane)
+            let currentChatInfo = self.makeChatSurfaceInfo(pane)
+            let chatChanged = currentChatInfo != self.lastReportedChatInfo
+            if chatChanged {
+                self.lastReportedChatInfo = currentChatInfo
+            }
             self.enqueuePending(.tspTransfer(
                 target: .live(
                     transferID: transferID,
                     kind: kind,
                     hasTspState: hasTsp,
-                    chatSurfaceInfo: chatInfo
+                    chatSurfaceInfo: chatChanged ? currentChatInfo : nil,
+                    clearChatSurface: (chatChanged && currentChatInfo == nil) ? true : nil
                 ),
                 updates: [update],
                 updateIndex: 0,
@@ -1368,6 +1424,7 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         lastReportedAwaitingOutput = pane.awaitingOutputAfterInput
         lastReportedOutputSeq = pane.outputSequence
         lastReportedMetadata = pane.metadata
+        lastReportedChatInfo = makeChatSurfaceInfo(pane)
     }
 
     private func pushStateDeltasIfChanged(_ pane: MuxPane) {
@@ -1423,10 +1480,22 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         }
     }
 
+    private func unlinkOwnedSocket() {
+        guard boundSocketIno != 0 else { return }
+        var st = stat()
+        if lstat(socketPath, &st) == 0,
+           st.st_dev == boundSocketDev,
+           st.st_ino == boundSocketIno {
+            _ = unlink(socketPath)
+        }
+        boundSocketDev = 0
+        boundSocketIno = 0
+    }
+
     private func finishExit() {
         guard !finished else { return }
         finished = true
-        _ = unlink(socketPath)
+        unlinkOwnedSocket()
         stopped.signal()
     }
 }

@@ -2723,9 +2723,14 @@ final class MuxTests: XCTestCase {
             ["add", "t1", "main", None, {"id": "t1", "k": "card", "c": [{"id": "t1/m", "k": "md", "p": {"text": "SURVIVED_RESTART_TSP"}}]}]
         ]
         send_tsp("f;" + json.dumps({"sf": "chat", "s": 1, "ops": ops}, separators=(",", ":")))
+        seq = 2
         for i in range(1, 51):
             sys.stdout.write(f"LINE_{i:04d}\\r\\n")
             sys.stdout.flush()
+            if i % 10 == 0:
+                add_op = [["add", f"t_{i}", "main", None, {"id": f"t_{i}", "k": "card", "c": [{"id": f"t_{i}/m", "k": "md", "p": {"text": f"TSP_STEP_{i}"}}]}]]
+                send_tsp("f;" + json.dumps({"sf": "chat", "s": seq, "ops": add_op}, separators=(",", ":")))
+                seq += 1
             time.sleep(0.03)
         sys.stdout.write("STREAM_DONE\\r\\n")
         sys.stdout.flush()
@@ -2825,7 +2830,8 @@ final class MuxTests: XCTestCase {
 
         try sendAll(try MuxFrameEncoder.control(.attach(kind: .resume, token: tokenA)), fd: fd2)
         var resumedManifest: MuxWorkspaceManifest?
-        var sawTspPayload = false
+        let mirror = TspSession(role: .mirror) { _ in }
+        var tspTransfers: [String: Data] = [:]
         var resumedBootstrapped = Set<MuxPaneID>()
         _ = try receiveMessages(fd: fd2, decoder: &dec2) { msg in
             switch msg {
@@ -2834,20 +2840,38 @@ final class MuxTests: XCTestCase {
             case .paneBootstrapEnd(let id, let gen):
                 try? sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: id, generation: gen)), fd: fd2)
                 resumedBootstrapped.insert(id)
-            case .tspApplied(let u):
-                if u.paneID == pane1, String(decoding: u.payload, as: UTF8.self).contains("SURVIVED_RESTART_TSP") {
-                    sawTspPayload = true
+            case .tspApplied(let u) where u.paneID == pane1:
+                let key = "\(u.paneID.rawValue.uuidString):\(u.updateSequence)"
+                var buf = tspTransfers[key, default: Data()]
+                if buf.count == u.offset {
+                    buf.append(u.payload)
+                    if u.final {
+                        tspTransfers.removeValue(forKey: key)
+                        mirror.handleAppliedPayload(TspAppliedUpdate(
+                            payload: buf, surfaceID: u.surfaceID, incarnation: u.incarnation,
+                            producerSequence: u.producerSequence, updateSequence: u.updateSequence,
+                            transient: u.transient, reset: u.reset == true,
+                            removedBlobIDs: u.removedBlobIDs ?? [], lazyHeader: u.lazyHeader == true
+                        ))
+                    } else {
+                        tspTransfers[key] = buf
+                    }
                 }
             default:
                 break
             }
-            return resumedBootstrapped.count == 4 && sawTspPayload
+            let hasFinalStep = mirror.activeSurface?.document.node("t_50/m")?.props["text"]?.stringValue == "TSP_STEP_50"
+            return resumedBootstrapped.count == 4 && hasFinalStep
         }
 
         let manifestAfter = try XCTUnwrap(resumedManifest)
         XCTAssertEqual(Set(manifestAfter.paneIDs), Set([pane1, pane2, quickPane, preRestartSplit]))
         XCTAssertTrue(manifestAfter.windows.contains { $0.isQuickOmp == true }, "Quick OMP window must survive restart")
-        XCTAssertTrue(sawTspPayload, "TSP document must be restored after coordinator restart")
+        XCTAssertEqual(
+            mirror.activeSurface?.document.node("t_50/m")?.props["text"]?.stringValue,
+            "TSP_STEP_50",
+            "active TSP producer must continue mutating state across coordinator restart"
+        )
 
         // 5. Wait for STREAM_DONE and verify zero output gaps or duplicates in scrollback.
         let (ctrlFD, ctrlDec0) = try openControlConnection(socketPath: socketPath)
@@ -3161,6 +3185,25 @@ final class MuxTests: XCTestCase {
             if case .controlListResult(let id, let m, _) = $0, id == listMissing { return m.paneIDs.isEmpty }
             return false
         })
+        // Attempting to reuse unadopted live `pane1`'s ID must fail cleanly without clobbering
+        // the running holder's socket!
+        let reqReusePane1 = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
+            requestID: reqReusePane1, windowID: nil, title: "ReusePane1",
+            launch: .init(paneID: pane1, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+            focus: false, subscribe: false, ephemeral: false
+        )), fd: ctrlMissing)
+        let reuseMsgs = try receiveMessages(fd: ctrlMissing, decoder: &decMissing) {
+            if case .controlError(let id, _) = $0 { return id == reqReusePane1 }
+            if case .controlCreateResult(let id, _, _, _) = $0 { return id == reqReusePane1 }
+            return false
+        }
+        XCTAssertTrue(reuseMsgs.contains {
+            if case .controlError(let id, _) = $0 { return id == reqReusePane1 }
+            return false
+        }, "reusing an active holder's pane ID must be rejected without clobbering it")
+        XCTAssertNotNil(holderProcessCommand(forSocketPath: holder1Socket), "pane1 holder must survive failed ID reuse")
+
         // Create a pane under the new missing-state workspace (writing a valid state.json with a
         // new workspaceInstance that omits pane1), then restart AGAIN: unadopted pane1 MUST survive!
         let newAfterMissing = MuxPaneID()

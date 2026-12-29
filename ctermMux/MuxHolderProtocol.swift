@@ -261,7 +261,8 @@ nonisolated enum MuxHolderEvent: Codable, Sendable {
         update: MuxTspApplied,
         kind: MuxHolderTspKind?,
         hasTspState: Bool?,
-        chatSurfaceInfo: MuxHolderChatSurfaceInfo?
+        chatSurfaceInfo: MuxHolderChatSurfaceInfo?,
+        clearChatSurface: Bool?
     )
 
     // Snapshot handoff (with SCM_RIGHTS checkpoint FD attached to snapshotBoundary when hasCheckpointFD == true)
@@ -297,13 +298,15 @@ nonisolated enum MuxHolderEvent: Codable, Sendable {
         requestID: UUID,
         chatSurfaceID: String?,
         chatIncarnation: UInt64?,
-        addedSentBlobIDs: [String]
+        addedSentBlobIDs: [String],
+        capturedThroughSequence: UInt64?
     )
     case tspLazyRestoreMainChildDone(
         requestID: UUID,
         found: Bool,
         encodedBytes: Int,
-        addedSentBlobIDs: [String]
+        addedSentBlobIDs: [String],
+        capturedThroughSequence: UInt64?
     )
     case tspLazyBlobUpdatesDone(requestID: UUID, addedSentBlobIDs: [String])
     case tspTopLevelMainChildIDResult(requestID: UUID, childID: String?)

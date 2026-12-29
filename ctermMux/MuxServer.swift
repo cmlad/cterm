@@ -137,6 +137,13 @@ nonisolated final class MuxServer: @unchecked Sendable {
             pendingLiveBytes = 0
         }
 
+        func dropPendingLiveUpdates(through capturedSeq: UInt64) {
+            lastLiveUpdateSequence = max(lastLiveUpdateSequence, capturedSeq)
+            guard !pendingLiveUpdates.isEmpty else { return }
+            pendingLiveUpdates.removeAll { $0.0.updateSequence <= capturedSeq }
+            pendingLiveBytes = pendingLiveUpdates.reduce(0) { $0 + $1.0.payload.count }
+        }
+
         func matches(surfaceID: String?, incarnation: UInt64?) -> Bool {
             chatSurfaceID != nil && chatSurfaceID == surfaceID && chatIncarnation == incarnation
         }
@@ -274,7 +281,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
     private var clientsByOriginatorID: [UInt64: Client] = [:]
     private var paneFocusedState: [MuxPaneID: Bool] = [:]
     private var paneVisibleState: [MuxPaneID: Bool] = [:]
-    private var panePtyOutputEnabled: [MuxPaneID: Bool] = [:]
+    var panePtyOutputEnabled: [MuxPaneID: Bool] = [:]
     private var hasAttached = false
     var shuttingDown = false
     private var startupTimer: DispatchSourceTimer?
@@ -1185,17 +1192,20 @@ nonisolated final class MuxServer: @unchecked Sendable {
         pane.requestSnapshot(snapshotID: snapshotID, includeLegacyTsp: includeLegacyTsp) { [weak self, weak candidate, weak pane] result in
             guard let self, let candidate else {
                 if case .success(let snap) = result, snap.checkpointFD >= 0 { close(snap.checkpointFD) }
+                if includeLegacyTsp { pane?.cancelLegacyTsp(snapshotID: snapshotID) }
                 return
             }
             guard !candidate.closed,
                   candidate.pendingSnapshot?.snapshotID == snapshotID,
                   candidate.pendingSnapshot?.paneID == id else {
                 if case .success(let snap) = result, snap.checkpointFD >= 0 { close(snap.checkpointFD) }
+                if includeLegacyTsp { pane?.cancelLegacyTsp(snapshotID: snapshotID) }
                 return
             }
             candidate.pendingSnapshot = nil
             guard let pane, self.panes[id] === pane else {
                 if case .success(let snap) = result, snap.checkpointFD >= 0 { close(snap.checkpointFD) }
+                if includeLegacyTsp { pane?.cancelLegacyTsp(snapshotID: snapshotID) }
                 candidate.pendingPanes.remove(id)
                 self.startNextBootstrap(for: candidate)
                 self.finishAttachIfReady(candidate)
@@ -1299,7 +1309,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
     private func restartBootstrapAfterContinuation(for paneID: MuxPaneID) {
         guard panes[paneID] != nil else { return }
         for gui in Array(guiClients.values) where gui.attached && !gui.closed {
-            if gui.pendingSnapshot?.paneID == paneID {
+            if let pending = gui.pendingSnapshot, pending.paneID == paneID {
+                if !gui.supportsTspWindow {
+                    panes[paneID]?.cancelLegacyTsp(snapshotID: pending.snapshotID)
+                }
                 gui.pendingSnapshot = nil
             }
             if let spool = gui.activeSpool, spool.paneID == paneID {
@@ -1517,7 +1530,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
     @discardableResult
     private func retireBootstrap(for paneID: MuxPaneID, from candidate: Client) -> Bool {
         let wasPendingSnap = candidate.pendingSnapshot?.paneID == paneID
-        if wasPendingSnap {
+        if wasPendingSnap, let pending = candidate.pendingSnapshot {
+            if !candidate.supportsTspWindow {
+                panes[paneID]?.cancelLegacyTsp(snapshotID: pending.snapshotID)
+            }
             candidate.pendingSnapshot = nil
         }
         let wasSpool = candidate.activeSpool?.paneID == paneID
@@ -1694,6 +1710,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
         }
         pane.onHolderReconnected = { [weak self, weak pane] paneID in
             guard let self, let pane, self.panes[paneID] === pane else { return }
+            if !pane.published {
+                pane.publish()
+            }
             if let focused = self.paneFocusedState[paneID] {
                 pane.setFocus(focused)
             }
@@ -2148,6 +2167,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
                     }
                     state.sentBlobIDs.formUnion(child.addedSentBlobIDs)
                     state.loadedChildIDs.insert(childID)
+                    if let capturedSeq = child.capturedThroughSequence {
+                        state.dropPendingLiveUpdates(through: capturedSeq)
+                    }
                     guard self.sendLazyTspUnit(paneID: paneID, updates: child.updates, to: candidate) else {
                         state.inFlightRPC = false
                         return
@@ -2331,6 +2353,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 state.chatIncarnation = header.chatIncarnation
                 state.loadedChildIDs.removeAll()
                 state.stale = nil
+                if let capturedSeq = header.capturedThroughSequence {
+                    state.dropPendingLiveUpdates(through: capturedSeq)
+                }
                 var updatedTransfer = state.activeTransfer ?? transfer
                 updatedTransfer.needsHeader = false
                 let hasChildren = pane.tspChatSurfaceInfo?.mainChildIDs.isEmpty == false
@@ -2387,6 +2412,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
             }
             state.sentBlobIDs.formUnion(child.addedSentBlobIDs)
             state.loadedChildIDs.insert(childID)
+            if let capturedSeq = child.capturedThroughSequence {
+                state.dropPendingLiveUpdates(through: capturedSeq)
+            }
             var updatedTransfer = state.activeTransfer ?? transfer
             updatedTransfer.bytesSent += child.encodedBytes
             updatedTransfer.childrenSent += 1
@@ -2766,7 +2794,12 @@ nonisolated final class MuxServer: @unchecked Sendable {
         candidate.closed = true
         clientsByOriginatorID.removeValue(forKey: candidate.inputOriginatorID)
         candidate.discardLazyTspStates()
-        candidate.pendingSnapshot = nil
+        if let pending = candidate.pendingSnapshot {
+            if !candidate.supportsTspWindow {
+                panes[pending.paneID]?.cancelLegacyTsp(snapshotID: pending.snapshotID)
+            }
+            candidate.pendingSnapshot = nil
+        }
         handshakingClients.removeValue(forKey: candidate.fd)
         candidate.handshakeTimer?.cancel(); candidate.handshakeTimer = nil
         candidate.closeTimer?.cancel(); candidate.closeTimer = nil
