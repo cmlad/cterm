@@ -1701,19 +1701,35 @@ extension TspSurfaceView {
         let row = NSStackView()
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
-        row.alignment = .centerY
+        row.alignment = .top
         row.spacing = 8
         row.edgeInsets = NSEdgeInsets(top: 2, left: 0, bottom: 0, right: 0)
+        row.setClippingResistancePriority(.init(1), for: .horizontal)
+        var hasFlexibleChild = false
         for cid in node.children {
             guard let child = doc.node(cid), hasVisibleContent(child, in: doc) else { continue }
             let cv = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            let isFlexible = (child.kind == "text" && child.props["wrap"]?.stringValue == "word")
+                || (child.kind == "row" && child.props["wrap"]?.boolValue == true)
+                || (child.props["grow"]?.numberValue ?? 0) > 0
+            if isFlexible {
+                cv.setContentHuggingPriority(.init(1), for: .horizontal)
+                cv.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+                hasFlexibleChild = true
+            } else {
+                cv.setContentHuggingPriority(.required, for: .horizontal)
+                cv.setContentCompressionResistancePriority(.required, for: .horizontal)
+            }
             row.addArrangedSubview(cv)
         }
-        let trailing = NSView()
-        trailing.translatesAutoresizingMaskIntoConstraints = false
-        trailing.setContentHuggingPriority(.init(1), for: .horizontal)
-        trailing.heightAnchor.constraint(equalToConstant: 1).isActive = true
-        row.addArrangedSubview(trailing)
+        if !hasFlexibleChild {
+            let trailing = NSView()
+            trailing.translatesAutoresizingMaskIntoConstraints = false
+            trailing.setContentHuggingPriority(.init(1), for: .horizontal)
+            trailing.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+            trailing.heightAnchor.constraint(equalToConstant: 1).isActive = true
+            row.addArrangedSubview(trailing)
+        }
         return row
     }
 

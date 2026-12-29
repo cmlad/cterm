@@ -1702,7 +1702,7 @@ extension TspSurfaceView {
         }
         // 6. Cost / usage
         if let usageNode {
-            let usageText = plainText(of: usageNode)
+            let usageText = TspTextFormatter.formatCostUsageText(plainText(of: usageNode))
             if !usageText.isEmpty {
                 let usageAttrs: [NSAttributedString.Key: Any] = [
                     .font: TspPalette.bodyFont(sans: sans, size: 13.5),
@@ -1715,7 +1715,7 @@ extension TspSurfaceView {
                 if isBuildingDock && !usageNode.id.isEmpty {
                     dockTextUpdaters[usageNode.id] = { [weak self, weak usageLbl] updatedNode in
                         guard let self, let usageLbl else { return }
-                        let next = self.plainText(of: updatedNode)
+                        let next = TspTextFormatter.formatCostUsageText(self.plainText(of: updatedNode))
                         if usageLbl.stringValue != next {
                             usageLbl.attributedStringValue = NSAttributedString(string: next, attributes: usageAttrs)
                         }
@@ -1980,7 +1980,7 @@ extension TspSurfaceView {
             let itemView: NSView
             var isPaddedIcon = false
             if child.kind == "text" {
-                let text = plainText(of: child)
+                let text = TspTextFormatter.formatCostUsageText(plainText(of: child))
                 guard !text.isEmpty else { continue }
                 let isSeparator = text == "·" || text == "•"
                 let lbl = makeLabel(NSAttributedString(string: text, attributes: [

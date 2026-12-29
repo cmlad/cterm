@@ -1053,8 +1053,10 @@ private struct TspIosComposerCardView: View {
                 }
 
                 if let usageNode {
-                    let usageText = TspIosPalette.normalizeCurrencyGlyphs(
-                        TspIosNodeView.plainText(of: usageNode).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let usageText = TspTextFormatter.formatCostUsageText(
+                        TspIosPalette.normalizeCurrencyGlyphs(
+                            TspIosNodeView.plainText(of: usageNode).trimmingCharacters(in: .whitespacesAndNewlines)
+                        )
                     )
                     if !usageText.isEmpty {
                         Text(usageText)
@@ -1546,7 +1548,7 @@ struct TspIosTurnMetaRowView: View {
             ForEach(children, id: \.id) { child in
                 let clickAction = child.props["actions"]?["click"]?.stringValue ?? child.props["action"]?.stringValue
                 if child.kind == "text" {
-                    let text = child.props["text"]?.textValue ?? ""
+                    let text = TspTextFormatter.formatCostUsageText(child.props["text"]?.textValue ?? "")
                     if !text.isEmpty {
                         if let clickAction, !clickAction.isEmpty {
                             Button {

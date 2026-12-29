@@ -2513,6 +2513,10 @@ final class UiSnapshotTests: XCTestCase {
                           {"id":"u/q/p2/w0/p","k":"text","p":{"role":"omp.usage.pct","spans":[{"t":"79%","s":"mono"},{"t":" left","s":"dim"}]}}
                         ]}
                       ]}
+                    ]},
+                    {"id":"u/q/fn","k":"row","p":{"role":"omp.usage.footnote","gap":"md","align":"center"},"c":[
+                      {"id":"u/q/fn/l","k":"text","p":{"spans":[{"t":"Untouched","s":"dim"}]}},
+                      {"id":"u/q/fn/v","k":"text","p":{"wrap":"word","spans":[{"t":"xAI Grok OAuth"}]}}
                     ]}
                   ]},
                   {"id":"u/act","k":"col","p":{"role":"omp.usage.activity"},"c":[
@@ -2566,6 +2570,9 @@ final class UiSnapshotTests: XCTestCase {
         let heatmaps = descendants.compactMap { $0 as? TspHeatmapChartView }
         XCTAssertEqual(heatmaps.count, 2, "full heatmap + inline legend heatmap")
         XCTAssertTrue(heatmaps.allSatisfy { $0.frame.width > 40 && $0.frame.height >= 10 })
+        let fnVal = try XCTUnwrap(descendants.first { $0.identifier?.rawValue == "tsp:u/q/fn/v" })
+        XCTAssertGreaterThan(fnVal.frame.width, 120, "wrapping footnote text must expand across remaining row width instead of stacking 1 glyph per line")
+        XCTAssertLessThan(fnVal.frame.height, 30, "short untouched provider list must stay on a single line")
     }
 
     /// User prompt cards ending in a multiline markdown/text label must have optically balanced top

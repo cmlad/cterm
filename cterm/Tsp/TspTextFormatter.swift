@@ -2661,4 +2661,32 @@ extension TspTextFormatter {
             }
         }
     }
+
+    /// Formats currency delta costs such as `$24.77(+100.15)` as `$24.77(+$100.15)`.
+    static func formatCostUsageText(_ raw: String) -> String {
+        guard raw.contains("(+"),
+              raw.contains("$") || raw.unicodeScalars.contains(where: { $0.value == 0xF067A || $0.value == 0xF155 })
+        else {
+            return raw
+        }
+        var out = ""
+        out.reserveCapacity(raw.utf8.count + 2)
+        var i = raw.startIndex
+        while i < raw.endIndex {
+            if raw[i] == "(" {
+                let plusIdx = raw.index(after: i)
+                if plusIdx < raw.endIndex, raw[plusIdx] == "+" {
+                    let digitIdx = raw.index(after: plusIdx)
+                    if digitIdx < raw.endIndex, raw[digitIdx].isASCII, raw[digitIdx].isNumber {
+                        out.append("(+$")
+                        i = digitIdx
+                        continue
+                    }
+                }
+            }
+            out.append(raw[i])
+            i = raw.index(after: i)
+        }
+        return out
+    }
 }

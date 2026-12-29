@@ -5179,5 +5179,66 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertLessThanOrEqual(spread, 0.5, "Working row elements must share vertical ink center (spread=\(spread)pt): \(mids)")
     }
 
+    func testFormatCostUsageText() {
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("$24.77(+100.15)"), "$24.77(+$100.15)")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("$24.77 (+100.15)"), "$24.77 (+$100.15)")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("$24.77(+$100.15)"), "$24.77(+$100.15)")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("<$0.01(+0.05)"), "<$0.01(+$0.05)")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("$0.42"), "$0.42")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("42(+5)"), "42(+5)")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("\u{F067A} 24.77(+100.15)"), "\u{F067A} 24.77(+$100.15)")
+    }
+
+    @MainActor
+    func testComposerUsageFormatsDeltaCostAndLiveUpdates() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col","c":[]}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+              ]},
+              {"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+                {"id":"bar/u","k":"text","p":{"role":"omp.composer.usage","text":"$24.77(+100.15)"}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 800, height: 400),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TspSurfaceView(session: session)
+        view.frame = window.contentView!.bounds
+        window.contentView?.addSubview(view)
+        view.renderNow()
+
+        func findLabel(_ text: String, in root: NSView) -> NSTextField? {
+            if let lbl = root as? NSTextField, lbl.stringValue == text { return lbl }
+            for sub in root.subviews { if let hit = findLabel(text, in: sub) { return hit } }
+            return nil
+        }
+
+        XCTAssertNotNil(findLabel("$24.77(+$100.15)", in: view))
+
+        let patch = #"""
+        f;{"sf":"s:1","s":2,"ops":[
+          ["set","bar/u",{"text":"$25.00(+101.20)"}]
+        ]}
+        """#
+        session.handleApcPayload(Data(patch.utf8))
+        view.renderNow()
+        XCTAssertNotNil(findLabel("$25.00(+$101.20)", in: view))
+    }
+
 }
 
