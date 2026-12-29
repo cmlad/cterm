@@ -129,16 +129,17 @@ nonisolated final class MuxServer: @unchecked Sendable {
         var inFlightRPC = false
         var pendingLiveUpdates: [(MuxTspApplied, MuxHolderTspKind)] = []
         var pendingLiveBytes = 0
+        var childCapturedThroughSequence: [String: UInt64] = [:]
 
         func bumpEpoch() {
             epoch &+= 1
             inFlightRPC = false
             pendingLiveUpdates.removeAll(keepingCapacity: false)
             pendingLiveBytes = 0
+            childCapturedThroughSequence.removeAll(keepingCapacity: false)
         }
 
         func dropPendingLiveUpdates(through capturedSeq: UInt64) {
-            lastLiveUpdateSequence = max(lastLiveUpdateSequence, capturedSeq)
             guard !pendingLiveUpdates.isEmpty else { return }
             pendingLiveUpdates.removeAll { $0.0.updateSequence <= capturedSeq }
             pendingLiveBytes = pendingLiveUpdates.reduce(0) { $0 + $1.0.payload.count }
@@ -282,6 +283,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
     private var paneFocusedState: [MuxPaneID: Bool] = [:]
     private var paneVisibleState: [MuxPaneID: Bool] = [:]
     var panePtyOutputEnabled: [MuxPaneID: Bool] = [:]
+    var pendingScreenSubscribes: [MuxPaneID: Int] = [:]
     private var hasAttached = false
     var shuttingDown = false
     private var startupTimer: DispatchSourceTimer?
@@ -934,7 +936,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
             panePtyOutputEnabled.removeValue(forKey: paneID)
             return
         }
-        let needed = !(paneSubscribers[paneID]?.isEmpty ?? true)
+        let needed = !(paneSubscribers[paneID]?.isEmpty ?? true) || (pendingScreenSubscribes[paneID] ?? 0) > 0
         if panePtyOutputEnabled[paneID] != needed {
             panePtyOutputEnabled[paneID] = needed
             pane.setPtyOutputEnabled(needed)
@@ -1498,6 +1500,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                         revision: self.manifestRevision
                     ), to: candidate)
                 }
+                var activeGUIs: [Client] = []
                 for gui in Array(self.guiClients.values) where gui.attached && !gui.closed {
                     if gui !== candidate {
                         if gui.supportsWorkspaceSync {
@@ -1514,13 +1517,18 @@ nonisolated final class MuxServer: @unchecked Sendable {
                         gui.pendingPanes.formUnion(created)
                         gui.bootstrapQueue.append(contentsOf: created)
                     }
+                    activeGUIs.append(gui)
+                }
+                // Publish before requesting GUI snapshots so `.publish` precedes `.requestSnapshot`
+                // on the holder's FIFO command stream (preventing pre-publish output gaps).
+                for pane in stagedPanes {
+                    pane.publish()
+                }
+                for gui in activeGUIs where !gui.closed {
                     self.startNextBootstrap(for: gui)
                     if retiredClients.contains(ObjectIdentifier(gui)) {
                         self.finishAttachIfReady(gui)
                     }
-                }
-                for pane in stagedPanes {
-                    pane.publish()
                 }
                 self.scheduleIdleExitIfNeeded()
             }
@@ -2119,17 +2127,50 @@ nonisolated final class MuxServer: @unchecked Sendable {
 
         let childIDs = chat.mainChildIDs
         let windowStart = state.windowStart(in: childIDs)
+        var allTargetChildren = Set<String>()
         var resolvedTargetChildren = Set<String>()
         var remainingTargets = targets.count
 
-        let afterTargetsResolved: () -> Void = { [weak self, weak candidate, weak pane, weak state] in
+        let finishOrDeduplicate: (MuxTspWindow?) -> Void = { [weak self, weak candidate, weak pane, weak state] window in
             guard let self, let candidate, let pane, let state,
+                  !candidate.closed,
+                  candidate.lazyTspStates[paneID] === state,
+                  state.epoch == epoch else { return }
+            if !allTargetChildren.isEmpty {
+                let alreadyCaptured = allTargetChildren.filter { cid in
+                    if let cap = state.childCapturedThroughSequence[cid] {
+                        return update.updateSequence <= cap
+                    }
+                    return false
+                }
+                if !alreadyCaptured.isEmpty {
+                    if alreadyCaptured.count == allTargetChildren.count && additions.isEmpty {
+                        // Every target child snapshot already reflects this update; skip duplicate replay.
+                        if let window { self.sendLazyTspWindow(window, to: candidate) }
+                        state.inFlightRPC = false
+                        self.drainPendingLiveTsp(paneID: paneID, pane: pane, state: state, to: candidate)
+                        self.drainLazyTransfers(for: candidate)
+                        return
+                    }
+                    // Mixed frame straddling captured and non-captured targets: trigger clean resync.
+                    state.inFlightRPC = false
+                    self.markLazyTspOverflow(paneID: paneID, for: candidate)
+                    self.syncAggregatedVisibility(for: paneID)
+                    self.drainLazyTransfers(for: candidate)
+                    return
+                }
+            }
+            finishWithBlobs(window)
+        }
+
+        let afterTargetsResolved: () -> Void = { [weak self, weak candidate, weak state] in
+            guard let self, let candidate, let state,
                   !candidate.closed,
                   candidate.lazyTspStates[paneID] === state,
                   state.epoch == epoch else { return }
             guard !resolvedTargetChildren.isEmpty,
                   let first = childIDs[..<windowStart].firstIndex(where: resolvedTargetChildren.contains) else {
-                finishWithBlobs(nil)
+                finishOrDeduplicate(nil)
                 return
             }
             var indices = Array((first..<windowStart).reversed())
@@ -2141,7 +2182,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                     let window = state.activeTransfer == nil
                         ? state.window(paneID: paneID, olderCount: first)
                         : nil
-                    finishWithBlobs(window)
+                    finishOrDeduplicate(window)
                     return
                 }
                 let index = indices.removeFirst()
@@ -2168,7 +2209,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
                     state.sentBlobIDs.formUnion(child.addedSentBlobIDs)
                     state.loadedChildIDs.insert(childID)
                     if let capturedSeq = child.capturedThroughSequence {
-                        state.dropPendingLiveUpdates(through: capturedSeq)
+                        state.childCapturedThroughSequence[childID] = max(
+                            state.childCapturedThroughSequence[childID] ?? 0,
+                            capturedSeq
+                        )
                     }
                     guard self.sendLazyTspUnit(paneID: paneID, updates: child.updates, to: candidate) else {
                         state.inFlightRPC = false
@@ -2190,8 +2234,11 @@ nonisolated final class MuxServer: @unchecked Sendable {
                       !candidate.closed,
                       candidate.lazyTspStates[paneID] === state,
                       state.epoch == epoch else { return }
-                if case .success(let childID?) = result, !state.loadedChildIDs.contains(childID) {
-                    resolvedTargetChildren.insert(childID)
+                if case .success(let childID?) = result {
+                    allTargetChildren.insert(childID)
+                    if !state.loadedChildIDs.contains(childID) {
+                        resolvedTargetChildren.insert(childID)
+                    }
                 }
                 remainingTargets -= 1
                 if remainingTargets == 0 {
@@ -2352,6 +2399,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 state.chatSurfaceID = header.chatSurfaceID
                 state.chatIncarnation = header.chatIncarnation
                 state.loadedChildIDs.removeAll()
+                state.childCapturedThroughSequence.removeAll()
                 state.stale = nil
                 if let capturedSeq = header.capturedThroughSequence {
                     state.dropPendingLiveUpdates(through: capturedSeq)
@@ -2413,7 +2461,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
             state.sentBlobIDs.formUnion(child.addedSentBlobIDs)
             state.loadedChildIDs.insert(childID)
             if let capturedSeq = child.capturedThroughSequence {
-                state.dropPendingLiveUpdates(through: capturedSeq)
+                state.childCapturedThroughSequence[childID] = max(
+                    state.childCapturedThroughSequence[childID] ?? 0,
+                    capturedSeq
+                )
             }
             var updatedTransfer = state.activeTransfer ?? transfer
             updatedTransfer.bytesSent += child.encodedBytes

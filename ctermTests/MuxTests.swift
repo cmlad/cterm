@@ -2459,11 +2459,20 @@ final class MuxTests: XCTestCase {
         loadMsgs.forEach(applyMsg)
         let win1 = try XCTUnwrap(loadedWindow)
         XCTAssertEqual(win1.olderCount, 2, "Only turn-0 and turn-1 should remain unloaded after loading through turn-2")
+        // Wait for the live tail append (turn-30) if it hasn't arrived yet — it must NEVER be
+        // dropped by the concurrent history restore!
+        if !mirrorSurface.document.mainChildIDs.contains("turn-30") {
+            _ = try receiveMessages(fd: lazyFD, decoder: &lazyDec) { msg in
+                applyMsg(msg)
+                return mirrorSurface.document.mainChildIDs.contains("turn-30")
+            }
+        }
         let loadedIDs = mirrorSurface.document.mainChildIDs
         XCTAssertEqual(loadedIDs.first, "turn-2", "Oldest loaded turn must be turn-2")
         XCTAssertTrue(loadedIDs.contains("turn-29"))
-        // Verify contiguous ordering turn-2 .. turn-29 (plus optional live turn-30 at tail).
-        for idx in 0..<28 {
+        XCTAssertEqual(loadedIDs.last, "turn-30", "Live tail mutation turn-30 must be delivered alongside history load")
+        // Verify contiguous ordering turn-2 .. turn-30.
+        for idx in 0..<29 {
             XCTAssertEqual(loadedIDs[idx], "turn-\(idx + 2)")
         }
     }

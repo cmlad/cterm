@@ -43,11 +43,13 @@ private enum HolderBlockingIO {
         case failed(Int32)
     }
 
-    static func connect(path: String) -> ConnectOutcome {
+    static func connect(path: String, deadline: DispatchTime = .now() + .seconds(2)) -> ConnectOutcome {
         let fd = socket(AF_UNIX, handleStreamSocketType, 0)
         guard fd >= 0 else { return .failed(errno) }
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         handleDisableSigPipe(fd)
+        let flags = fcntl(fd, F_GETFL)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
 
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
@@ -69,11 +71,45 @@ private enum HolderBlockingIO {
             }
         }
         if rc == 0 {
-            let flags = fcntl(fd, F_GETFL)
-            if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
             return .connected(fd)
         }
         let err = errno
+        if err == EINPROGRESS || err == EAGAIN {
+            while true {
+                let remaining = remainingMs(until: deadline)
+                guard remaining > 0 else {
+                    close(fd)
+                    return .failed(ETIMEDOUT)
+                }
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let ready = poll(&pfd, 1, remaining)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    let pollErr = errno
+                    close(fd)
+                    return .failed(pollErr)
+                }
+                if ready == 0 {
+                    close(fd)
+                    return .failed(ETIMEDOUT)
+                }
+                var soErr: Int32 = 0
+                var soLen = socklen_t(MemoryLayout<Int32>.size)
+                if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 {
+                    let gErr = errno
+                    close(fd)
+                    return .failed(gErr)
+                }
+                if soErr == 0 {
+                    return .connected(fd)
+                }
+                close(fd)
+                if soErr == ENOENT || soErr == ECONNREFUSED {
+                    return .dead(soErr)
+                }
+                return .failed(soErr)
+            }
+        }
         close(fd)
         if err == ENOENT || err == ECONNREFUSED {
             return .dead(err)
@@ -250,8 +286,17 @@ private enum HolderBlockingIO {
 
 nonisolated final class MuxPaneStagingOperation: @unchecked Sendable {
     private let lock = NSLock()
+    private let socketPath: String
+    private let endpointPath: String
     private var cancelled = false
+    private var handedOff = false
+    private var completedOnCoordinator = false
     private var connectedFD: Int32 = -1
+
+    init(socketPath: String, endpointPath: String) {
+        self.socketPath = socketPath
+        self.endpointPath = endpointPath
+    }
 
     func cancel() {
         lock.lock()
@@ -261,7 +306,18 @@ nonisolated final class MuxPaneStagingOperation: @unchecked Sendable {
         if connectedFD >= 0 {
             _ = shutdown(connectedFD, Int32(SHUT_RDWR))
         }
+        let needsDirectTerminate = handedOff && !completedOnCoordinator
         lock.unlock()
+        if needsDirectTerminate {
+            // Shutdown raced after `takeFD()` and before `queue.async` registered the handle;
+            // terminate the holder directly so it cannot leak.
+            if case .connected(let termFD) = HolderBlockingIO.connect(
+                path: socketPath,
+                deadline: .now() + .milliseconds(300)
+            ) {
+                HolderBlockingIO.performHelloTerminateAndClose(fd: termFD, endpointPath: endpointPath)
+            }
+        }
     }
 
     fileprivate var isCancelled: Bool {
@@ -287,7 +343,15 @@ nonisolated final class MuxPaneStagingOperation: @unchecked Sendable {
         defer { lock.unlock() }
         let fd = connectedFD
         connectedFD = -1
+        if fd >= 0 { handedOff = true }
         return fd
+    }
+
+    fileprivate func completeOnCoordinator() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        completedOnCoordinator = true
+        return !cancelled
     }
 }
 
@@ -538,7 +602,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
         queue: DispatchQueue,
         completion: @escaping @Sendable (Result<MuxPaneHandle, Error>) -> Void
     ) -> MuxPaneStagingOperation {
-        let operation = MuxPaneStagingOperation()
+        let operation = MuxPaneStagingOperation(socketPath: socketPath, endpointPath: endpointPath)
         let stageRequest = MuxHolderStageRequest(
             paneID: launch.paneID,
             endpointPath: endpointPath,
@@ -699,6 +763,11 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
                     queue: queue
                 )
                 queue.async {
+                    guard operation.completeOnCoordinator() else {
+                        handle.terminate()
+                        completion(.failure(HandleError.cancelled))
+                        return
+                    }
                     handle.attachSources()
                     completion(.success(handle))
                 }
@@ -933,15 +1002,24 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
             }
             return
         }
-        let chunks = MuxHolderFrameCodec.splitData(data)
-        for chunk in chunks {
-            let encoded: Data?
-            if queued {
-                encoded = try? MuxHolderFrameCodec.encodeRaw(tag: .inputQueued, bytes: chunk)
-            } else {
-                encoded = try? MuxHolderFrameCodec.encodeInput(originatorID: originatorID, bytes: chunk)
+        if !queued {
+            // Preserve atomic accept/reject per client frame: send unqueued input as one frame
+            // (every valid client `.paneInput` frame fits within `MuxLimits.frameBytes`).
+            guard data.count <= MuxLimits.frameBytes - 8 else {
+                if originatorID != 0 {
+                    onInputRejected?(id, originatorID, "backpressured")
+                }
+                return
             }
-            if let encoded { enqueueOutbound(encoded) }
+            if let encoded = try? MuxHolderFrameCodec.encodeInput(originatorID: originatorID, bytes: data) {
+                enqueueOutbound(encoded)
+            }
+            return
+        }
+        for chunk in MuxHolderFrameCodec.splitData(data) {
+            if let encoded = try? MuxHolderFrameCodec.encodeRaw(tag: .inputQueued, bytes: chunk) {
+                enqueueOutbound(encoded)
+            }
         }
     }
 
@@ -1439,7 +1517,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
                         self.linkState = .connected
                         self.attachSources()
                         self.onHolderReconnected?(self.id)
-                        if let status = self.exitedStatus, !self.exitEmitted {
+                        if let status = self.exitedStatus, self.published, !self.exitEmitted {
                             self.exitEmitted = true
                             self.onExit?(self.id, status)
                         }

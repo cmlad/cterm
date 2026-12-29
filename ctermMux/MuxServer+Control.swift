@@ -440,6 +440,7 @@ extension MuxServer {
             tabID: tabID,
             paneID: pane.id
         ), to: candidate)
+        var activeGUIs: [Client] = []
         for gui in Array(guiClients.values) where gui.attached && !gui.closed {
             send(
                 .workspaceSync(
@@ -451,12 +452,17 @@ extension MuxServer {
             )
             gui.pendingPanes.insert(pane.id)
             gui.bootstrapQueue.append(pane.id)
-            startNextBootstrap(for: gui)
+            activeGUIs.append(gui)
         }
+        // Publish before requesting GUI snapshots so `.publish` precedes `.requestSnapshot`
+        // on the holder's FIFO command stream.
         pane.publish(replayPrePublishTo: subscribe ? { [weak self, weak candidate] buffered in
             guard let self, let candidate, !candidate.closed else { return }
             self.queueLiveEvent(.display(pane.id, buffered), to: candidate)
         } : nil)
+        for gui in activeGUIs where !gui.closed {
+            startNextBootstrap(for: gui)
+        }
     }
 
     private func executeControlCreateTab(
@@ -847,17 +853,30 @@ extension MuxServer {
             }
             return
         }
+        // Track pending screen subscribe so a concurrent disconnect of another subscriber
+        // cannot send `.setPtyOutputEnabled(false)` while capture is in flight.
+        pendingScreenSubscribes[paneID, default: 0] += 1
+        func finishPendingScreenSubscribe() {
+            let remaining = (self.pendingScreenSubscribes[paneID] ?? 1) - 1
+            if remaining <= 0 {
+                self.pendingScreenSubscribes.removeValue(forKey: paneID)
+            } else {
+                self.pendingScreenSubscribes[paneID] = remaining
+            }
+        }
         // Request the screen boundary before inserting into `paneSubscribers` so pre-capture
         // live events are ignored and post-capture live events flow strictly after the screen.
         pane.controlSubscribeBoundary(includeScreen: true) { [weak self, weak candidate, weak pane] result in
             guard let self else { return }
             guard let candidate, !candidate.closed else {
+                finishPendingScreenSubscribe()
                 // Holder armed ptyOutputEnabled at capture; turn it back off if no subscribers remain.
                 self.panePtyOutputEnabled[paneID] = true
                 self.syncPtyOutputSubscription(for: paneID)
                 return
             }
             guard let pane, self.panes[paneID] === pane else {
+                finishPendingScreenSubscribe()
                 self.sendControlError(requestID: requestID, code: "notFound", message: "pane not found", to: candidate)
                 return
             }
@@ -887,9 +906,11 @@ extension MuxServer {
                 }
                 self.paneSubscribers[paneID, default: []].insert(ObjectIdentifier(candidate))
                 candidate.subscribedPanes.insert(paneID)
+                finishPendingScreenSubscribe()
                 // Holder already armed ptyOutputEnabled at the exact capture boundary.
                 self.panePtyOutputEnabled[paneID] = true
             case .failure(let error):
+                finishPendingScreenSubscribe()
                 self.panePtyOutputEnabled.removeValue(forKey: paneID)
                 self.syncPtyOutputSubscription(for: paneID)
                 self.sendControlError(

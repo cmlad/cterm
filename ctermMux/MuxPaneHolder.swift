@@ -187,6 +187,8 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             let probeFD = socket(AF_UNIX, holderStreamSocketType, 0)
             if probeFD >= 0 {
                 defer { close(probeFD) }
+                let probeFlags = fcntl(probeFD, F_GETFL)
+                if probeFlags >= 0 { _ = fcntl(probeFD, F_SETFL, probeFlags | O_NONBLOCK) }
                 let rc = withUnsafePointer(to: address) { pointer in
                     pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                         connect(probeFD, $0, length)
