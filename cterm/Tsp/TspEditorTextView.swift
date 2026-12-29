@@ -145,7 +145,7 @@ final class TspEditorTextView: NSTextView {
     /// Keys and pastes held until omp has applied every earlier edit, so they never overtake text.
     private var afterAckActions: [() -> Void] = []
     private static let pendingEditTimeoutSeconds: TimeInterval = 0.5
-    private static let maxPendingEditRetries = 3
+    private static let maxPendingEditRetries = 6
     private(set) var needsProgramResync: Bool = false
     private var selectionAnchor: Int?
     private var hasAppliedDecorAttributes = false
@@ -490,18 +490,22 @@ final class TspEditorTextView: NSTextView {
         let decorChanged = (decor != lastSyncedProgramDecor)
         let ghostChanged = (ghost != lastSyncedProgramGhost)
         // If omp cleared the editor (e.g. post-submit draft reset) while local text is non-empty,
-        // never let a stale earlier "" in pendingLocalExpectedTexts suppress the clear.
-        let programClearedEditor = text.isEmpty && !string.isEmpty && pendingLocalExpectedTexts.last != ""
+        // never let a stale earlier "" in pendingLocalExpectedTexts suppress the clear. Only treat
+        // empty text as a clear when omp actually transitioned from non-empty text; otherwise an
+        // unrelated dock/footer render while the first remote edit is still in flight wipes typing.
+        let programTextChanged = (text != previousProgramText)
+        let programClearedEditor = text.isEmpty
+            && !previousProgramText.isEmpty
+            && !string.isEmpty
+            && pendingLocalExpectedTexts.last != ""
         if programClearedEditor {
             dropPendingEdits()
         }
-        let localTextDiverged = !hasUnackedEdits && (string != text)
         let programChanged = nodeChanged
-            || (text != previousProgramText)
+            || programTextChanged
             || (clampedCursor != lastSyncedProgramCursor)
             || decorChanged
             || ghostChanged
-            || localTextDiverged
             || needsProgramResync
         guard programChanged else { return }
         guard !hasMarkedText() else {
@@ -512,9 +516,14 @@ final class TspEditorTextView: NSTextView {
         // Never clobber newer local keystrokes with an intermediate in-flight echo (or a
         // follow-up ghost/decor frame for an already-acked older text) from omp.
         if hasUnackedEdits {
-            if let matchIdx = pendingLocalExpectedTexts.firstIndex(of: text) {
-                pendingLocalExpectedTexts.removeFirst(matchIdx + 1)
+            if pendingLocalExpectedTexts.contains(text) {
+                // Any retries queued after this echo were sent against an older base `len` and
+                // will be rejected by omp; clear them and re-diff from `text` if local is ahead.
+                pendingLocalExpectedTexts.removeAll()
                 pendingEditRetries = 0
+                if string != text {
+                    hasUnsentLocalEdit = true
+                }
                 if hasUnackedEdits {
                     lastSyncedNodeId = nodeId
                     lastSyncedProgramText = text
@@ -523,11 +532,12 @@ final class TspEditorTextView: NSTextView {
                     lastSyncedProgramGhost = ghost
                     return
                 }
-            } else if !nodeChanged && text == previousProgramText {
+            } else if !nodeChanged && !programTextChanged {
                 return
             }
         }
 
+        let wasNeedsProgramResync = needsProgramResync
         needsProgramResync = false
         lastSyncedNodeId = nodeId
         lastSyncedProgramText = text
@@ -537,8 +547,10 @@ final class TspEditorTextView: NSTextView {
 
         let currentText = string
         let currentSel = selectedRange()
-        let textChanged = (currentText != text)
-        let cursorChanged = !(currentSel.length == 0 && currentSel.location == clampedCursor)
+        let allowTextOverwrite = nodeChanged || programTextChanged || wasNeedsProgramResync
+        let textChanged = allowTextOverwrite && (currentText != text)
+        let cursorChanged = (textChanged || currentText == text)
+            && !(currentSel.length == 0 && currentSel.location == clampedCursor)
         let localDecorChanged = (activeDecor != decor)
         let localGhostChanged = (ghostText != ghost)
 
@@ -891,7 +903,13 @@ final class TspEditorTextView: NSTextView {
         } else {
             pendingLocalExpectedTexts.append(updatedText)
             armPendingEditTimeout()
-            onEdit?(sf, id, from, to, replacement, newCursor, beforeLen)
+            let base = lastSyncedProgramText as NSString
+            if base.isEqual(to: string) {
+                onEdit?(sf, id, from, to, replacement, newCursor, beforeLen)
+            } else {
+                let span = Self.editSpan(from: base, to: updatedText as NSString)
+                onEdit?(sf, id, span.from, span.to, span.text, newCursor, base.length)
+            }
         }
         return true
     }
@@ -911,6 +929,9 @@ final class TspEditorTextView: NSTextView {
 
     /// Runs `action` once omp has applied every earlier local edit.
     func whenEditsAcknowledged(_ action: @escaping () -> Void) {
+        if !hasUnackedEdits && string != lastSyncedProgramText {
+            sendLocalEditSinceAck()
+        }
         if hasUnackedEdits || !afterAckActions.isEmpty {
             afterAckActions.append(action)
         } else {
@@ -983,7 +1004,6 @@ final class TspEditorTextView: NSTextView {
         guard !pendingLocalExpectedTexts.isEmpty else { return }
         guard pendingEditRetries < Self.maxPendingEditRetries else {
             dropPendingEdits()
-            needsProgramResync = true
             sendUnsentEditOrRunActions()
             return
         }

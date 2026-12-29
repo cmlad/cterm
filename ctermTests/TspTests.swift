@@ -3236,19 +3236,19 @@ f;{"sf":"s:1","s":1,"ops":[
         editor.onEdit = { _, _, _, _, _, _, _ in }
         editor.onForwardKey = { _ in }
 
-        // Type "check\n@foo"; omp has not echoed the edit yet.
-        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0)
-        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "check\n@foo"))
-        editor.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: "check\n@foo")
+        // Type "check\n@foo" after omp had already echoed "check\n@fo", leaving the last edit unacked.
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "check\n@fo", cursorUtf16: 9)
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 9, length: 0), replacementString: "o"))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 9, length: 0), with: "o")
         editor.didChangeText()
         XCTAssertEqual(editor.string, "check\n@foo")
 
         // Even WITHOUT pressing Return/Escape on editor (e.g. Escape+Enter arrived while focus was on terminal),
-        // omp clearing text to "" after submit MUST clear the editor despite the unacknowledged edit.
+        // omp transitioning from non-empty text to "" after submit MUST clear the editor despite the unacked edit.
         editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0)
         XCTAssertEqual(editor.string, "", "Post-submit empty text from omp must always clear the composer box")
 
-        // Also verify Escape + Return directly on editor clears pendingLocalExpectedTexts before omp's reset frame.
+        // Also verify Escape + Return directly on editor clears once omp echoes and resets to "".
         XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "line1\n@model"))
         editor.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: "line1\n@model")
         editor.didChangeText()
@@ -3264,8 +3264,69 @@ f;{"sf":"s:1","s":1,"ops":[
         ))
         editor.keyDown(with: escEvent)
         editor.keyDown(with: returnEvent)
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "line1\n@model", cursorUtf16: 12)
         editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0)
         XCTAssertEqual(editor.string, "", "Escape + Return submit must clear the composer box")
+    }
+
+    @MainActor
+    func testUnrelatedEmptyDockSyncDoesNotClearUnackedRemoteTyping() throws {
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+        var sentEdits: [(from: Int, to: Int, text: String, cursor: Int, len: Int)] = []
+        editor.onEdit = { _, _, from, to, text, cursor, len in
+            sentEdits.append((from, to, text, cursor, len))
+        }
+
+        // Empty composer; user starts typing over a high-latency remote link.
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0)
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "h"))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: "h")
+        editor.didChangeText()
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 1, length: 0), replacementString: "ello world"))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 1, length: 0), with: "ello world")
+        editor.didChangeText()
+        XCTAssertEqual(editor.string, "hello world")
+        XCTAssertEqual(sentEdits.count, 1)
+
+        // Before remote omp echoes "h", an unrelated dock/footer update re-syncs the editor with text "".
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0)
+        XCTAssertEqual(editor.string, "hello world", "Unrelated empty sync must not wipe unacked typing")
+
+        // Once remote omp echoes "h", the queued tail "ello world" is sent with len=1.
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "h", cursorUtf16: 1)
+        XCTAssertEqual(editor.string, "hello world")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(sentEdits.count, 2)
+        XCTAssertEqual(sentEdits[1].from, 1)
+        XCTAssertEqual(sentEdits[1].to, 1)
+        XCTAssertEqual(sentEdits[1].text, "ello world")
+        XCTAssertEqual(sentEdits[1].len, 1)
+
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "hello world", cursorUtf16: 11)
+        XCTAssertEqual(editor.string, "hello world")
+
+        // If a slow echo ("hello world!") arrives after a retry was already sent ("hello world!?"),
+        // clear the doomed retry and immediately send the diff ("?") against the new len instead of stalling.
+        sentEdits.removeAll()
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 11, length: 0), replacementString: "!"))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 11, length: 0), with: "!")
+        editor.didChangeText()
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 12, length: 0), replacementString: "?"))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 12, length: 0), with: "?")
+        editor.didChangeText()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+        XCTAssertEqual(sentEdits.count, 2, "Timeout should retry with combined diff from len=11")
+        XCTAssertEqual(sentEdits[1].len, 11)
+
+        // Slow echo of the first edit arrives; client immediately sends "?" with len=12.
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "hello world!", cursorUtf16: 12)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(editor.string, "hello world!?")
+        XCTAssertEqual(sentEdits.count, 3)
+        XCTAssertEqual(sentEdits[2].from, 12)
+        XCTAssertEqual(sentEdits[2].to, 12)
+        XCTAssertEqual(sentEdits[2].text, "?")
+        XCTAssertEqual(sentEdits[2].len, 12)
     }
 
     @MainActor
