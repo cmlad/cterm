@@ -483,6 +483,8 @@ struct ViewLayoutAuditResult: Sendable {
     let zeroSizeVisibleControls: [String]
     let clippedVisibleTexts: [String]
     let horizontalOverflows: [String]
+    let siblingOverlaps: [String]
+    let singleLineMultilineVoids: [String]
 
     var isClean: Bool {
         invalidFrames.isEmpty
@@ -490,6 +492,8 @@ struct ViewLayoutAuditResult: Sendable {
             && zeroSizeVisibleControls.isEmpty
             && clippedVisibleTexts.isEmpty
             && horizontalOverflows.isEmpty
+            && siblingOverlaps.isEmpty
+            && singleLineMultilineVoids.isEmpty
     }
 
     func toDictionary() -> [String: Any] {
@@ -502,6 +506,8 @@ struct ViewLayoutAuditResult: Sendable {
             "zero_size_visible_controls": zeroSizeVisibleControls,
             "clipped_visible_texts": clippedVisibleTexts,
             "horizontal_overflows": horizontalOverflows,
+            "sibling_overlaps": siblingOverlaps,
+            "single_line_multiline_voids": singleLineMultilineVoids,
         ]
     }
 }
@@ -519,6 +525,8 @@ enum ViewLayoutAudit {
         var zeroControls: [String] = []
         var clippedTexts: [String] = []
         var overflows: [String] = []
+        var siblingOverlaps: [String] = []
+        var singleLineVoids: [String] = []
 
         func describe(_ v: NSView) -> String {
             let name = String(describing: type(of: v))
@@ -546,6 +554,10 @@ enum ViewLayoutAudit {
                 if !trimmed.isEmpty {
                     if f.size.width <= 0.5 || f.size.height <= 0.5 {
                         zeroTexts.append("\(describe(view)) text=\"\(trimmed.prefix(30))\"")
+                    } else if !tf.isEditable,
+                              (tf.usesSingleLineMode || tf.maximumNumberOfLines == 1),
+                              (tf.stringValue.contains("\n") || tf.stringValue.contains("\r")) {
+                        singleLineVoids.append("\(describe(view)) single-line text contains newline: \"\(trimmed.prefix(30))\"")
                     } else if !tf.isEditable,
                               !tf.usesSingleLineMode,
                               tf.maximumNumberOfLines == 0,
@@ -604,6 +616,29 @@ enum ViewLayoutAudit {
                 }
             }
 
+            // Check sibling overlap & trailing overflow inside visible NSStackViews.
+            if let stack = view as? NSStackView, !nextSkipHorizontal, stack.bounds.width > 1, stack.bounds.height > 1 {
+                let visibleArranged = stack.arrangedSubviews.filter { sub in
+                    !sub.isHidden && sub.alphaValue > 0.001 && sub.layer?.isHidden != true
+                        && sub.frame.width > 0.5 && sub.frame.height > 0.5
+                }
+                if stack.orientation == .horizontal {
+                    var prevMaxX: CGFloat?
+                    var prevDesc = ""
+                    for sub in visibleArranged {
+                        let r = sub.convert(sub.bounds, to: stack)
+                        if let prev = prevMaxX, r.minX < prev - 1.5 {
+                            siblingOverlaps.append("\(prevDesc) overlaps \(describe(sub)) in \(describe(stack))")
+                        }
+                        if r.maxX > stack.bounds.maxX + overflowTolerance {
+                            siblingOverlaps.append("\(describe(sub)) overflows \(describe(stack)) trailing by \(Int((r.maxX - stack.bounds.maxX).rounded()))pt")
+                        }
+                        prevMaxX = r.maxX
+                        prevDesc = describe(sub)
+                    }
+                }
+            }
+
             for sub in view.subviews {
                 walk(sub, boundsRef: nextBoundsRef, skipHorizontal: nextSkipHorizontal)
             }
@@ -617,7 +652,9 @@ enum ViewLayoutAudit {
             zeroSizeVisibleTexts: zeroTexts,
             zeroSizeVisibleControls: zeroControls,
             clippedVisibleTexts: clippedTexts,
-            horizontalOverflows: overflows
+            horizontalOverflows: overflows,
+            siblingOverlaps: siblingOverlaps,
+            singleLineMultilineVoids: singleLineVoids
         )
     }
 }

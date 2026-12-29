@@ -173,7 +173,7 @@ enum TspTextFormatter {
                     att.image = img
                     let h = pt + 1
                     let w = img.size.height > 0 ? (img.size.width / img.size.height) * h : h
-                    att.bounds = CGRect(x: 0, y: font.descender + 0.5, width: w, height: h)
+                    att.bounds = CGRect(x: 0, y: TspPalette.centeredAttachmentY(height: h, font: font), width: w, height: h)
                     let attStr = NSMutableAttributedString(attachment: att)
                     if let bg = attributes[.backgroundColor] {
                         attStr.addAttribute(.backgroundColor, value: bg, range: NSRange(location: 0, length: attStr.length))
@@ -2427,7 +2427,7 @@ extension TspTextFormatter {
         let attachment = NSTextAttachment()
         attachment.image = image
         let font = TspPalette.bodyFont(sans: sans, size: size)
-        attachment.bounds = CGRect(x: 0, y: round((font.capHeight - height) / 2), width: width, height: height)
+        attachment.bounds = CGRect(x: 0, y: TspPalette.centeredAttachmentY(height: height, font: font), width: width, height: height)
         let chip = NSMutableAttributedString(attachment: attachment)
         let range = NSRange(location: 0, length: chip.length)
         chip.addAttribute(.tspToolTip, value: label, range: range)
@@ -2501,7 +2501,7 @@ extension TspTextFormatter {
         let attachment = NSTextAttachment()
         attachment.image = image
         let font = TspPalette.bodyFont(size: size)
-        attachment.bounds = CGRect(x: 0, y: round((font.capHeight - height) / 2), width: image.size.width, height: height)
+        attachment.bounds = CGRect(x: 0, y: TspPalette.centeredAttachmentY(height: height, font: font), width: image.size.width, height: height)
         let out = NSMutableAttributedString(attachment: attachment)
         out.addAttribute(.tspToolTip, value: "[INFERENCE]", range: NSRange(location: 0, length: out.length))
         return out

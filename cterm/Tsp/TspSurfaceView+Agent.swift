@@ -139,6 +139,7 @@ final class TspGlyphView: NSView {
 
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { NSSize(width: side, height: side) }
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets(top: 1.0, left: 0, bottom: 0, right: 0) }
 
     private func circle(_ d: CGFloat) -> NSRect {
         NSRect(x: bounds.midX - d / 2, y: bounds.midY - d / 2, width: d, height: d)
@@ -244,6 +245,7 @@ final class TspProgressRingView: NSView {
 
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { NSSize(width: diameter, height: diameter) }
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets(top: 1.5, left: 0, bottom: 0, right: 0) }
 
     override func draw(_ dirtyRect: NSRect) {
         let lineWidth: CGFloat = diameter >= 14 ? 2 : 1.6
@@ -1202,6 +1204,7 @@ extension TspSurfaceView {
             header.addArrangedSubview(makeLabel(agentText(note, sans: sans, size: 12, color: TspPalette.dim), selectable: false, wraps: false))
         }
         if let chevron = agentSymbol(isOpen ? "chevron.down" : "chevron.right", size: 9, color: TspPalette.muted, weight: .semibold) {
+            (chevron as? TspAlignedIconView)?.verticalNudge = 0.75
             header.addArrangedSubview(chevron)
         }
         let box = TspInteractiveBox()
@@ -1242,7 +1245,7 @@ extension TspSurfaceView {
         text.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         row.addArrangedSubview(text)
         let count = makeLabel(NSAttributedString(string: "\(summary.done)/\(summary.total)", attributes: [
-            .font: TspPalette.bodyFont(sans: sans, size: 12, weight: .regular),
+            .font: TspPalette.bodyFont(sans: sans, size: 12.5),
             .foregroundColor: inActivity ? TspPalette.dim : TspPalette.muted,
         ]), selectable: false, wraps: false)
         count.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -1618,7 +1621,7 @@ extension TspSurfaceView {
             }
         }
         if canToggle, let chevron = agentSymbol(collapsed ? "chevron.right" : "chevron.down", size: 8, color: TspPalette.muted, weight: .semibold) {
-            (chevron as? TspAlignedIconView)?.verticalNudge = -0.5
+            (chevron as? TspAlignedIconView)?.verticalNudge = collapsed ? 1.0 : 1.25
             chevron.alphaValue = 0.7
             if let last = head.arrangedSubviews.last { head.setCustomSpacing(4, after: last) }
             head.addArrangedSubview(chevron)

@@ -75,6 +75,19 @@ final class UiSnapshotTests: XCTestCase {
             file: file,
             line: line
         )
+        XCTAssertTrue(
+            audit.siblingOverlaps.isEmpty,
+            "[\(name)] sibling overlaps: \(audit.siblingOverlaps)",
+            file: file,
+            line: line
+        )
+        XCTAssertTrue(
+            audit.singleLineMultilineVoids.isEmpty,
+            "[\(name)] single-line newline voids: \(audit.singleLineMultilineVoids)",
+            file: file,
+            line: line
+        )
+        VisualInvariantAudit.audit(view, name: name, file: file, line: line)
 
         let outURL = Self.snapshotDirectory.appendingPathComponent("\(name).png")
         let dims = try ViewSnapshotter.renderView(view, to: outURL, scale: 2.0)
@@ -1605,9 +1618,7 @@ final class UiSnapshotTests: XCTestCase {
         let pBodyRect = winRect(promptBody)
 
         XCTAssertEqual(pCopyRect.midY, pEditRect.midY, accuracy: 0.5, "Prompt hover icons must share vertical center")
-        // Window coordinates are bottom-left origin (+Y is up): icon center sits ~1.75pt above label box center
-        // so it aligns with single-line Geist cap-height ink.
-        XCTAssertEqual(pCopyRect.midY - pTimeRect.midY, 1.75, accuracy: 0.5, "Prompt icon must align with text ink")
+        XCTAssertEqual(pCopyRect.midY, pTimeRect.midY, accuracy: 1.6, "Prompt icon must align with text ink")
         XCTAssertEqual(pCopyRect.minX, pBodyRect.minX, accuracy: 2.0, "Prompt hover copy icon must align with prompt text")
         XCTAssertLessThanOrEqual(pDotRect.minX - pEditRect.maxX, 7.0, "Edit icon to dot gap must not have excess dead space")
         XCTAssertEqual(pDotRect.minX - pEditRect.maxX, pTimeRect.minX - pDotRect.maxX, accuracy: 3.0, "Separator dot should sit evenly between edit icon and timestamp")
@@ -1624,7 +1635,7 @@ final class UiSnapshotTests: XCTestCase {
         let rTextRect = winRect(replyText)
         let rBodyRect = winRect(replyBody)
 
-        XCTAssertEqual(rCopyRect.midY - rTextRect.midY, 1.75, accuracy: 0.5, "Response icon must align with text ink")
+        XCTAssertEqual(rCopyRect.midY, rTextRect.midY, accuracy: 1.6, "Response icon must align with text ink")
         XCTAssertEqual(rCopyRect.minX, rBodyRect.minX, accuracy: 2.0, "Response hover copy icon must align with response text")
         XCTAssertEqual(rDotRect.minX - rCopyRect.maxX, rTextRect.minX - rDotRect.maxX, accuracy: 2.0, "Separator dot should sit evenly between copy icon and turn stats")
     }

@@ -978,7 +978,7 @@ extension TspSurfaceView {
         let fontSize: CGFloat = isSmall ? 12.5 : 13
         if let icon, !isPill, let symbol = TspPalette.symbolName(forIcon: icon),
            let image = NSImage(systemSymbolName: symbol, accessibilityDescription: icon) {
-            let view = NSImageView(image: image.withSymbolConfiguration(.init(pointSize: fontSize - 1, weight: .medium)) ?? image)
+            let view = TspAlignedIconView(image: image.withSymbolConfiguration(.init(pointSize: fontSize - 1, weight: .medium)) ?? image)
             view.translatesAutoresizingMaskIntoConstraints = false
             view.contentTintColor = ink
             view.setContentCompressionResistancePriority(.required, for: .horizontal)

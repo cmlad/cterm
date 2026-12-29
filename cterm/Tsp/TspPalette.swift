@@ -448,6 +448,12 @@ enum TspPalette {
         TspFont.monospacedDigitSystemFont(ofSize: size + sizeBump, weight: weight)
     }
 
+    /// Baseline-relative `bounds.origin.y` that centers an inline `NSTextAttachment` of `height`
+    /// vertically on `font`'s cap-height band (`capHeight / 2`).
+    static func centeredAttachmentY(height: CGFloat, font: TspFont) -> CGFloat {
+        (font.capHeight - height) / 2
+    }
+
     static func bodyParagraphStyle(lineSpacing: CGFloat = 3.5) -> NSParagraphStyle {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = lineSpacing

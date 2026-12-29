@@ -178,6 +178,27 @@ final class TspAgentTests: XCTestCase {
         XCTAssertEqual(view.agentUi.hudPopover?.isShown, false)
         XCTAssertNil(view.agentUi.hudPopoverNodeId)
         XCTAssertEqual(events.filter { $0.contains(#""ev":"activate""#) && $0.contains(#""item":"hud""#) }.count, 1)
+
+        // Re-open, then verify occlusion (e.g. tab switch) closes it cleanly without leaking monitors.
+        try click("Goldens", in: view.dockContainer)
+        XCTAssertEqual(view.agentUi.hudPopover?.isShown, true)
+        XCTAssertNotNil(view.agentUi.hudPopoverMouseMonitor)
+        XCTAssertNotNil(view.agentUi.hudPopoverKeyMonitor)
+        view.setOccluded(true)
+        XCTAssertEqual(view.agentUi.hudPopover?.isShown, false)
+        XCTAssertNil(view.agentUi.hudPopoverMouseMonitor)
+        XCTAssertNil(view.agentUi.hudPopoverKeyMonitor)
+        view.setOccluded(false)
+
+        // Verify HUD pill task text and count share identical font size/family and tail-ellipsis truncation.
+        let taskLbl = try XCTUnwrap(label("Goldens", in: view.dockContainer))
+        let countLbl = try XCTUnwrap(label("3/4", in: view.dockContainer))
+        let taskFont = taskLbl.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        let countFont = countLbl.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(taskFont?.pointSize, countFont?.pointSize)
+        XCTAssertEqual(taskFont?.fontName, countFont?.fontName)
+        let para = taskLbl.attributedStringValue.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(para?.lineBreakMode, .byTruncatingTail)
     }
 
     @MainActor

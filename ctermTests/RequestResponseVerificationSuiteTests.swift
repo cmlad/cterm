@@ -262,7 +262,10 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
         XCTAssertTrue(audit.zeroSizeVisibleControls.isEmpty, "[\(name)] zero-size controls: \(audit.zeroSizeVisibleControls)", file: file, line: line)
         XCTAssertTrue(audit.clippedVisibleTexts.isEmpty, "[\(name)] clipped texts: \(audit.clippedVisibleTexts)", file: file, line: line)
         XCTAssertTrue(audit.horizontalOverflows.isEmpty, "[\(name)] horizontal overflows: \(audit.horizontalOverflows)", file: file, line: line)
+        XCTAssertTrue(audit.siblingOverlaps.isEmpty, "[\(name)] sibling overlaps: \(audit.siblingOverlaps)", file: file, line: line)
+        XCTAssertTrue(audit.singleLineMultilineVoids.isEmpty, "[\(name)] single-line newline voids: \(audit.singleLineMultilineVoids)", file: file, line: line)
 
+        VisualInvariantAudit.audit(view, name: name, file: file, line: line)
         auditGlyphCoverage(in: view, name: name, file: file, line: line)
 
         if requireInk {

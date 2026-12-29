@@ -2301,8 +2301,11 @@ final class TspSurfaceView: NSView {
         let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - startedAtUptime) * 1000.0)
         let text = TspTextFormatter.formatDuration(elapsedMs, clock: true)
         if label.stringValue != text {
+            let clockFont = TspPalette.withSizeBump(0) {
+                TspPalette.bodyFont(sans: nativeDictationSans, size: Self.composerFooterFontSize)
+            }
             label.attributedStringValue = NSAttributedString(string: text, attributes: [
-                .font: TspPalette.digitFont(size: 13.5, weight: .regular),
+                .font: clockFont,
                 .foregroundColor: TspPalette.error,
             ])
         }

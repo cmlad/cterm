@@ -937,7 +937,9 @@ extension TspSurfaceView {
         row.setHuggingPriority(.required, for: .horizontal)
 
         if let iconChild {
-            row.addArrangedSubview(buildIcon(iconChild, pointSize: 11))
+            let iconView = buildIcon(iconChild, pointSize: 11)
+            (iconView as? TspAlignedIconView)?.verticalNudge = 0
+            row.addArrangedSubview(iconView)
         }
         if !labelText.isEmpty {
             let label = makeLabel(NSAttributedString(string: labelText, attributes: [
@@ -1225,7 +1227,7 @@ extension TspSurfaceView {
                 let clock = elapsedNode.props["format"]?.stringValue == "clock"
                 let stopped = elapsedNode.props["stopped"]?.numberValue
                 let timeAttrs: [NSAttributedString.Key: Any] = [
-                    .font: TspPalette.digitFont(size: 11.5, weight: .medium),
+                    .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
                     .foregroundColor: TspPalette.error,
                 ]
                 func timeText(_ now: Double) -> String {
@@ -1261,7 +1263,7 @@ extension TspSurfaceView {
             let fallbackText = children.first(where: { $0.kind == "text" }).map { plainText(of: $0) }
             let stopText = (fallbackText?.isEmpty == false) ? fallbackText! : "Stop"
             let stopLbl = makeLabel(NSAttributedString(string: stopText, attributes: [
-                .font: TspPalette.bodyFont(sans: sans, size: 12, weight: .medium),
+                .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
                 .foregroundColor: TspPalette.error,
             ]), selectable: false, wraps: false)
             stopLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -1277,7 +1279,7 @@ extension TspSurfaceView {
                 row.addArrangedSubview(sv)
             } else {
                 let lbl = makeLabel(NSAttributedString(string: state == .starting ? "Starting…" : "Transcribing…", attributes: [
-                    .font: TspPalette.bodyFont(sans: sans, size: 12),
+                    .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
                     .foregroundColor: TspPalette.muted,
                 ]), selectable: false, wraps: false)
                 lbl.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -1651,6 +1653,8 @@ extension TspSurfaceView {
                     addFixed(ev, compression: isPrExtra ? 220 : 130)
                     if isBranchExtra && branchChipView == nil {
                         branchChipView = ev
+                    } else if !isPrExtra {
+                        row.shrinkableViews.append(ev)
                     }
                 }
             } else {
@@ -1677,9 +1681,13 @@ extension TspSurfaceView {
             )
             addFixed(prChip, compression: 220)
         }
-        // Any other status controls (e.g. rate / stop)
+        // Any other status controls (e.g. rate / stop / inline context row)
         for other in otherNodes {
-            addFixed(buildView(for: other, in: doc, surface: surface, sans: sans, nowMs: nowMs), compression: 220)
+            let ov = buildView(for: other, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            addFixed(ov, compression: 220)
+            if other.role == "omp.composer.context" && row.contextView == nil {
+                row.contextView = ov
+            }
         }
 
         // Flexible spacer pushing rate, context & cost cleanly to the right (collapses to 0 first when space is tight).
@@ -1992,10 +2000,7 @@ extension TspSurfaceView {
         row.setHuggingPriority(.required, for: .vertical)
         let metaColor = TspPalette.dim
         let metaFont = TspPalette.bodyFont(sans: sans, size: 12)
-        // Single-line `NSTextFieldCell` draws 12pt Geist/mono cap-height ink ~1.75pt above its
-        // frame center (reserving descender space below the baseline); shift icons up inside their
-        // 20×20 hitbox so icon ink centers on metadata text ink without overhanging the hitbox.
-        let iconVerticalOffset: CGFloat = -1.75
+        let iconVerticalOffset: CGFloat = 0
 
         for cid in node.children {
             guard let child = doc.node(cid), !child.isHidden else { continue }
@@ -2429,23 +2434,24 @@ extension TspSurfaceView {
 
     func buildText(_ node: TspNode, in doc: TspDocument, sans: Bool) -> NSView {
         let toneColor = TspPalette.color(forTone: node.props["tone"]?.stringValue)
+        let parent = node.parentId.flatMap { doc.node($0) }
+        let parentRole = parent?.role
+        let inComposerBar = parentRole == "omp.composer.bar" || node.role == "omp.composer.context"
         let attr: NSAttributedString
         if let spans = node.props["spans"]?.arrayValue, !spans.isEmpty {
             attr = TspTextFormatter.attributedString(
                 forSpans: spans,
                 sans: sans,
-                baseSize: isBuildingDock ? 14 : 13,
+                baseSize: inComposerBar ? Self.composerFooterFontSize : (isBuildingDock ? 14 : 13),
                 baseColor: toneColor
             )
         } else {
             let text = node.props["text"]?.stringValue ?? ""
             attr = NSAttributedString(string: text, attributes: [
-                .font: TspPalette.bodyFont(sans: sans, size: isBuildingDock ? 13 : 12),
+                .font: TspPalette.bodyFont(sans: sans, size: inComposerBar ? Self.composerFooterFontSize : (isBuildingDock ? 13 : 12)),
                 .foregroundColor: toneColor,
             ])
         }
-        let parent = node.parentId.flatMap { doc.node($0) }
-        let parentRole = parent?.role
         let isSingleLineRole = node.role == "omp.working.sep"
             || node.role == "omp.working.label"
             || parentRole == "omp.working.stop"
@@ -2900,7 +2906,7 @@ extension TspSurfaceView {
             let h = size
             let imgSize = attachment.image?.size ?? NSSize(width: h, height: h)
             let w = imgSize.height > 0 ? imgSize.width / imgSize.height * h : h
-            attachment.bounds = NSRect(x: 0, y: font.descender + 1, width: w, height: h)
+            attachment.bounds = NSRect(x: 0, y: TspPalette.centeredAttachmentY(height: h, font: font), width: w, height: h)
             out.append(NSAttributedString(attachment: attachment))
             out.append(plain(" "))
         }
@@ -4506,7 +4512,7 @@ extension TspSurfaceView {
 
     func buildSeg(_ node: TspNode, sans: Bool) -> NSView {
         let isFooterFact = node.role == "omp.composer.fact"
-        let fontSize: CGFloat = isFooterFact ? 13 : 12
+        let fontSize: CGFloat = (isFooterFact || isBuildingDock) ? Self.composerFooterFontSize : 12
         let spans = node.props["spans"]?.arrayValue ?? []
         let isGitBranch = Self.isGitBranchSeg(node)
 
@@ -4574,12 +4580,20 @@ extension TspSurfaceView {
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 4
+        if isBuildingDock {
+            row.setClippingResistancePriority(.init(999), for: .horizontal)
+            row.setContentCompressionResistancePriority(.init(130), for: .horizontal)
+        }
         if let iconName = node.props["icon"]?.stringValue, !iconName.isEmpty {
             let iconNode = TspNode(id: "", kind: "icon", props: ["name": .string(iconName)], parentId: nil, version: 0, nowMs: 0)
             row.addArrangedSubview(buildIcon(iconNode))
         }
         if displayAttr.length > 0 {
-            row.addArrangedSubview(makeLabel(displayAttr, selectable: false, wraps: false))
+            let lbl = makeLabel(displayAttr, selectable: false, wraps: false)
+            if isBuildingDock {
+                lbl.setContentCompressionResistancePriority(.init(100), for: .horizontal)
+            }
+            row.addArrangedSubview(lbl)
         }
         return row
     }
@@ -4930,7 +4944,19 @@ extension TspSurfaceView {
         field.maximumNumberOfLines = wraps ? 0 : 1
         if !wraps {
             // Labels default to wrapping cells: a squeezed single-line label would break at a word and
-            // clip the rest instead of ending in `…`.
+            // clip the rest instead of ending in `…`. Also stamp `.byTruncatingTail` onto the
+            // attributed string's paragraph style so AppKit never falls back to mid-glyph clipping.
+            if attributed.length > 0 {
+                let styled = NSMutableAttributedString(attributedString: attributed)
+                let full = NSRange(location: 0, length: styled.length)
+                let existing = (styled.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+                let para = (existing?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+                if para.lineBreakMode != .byTruncatingHead && para.lineBreakMode != .byTruncatingMiddle {
+                    para.lineBreakMode = .byTruncatingTail
+                }
+                styled.addAttribute(.paragraphStyle, value: para, range: full)
+                field.attributedStringValue = styled
+            }
             field.usesSingleLineMode = true
             field.cell?.isScrollable = false
             field.cell?.wraps = false

@@ -6,11 +6,11 @@ final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
-/// `NSImageView` for SF Symbols sitting beside `Geist` labels in a `.centerY`-aligned row.
-/// `NSTextFieldCell` draws single-line `Geist` ink ~1pt above its frame's vertical center
-/// (reserving descender space below the baseline), so an unadjusted symbol sits visibly low.
+/// `NSImageView` for SF Symbols sitting beside labels in a `.centerY`-aligned row.
+/// Defaults to `verticalNudge = 0.5` so SF Symbols center optically on single-line Geist cap-height
+/// without pushing full-height boxed symbols (like `terminal`) visibly high.
 final class TspAlignedIconView: NSImageView {
-    var verticalNudge: CGFloat = 1
+    var verticalNudge: CGFloat = 0.75
     var strikethrough: Bool = false {
         didSet {
             if strikethrough != oldValue { needsDisplay = true }

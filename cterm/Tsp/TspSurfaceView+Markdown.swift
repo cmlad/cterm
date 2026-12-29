@@ -247,7 +247,7 @@ extension TspSurfaceView {
             attachment.image = image
             let h: CGFloat = 13
             let w = image.size.height > 0 ? image.size.width / image.size.height * h : h
-            attachment.bounds = NSRect(x: 0, y: titleFont.descender + 1, width: w, height: h)
+            attachment.bounds = NSRect(x: 0, y: TspPalette.centeredAttachmentY(height: h, font: titleFont), width: w, height: h)
             head.append(NSAttributedString(attachment: attachment))
             head.append(NSAttributedString(string: "  ", attributes: [.font: titleFont]))
         }
@@ -554,7 +554,7 @@ extension TspSurfaceView {
             attachment.image = image
             let h: CGFloat = 12
             let w = image.size.height > 0 ? image.size.width / image.size.height * h : h
-            attachment.bounds = NSRect(x: 0, y: font.descender + 1, width: w, height: h)
+            attachment.bounds = NSRect(x: 0, y: TspPalette.centeredAttachmentY(height: h, font: font), width: w, height: h)
             return NSAttributedString(attachment: attachment)
         }
         func add(_ node: TspTextFormatter.MarkdownTreeNode, depth: Int) {
@@ -591,9 +591,10 @@ extension TspSurfaceView {
                         .applying(.init(paletteColors: [TspPalette.dim]))) ?? symbol
                     let attachment = NSTextAttachment()
                     attachment.image = image
+                    let diffHeadFont = TspPalette.monoFont(size: 12)
                     let h: CGFloat = 12
                     let w = image.size.height > 0 ? image.size.width / image.size.height * h : h
-                    attachment.bounds = NSRect(x: 0, y: -2, width: w, height: h)
+                    attachment.bounds = NSRect(x: 0, y: TspPalette.centeredAttachmentY(height: h, font: diffHeadFont), width: w, height: h)
                     head.append(NSAttributedString(attachment: attachment))
                     head.append(NSAttributedString(string: "  "))
                 }
