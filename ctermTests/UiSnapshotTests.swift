@@ -2567,6 +2567,95 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertEqual(heatmaps.count, 2, "full heatmap + inline legend heatmap")
         XCTAssertTrue(heatmaps.allSatisfy { $0.frame.width > 40 && $0.frame.height >= 10 })
     }
+
+    /// User prompt cards ending in a multiline markdown/text label must have optically balanced top
+    /// and bottom ink padding (not inflated at the bottom by `TspSelectableLabel`'s 4pt buffer),
+    /// while non-text tails (e.g. code blocks) retain full symmetric 6pt card insets.
+    func testUserPromptBoxVerticalPaddingSymmetry() throws {
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == "tsp:\(id)" { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+
+        func measureInkPadding(of card: NSView) throws -> (topPx: Int, bottomPx: Int) {
+            let rep = try XCTUnwrap(card.bitmapImageRepForCachingDisplay(in: card.bounds))
+            card.cacheDisplay(in: card.bounds, to: rep)
+            var firstInkRow: Int?
+            var lastInkRow: Int?
+            for y in 0..<rep.pixelsHigh {
+                var rowMax: CGFloat = 0
+                for x in 0..<rep.pixelsWide {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                    let lum = (c.redComponent + c.greenComponent + c.blueComponent) / 3
+                    if lum > rowMax { rowMax = lum }
+                }
+                if rowMax > 0.35 {
+                    if firstInkRow == nil { firstInkRow = y }
+                    lastInkRow = y
+                }
+            }
+            let topPx = try XCTUnwrap(firstInkRow, "expected text ink in prompt card")
+            let bottomPx = rep.pixelsHigh - 1 - (try XCTUnwrap(lastInkRow))
+            return (topPx, bottomPx)
+        }
+
+        for font in ["sans", "mono"] {
+            let session = TspSession(role: .authoritative) { _ in }
+            session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+            session.handleApcPayload(Data(#"o;{"id":"s:pad","mode":"inline","title":"Prompt Padding","font":"\#(font)"}"#.utf8))
+            let frame = #"""
+            f;{"sf":"s:pad","s":1,"ops":[
+              ["add","main","s:pad",null,{"id":"main","k":"col","c":[
+                {"id":"u1","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+                  {"id":"u1/m","k":"md","p":{"text":"GB200s i mean"}}
+                ]},
+                {"id":"u2","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+                  {"id":"u2/m","k":"md","p":{"text":"first line without descenders\nsecond line with gyqpj descenders"}}
+                ]},
+                {"id":"u3","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+                  {"id":"u3/m","k":"md","p":{"text":"trailing code block:\n```swift\nlet x = 1\n```"}}
+                ]}
+              ]}]
+            ]}
+            """#
+            session.handleApcPayload(Data(frame.utf8))
+
+            let view = TspSurfaceView(session: session)
+            view.isActivePaneProvider = { true }
+            let window = makeOffscreenWindow(width: 640, height: 320, contentView: view)
+            view.renderNow()
+            try renderAndAudit(name: "tsp_user_prompt_padding_\(font)", view: view, window: window)
+
+            // 1. Single-line prompt without descenders: cap-top and baseline-bottom match within 1pt (2px @2x).
+            let u1Card = try XCTUnwrap(find("u1/m", in: view)?.superview?.superview)
+            let u1Pad = try measureInkPadding(of: u1Card)
+            XCTAssertLessThanOrEqual(
+                abs(u1Pad.bottomPx - u1Pad.topPx),
+                2,
+                "[\(font)] single-line prompt visual top (\(u1Pad.topPx)px) and bottom (\(u1Pad.bottomPx)px) should match within 1pt"
+            )
+
+            // 2. Multi-line prompt with descenders on the last line: descenders keep clear margin and bottom never balloons.
+            let u2Card = try XCTUnwrap(find("u2/m", in: view)?.superview?.superview)
+            let u2Pad = try measureInkPadding(of: u2Card)
+            XCTAssertGreaterThanOrEqual(
+                u2Pad.bottomPx,
+                8,
+                "[\(font)] multi-line prompt descenders clipped/cramped at bottom (\(u2Pad.bottomPx)px)"
+            )
+            XCTAssertLessThanOrEqual(
+                u2Pad.bottomPx - u2Pad.topPx,
+                2,
+                "[\(font)] multi-line prompt bottom (\(u2Pad.bottomPx)px) exceeded top (\(u2Pad.topPx)px) by >1pt"
+            )
+
+            // 3. Prompt ending in a non-text block (code card): keeps full symmetric 6pt top & bottom stack insets.
+            let u3Stack = try XCTUnwrap(find("u3/m", in: view)?.superview as? NSStackView)
+            XCTAssertEqual(u3Stack.edgeInsets.top, 6, accuracy: 0.01, "[\(font)] code-tail prompt top inset")
+            XCTAssertEqual(u3Stack.edgeInsets.bottom, 6, accuracy: 0.01, "[\(font)] code-tail prompt bottom inset")
+        }
+    }
 }
 
 /// Clicks selectable labels the way a user does and measures whether any text moves.

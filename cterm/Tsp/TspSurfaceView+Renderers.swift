@@ -2069,9 +2069,6 @@ extension TspSurfaceView {
         let bodyChildren = (isUserPrompt ? visibleChildren.filter { $0.role != "omp.user.tools" } : visibleChildren)
             .filter { hasVisibleContent($0, in: doc) }
         let toolsChild = isUserPrompt ? visibleChildren.first(where: { $0.role == "omp.user.tools" }) : nil
-        let lastBodyKind = bodyChildren.last?.kind
-        let lastBodyIsText = lastBodyKind == "md" || lastBodyKind == "text"
-        let hasInlineImage = bodyChildren.contains { $0.role == "omp.user.images" || $0.kind == "image" }
 
         let isAutocompleteOverlay = isOverlay && (node.role == "omp.autocomplete" || node.props["anchor"]?["caret"] != nil)
         if isAutocompleteOverlay {
@@ -2080,15 +2077,11 @@ extension TspSurfaceView {
         }
         let hPad: CGFloat = isAutocompleteOverlay ? TspOptionMenuStyle.containerPad : (isUserPrompt ? 8 : 9)
         let topPad: CGFloat = isAutocompleteOverlay ? TspOptionMenuStyle.containerPad : 6
-        // Text labels include bottom glyph/line-spacing buffer (and attachment height when paired with an image);
-        // non-text tails (e.g. reaction chips) keep full 6pt.
-        let bottomPad: CGFloat = isAutocompleteOverlay ? TspOptionMenuStyle.containerPad : (isUserPrompt ? (lastBodyIsText ? (hasInlineImage ? 4 : 5) : 6) : 6)
         let stack = NSStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 4
-        stack.edgeInsets = NSEdgeInsets(top: topPad, left: hPad, bottom: bottomPad, right: hPad)
 
         if let headSpans = node.props["head"]?.arrayValue, !headSpans.isEmpty {
             let headLabel = makeLabel(TspTextFormatter.attributedString(forSpans: headSpans, sans: sans, baseSize: isOverlay ? 13 : 12))
@@ -2107,6 +2100,19 @@ extension TspSurfaceView {
             stack.addArrangedSubview(cv)
             pinVerticalChildWidth(cv, node: child, to: stack, inset: hPad * 2)
         }
+
+        // Multiline `TspSelectableLabel` carries a 4pt bottom measurement buffer (plus descender space);
+        // trim `bottomPad` on user prompt boxes ending in one so top and bottom ink margins match optically.
+        // Non-text tails (code blocks, images, chips) keep the full 6pt.
+        var trailingView: NSView? = stack.arrangedSubviews.last
+        while let nested = trailingView as? NSStackView, nested.orientation == .vertical {
+            trailingView = nested.arrangedSubviews.last
+        }
+        let endsWithMultilineLabel = (trailingView as? TspSelectableLabel)?.maximumNumberOfLines == 0
+        let bottomPad: CGFloat = isAutocompleteOverlay
+            ? TspOptionMenuStyle.containerPad
+            : (isUserPrompt && endsWithMultilineLabel ? 2 : 6)
+        stack.edgeInsets = NSEdgeInsets(top: topPad, left: hPad, bottom: bottomPad, right: hPad)
 
         container.addSubview(stack)
         NSLayoutConstraint.activate([
