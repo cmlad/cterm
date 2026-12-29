@@ -79,6 +79,16 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 }
             }
 
+            // Give flexible `"model"` columns (Roles view) spare width beyond a comfortable
+            // leading role column so model IDs don't truncate while the first column sits empty.
+            if let modelIdx = defs.firstIndex(where: { $0.id == "model" }), let cur = chosen[modelIdx] {
+                let comfortableLeading = max(minLeadingTitleWidth, min(200, floor(availableRowWidth * 0.35)))
+                let surplus = max(0, availableRowWidth - comfortableLeading - used)
+                if surplus > 0 {
+                    chosen[modelIdx] = cur + surplus
+                }
+            }
+
             return defs.enumerated().compactMap { idx, col in
                 guard let w = chosen[idx] else { return nil }
                 return (col, w)
@@ -1620,7 +1630,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             dot.translatesAutoresizingMaskIntoConstraints = false
             dot.wantsLayer = true
             dot.layer?.cornerRadius = 3
-            dot.layer?.backgroundColor = TspMarkBadgeView.tintColor(forSeed: seed).cgColor
+            dot.layer?.backgroundColor = Self.seedTintColor(for: seed).cgColor
             chip.addSubview(dot)
             chip.addSubview(chipLbl)
             NSLayoutConstraint.activate([
@@ -1936,15 +1946,36 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         return total
     }
 
+    private static let seedPalette: [NSColor] = [
+        NSColor(srgbRed: 0.42, green: 0.66, blue: 0.98, alpha: 1), // blue
+        NSColor(srgbRed: 0.36, green: 0.78, blue: 0.62, alpha: 1), // emerald
+        NSColor(srgbRed: 0.88, green: 0.56, blue: 0.36, alpha: 1), // amber/coral
+        NSColor(srgbRed: 0.72, green: 0.54, blue: 0.96, alpha: 1), // violet
+        NSColor(srgbRed: 0.90, green: 0.46, blue: 0.64, alpha: 1), // rose
+        NSColor(srgbRed: 0.34, green: 0.76, blue: 0.86, alpha: 1), // cyan
+        NSColor(srgbRed: 0.82, green: 0.74, blue: 0.38, alpha: 1), // gold
+        NSColor(srgbRed: 0.58, green: 0.78, blue: 0.42, alpha: 1), // sage
+    ]
+
+    private static func seedTintColor(for seed: String) -> NSColor {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in seed.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return seedPalette[Int(hash % UInt64(seedPalette.count))]
+    }
+
     private func rowHeight(for entry: Entry) -> CGFloat {
         switch entry {
         case .group:
             return isSnug ? 22 : 26
-        case let .item(_, _, hasDetail, hasChips):
-            if isSnug {
-                return hasChips ? 44 : 28
+        case let .item(_, _, hasDetail, _):
+            let isRoleTable = hasColumnHeaders && columnDefs.contains { $0.id == "model" }
+            if isSnug || isRoleTable {
+                return isSnug ? 28 : 31
             }
-            return (hasDetail || hasChips) ? 46 : 31
+            return hasDetail ? 46 : 31
         case .placeholder:
             return isSnug ? 28 : 31
         }
@@ -2104,78 +2135,6 @@ private final class TspPickerPlaceholderCell: NSView {
     }
 }
 
-// MARK: - Provider Monogram Mark (`{text, seed}`)
-
-private final class TspMarkBadgeView: NSView {
-    override var isFlipped: Bool { true }
-
-    private var text: String = ""
-    private var tint: NSColor = TspPalette.accent
-    private var statusDotColor: NSColor?
-    private var dimmed: Bool = false
-
-    private static let seedPalette: [NSColor] = [
-        NSColor(srgbRed: 0.42, green: 0.66, blue: 0.98, alpha: 1), // blue
-        NSColor(srgbRed: 0.36, green: 0.78, blue: 0.62, alpha: 1), // emerald
-        NSColor(srgbRed: 0.88, green: 0.56, blue: 0.36, alpha: 1), // amber/coral
-        NSColor(srgbRed: 0.72, green: 0.54, blue: 0.96, alpha: 1), // violet
-        NSColor(srgbRed: 0.90, green: 0.46, blue: 0.64, alpha: 1), // rose
-        NSColor(srgbRed: 0.34, green: 0.76, blue: 0.86, alpha: 1), // cyan
-        NSColor(srgbRed: 0.82, green: 0.74, blue: 0.38, alpha: 1), // gold
-        NSColor(srgbRed: 0.58, green: 0.78, blue: 0.42, alpha: 1), // sage
-    ]
-
-    static func tintColor(forSeed seed: String) -> NSColor {
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        for byte in seed.utf8 {
-            hash ^= UInt64(byte)
-            hash &*= 1_099_511_628_211
-        }
-        return seedPalette[Int(hash % UInt64(seedPalette.count))]
-    }
-
-    func configure(text: String, seed: String, statusDotTone: String? = nil, dimmed: Bool = false) {
-        self.text = String(text.prefix(2))
-        self.tint = Self.tintColor(forSeed: seed.isEmpty ? text : seed)
-        self.statusDotColor = statusDotTone.flatMap { $0.isEmpty ? nil : (TspPalette.tokenColor($0) ?? TspPalette.color(forTone: $0)) }
-        self.dimmed = dimmed
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard bounds.width > 4, bounds.height > 4 else { return }
-        let alpha: CGFloat = dimmed ? 0.45 : 1.0
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 4.5, yRadius: 4.5)
-        tint.withAlphaComponent(0.16 * alpha).setFill()
-        path.fill()
-        tint.withAlphaComponent(0.34 * alpha).setStroke()
-        path.lineWidth = 0.8
-        path.stroke()
-
-        let font = NSFont.monospacedSystemFont(ofSize: 9.0, weight: .semibold)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: tint.withAlphaComponent(0.95 * alpha),
-        ]
-        let ns = text as NSString
-        let sz = ns.size(withAttributes: attrs)
-        ns.draw(
-            at: NSPoint(x: floor((bounds.width - sz.width) / 2), y: floor((bounds.height - sz.height) / 2)),
-            withAttributes: attrs
-        )
-
-        if let dotColor = statusDotColor, !dimmed {
-            let dr: CGFloat = 4.5
-            let dotRect = NSRect(x: bounds.width - dr + 0.5, y: bounds.height - dr + 0.5, width: dr, height: dr)
-            TspPalette.overlayBg.setFill()
-            NSBezierPath(ovalIn: dotRect.insetBy(dx: -1, dy: -1)).fill()
-            dotColor.setFill()
-            NSBezierPath(ovalIn: dotRect).fill()
-        }
-    }
-}
-
 // MARK: - Self-Drawn Inline Role Chips Row (`item.chips`)
 
 private final class TspRowChipsView: NSView {
@@ -2187,6 +2146,7 @@ private final class TspRowChipsView: NSView {
 
     override var isFlipped: Bool { true }
     private var chips: [Chip] = []
+    private static let chipGap: CGFloat = 5
 
     func configure(rawChips: [TspValue]) {
         chips = rawChips.compactMap { entry in
@@ -2200,18 +2160,16 @@ private final class TspRowChipsView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard !chips.isEmpty, bounds.width > 12, bounds.height > 8 else { return }
-        let onFont = TspPalette.bodyFont(sans: true, size: 10.5, weight: .medium)
-        let offFont = TspPalette.bodyFont(sans: true, size: 10.5, weight: .regular)
+        let chipFont = TspPalette.bodyFont(sans: true, size: 10.5, weight: .regular)
         let h: CGFloat = min(17, bounds.height)
         let y = floor((bounds.height - h) / 2)
-        let gap: CGFloat = 5
+        let gap: CGFloat = Self.chipGap
         let overflowReserve: CGFloat = 30
         var x: CGFloat = 0
 
         for (idx, chip) in chips.enumerated() {
-            let font = chip.isOn ? onFont : offFont
             let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
+                .font: chipFont,
                 .foregroundColor: chip.isOn ? TspPalette.fg : TspPalette.dim,
             ]
             let ns = chip.text as NSString
@@ -2220,10 +2178,10 @@ private final class TspRowChipsView: NSView {
             let pillW = ceil(textSz.width) + dotSlot + 11
             let remaining = chips.count - idx - 1
             let limit = remaining > 0 ? (bounds.width - overflowReserve) : bounds.width
-            if x > 0 && x + pillW > limit {
+            if x + pillW > limit {
                 let moreStr = "+\(chips.count - idx)" as NSString
                 let moreAttrs: [NSAttributedString.Key: Any] = [
-                    .font: offFont,
+                    .font: chipFont,
                     .foregroundColor: TspPalette.dim,
                 ]
                 let moreSz = moreStr.size(withAttributes: moreAttrs)
@@ -2596,11 +2554,9 @@ private final class TspPickerScopeCell: NSView {
     private let highlightBox = NSView()
     private let selectionBar = NSView()
     private let iconView = NSImageView()
-    private let markView = TspMarkBadgeView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let countLabel = NSTextField(labelWithString: "")
     private var hasIcon = false
-    private var hasMark = false
     private var hasCount = false
     private var isDisabled = false
 
@@ -2623,9 +2579,6 @@ private final class TspPickerScopeCell: NSView {
         iconView.imageAlignment = .alignCenter
         iconView.isHidden = true
         addSubview(iconView)
-
-        markView.isHidden = true
-        addSubview(markView)
 
         for lbl in [titleLabel, countLabel] {
             lbl.isEditable = false
@@ -2675,26 +2628,10 @@ private final class TspPickerScopeCell: NSView {
             iconView.image = baseImg.withSymbolConfiguration(cfg) ?? baseImg
             iconView.contentTintColor = isActive ? TspPalette.accent : TspPalette.muted
             iconView.isHidden = false
-            markView.isHidden = true
             hasIcon = true
-            hasMark = false
-        } else if let mark = item["mark"]?.objectValue,
-                  let markText = mark["text"]?.stringValue, !markText.isEmpty {
-            markView.configure(
-                text: markText,
-                seed: mark["seed"]?.stringValue ?? markText,
-                statusDotTone: item["dot"]?.stringValue,
-                dimmed: isDisabled
-            )
-            markView.isHidden = false
-            iconView.isHidden = true
-            hasMark = true
-            hasIcon = false
         } else {
             iconView.isHidden = true
-            markView.isHidden = true
             hasIcon = false
-            hasMark = false
         }
 
         titleLabel.font = TspPalette.bodyFont(sans: sans, size: 12, weight: isActive ? .medium : .regular)
@@ -2729,9 +2666,6 @@ private final class TspPickerScopeCell: NSView {
         if hasIcon {
             iconView.frame = NSRect(x: leftX, y: floor((h - 14) / 2), width: 14, height: 14)
             leftX += 20
-        } else if hasMark {
-            markView.frame = NSRect(x: leftX, y: floor((h - 17) / 2), width: 19, height: 17)
-            leftX += 25
         }
 
         var countW: CGFloat = 0
@@ -2755,7 +2689,6 @@ private final class TspPickerRowCell: NSView {
     private let highlightBox = NSView()
     private let selectionBar = NSView()
     private let iconView = NSImageView()
-    private let markView = TspMarkBadgeView()
     private let dotView = NSView()
     private let currentDotView = NSView()
     private let titleLabel = NSTextField(labelWithString: "")
@@ -2765,7 +2698,6 @@ private final class TspPickerRowCell: NSView {
     private let chipsView = TspRowChipsView()
 
     private var hasIcon = false
-    private var hasMark = false
     private var hasDot = false
     private var hasCurrentDot = false
     private var hasFacts = false
@@ -2777,12 +2709,6 @@ private final class TspPickerRowCell: NSView {
     private var columnValues: [String: String] = [:]
     private var insetX: CGFloat = 12
     private var currentIconName: String?
-    /// Full vs compact (provider-prefix-elided) title variants so long `Provider/model` labels
-    /// never hide the model name on compact panes when a `[Mark]` badge already names the provider.
-    private var fullTitleAttr: NSAttributedString?
-    private var compactTitleAttr: NSAttributedString?
-    private var fullTitleWidth: CGFloat = 0
-    private var showingCompactTitle = false
 
     override var isFlipped: Bool { true }
 
@@ -2804,9 +2730,6 @@ private final class TspPickerRowCell: NSView {
         iconView.imageAlignment = .alignCenter
         iconView.isHidden = true
         addSubview(iconView)
-
-        markView.isHidden = true
-        addSubview(markView)
 
         dotView.wantsLayer = true
         dotView.layer?.cornerRadius = 3
@@ -2879,7 +2802,7 @@ private final class TspPickerRowCell: NSView {
         tspDynamicToolTip = item["title"]?.stringValue
         setSelected(isSelected, listFocused: listFocused)
 
-        // Leading icon / provider mark / dot
+        // Leading icon / dot
         if let iconName = currentIconName,
            let sym = TspPalette.symbolName(forIcon: iconName),
            let baseImg = NSImage(systemSymbolName: sym, accessibilityDescription: iconName) {
@@ -2887,21 +2810,10 @@ private final class TspPickerRowCell: NSView {
             iconView.image = baseImg.withSymbolConfiguration(cfg) ?? baseImg
             iconView.contentTintColor = TspPalette.iconTint(forIcon: iconName, isSelected: isSelected && listFocused)
             iconView.isHidden = false
-            markView.isHidden = true
             hasIcon = true
-            hasMark = false
-        } else if let mark = item["mark"]?.objectValue,
-                  let markText = mark["text"]?.stringValue, !markText.isEmpty {
-            markView.configure(text: markText, seed: mark["seed"]?.stringValue ?? markText)
-            markView.isHidden = false
-            iconView.isHidden = true
-            hasMark = true
-            hasIcon = false
         } else {
             iconView.isHidden = true
-            markView.isHidden = true
             hasIcon = false
-            hasMark = false
         }
 
         if let dotTone = item["dot"]?.stringValue, !dotTone.isEmpty {
@@ -2931,8 +2843,18 @@ private final class TspPickerRowCell: NSView {
         let rawChips = item["chips"]?.arrayValue ?? []
         let detailText = item["detail"]?.stringValue ?? item["desc"]?.stringValue ?? ""
         let badgeList = item["badges"]?.arrayValue ?? []
+        let isRoleTable = alignedColumns && columnDefs.contains { $0.id == "model" }
+        let inlineDetail = isRoleTable || snug || !rawChips.isEmpty
+        let plainLabelText = item["label"]?.stringValue ?? item.stringValue ?? ""
 
         func appendSuffixes(to attr: NSMutableAttributedString) {
+            if isRoleTable && !detailText.isEmpty
+                && detailText.caseInsensitiveCompare(plainLabelText) != .orderedSame {
+                attr.append(NSAttributedString(string: "  \(detailText)", attributes: [
+                    .font: TspPalette.bodyFont(sans: sans, size: 11.5),
+                    .foregroundColor: TspPalette.dim,
+                ]))
+            }
             for badge in badgeList {
                 if let bText = badge["text"]?.stringValue, !bText.isEmpty {
                     let bTone = badge["tone"]?.stringValue
@@ -2943,12 +2865,12 @@ private final class TspPickerRowCell: NSView {
                     ]))
                 }
             }
-            if !rawChips.isEmpty && !detailText.isEmpty {
+            if !isRoleTable && !rawChips.isEmpty && !detailText.isEmpty {
                 attr.append(NSAttributedString(string: "  \(detailText)", attributes: [
                     .font: TspPalette.bodyFont(sans: sans, size: 11.5),
                     .foregroundColor: TspPalette.dim,
                 ]))
-            } else if rawChips.isEmpty && snug && !detailText.isEmpty {
+            } else if !isRoleTable && rawChips.isEmpty && snug && !detailText.isEmpty {
                 attr.append(NSAttributedString(string: "  \(detailText)", attributes: [
                     .font: TspPalette.bodyFont(sans: sans, size: 12),
                     .foregroundColor: TspPalette.dim,
@@ -2971,18 +2893,13 @@ private final class TspPickerRowCell: NSView {
             }
         }
 
-        fullTitleAttr = nil
-        compactTitleAttr = nil
-        fullTitleWidth = 0
-        showingCompactTitle = false
-
         let titleAttr: NSMutableAttributedString
         if let spans = item["label"]?.arrayValue {
             titleAttr = NSMutableAttributedString(attributedString: TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: baseFontSize, baseColor: baseColor))
             appendSuffixes(to: titleAttr)
             titleLabel.lineBreakMode = .byTruncatingTail
         } else {
-            let text = item["label"]?.stringValue ?? item.stringValue ?? ""
+            let text = plainLabelText
             titleAttr = NSMutableAttributedString(attributedString: TspTextFormatter.attributedStringReplacingAttachmentGlyphs(
                 text,
                 attributes: [
@@ -2992,30 +2909,13 @@ private final class TspPickerRowCell: NSView {
                 font: baseFont
             ))
 
-            // For `Provider/model-id` rows that already have a `[Mark]` provider badge:
-            // 1. Subtly dim the leading `Provider/` prefix when showing the full label.
-            // 2. Prepare a compact `model-id` variant (used automatically in `layout()` when the full
-            //    label doesn't fit) unless a search hit lies inside the provider prefix itself.
-            if hasMark, let slashIdx = text.firstIndex(of: "/") {
+            // Subtly dim the leading `Provider/` prefix on provider-prefixed model rows.
+            if item["mark"]?.objectValue != nil, let slashIdx = text.firstIndex(of: "/") {
                 let afterSlash = text.index(after: slashIdx)
                 let prefixUtf16 = text[..<afterSlash].utf16.count
                 let suffix = String(text[afterSlash...])
                 if !suffix.isEmpty && prefixUtf16 < titleAttr.length {
                     titleAttr.addAttribute(.foregroundColor, value: TspPalette.dim, range: NSRange(location: 0, length: prefixUtf16))
-                    let hasPrefixHit = hits.contains { $0.0 < prefixUtf16 }
-                    if !hasPrefixHit {
-                        let compact = NSMutableAttributedString(attributedString: TspTextFormatter.attributedStringReplacingAttachmentGlyphs(
-                            suffix,
-                            attributes: [
-                                .font: baseFont,
-                                .foregroundColor: baseColor,
-                            ],
-                            font: baseFont
-                        ))
-                        applyHighlights(hits, shift: prefixUtf16, to: compact)
-                        appendSuffixes(to: compact)
-                        compactTitleAttr = compact
-                    }
                 }
                 titleLabel.lineBreakMode = .byTruncatingMiddle
             } else {
@@ -3024,35 +2924,29 @@ private final class TspPickerRowCell: NSView {
 
             applyHighlights(hits, shift: 0, to: titleAttr)
             appendSuffixes(to: titleAttr)
-            if compactTitleAttr != nil {
-                fullTitleAttr = titleAttr
-                fullTitleWidth = ceil(titleAttr.size().width)
-            }
         }
 
         if !rawChips.isEmpty {
             hasChips = true
             chipsView.isHidden = false
             chipsView.configure(rawChips: rawChips)
-            hasDetail = false
-            detailLabel.isHidden = true
         } else {
             hasChips = false
             chipsView.isHidden = true
-            if snug && !detailText.isEmpty {
-                hasDetail = false
-                detailLabel.isHidden = true
-            } else if !detailText.isEmpty {
-                hasDetail = true
-                detailLabel.isHidden = false
-                detailLabel.font = TspPalette.bodyFont(sans: sans, size: 11.5)
-                detailLabel.textColor = TspPalette.muted
-                detailLabel.stringValue = detailText
-            } else {
-                hasDetail = false
-                detailLabel.isHidden = true
-            }
         }
+        if !inlineDetail && !detailText.isEmpty {
+            hasDetail = true
+            detailLabel.isHidden = false
+            detailLabel.font = TspPalette.bodyFont(sans: sans, size: 11.5)
+            detailLabel.textColor = TspPalette.muted
+            detailLabel.stringValue = detailText
+        } else {
+            hasDetail = false
+            detailLabel.isHidden = true
+        }
+        let titlePara = NSMutableParagraphStyle()
+        titlePara.lineBreakMode = titleLabel.lineBreakMode
+        titleAttr.addAttribute(.paragraphStyle, value: titlePara, range: NSRange(location: 0, length: titleAttr.length))
         titleLabel.attributedStringValue = titleAttr
 
         // Facts / aligned columns
@@ -3138,16 +3032,12 @@ private final class TspPickerRowCell: NSView {
 
         var leftX: CGFloat = insetX + 8
         let rightLimit: CGFloat = max(leftX, w - insetX - 8)
-        let twoLine = hasDetail || hasChips
         let titleH = max(18, ceil(titleLabel.intrinsicContentSize.height))
-        let topY: CGFloat = twoLine ? 4 : floor((h - titleH) / 2)
+        let topY: CGFloat = hasDetail ? 4 : floor((h - titleH) / 2)
 
         if hasIcon {
             iconView.frame = NSRect(x: leftX, y: topY + floor((titleH - TspOptionMenuStyle.iconSize) / 2), width: TspOptionMenuStyle.iconSize, height: TspOptionMenuStyle.iconSize)
             leftX += TspOptionMenuStyle.iconSlotWidth
-        } else if hasMark {
-            markView.frame = NSRect(x: leftX, y: topY + floor((titleH - 17) / 2), width: 19, height: 17)
-            leftX += 25
         }
         if hasDot {
             dotView.frame = NSRect(x: leftX, y: topY + floor((titleH - 6) / 2), width: 6, height: 6)
@@ -3206,23 +3096,26 @@ private final class TspPickerRowCell: NSView {
             rightEdge = max(leftX, rightLimit - factsW - 10)
         }
 
-        let titleW = max(0, rightEdge - leftX)
-        if let compact = compactTitleAttr, let full = fullTitleAttr {
-            let needCompact = (fullTitleWidth > titleW - 2)
-            if needCompact != showingCompactTitle {
-                showingCompactTitle = needCompact
-                titleLabel.attributedStringValue = needCompact ? compact : full
-                titleLabel.lineBreakMode = needCompact ? .byTruncatingTail : .byTruncatingMiddle
-            }
-        }
-        titleLabel.frame = NSRect(x: leftX, y: topY, width: titleW, height: titleH)
-
-        let secondLineX = hasMark ? (insetX + 8 + 25) : (insetX + 10)
-        let secondLineW = max(0, rightLimit - secondLineX)
+        let availTitleAreaW = max(0, rightEdge - leftX)
         if hasChips {
-            let chipY = isSnug ? 23 : 24
-            chipsView.frame = NSRect(x: secondLineX, y: CGFloat(chipY), width: secondLineW, height: 18)
-        } else if hasDetail {
+            let chipGap: CGFloat = 8
+            let naturalTitleW = ceil(titleLabel.attributedStringValue.size().width) + 4
+            let titleW = min(naturalTitleW, availTitleAreaW)
+            titleLabel.frame = NSRect(x: leftX, y: topY, width: titleW, height: titleH)
+            let chipsX = leftX + titleW + chipGap
+            let chipsW = max(0, rightEdge - chipsX)
+            if chipsW >= 28 {
+                chipsView.isHidden = false
+                let chipH: CGFloat = 17
+                chipsView.frame = NSRect(x: chipsX, y: topY + floor((titleH - chipH) / 2), width: chipsW, height: chipH)
+            } else {
+                chipsView.isHidden = true
+            }
+        } else {
+            titleLabel.frame = NSRect(x: leftX, y: topY, width: availTitleAreaW, height: titleH)
+        }
+
+        if hasDetail {
             let detH = max(16, ceil(detailLabel.intrinsicContentSize.height))
             detailLabel.frame = NSRect(x: contentLeftX, y: 24, width: max(0, rightLimit - contentLeftX), height: detH)
         }
