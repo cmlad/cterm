@@ -22,7 +22,7 @@ extension TspSurfaceView {
         } else if node.role?.hasPrefix("omp.marker.") == true {
             content = buildRequestMarker(node, doc: doc, sans: sans)
         } else if node.role == "omp.hud.seg" {
-            content = buildHudSeg(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+            content = buildHudSeg(node, doc: doc, sans: sans)
         } else if node.role == "omp.composer.line" {
             content = buildComposerLine(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         } else if node.role == "omp.composer.bar" {
@@ -874,16 +874,15 @@ extension TspSurfaceView {
 
     /// Background jobs / subagents HUD pill (`omp.hud.seg`), showing icon + readable label (e.g. `1 job running`)
     /// instead of a bare unlabelled count number above the working timer.
+    /// Omits `omp.hud.glance` children: their metric name lives only in the `title` tooltip, so rendering
+    /// them inline appends a stray unlabelled number beside the running count (e.g. `2 jobs running 248`).
     func buildHudSeg(
         _ node: TspNode,
         doc: TspDocument,
-        surface: TspSurface,
-        sans: Bool,
-        nowMs: Double
+        sans: Bool
     ) -> NSView {
         let children = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
         let iconChild = children.first { $0.kind == "icon" }
-        let glanceChildren = children.filter { $0.role == "omp.hud.glance" }
         let countChild = children.first { $0.kind == "text" && $0.role != "omp.hud.glance" }
 
         let aria = (node.props["aria"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -932,10 +931,6 @@ extension TspSurfaceView {
             label.setContentHuggingPriority(.required, for: .horizontal)
             row.addArrangedSubview(label)
         }
-        for glance in glanceChildren {
-            row.addArrangedSubview(buildView(for: glance, in: doc, surface: surface, sans: sans, nowMs: nowMs))
-        }
-
         pill.addSubview(row)
         NSLayoutConstraint.activate([
             row.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 7),

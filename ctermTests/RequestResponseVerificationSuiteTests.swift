@@ -2044,9 +2044,10 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
           ]}],
           ["add","dock","s:hud",null,{"id":"dock","k":"col","p":{"gap":"xs"},"c":[
             {"id":"hud_seg_row","k":"row","p":{"gap":"sm"},"c":[
-              {"id":"hud_seg","k":"row","p":{"role":"omp.hud.seg","aria":"2 background jobs running"},"c":[
-                {"id":"hud_seg/i","k":"icon","p":{"name":"terminal","tone":"accent"}},
-                {"id":"hud_seg/c","k":"text","p":{"text":"2"}}
+              {"id":"hud_seg","k":"row","p":{"role":"omp.hud.seg","aria":"2 jobs running","title":"2 jobs running · passed 248","actions":{"click":"jobs.open"}},"c":[
+                {"id":"hud_seg/i","k":"icon","p":{"name":"job","tone":"warning"}},
+                {"id":"hud_seg/c","k":"text","p":{"spans":[{"t":"2","s":"num"}]}},
+                {"id":"hud_seg/glance","k":"text","p":{"role":"omp.hud.glance","spans":[{"t":"248","s":"num strong"}]}}
               ]}
             ]},
             {"id":"act","k":"row","p":{"role":"omp.hud.activity","align":"center","gap":"sm"},"c":[
@@ -2104,8 +2105,16 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
         XCTAssertEqual(jobLines.count, 3)
         XCTAssertTrue(jobLines.allSatisfy { abs($0.frame.height - TspSurfaceView.hudJobLineHeight) < 0.5 })
 
+        // HUD jobs pill must omit unlabelled `omp.hud.glance` counters (e.g. `248`) while preserving tooltip.
+        let hudSeg = try XCTUnwrap(findView(tspId: "hud_seg", in: dock), "hud_seg pill missing")
+        let hudSegTexts = findAllViews(ofType: NSTextField.self, in: hudSeg).map(\.stringValue)
+        XCTAssertEqual(hudSegTexts, ["2 jobs running"], "HUD jobs pill must not render unlabelled glance counters")
+        let hudSegToolTip = hudSeg.toolTip ?? hudSeg.subviews.first?.toolTip
+        XCTAssertEqual(hudSegToolTip, "2 jobs running · passed 248", "HUD jobs pill must preserve title tooltip")
+
         // Tasks full + reminder + HUD todo pill all rendered cleanly (`done` + `dropped` = 2/5).
         let allTexts = findAllViews(ofType: NSTextField.self, in: view).map(\.stringValue).joined(separator: " ")
+        XCTAssertFalse(allTexts.contains("248"), "Unlabelled omp.hud.glance counter must not leak into HUD text")
         XCTAssertTrue(allTexts.contains("2/2") && allTexts.contains("2/5"),
                       "Multi-phase and HUD todo counts missing: \(allTexts)")
         XCTAssertTrue(allTexts.contains("3 todos still open"), "Reminder checklist must show open count")
