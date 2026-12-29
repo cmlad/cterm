@@ -5392,5 +5392,60 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertEqual(standaloneRuns.map(\.strikethrough), [true])
     }
 
+    func testLazyRestoreHeaderKeepsScreenPickerWhenInlineSessionOpen() throws {
+        // Reproduces `omp -r`: omp opens an empty inline `omp.session` surface (`s:1`), then
+        // opens a covering screen picker (`s:2`, also `role: "omp.session"`). Lazy restore must
+        // only page `chatSurface` (`s:1`) and include `s:2`'s full `main` subtree.
+        let authority = TspSession(role: .authoritative) { _ in }
+        var appliedKinds: [TspAppliedKind] = []
+        authority.onAppliedUpdateWithDelivery = { update in
+            appliedKinds.append(update.kind)
+            return true
+        }
+        authority.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        authority.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","dock","s:1",null,{"id":"dock","k":"col"}],["add","layer","s:1",null,{"id":"layer","k":"col"}]]}"#.utf8))
+        authority.handleApcPayload(Data(#"o;{"id":"s:2","mode":"screen","title":"omp","role":"omp.session"}"#.utf8))
+        authority.handleApcPayload(Data(#"f;{"sf":"s:2","s":1,"ops":[["add","main","s:2",null,{"id":"main","k":"col"}],["add","dock","s:2",null,{"id":"dock","k":"col"}],["add","layer","s:2",null,{"id":"layer","k":"col"}],["add","main/0","main",null,{"id":"main/0","k":"picker","p":{"title":"Resume session","size":"screen","items":[{"id":"a","label":"Session A"}],"selected":"a"}}]]}"#.utf8))
+
+        XCTAssertEqual(authority.inlineSurface?.chat, true)
+        XCTAssertEqual(authority.screenSurface?.chat, false)
+        XCTAssertEqual(authority.chatSurface?.id, "s:1")
+        XCTAssertEqual(appliedKinds.filter { if case .open(chat: true) = $0 { return true }; return false }.count, 1)
+
+        var sentBlobs: Set<String> = []
+        let header = authority.lazyRestoreHeader(sentBlobIDs: &sentBlobs)
+        XCTAssertEqual(header.chatSurfaceID, "s:1")
+
+        let mirror = TspSession(role: .mirror) { _ in }
+        for update in header.updates {
+            mirror.handleAppliedPayload(update)
+        }
+        let picker = mirror.screenSurface?.document.node("main/0")
+        XCTAssertNotNil(picker, "Screen picker main/0 must be present in lazyRestoreHeader")
+        XCTAssertEqual(picker?.kind, "picker")
+    }
+
+    func testLazyRestoreHeaderAgreesWithChatSurfaceWhenBothSurfacesMarkedChat() throws {
+        // Even if a program explicitly sends `"chat":true` on both inline and screen surfaces,
+        // `lazyRestoreHeader` and `clientNeedsBlob` must only page `chatSurface` (`s:1`).
+        let authority = TspSession(role: .authoritative) { _ in }
+        authority.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","chat":true}"#.utf8))
+        authority.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","t1","main",null,{"id":"t1","k":"text","p":{"text":"turn 1"}}]]}"#.utf8))
+        authority.handleApcPayload(Data(#"o;{"id":"s:2","mode":"screen","chat":true}"#.utf8))
+        authority.handleApcPayload(Data(#"f;{"sf":"s:2","s":1,"ops":[["add","main","s:2",null,{"id":"main","k":"col"}],["add","p0","main",null,{"id":"p0","k":"picker","p":{"title":"Pick"}}]]}"#.utf8))
+
+        var sentBlobs: Set<String> = []
+        let header = authority.lazyRestoreHeader(sentBlobIDs: &sentBlobs)
+        XCTAssertEqual(header.chatSurfaceID, authority.chatSurface?.id)
+        XCTAssertEqual(header.chatSurfaceID, "s:1")
+
+        let mirror = TspSession(role: .mirror) { _ in }
+        for update in header.updates {
+            mirror.handleAppliedPayload(update)
+        }
+        XCTAssertNil(mirror.inlineSurface?.document.node("t1"), "Paged chat surface main children belong to lazy window, not header")
+        XCTAssertNotNil(mirror.screenSurface?.document.node("p0"), "Non-paged screen surface must be restored in full")
+    }
+
 }
 

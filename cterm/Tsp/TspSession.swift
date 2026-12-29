@@ -538,8 +538,9 @@ final class TspSession {
     /// surface, the chat surface's `dock`/`layer`/root, or a loaded `main` child).
     func clientNeedsBlob(_ id: String, loadedChatChildIDs: Set<String>) -> Bool {
         let normalized = id.lowercased()
+        let paged = chatSurface
         for surface in [inlineSurface, screenSurface].compactMap({ $0 }) {
-            if !surface.chat {
+            if surface !== paged {
                 if surface.document.referencedBlobIDs.contains(normalized) { return true }
                 continue
             }
@@ -598,12 +599,13 @@ final class TspSession {
             if let payload = rawPayload(verb: "q", json: hello) { append(payload) }
         }
         let nowMs = nowMsProvider()
+        let paged = chatSurface
         var chatSurfaceID: String?
         var chatIncarnation: UInt64?
         for surface in [inlineSurface, screenSurface].compactMap({ $0 }) {
             let opsGroups: [[TspValue]]
             let neededBlobs: Set<String>
-            if surface.chat {
+            if surface === paged {
                 chatSurfaceID = surface.id
                 chatIncarnation = surface.incarnation
                 let header = surface.document.canonicalRestoreHeaderOps(nowMs: nowMs)
@@ -1486,7 +1488,7 @@ final class TspSession {
         let title = parsed["title"]?.stringValue
         let role = parsed["role"]?.stringValue
         let closable = parsed["closable"]?.boolValue ?? false
-        let chat = (parsed["chat"]?.boolValue ?? false) || (role == "omp.session")
+        let chat = (parsed["chat"]?.boolValue ?? false) || (mode == .inline && role == "omp.session")
         let font = parsed["font"]?.stringValue ?? "mono"
 
         if parsed["adopt"]?.boolValue == true {
@@ -1561,7 +1563,7 @@ final class TspSession {
         }
         onUpdate?()
         if let payload = rawPayload(verb: "o", json: parsed.objectValue ?? [:]) {
-            queueApplied(payload, surface: surface, kind: .open(chat: surface.chat))
+            queueApplied(payload, surface: surface, kind: .open(chat: surface === chatSurface))
         }
     }
 
