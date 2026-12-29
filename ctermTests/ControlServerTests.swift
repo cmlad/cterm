@@ -3090,6 +3090,33 @@ final class ControlServerTests: XCTestCase {
             "Connect panel should update live and sort peers alphabetically"
         )
 
+        let multiState = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "connect_panel", "op": "state"])
+        XCTAssertEqual(
+            multiState["items"] as? [String],
+            ["alpha-box", "Beta-box", "gpu-2", "gpu-10", "ssh-devbox"]
+        )
+        XCTAssertEqual(multiState["selected"] as? String, "alpha-box")
+
+        let audit = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "audit", "target": "connect_panel"])
+        XCTAssertEqual(audit["ok"] as? Bool, true)
+        XCTAssertEqual(audit["clean"] as? Bool, true, "Connect panel layout audit failed: \(audit)")
+
+        let shotDir: URL
+        if let envDir = ProcessInfo.processInfo.environment["CTERM_E2E_SHOTS_DIR"], !envDir.isEmpty {
+            shotDir = URL(fileURLWithPath: envDir, isDirectory: true)
+        } else {
+            let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            shotDir = repoRoot.appendingPathComponent(".build/e2e-shots", isDirectory: true)
+        }
+        try FileManager.default.createDirectory(at: shotDir, withIntermediateDirectories: true)
+        let shotPath = shotDir.appendingPathComponent("e2e-connect-panel.png").path
+        let shot = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "screenshot",
+            "target": "connect_panel",
+            "path": shotPath,
+        ])
+        XCTAssertEqual(shot["ok"] as? Bool, true)
+
         // Live removal of beta-box at epoch 3 (kick).
         try writeRoster(epoch: 3, servers: [(alphaID, "alpha-box")])
         XCTAssertTrue(waitForPeers(["alpha-box"]), "Connect panel should update live when a peer is kicked")

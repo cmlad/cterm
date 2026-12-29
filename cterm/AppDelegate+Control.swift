@@ -373,6 +373,19 @@ extension AppDelegate {
                 return ["ok": false, "error": error.localizedDescription]
             }
         }
+        if command["target"] as? String == "connect_panel" {
+            guard let view = ensureConnectPanelController().window?.contentView else {
+                return ["ok": false, "error": "connect_panel has no contentView"]
+            }
+            view.layoutSubtreeIfNeeded()
+            do {
+                let scale = CGFloat((command["scale"] as? NSNumber)?.doubleValue ?? 2.0)
+                let res = try ViewSnapshotter.renderView(view, to: URL(fileURLWithPath: path), scale: scale)
+                return ["ok": true, "path": path, "width": res.width, "height": res.height, "method": "view"]
+            } catch {
+                return ["ok": false, "error": error.localizedDescription]
+            }
+        }
         guard let controller = resolveWindowController(command), let window = controller.window else {
             return ["ok": false, "error": "no matching window"]
         }
@@ -451,6 +464,15 @@ extension AppDelegate {
             var dict = ViewLayoutAudit.audit(
                 RemoteAccessWindowController.contentForInspection(pairingCode: command["pairing_code"] as? String)
             ).toDictionary()
+            dict["ok"] = true
+            return dict
+        }
+        if command["target"] as? String == "connect_panel" {
+            guard let view = ensureConnectPanelController().window?.contentView else {
+                return ["ok": false, "error": "connect_panel has no contentView"]
+            }
+            view.layoutSubtreeIfNeeded()
+            var dict = ViewLayoutAudit.audit(view).toDictionary()
             dict["ok"] = true
             return dict
         }
@@ -1020,6 +1042,17 @@ extension AppDelegate {
         let maxDepth = max(1, min(20, (command["max_depth"] as? NSNumber)?.intValue ?? 8))
         if target == "remote_access" {
             let view = RemoteAccessWindowController.contentForInspection(pairingCode: command["pairing_code"] as? String)
+            return [
+                "ok": true,
+                "target": target,
+                "tree": ViewTreeDumper.dump(view, maxDepth: maxDepth),
+            ]
+        }
+        if target == "connect_panel" {
+            guard let view = ensureConnectPanelController().window?.contentView else {
+                return ["ok": false, "error": "connect_panel has no contentView"]
+            }
+            view.layoutSubtreeIfNeeded()
             return [
                 "ok": true,
                 "target": target,

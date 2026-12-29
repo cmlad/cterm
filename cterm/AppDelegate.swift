@@ -326,10 +326,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if let existing = connectPanelController { return existing }
         let controller = ConnectToServerWindowController(
             recentHosts: { [weak self] in self?.recentRemoteHosts ?? [] },
+            onAddSshHost: { [weak self] host in self?.rememberRemoteHost(host) },
             onConnectPeer: { [weak self] peer in self?.connectToPeerHost(peer) },
-            onConnectSsh: { [weak self] host in self?.connectToRemoteServer(host: host) },
-            onOpenLocal: { [weak self] in self?.newWindow(nil) },
-            onJoinSwarm: { [weak self] in self?.joinSwarmPrompt() }
+            onConnectSsh: { [weak self] host in self?.connectToRemoteServer(host: host) }
         )
         connectPanelController = controller
         return controller
@@ -341,26 +340,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return
         }
         ensureConnectPanelController().present()
-    }
-
-    /// Asks for a `v=2` join URL shown on a hosting Mac's Remote Access window and joins the swarm.
-    private func joinSwarmPrompt() {
-        Task { @MainActor in
-            guard let req = await RemoteAccessWindowController.promptJoinSwarmRequest() else { return }
-            connectPanelController?.setJoiningSwarm(true)
-            defer { connectPanelController?.setJoiningSwarm(false) }
-            do {
-                _ = try await RemoteAccess.shared.joinSwarm(
-                    code: req.code,
-                    expectedInviterID: req.expectedInviterID,
-                    serves: req.serves
-                )
-                ensureConnectPanelController().present()
-            } catch {
-                let failure = NSAlert.forError(error, title: "Could Not Join Mesh")
-                failure.runModal()
-            }
-        }
     }
 
     @objc func showRemoteAccess(_ sender: Any?) {
