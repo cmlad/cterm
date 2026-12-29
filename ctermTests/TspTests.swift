@@ -2690,7 +2690,7 @@ final class TspTests: XCTestCase {
     }
 
     @MainActor
-    func testComposerRateSitsAfterEffortAndUpdatesInPlace() throws {
+    func testComposerRateSitsLeftOfContextAndUpdatesInPlace() throws {
         _ = NSApplication.shared
         let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
@@ -2715,7 +2715,8 @@ final class TspTests: XCTestCase {
                   {"id":"bar/extras/git","k":"seg","p":{"icon":"branch","spans":[{"t":"main"}]}}
                 ]},
                 {"id":"bar/usage","k":"text","p":{"role":"omp.composer.usage","text":"$0.12"}}
-              ]}
+              ]},
+              {"id":"ctx","k":"bar","p":{"role":"omp.composer.context","pct":42,"label":"42%"}}
             ]}
           ]}],
           ["add","layer","s:1",null,{"id":"layer","k":"col"}],
@@ -2744,8 +2745,10 @@ final class TspTests: XCTestCase {
 
         let bar = try XCTUnwrap(findBarRow(view))
         let rate = try XCTUnwrap(findLabel(containing: "42.5 tok/s", in: bar), "Composer rate must render in the bar")
-        let effortIndex = try XCTUnwrap(bar.arrangedSubviews.firstIndex { $0 === bar.effortView })
-        XCTAssertTrue(bar.arrangedSubviews[effortIndex + 1] === rate, "Rate must sit right after the thinking effort")
+        let spacerIndex = try XCTUnwrap(bar.arrangedSubviews.firstIndex { $0 === bar.flexSpacer })
+        let contextIndex = try XCTUnwrap(bar.arrangedSubviews.firstIndex { $0 === bar.contextView })
+        XCTAssertTrue(bar.arrangedSubviews[spacerIndex + 1] === rate, "Rate must sit on the right side after the flexible spacer")
+        XCTAssertEqual(contextIndex, spacerIndex + 2, "Rate must sit immediately left of context")
         XCTAssertEqual(rate.toolTip, "Generation rate")
 
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["set","bar/rate",{"value":128.4}]]}"#.utf8))

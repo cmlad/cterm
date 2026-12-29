@@ -1606,30 +1606,6 @@ extension TspSurfaceView {
                 row.setCustomSpacing(row.modelEffortSpacing, after: modelView)
             }
         }
-        // 2b. Generation rate (`composer.tokenRate`): right after effort, as omp lays it out; updated in place
-        // while streaming so each new reading does not rebuild the dock.
-        if let rateNode {
-            let rateAttrs: [NSAttributedString.Key: Any] = [
-                .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
-                .foregroundColor: TspPalette.footerFg,
-            ]
-            let rateLbl = makeLabel(
-                NSAttributedString(string: Self.formattedRate(rateNode), attributes: rateAttrs),
-                selectable: false,
-                wraps: false
-            )
-            rateLbl.toolTip = rateNode.props["title"]?.stringValue
-            if isBuildingDock && !rateNode.id.isEmpty {
-                dockTextUpdaters[rateNode.id] = { [weak rateLbl] updatedNode in
-                    guard let rateLbl else { return }
-                    let next = Self.formattedRate(updatedNode)
-                    if rateLbl.stringValue != next {
-                        rateLbl.attributedStringValue = NSAttributedString(string: next, attributes: rateAttrs)
-                    }
-                }
-            }
-            addFixed(rateLbl, compression: 220)
-        }
         // 3. Working directory (click to copy; ellipsizes with full path in tooltip)
         var cwdChipView: NSView?
         if !cwdText.isEmpty {
@@ -1706,7 +1682,7 @@ extension TspSurfaceView {
             addFixed(buildView(for: other, in: doc, surface: surface, sans: sans, nowMs: nowMs), compression: 220)
         }
 
-        // Flexible spacer pushing context & cost cleanly to the right (collapses to 0 first when space is tight).
+        // Flexible spacer pushing rate, context & cost cleanly to the right (collapses to 0 first when space is tight).
         let flexSpacer = NSView()
         flexSpacer.translatesAutoresizingMaskIntoConstraints = false
         flexSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
@@ -1714,6 +1690,31 @@ extension TspSurfaceView {
         flexSpacer.heightAnchor.constraint(equalToConstant: 0).isActive = true
         row.addArrangedSubview(flexSpacer)
         row.flexSpacer = flexSpacer
+
+        // 5a. Generation rate (`composer.tokenRate`): right side, immediately left of context; updated in place
+        // while streaming so each new reading does not rebuild the dock.
+        if let rateNode {
+            let rateAttrs: [NSAttributedString.Key: Any] = [
+                .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
+                .foregroundColor: TspPalette.footerFg,
+            ]
+            let rateLbl = makeLabel(
+                NSAttributedString(string: Self.formattedRate(rateNode), attributes: rateAttrs),
+                selectable: false,
+                wraps: false
+            )
+            rateLbl.toolTip = rateNode.props["title"]?.stringValue
+            if isBuildingDock && !rateNode.id.isEmpty {
+                dockTextUpdaters[rateNode.id] = { [weak rateLbl] updatedNode in
+                    guard let rateLbl else { return }
+                    let next = Self.formattedRate(updatedNode)
+                    if rateLbl.stringValue != next {
+                        rateLbl.attributedStringValue = NSAttributedString(string: next, attributes: rateAttrs)
+                    }
+                }
+            }
+            addFixed(rateLbl, compression: 220)
+        }
 
         // 5. Context (% / total) — display-only (non-clickable), hidden completely when horizontal space is tight
         if let ctx = contextNode, let ctxView = buildContextSummary(ctx, sans: sans) {
