@@ -227,7 +227,7 @@ final class ConnectToServerWindowController: NSWindowController,
 {
     private static let panelWidth: CGFloat = 400
     private static let rowHeight: CGFloat = 30
-    private static let minListHeight: CGFloat = 90
+    private static let minListHeight: CGFloat = 300
     private static let maxListHeight: CGFloat = 330
 
     private let access = RemoteAccess.shared
