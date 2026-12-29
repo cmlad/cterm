@@ -253,9 +253,17 @@ final class ConnectToServerWindowController: NSWindowController, NSWindowDelegat
         fitWindow()
     }
 
+    static func sortedPeers(_ peers: [MuxPeerHost]) -> [MuxPeerHost] {
+        peers.sorted { lhs, rhs in
+            let cmp = lhs.name.localizedStandardCompare(rhs.name)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return lhs.id < rhs.id
+        }
+    }
+
     func reloadPeers() {
         for view in peersStack.arrangedSubviews { view.removeFromSuperview() }
-        let peers = access.pairedHosts
+        let peers = Self.sortedPeers(access.pairedHosts)
         renderedPeerTitles = []
         for peer in peers {
             let button = RecentHostButton(host: peer.name, shortcut: nil)

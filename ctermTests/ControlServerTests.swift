@@ -2939,6 +2939,8 @@ final class ControlServerTests: XCTestCase {
         let selfID = String(repeating: "a", count: 64)
         let alphaID = String(repeating: "b", count: 64)
         let betaID = String(repeating: "c", count: 64)
+        let gpu2ID = String(repeating: "d", count: 64)
+        let gpu10ID = String(repeating: "e", count: 64)
 
         func writeRoster(epoch: Int, servers: [(String, String)]) throws {
             let serverObjs = servers.map { ["id": $0.0, "name": $0.1, "addrs": [] as [String]] as [String: Any] }
@@ -3047,9 +3049,17 @@ final class ControlServerTests: XCTestCase {
 
         XCTAssertTrue(waitForPeers(["alpha-box"]), "Connect panel should show initial swarm peer and SSH host")
 
-        // Live add of beta-box at epoch 2.
-        try writeRoster(epoch: 2, servers: [(alphaID, "alpha-box"), (betaID, "beta-box")])
-        XCTAssertTrue(waitForPeers(["alpha-box", "beta-box"]), "Connect panel should update live when a peer joins")
+        // Live add of unsorted peers at epoch 2; panel should sort alphabetically (case-insensitive, natural numeric).
+        try writeRoster(epoch: 2, servers: [
+            (gpu10ID, "gpu-10"),
+            (betaID, "Beta-box"),
+            (gpu2ID, "gpu-2"),
+            (alphaID, "alpha-box"),
+        ])
+        XCTAssertTrue(
+            waitForPeers(["alpha-box", "Beta-box", "gpu-2", "gpu-10"]),
+            "Connect panel should update live and sort peers alphabetically"
+        )
 
         // Live removal of beta-box at epoch 3 (kick).
         try writeRoster(epoch: 3, servers: [(alphaID, "alpha-box")])
