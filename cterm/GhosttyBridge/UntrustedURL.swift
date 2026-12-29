@@ -171,7 +171,8 @@ enum UntrustedURLAlert {
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 480, height: 96))
         scroll.borderType = .bezelBorder
         scroll.hasVerticalScroller = true
-        let text = NSTextView(frame: scroll.contentView.bounds)
+        let text = NSTextView(usingTextLayoutManager: false)
+        text.frame = scroll.contentView.bounds
         text.isEditable = false
         text.isSelectable = true
         text.isRichText = false

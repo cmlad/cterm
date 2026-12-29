@@ -1011,21 +1011,6 @@ enum TspSvgRenderer {
 }
 
 
-/// TextKit 2 paints `.link` runs in the system link color whatever the text view's
-/// `linkTextAttributes` say; as the field editor's layout delegate this leaves a run its own styling.
-private nonisolated final class TspLinkNeutralLayoutDelegate: NSObject, NSTextLayoutManagerDelegate, @unchecked Sendable {
-    static let shared = TspLinkNeutralLayoutDelegate()
-
-    func textLayoutManager(
-        _ textLayoutManager: NSTextLayoutManager,
-        renderingAttributesForLink link: Any,
-        at location: any NSTextLocation,
-        defaultAttributes renderingAttributes: [NSAttributedString.Key: Any]
-    ) -> [NSAttributedString.Key: Any]? {
-        [:]
-    }
-}
-
 /// Field editor of selectable labels: copies and drags leave out the invisible joiners that keep a
 /// file path on one line (`TspTextFormatter.locationChip`).
 final class TspSelectableFieldEditor: NSTextView {
@@ -1144,18 +1129,19 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
     /// would cover a link's own styling until a click hands drawing to the field editor.
     private var isDrawingInterior = false
 
-    /// One `TspSelectableFieldEditor` per window, shared by its selectable labels.
+    /// One TextKit 1 `TspSelectableFieldEditor` per window, shared by its selectable labels.
+    /// TextKit 2's mouse-tracking loop (`_bellerophonTrackMouseWithMouseDownEvent:`) can spin at
+    /// 100% CPU forever on macOS when clicking/dragging selectable labels; TextKit 1 avoids it.
     override func fieldEditor(for controlView: NSView) -> NSTextView? {
         guard let window = controlView.window else { return super.fieldEditor(for: controlView) }
-        // An editor something switched to TextKit 1 (see `tspTextRange`) is replaced, not reused.
         if let editor = objc_getAssociatedObject(window, &tspSelectableFieldEditorKey) as? TspSelectableFieldEditor,
-           editor.textLayoutManager != nil {
+           editor.textLayoutManager == nil {
             return editor
         }
-        let editor = TspSelectableFieldEditor()
+        let editor = TspSelectableFieldEditor(usingTextLayoutManager: false)
         editor.isFieldEditor = true
-        // Like the window's own field editor and the cell's drawing: no font leading, so lines stay put.
-        editor.textLayoutManager?.usesFontLeading = false
+        // Like the cell's drawing: no font leading, so lines stay put on click.
+        editor.layoutManager?.usesFontLeading = false
         objc_setAssociatedObject(window, &tspSelectableFieldEditorKey, editor, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         return editor
     }
@@ -1193,7 +1179,7 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
     /// Multi-line text laid out once per (text, width) and drawn glyph range by glyph range.
     /// `NSTextFieldCell` typesets its whole string on every draw, and AppKit draws a tall label in
     /// strips as it scrolls in, so long replies, code and tool output re-typeset for every strip.
-    private var textLayout: (source: NSAttributedString, width: CGFloat, content: NSTextContentStorage, manager: NSTextLayoutManager)?
+    private var textLayout: (source: NSAttributedString, width: CGFloat, storage: NSTextStorage, manager: NSLayoutManager, container: NSTextContainer)?
 
     private func drawCachedLayout(withFrame cellFrame: NSRect, in controlView: NSView) -> Bool {
         guard let field = controlView as? NSTextField,
@@ -1206,10 +1192,12 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
         guard rect.width > 0 else { return false }
         let value = attributedStringValue // links already stripped while drawing
         let width = wraps ? rect.width : CGFloat.greatestFiniteMagnitude
-        let manager: NSTextLayoutManager
+        let manager: NSLayoutManager
+        let container: NSTextContainer
         if let cached = textLayout, cached.width == width,
            cached.source === value || cached.source.isEqual(to: value) {
             manager = cached.manager
+            container = cached.container
         } else {
             let text = NSMutableAttributedString(attributedString: value)
             let full = NSRange(location: 0, length: text.length)
@@ -1217,31 +1205,30 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
             text.enumerateAttribute(.foregroundColor, in: full) { color, range, _ in
                 if color == nil { text.addAttribute(.foregroundColor, value: textColor ?? .labelColor, range: range) }
             }
-            // TextKit 2, like the field editor that takes over on click, so text never shifts.
-            let content = NSTextContentStorage()
-            manager = NSTextLayoutManager()
+            // TextKit 1, like the field editor that takes over on click, so text never shifts.
+            let storage = NSTextStorage(attributedString: text)
+            manager = NSLayoutManager()
             // `NSTextFieldCell` (string drawing) ignores font leading; lines must land where it drew them.
             manager.usesFontLeading = false
-            content.addTextLayoutManager(manager)
-            let container = NSTextContainer(size: NSSize(width: width, height: 0))
+            container = NSTextContainer(containerSize: NSSize(width: width, height: .greatestFiniteMagnitude))
             container.lineFragmentPadding = 2
-            manager.textContainer = container
-            content.attributedString = text
-            textLayout = (value, width, content, manager)
+            manager.addTextContainer(container)
+            storage.addLayoutManager(manager)
+            textLayout = (value, width, storage, manager, container)
         }
         let clip = context.cgContext.boundingBoxOfClipPath
         let visible = clip.isNull || clip.isInfinite ? rect : rect.intersection(clip)
         guard !visible.isEmpty else { return true }
-        let top = visible.minY - rect.minY
-        let bottom = visible.maxY - rect.minY
-        let cg = context.cgContext
-        manager.enumerateTextLayoutFragments(from: manager.documentRange.location, options: [.ensuresLayout]) { fragment in
-            let frame = fragment.layoutFragmentFrame
-            if frame.maxY < top { return true }
-            if frame.minY > bottom { return false }
-            fragment.draw(at: NSPoint(x: rect.minX + frame.minX, y: rect.minY + frame.minY), in: cg)
-            return true
-        }
+        let visibleInContainer = NSRect(
+            x: 0,
+            y: visible.minY - rect.minY,
+            width: container.containerSize.width,
+            height: visible.height
+        )
+        let glyphRange = manager.glyphRange(forBoundingRect: visibleInContainer, in: container)
+        guard glyphRange.length > 0 else { return true }
+        manager.drawBackground(forGlyphRange: glyphRange, at: rect.origin)
+        manager.drawGlyphs(forGlyphRange: glyphRange, at: rect.origin)
         return true
     }
 
@@ -1249,12 +1236,9 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
         guard let editor = textObj as? NSTextView else { return }
         editor.textContainer?.lineFragmentPadding = 2
         editor.textContainerInset = .zero
-        // Links keep their own styling (no system blue + underline) while selected: TextKit 1 reads
-        // `linkTextAttributes`, TextKit 2 its layout manager's delegate.
+        // Links keep their own styling (no system blue + underline) while selected.
         editor.linkTextAttributes = [:]
-        if let layoutManager = editor.textLayoutManager, layoutManager.delegate == nil {
-            layoutManager.delegate = TspLinkNeutralLayoutDelegate.shared
-        }
+        editor.layoutManager?.usesFontLeading = false
     }
 
     private static func resetFieldEditorScroll(_ textObj: NSText) {

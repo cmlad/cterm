@@ -40,6 +40,85 @@ final class TerminalWindow: NSWindow {
     }
 }
 
+/// Subtle light border pinned to the window's frame view (`NSThemeFrame`) so pure-black cTerm
+/// windows stay visibly separated from other dark windows and wallpapers.
+@MainActor
+private final class WindowBorderView: NSView {
+    private static let activeColor = NSColor(white: 1.0, alpha: 0.18).cgColor
+    private static let inactiveColor = NSColor(white: 1.0, alpha: 0.12).cgColor
+
+    var isWindowActive = true {
+        didSet {
+            guard isWindowActive != oldValue else { return }
+            needsDisplay = true
+        }
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        autoresizingMask = [.width, .height]
+        layer?.cornerCurve = .continuous
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        updateCornerRadius()
+    }
+
+    override func updateLayer() {
+        updateCornerRadius()
+        let scale = max(
+            window?.screen?.backingScaleFactor
+                ?? NSScreen.main?.backingScaleFactor
+                ?? window?.backingScaleFactor
+                ?? 2.0,
+            1.0
+        )
+        layer?.borderWidth = 1.0 / scale
+        layer?.borderColor = isWindowActive ? Self.activeColor : Self.inactiveColor
+    }
+
+    private func updateCornerRadius() {
+        let radius = Self.resolvedCornerRadius(for: superview)
+        if layer?.cornerRadius != radius {
+            layer?.cornerRadius = radius
+        }
+    }
+
+    private static func resolvedCornerRadius(for frameView: NSView?) -> CGFloat {
+        if let radius = frameView?.layer?.cornerRadius, radius > 0 {
+            return radius
+        }
+        if let frameView {
+            let selector = Selector(("_cornerRadius"))
+            if frameView.responds(to: selector),
+               let number = frameView.value(forKey: "_cornerRadius") as? NSNumber,
+               number.doubleValue > 0 {
+                return CGFloat(number.doubleValue)
+            }
+        }
+        if #available(macOS 26.0, *) {
+            return 16.0
+        }
+        return 10.0
+    }
+}
+
 /// Translucent black wash over the pane area of a non-key window. Ignores hits so clicks still
 /// reach (and focus) the panes underneath.
 @MainActor
@@ -207,6 +286,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     private let windowNumberBadge = WindowNumberBadgeView()
     /// Dims the pane area while the window is not key, so the focused window stands out.
     private let inactiveWindowDimmingView = InactiveWindowDimmingView()
+    /// Lighter outer hairline so dark windows stay separated from other dark backgrounds.
+    private let windowBorderView = WindowBorderView(frame: .zero)
 
     private var shortcutHintMonitor: Any?
     private var shortcutHintTimer: Timer?
@@ -453,10 +534,31 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         installPaneRoot()
         window.delegate = self
         window.layoutIfNeeded()
+        installWindowBorder()
         installTrafficLightObservers()
         installShortcutHintMonitor()
         adjustTrafficLights()
         refreshTabBar()
+    }
+
+    private func installWindowBorder() {
+        guard let frameView = window?.contentView?.superview else { return }
+        windowBorderView.frame = frameView.bounds
+        frameView.addSubview(windowBorderView, positioned: .above, relativeTo: nil)
+        updateWindowBorder()
+    }
+
+    private func updateWindowBorder() {
+        guard let window else { return }
+        let isFullScreen = window.styleMask.contains(.fullScreen)
+        windowBorderView.isHidden = isFullScreen
+        windowBorderView.isWindowActive = isEffectivelyActiveWindow
+        if !isFullScreen,
+           let frameView = window.contentView?.superview,
+           windowBorderView.superview === frameView,
+           frameView.subviews.last !== windowBorderView {
+            frameView.addSubview(windowBorderView, positioned: .above, relativeTo: nil)
+        }
     }
 
     /// Reveals tab numbers after cmd+option alone is held for `shortcutHintDelay`; a key chord cancels the pending reveal.
@@ -2082,8 +2184,20 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         return false
     }
 
+    private lazy var defaultFieldEditor: NSTextView = {
+        let editor = NSTextView(usingTextLayoutManager: false)
+        editor.isFieldEditor = true
+        return editor
+    }()
+
+    func windowWillReturnFieldEditor(_ sender: NSWindow, to client: Any?) -> Any? {
+        if client is TspSelectableLabel || client is NSSecureTextField { return nil }
+        return defaultFieldEditor
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
         inactiveWindowDimmingView.isHidden = true
+        updateWindowBorder()
         adjustTrafficLights()
         synchronizeSurfaceState()
         if !tabs.isEmpty, let focused = selectedTab.focusedSurface {
@@ -2097,6 +2211,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     func windowDidResignKey(_ notification: Notification) {
         inactiveWindowDimmingView.isHidden = isEffectivelyActiveWindow
+        updateWindowBorder()
         synchronizeSurfaceState()
         cancelFocusDwell()
         hideShortcutHints()
@@ -2134,12 +2249,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
+        updateWindowBorder()
         refreshTabBar()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        updateWindowBorder()
         adjustTrafficLights()
         DispatchQueue.main.async { [weak self] in
+            self?.updateWindowBorder()
             self?.adjustTrafficLights()
         }
         refreshTabBar()

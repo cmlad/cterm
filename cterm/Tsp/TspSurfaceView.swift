@@ -140,7 +140,11 @@ final class TspSurfaceView: NSView {
     var listViewCache: [String: TspListView] = [:]
     let nativeEditorBox = FlippedView()
     let nativeEditorScroll = NSScrollView()
-    let nativeEditorView = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 64))
+    let nativeEditorView: TspEditorTextView = {
+        let editor = TspEditorTextView(usingTextLayoutManager: false)
+        editor.frame = NSRect(x: 0, y: 0, width: 400, height: 64)
+        return editor
+    }()
 
     let nativeEditorPlaceholder = NSTextField(labelWithString: "")
     var nativeEditorHeightConstraint: NSLayoutConstraint?

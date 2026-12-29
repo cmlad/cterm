@@ -738,7 +738,8 @@ extension TspSurfaceView {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
-        let reader = NSTextView(frame: NSRect(x: 0, y: 0, width: width, height: 340))
+        let reader = NSTextView(usingTextLayoutManager: false)
+        reader.frame = NSRect(x: 0, y: 0, width: width, height: 340)
         reader.isEditable = false
         reader.isSelectable = true
         reader.drawsBackground = false

@@ -249,9 +249,9 @@ final class TspMarkdownTests: XCTestCase {
         XCTAssertTrue(mismatches.isEmpty, "\(mismatches.count) widths re-wrap on click:\n" + mismatches.prefix(8).joined(separator: "\n"))
     }
 
-    /// Hovering a link while a label is selected must leave the shared field editor on TextKit 2:
-    /// on TextKit 1 it wraps and spaces lines unlike the label, so every later click re-wraps text.
-    func testLinkHoverWhileSelectedKeepsFieldEditorOnTextKit2() throws {
+    /// Selectable labels must use a TextKit 1 field editor (avoiding AppKit's TextKit 2
+    /// `_bellerophonTrackMouseWithMouseDownEvent:` 100% CPU hang) while preserving link hover underline.
+    func testLinkHoverWhileSelectedUsesTextKit1FieldEditor() throws {
         let text = TspTextFormatter.inlineMarkdown("see [docs](https://fal.ai) now", sans: true, size: 13, weight: .regular, color: TspPalette.fg)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
         let label = TspSelectableLabel(labelWithAttributedString: text)
@@ -261,7 +261,8 @@ final class TspMarkdownTests: XCTestCase {
         window.contentView?.addSubview(label)
         label.selectText(nil)
         let editor = try XCTUnwrap(label.currentEditor() as? NSTextView)
-        XCTAssertNotNil(editor.textLayoutManager)
+        XCTAssertNil(editor.textLayoutManager, "field editor must use TextKit 1, not TextKit 2")
+        XCTAssertNotNil(editor.layoutManager)
 
         let linkStart = ("see " as NSString).length
         let linkRect = try XCTUnwrap(editor.tspRect(forCharacterRange: NSRange(location: linkStart, length: 4)))
@@ -270,7 +271,7 @@ final class TspMarkdownTests: XCTestCase {
         XCTAssertNotNil(editor.tspDrawingAttribute(.underlineStyle, at: linkStart + 1), "the hovered link underlines")
         XCTAssertFalse(label.updateLinkHover(at: label.convert(NSPoint(x: linkRect.minX - 20, y: linkRect.midY), from: editor)))
         XCTAssertNil(editor.tspDrawingAttribute(.underlineStyle, at: linkStart + 1))
-        XCTAssertNotNil(editor.textLayoutManager, "hover must not switch the field editor to TextKit 1")
+        XCTAssertNil(editor.textLayoutManager)
     }
 
     // MARK: Icons
