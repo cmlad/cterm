@@ -970,9 +970,7 @@ final class GhosttyRuntime {
                     imageView.imageScaling = .scaleProportionallyDown
                     alert.accessoryView = imageView
                 } else if !request.details.isEmpty {
-                    let field = NSTextField(wrappingLabelWithString: request.details)
-                    field.frame.size = NSSize(width: 420, height: min(140, field.fittingSize.height))
-                    alert.accessoryView = field
+                    alert.accessoryView = makeClipboardDetailsView(request.details)
                 }
                 alert.addButton(withTitle: "Cancel")
                 alert.addButton(withTitle: "Allow")
@@ -995,6 +993,61 @@ final class GhosttyRuntime {
                 }
             }
         }
+    }
+
+    @MainActor
+    private static func makeClipboardDetailsView(_ details: String) -> NSView {
+        let width: CGFloat = 420
+        let padX: CGFloat = 10
+        let padY: CGFloat = 8
+        let maxHeight: CGFloat = 160
+
+        let text = NSTextView(usingTextLayoutManager: false)
+        text.frame = NSRect(x: 0, y: 0, width: width, height: maxHeight)
+        text.drawsBackground = false
+        text.isEditable = false
+        text.isSelectable = true
+        text.isRichText = false
+        text.isHorizontallyResizable = false
+        text.isVerticallyResizable = true
+        text.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize + 1, weight: .regular)
+        text.textColor = .labelColor
+        text.textContainerInset = NSSize(width: padX, height: padY)
+        text.textContainer?.lineFragmentPadding = 0
+        text.textContainer?.widthTracksTextView = true
+        text.textContainer?.containerSize = NSSize(
+            width: width - padX * 2,
+            height: .greatestFiniteMagnitude
+        )
+        text.string = details
+        if let tc = text.textContainer {
+            text.layoutManager?.ensureLayout(for: tc)
+        }
+        let usedHeight = text.textContainer.flatMap { text.layoutManager?.usedRect(for: $0).height } ?? 20
+        let contentHeight = ceil(usedHeight + padY * 2)
+        let boxHeight = min(maxHeight, max(36, contentHeight))
+
+        text.frame = NSRect(x: 0, y: 0, width: width, height: max(boxHeight, contentHeight))
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: boxHeight))
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = contentHeight > maxHeight
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.autoresizingMask = [.width, .height]
+        scroll.documentView = text
+
+        let box = NSBox(frame: NSRect(x: 0, y: 0, width: width, height: boxHeight))
+        box.boxType = .custom
+        box.titlePosition = .noTitle
+        box.cornerRadius = 8
+        box.borderWidth = 1
+        box.borderColor = .separatorColor
+        box.fillColor = NSColor.labelColor.withAlphaComponent(0.05)
+        box.contentViewMargins = .zero
+        box.contentView?.addSubview(scroll)
+        return box
     }
 }
 
