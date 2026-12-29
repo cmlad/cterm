@@ -352,6 +352,20 @@ async fn swarm_join_v2_and_mutual_mesh() {
         .unwrap();
     assert_eq!(&buf, b"ping2");
 
+    // Explicit --port binds the requested UDP port.
+    let pinned_port = {
+        let sock = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        sock.local_addr().unwrap().port()
+    };
+    let pinned_state = world.machine("pinned", false);
+    let pinned_host = Host::bind_with_port(pinned_state, Some(pinned_port)).await.unwrap();
+    assert!(
+        pinned_host.endpoint().bound_sockets().iter().any(|a| a.port() == pinned_port),
+        "expected Host::bind_with_port(Some({pinned_port})) to bind UDP port {pinned_port}, got {:?}",
+        pinned_host.endpoint().bound_sockets()
+    );
+    drop(pinned_host);
+
     // Reusing the same v=2 code fails because the offer was consumed.
     let other = Arc::new(StateDir::open(world.dir.path().join("other")).unwrap());
     assert!(pair::join(other.clone(), &code, "other", false, None).await.unwrap().is_none());

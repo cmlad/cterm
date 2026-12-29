@@ -24,7 +24,7 @@ use iroh::EndpointId;
 const USAGE: &str = "usage: cterm-net [--state-dir DIR] <command>
   version                          print this build (compared before updating a remote copy)
   id                               print this machine's node id
-  serve [--mux PATH]               accept swarm members (runs `cterm-mux proxy` per connection)
+  serve [--mux PATH] [--port P]    accept swarm members (runs `cterm-mux proxy` per connection; default UDP 40002..40016)
   dial [--addr IP:PORT]... <id>    connect stdin/stdout to a swarm host's mux
   peer-info <id>                   query a swarm host's OS, arch, and cterm-{net,mux} versions
   peer-install <id> <mux|net> <path>
@@ -138,8 +138,18 @@ async fn run() -> Result<ExitCode> {
                 Some(path) => PathBuf::from(path),
                 None => std::env::current_exe()?.with_file_name("cterm-mux"),
             };
-            let host = Host::bind(args.state()?).await?;
-            eprintln!("cterm-net: serving {} (mux {})", host.endpoint().id(), mux.display());
+            let port: Option<u16> = match args.get("port") {
+                Some(raw) => Some(raw.parse().context("--port")?),
+                None => None,
+            };
+            let host = Host::bind_with_port(args.state()?, port).await?;
+            let udp_ports: Vec<u16> = host.endpoint().bound_sockets().iter().map(|a| a.port()).collect();
+            eprintln!(
+                "cterm-net: serving {} (mux {}, udp {:?})",
+                host.endpoint().id(),
+                mux.display(),
+                udp_ports
+            );
             host.run(mux).await?;
         }
         "dial" => {

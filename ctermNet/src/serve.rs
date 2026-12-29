@@ -212,10 +212,58 @@ pub struct Host {
 }
 
 impl Host {
-    /// Binds this machine's endpoint for serving and creates the `serve-ready` marker
-    /// once the local dial-proxy Unix socket is listening.
+    /// Binds this machine's endpoint on an ephemeral UDP port for serving and creates the
+    /// `serve-ready` marker once the local dial-proxy Unix socket is listening.
     pub async fn bind(state: Arc<StateDir>) -> Result<Self> {
         Self::bind_with_lease_config(state, LeaseConfig::default()).await
+    }
+
+    /// Binds for production `cterm-net serve`: uses `port` if explicitly specified (`0` =
+    /// ephemeral), otherwise tries `DEFAULT_SERVE_PORT_START..=DEFAULT_SERVE_PORT_END`
+    /// (`40002..=40016`) and falls back to an ephemeral port if all are in use.
+    pub async fn bind_with_port(state: Arc<StateDir>, port: Option<u16>) -> Result<Self> {
+        let endpoint = match port {
+            Some(p) => {
+                endpoint::bind_with_port(&state, &[MUX_ALPN, ADMIN_ALPN], Relay::Configured, Some(p))
+                    .await?
+            }
+            None => {
+                let mut bound = None;
+                for candidate in endpoint::DEFAULT_SERVE_PORT_START..=endpoint::DEFAULT_SERVE_PORT_END {
+                    if std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, candidate)).is_err() {
+                        continue;
+                    }
+                    match endpoint::bind_with_port(
+                        &state,
+                        &[MUX_ALPN, ADMIN_ALPN],
+                        Relay::Configured,
+                        Some(candidate),
+                    )
+                    .await
+                    {
+                        Ok(ep) => {
+                            bound = Some(ep);
+                            break;
+                        }
+                        Err(err) => {
+                            // Non-address-in-use errors (e.g. missing relay) should fail immediately.
+                            let addr_in_use = err
+                                .chain()
+                                .filter_map(|e| e.downcast_ref::<std::io::Error>())
+                                .any(|io| io.kind() == std::io::ErrorKind::AddrInUse);
+                            if !addr_in_use {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                match bound {
+                    Some(ep) => ep,
+                    None => endpoint::bind(&state, &[MUX_ALPN, ADMIN_ALPN], Relay::Configured).await?,
+                }
+            }
+        };
+        Self::finish_bind(state, endpoint, LeaseConfig::default())
     }
 
     pub async fn bind_with_lease_config(state: Arc<StateDir>, lease: LeaseConfig) -> Result<Self> {
@@ -228,6 +276,10 @@ impl Host {
         lease: LeaseConfig,
     ) -> Result<Self> {
         let endpoint = endpoint::bind(&state, &[MUX_ALPN, ADMIN_ALPN], relay).await?;
+        Self::finish_bind(state, endpoint, lease)
+    }
+
+    fn finish_bind(state: Arc<StateDir>, endpoint: Endpoint, lease: LeaseConfig) -> Result<Self> {
         let self_id = endpoint.id();
 
         let (dial_proxy_listener, dial_proxy_cleanup) = bind_dial_proxy_socket(&state)?;
