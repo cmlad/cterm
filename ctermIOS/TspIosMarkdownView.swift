@@ -205,11 +205,12 @@ struct TspIosMarkdownContentView: View {
         case "tip":
             return ("Tip", "lightbulb", TspIosPalette.success, TspPalette.success)
         case "important":
-            return ("Important", "exclamationmark.bubble", TspIosPalette.skill, TspPalette.skill)
+            return ("Important", "exclamationmark.bubble", TspIosPalette.warning, TspPalette.warning)
         case "warning":
-            return ("Warning", "exclamationmark.triangle", TspIosPalette.warning, TspPalette.warning)
+            return ("Warning", "exclamationmark.triangle", TspIosPalette.error, TspPalette.error)
         case "caution":
-            return ("Caution", "exclamationmark.octagon", TspIosPalette.error, TspPalette.error)
+            let ui = TspPalette.srgb(0.82, 0.28, 0.32, 1)
+            return ("Caution", "exclamationmark.octagon", Color(uiColor: ui), ui)
         case "insight":
             let ui = UIColor(red: 0.33, green: 0.78, blue: 0.74, alpha: 1)
             return ("Insight", "star", Color(uiColor: ui), ui)

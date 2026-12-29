@@ -282,14 +282,14 @@ extension TspSurfaceView {
         return box
     }
 
-    /// A callout kind's label, icon and tone: note info, tip green, important violet, warning
-    /// amber, caution red, insight teal.
+    /// A callout kind's label, icon and tone: note info, tip green, important yellow, warning
+    /// red, caution deep red, insight teal.
     static func calloutStyle(_ kind: String) -> (title: String, symbol: String, color: NSColor) {
         switch kind {
         case "tip": return ("Tip", "lightbulb", TspPalette.success)
-        case "important": return ("Important", "exclamationmark.bubble", TspPalette.skill)
-        case "warning": return ("Warning", "exclamationmark.triangle", TspPalette.warning)
-        case "caution": return ("Caution", "exclamationmark.octagon", TspPalette.error)
+        case "important": return ("Important", "exclamationmark.bubble", TspPalette.warning)
+        case "warning": return ("Warning", "exclamationmark.triangle", TspPalette.error)
+        case "caution": return ("Caution", "exclamationmark.octagon", TspPalette.srgb(0.82, 0.28, 0.32, 1))
         case "insight": return ("Insight", "star", NSColor(srgbRed: 0.33, green: 0.78, blue: 0.74, alpha: 1))
         default: return ("Note", "info.circle", TspPalette.info)
         }
