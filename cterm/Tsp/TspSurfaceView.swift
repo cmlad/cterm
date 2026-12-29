@@ -1857,10 +1857,12 @@ final class TspSurfaceView: NSView {
             }
         }
 
+        let caretOverlayActive = session.hasCaretAnchoredOverlay
         if agentUi.trayPendingFocusHandoff {
             agentUi.trayPendingFocusHandoff = false
             let handoffOK = paneOwnedFocus
                 && !modalOverlayActive
+                && !caretOverlayActive
                 && surface.drawsInline
                 && surface === session.inputSurface
                 && nativeEditorBox.superview != nil
@@ -1876,6 +1878,7 @@ final class TspSurfaceView: NSView {
             }
         } else if agentUi.trayModeActive && (
             modalOverlayActive
+            || caretOverlayActive
             || surface !== session.inputSurface
             || !surface.drawsInline
             || !isUsingNativeEditor

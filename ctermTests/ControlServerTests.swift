@@ -4042,70 +4042,127 @@ final class ControlServerTests: XCTestCase {
         func readLog() -> String {
             (try? String(contentsOfFile: logFile, encoding: .utf8)) ?? ""
         }
-        func nativeEditorText() throws -> String {
+        func currentTspState() throws -> [String: Any] {
             let st = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"])
             let windows = st["windows"] as? [[String: Any]]
             let tabs = windows?.first?["tabs"] as? [[String: Any]]
             let panes = tabs?.first?["panes"] as? [[String: Any]]
-            let tsp = panes?.first?["tsp"] as? [String: Any]
-            return tsp?["native_editor_text"] as? String ?? ""
+            return try XCTUnwrap(panes?.first?["tsp"] as? [String: Any], "missing tsp state in \(st)")
+        }
+        func waitUntil(_ desc: String, timeout: TimeInterval = 4.0, _ predicate: () throws -> Bool) throws {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if try predicate() { return }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            XCTFail("Timed out waiting for: \(desc). Log:\n\(readLog())")
+        }
+        func findFrameInTree(_ node: [String: Any], matchingText text: String) -> [String: Double]? {
+            if let t = node["text"] as? String, t == text, let raw = node["frame"] as? [String: Any] {
+                var out: [String: Double] = [:]
+                for (k, v) in raw {
+                    if let n = v as? NSNumber { out[k] = n.doubleValue }
+                }
+                return out
+            }
+            if let children = node["children"] as? [[String: Any]] {
+                for child in children {
+                    if let hit = findFrameInTree(child, matchingText: text) { return hit }
+                }
+            }
+            return nil
+        }
+        func treeContainsClass(_ node: [String: Any], name: String) -> Bool {
+            if let cls = node["class"] as? String, cls.contains(name) { return true }
+            if let children = node["children"] as? [[String: Any]] {
+                return children.contains { treeContainsClass($0, name: name) }
+            }
+            return false
         }
 
-        // 1. Hello reply from real cterm-mux advertises `"tray"`.
-        XCTAssertTrue(readLog().contains(#""tray""#), "hello reply must advertise tray: \(readLog())")
+        // 1. Native editor is active and hello reply from real cterm-mux advertises `"tray"`.
+        try waitUntil("native editor mounted and hello advertises tray") {
+            let tsp = try currentTspState()
+            return (tsp["using_native_editor"] as? Bool) == true && readLog().contains(#""tray""#)
+        }
 
         // 2. Composer-focused Alt+A sends ESC a to PTY without inserting `å`.
         _ = try Self.sendControl(socketPath: ctrlSock, command: [
             "cmd": "key", "chars": "å", "chars_ignoring_mods": "a", "modifiers": ["option"], "key_code": 0,
         ])
-        Thread.sleep(forTimeInterval: 0.35)
-        XCTAssertTrue(readLog().contains("PTY:ALT_A"), "composer Alt+A must reach PTY as ESC a: \(readLog())")
-        XCTAssertEqual(try nativeEditorText(), "", "Alt+A must not insert å into composer")
+        try waitUntil("composer Alt+A reaches PTY") { readLog().contains("PTY:ALT_A") }
+        let tspAfterAltA = try currentTspState()
+        XCTAssertEqual(tspAfterAltA["using_native_editor"] as? Bool, true)
+        XCTAssertEqual(tspAfterAltA["native_editor_text"] as? String, "", "Alt+A must not insert å into composer")
 
-        // 3. Composer-focused Ctrl+S reaches PTY (0x13) and opens modal Hub picker (Ghostty becomes responder).
+        // 3. Composer-focused Ctrl+S reaches PTY (0x13) and opens modal Hub picker (Ghostty takes responder).
         _ = try Self.sendControl(socketPath: ctrlSock, command: [
             "cmd": "key", "chars": "\u{13}", "chars_ignoring_mods": "s", "modifiers": ["control"], "key_code": 1,
         ])
-        Thread.sleep(forTimeInterval: 0.4)
-        XCTAssertTrue(readLog().contains("PTY:CTRL_S"), "composer Ctrl+S must reach PTY: \(readLog())")
+        try waitUntil("Ctrl+S opens TspPickerView modal") {
+            guard readLog().contains("PTY:CTRL_S") else { return false }
+            let tree = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "view_tree", "target": "tsp", "max_depth": 12])
+            return (tree["tree"] as? [String: Any]).map { treeContainsClass($0, name: "TspPickerView") } ?? false
+        }
 
         // 4. Ghostty-focused Alt+A (while modal Hub is open) also sends ESC a to PTY.
         _ = try Self.sendControl(socketPath: ctrlSock, command: [
             "cmd": "key", "chars": "å", "chars_ignoring_mods": "a", "modifiers": ["option"], "key_code": 0,
         ])
-        Thread.sleep(forTimeInterval: 0.3)
-        let altACount = readLog().components(separatedBy: "PTY:ALT_A").count - 1
-        XCTAssertGreaterThanOrEqual(altACount, 2, "Ghostty-focused Alt+A must also reach PTY: \(readLog())")
+        try waitUntil("Ghostty-focused Alt+A reaches PTY") {
+            (readLog().components(separatedBy: "PTY:ALT_A").count - 1) >= 2
+        }
 
         // 5. Esc closes Hub and restores composer typing (`x`).
         _ = try Self.sendControl(socketPath: ctrlSock, command: [
             "cmd": "key", "chars": "\u{1B}", "chars_ignoring_mods": "\u{1B}", "modifiers": [], "key_code": 53,
         ])
-        Thread.sleep(forTimeInterval: 0.35)
+        try waitUntil("Hub dismissed") {
+            let tree = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "view_tree", "target": "tsp", "max_depth": 12])
+            return !((tree["tree"] as? [String: Any]).map { treeContainsClass($0, name: "TspPickerView") } ?? true)
+        }
         _ = try Self.sendControl(socketPath: ctrlSock, command: [
             "cmd": "key", "chars": "x", "chars_ignoring_mods": "x", "modifiers": [], "key_code": 7,
         ])
-        Thread.sleep(forTimeInterval: 0.35)
-        XCTAssertEqual(try nativeEditorText(), "x", "composer typing must work after Hub dismissal")
+        try waitUntil("composer receives x after Hub dismissal") {
+            let tsp = try currentTspState()
+            return (tsp["using_native_editor"] as? Bool) == true && (tsp["native_editor_text"] as? String) == "x"
+        }
 
-        // 6. Click "Work Tape" button -> overlay mounts & audits clean -> Ghostty-responder Esc emits `fleet.tape=off` & restores typing (`y`).
-        let treeRes = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "view_tree", "target": "tsp", "max_depth": 12])
-        XCTAssertEqual(treeRes["ok"] as? Bool, true)
+        // 6. Click the real "Work Tape" button -> stub receives `fleet.tape=on` and mounts `omp.overlay.tape` ->
+        //    audit passes clean -> Ghostty-responder Esc emits `fleet.tape=off` -> stub removes overlay ->
+        //    typing `y` enters composer (`xy`).
+        let treeBeforeTape = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "view_tree", "target": "tsp", "max_depth": 16])
+        let rootNode = try XCTUnwrap(treeBeforeTape["tree"] as? [String: Any])
+        let tapeBtnFrame = try XCTUnwrap(findFrameInTree(rootNode, matchingText: "Work Tape"), "Work Tape button not found in view tree")
+        let clickX = (tapeBtnFrame["x"] ?? 0) + (tapeBtnFrame["w"] ?? 0) / 2
+        let clickY = (tapeBtnFrame["y"] ?? 0) + (tapeBtnFrame["h"] ?? 0) / 2
         _ = try Self.sendControl(socketPath: ctrlSock, command: [
-            "cmd": "inject_tsp",
-            "payload": #"f;{"sf":"s:1","s":900,"ops":[["add","ov_tape","layer",null,{"id":"ov_tape","k":"overlay","p":{"role":"omp.overlay.tape","size":"full","modal":true},"c":[{"id":"tape","k":"col","p":{"role":"omp.tape","start":1000,"now":9000,"follow":true},"c":[{"id":"l1","k":"row","p":{"role":"omp.tape.lane","ref":"a1","name":"Worker1","kind":"agent","status":"running"},"c":[{"id":"sp1","k":"row","p":{"role":"omp.tape.span","t0":1000,"state":"run","label":"build"}}]}]}]}]]}"#,
+            "cmd": "click", "target": "tsp", "x": clickX, "y": clickY, "origin": "top_left",
         ])
-        Thread.sleep(forTimeInterval: 0.35)
+        try waitUntil("Work Tape button emits fleet.tape=on and mounts TspTapeView") {
+            guard readLog().contains(#""act":"fleet.tape""#) && readLog().contains(#""value":"on""#) else { return false }
+            let tree = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "view_tree", "target": "tsp", "max_depth": 12])
+            return (tree["tree"] as? [String: Any]).map { treeContainsClass($0, name: "TspTapeView") } ?? false
+        }
         let tapeAudit = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "audit", "target": "tsp"])
         XCTAssertEqual(tapeAudit["clean"] as? Bool, true, "Work Tape audit must be clean: \(tapeAudit)")
+
         _ = try Self.sendControl(socketPath: ctrlSock, command: [
             "cmd": "key", "chars": "\u{1B}", "chars_ignoring_mods": "\u{1B}", "modifiers": [], "key_code": 53,
         ])
-        Thread.sleep(forTimeInterval: 0.35)
-        XCTAssertTrue(
-            readLog().contains(#""act":"fleet.tape""#) && readLog().contains(#""value":"off""#),
-            "Ghostty-responder Esc on Work Tape must emit fleet.tape=off: \(readLog())"
-        )
+        try waitUntil("Ghostty-responder Esc emits fleet.tape=off and dismisses TspTapeView") {
+            guard readLog().contains(#""value":"off""#) else { return false }
+            let tree = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "view_tree", "target": "tsp", "max_depth": 12])
+            return !((tree["tree"] as? [String: Any]).map { treeContainsClass($0, name: "TspTapeView") } ?? true)
+        }
+        _ = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "key", "chars": "y", "chars_ignoring_mods": "y", "modifiers": [], "key_code": 16,
+        ])
+        try waitUntil("composer receives y after Work Tape dismissal") {
+            let tsp = try currentTspState()
+            return (tsp["using_native_editor"] as? Bool) == true && (tsp["native_editor_text"] as? String) == "xy"
+        }
     }
 
     private nonisolated static func readJSONLine(from fd: Int32) throws -> [String: Any] {

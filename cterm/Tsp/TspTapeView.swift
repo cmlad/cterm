@@ -571,12 +571,20 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
         NSRect(x: laneHeaderWidth, y: 0, width: 1, height: bounds.height).fill()
         NSRect(x: 0, y: Self.rulerHeight - 1, width: bounds.width, height: 1).fill()
 
-        // Column heading in ruler
-        let colHeadingAttrs: [NSAttributedString.Key: Any] = [
-            .font: TspPalette.bodyFont(sans: useSans, size: 10.5, weight: .medium),
-            .foregroundColor: TspPalette.dim,
-        ]
-        ("LANES" as NSString).draw(at: NSPoint(x: 14, y: 7), withAttributes: colHeadingAttrs)
+        // Column heading in ruler (omitted when lane header column is too narrow to fit it cleanly).
+        if laneHeaderWidth >= 56 {
+            let colHeadingStyle = NSMutableParagraphStyle()
+            colHeadingStyle.lineBreakMode = .byTruncatingTail
+            let colHeadingAttrs: [NSAttributedString.Key: Any] = [
+                .font: TspPalette.bodyFont(sans: useSans, size: 10.5, weight: .medium),
+                .foregroundColor: TspPalette.dim,
+                .paragraphStyle: colHeadingStyle,
+            ]
+            ("LANES" as NSString).draw(
+                in: NSRect(x: 12, y: 7, width: laneHeaderWidth - 16, height: 15),
+                withAttributes: colHeadingAttrs
+            )
+        }
 
         // Time-axis ticks and subtle vertical gridlines (adaptive density based on measured label widths).
         let spanMs = max(0, model.nowMs - model.startMs)
@@ -663,11 +671,14 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
             TspPalette.borderMuted.setFill()
             NSRect(x: 0, y: laneLayout.rowRect.maxY - 1, width: bounds.width, height: 1).fill()
 
-            // Status dot
+            // Status dot (centered inside header column when ultra-narrow).
             let dotColor = Self.statusColor(laneLayout.lane.status)
-            let dotRect = NSRect(x: 12, y: laneLayout.headerRect.minY + 13, width: 7, height: 7)
-            dotColor.setFill()
-            NSBezierPath(ovalIn: dotRect).fill()
+            let dotX: CGFloat = laneHeaderWidth < 34 ? max(2, floor((laneHeaderWidth - 7) / 2)) : 12
+            if dotX + 7 <= laneHeaderWidth {
+                let dotRect = NSRect(x: dotX, y: laneLayout.headerRect.minY + 13, width: 7, height: 7)
+                dotColor.setFill()
+                NSBezierPath(ovalIn: dotRect).fill()
+            }
 
             let nameX: CGFloat = 25
             var nameMaxX = laneHeaderWidth - 6
@@ -695,14 +706,17 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
                 nameMaxX = kindRect.minX - 6
             }
 
-            // Lane name (truncated cleanly before kind badge or column divider)
-            let nameW = max(8, nameMaxX - nameX)
-            let nameRect = NSRect(x: nameX, y: laneLayout.headerRect.minY + 8, width: nameW, height: 17)
-            (laneLayout.lane.name as NSString).draw(in: nameRect, withAttributes: nameAttrs)
+            // Lane name (drawn strictly within the header column; omitted if too narrow to fit).
+            let availNameW = nameMaxX - nameX
+            if availNameW >= 8 {
+                let nameRect = NSRect(x: nameX, y: laneLayout.headerRect.minY + 8, width: availNameW, height: 17)
+                (laneLayout.lane.name as NSString).draw(in: nameRect, withAttributes: nameAttrs)
+            }
 
-            // Optional lane meta
-            if let meta = laneLayout.lane.meta, !meta.isEmpty {
-                let metaRect = NSRect(x: nameX, y: laneLayout.headerRect.minY + 26, width: max(20, laneHeaderWidth - nameX - 8), height: 15)
+            // Optional lane meta (drawn strictly within the header column).
+            let availMetaW = (laneHeaderWidth - 8) - nameX
+            if let meta = laneLayout.lane.meta, !meta.isEmpty, availMetaW >= 8 {
+                let metaRect = NSRect(x: nameX, y: laneLayout.headerRect.minY + 26, width: availMetaW, height: 15)
                 (meta as NSString).draw(in: metaRect, withAttributes: metaAttrs)
             }
 

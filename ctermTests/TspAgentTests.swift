@@ -1240,6 +1240,10 @@ final class TspAgentTests: XCTestCase {
                     XCTAssertLessThanOrEqual(span.rect.maxX, canvas.bounds.width + 0.5, "span must stay inside \(narrowWidth)pt split")
                 }
             }
+            // Exercise actual canvas drawing at narrow split width without crashing or overflowing.
+            if let rep = canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds) {
+                canvas.cacheDisplay(in: canvas.bounds, to: rep)
+            }
         }
 
         // Huge finite timestamp (1e30) must not trap in formatDuration and must produce finite geometry.
@@ -1355,10 +1359,35 @@ final class TspAgentTests: XCTestCase {
         window.makeFirstResponder(viewA.nativeEditorView)
         XCTAssertFalse(viewA.agentUi.trayModeActive)
 
-        // Re-enter tray mode, then switch composer to readonly/static face -> tray mode must clear.
+        // Re-enter tray mode, then mount a caret-anchored autocomplete popup -> tray mode must clear
+        // and must NOT silently resume after the popup closes (Return forwards to composer, not tray peek).
         send(sessionA, viewA, seq: 3, #"["set","tray",{"focus":3}]"#)
         XCTAssertTrue(viewA.agentUi.trayModeActive)
-        send(sessionA, viewA, seq: 4, #"["set","input",{"readonly":true}]"#)
+        send(sessionA, viewA, seq: 4, #"""
+        ["add","ac","layer",null,{"id":"ac","k":"overlay","p":{"anchor":{"caret":true}},"c":[
+          {"id":"ac.list","k":"list","p":{"items":[{"id":"i1","label":"/help"}]}}
+        ]}]
+        """#)
+        XCTAssertFalse(viewA.agentUi.trayModeActive, "caret-anchored popup must clear tray mode")
+        // Even a focus increment while caret popup is open must not light the tray ring.
+        send(sessionA, viewA, seq: 5, #"["set","tray",{"focus":4}]"#)
+        XCTAssertFalse(viewA.agentUi.trayModeActive, "focus increment during caret popup must not activate tray mode")
+        send(sessionA, viewA, seq: 6, #"["del","ac"]"#)
+        XCTAssertFalse(viewA.agentUi.trayModeActive, "closing caret popup must not silently resume tray mode")
+        var forwardedReturn = false
+        viewA.onForwardKeyToTerminal = { ev in
+            if ev.keyCode == 0x24 { forwardedReturn = true }
+        }
+        events.removeAll()
+        let enterKey = try makeKeyEvent(keyCode: 0x24, chars: "\r", ignoringMods: "\r")
+        viewA.nativeEditorView.keyDown(with: enterKey)
+        XCTAssertTrue(forwardedReturn, "Return after caret popup dismissal must forward to composer")
+        XCTAssertFalse(events.contains { $0.contains(#""act":"tray.peek""#) }, "Return must not trigger tray peek")
+
+        // Re-enter tray mode, then switch composer to readonly/static face -> tray mode must clear.
+        send(sessionA, viewA, seq: 7, #"["set","tray",{"focus":5}]"#)
+        XCTAssertTrue(viewA.agentUi.trayModeActive)
+        send(sessionA, viewA, seq: 8, #"["set","input",{"readonly":true}]"#)
         XCTAssertFalse(viewA.agentUi.trayModeActive, "static composer replacement must exit tray mode")
     }
 
