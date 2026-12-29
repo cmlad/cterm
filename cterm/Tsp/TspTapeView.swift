@@ -130,7 +130,6 @@ final class TspTapeView: NSView {
     private var surfaceId: String = ""
     private var overlayNodeId: String = ""
     private var tapeNodeId: String = ""
-    private var useSans: Bool = true
     private(set) var model: TspTapeModel = TspTapeModel(startMs: 0, nowMs: 0, lanes: [])
 
     private let headerBar = FlippedView()
@@ -172,8 +171,8 @@ final class TspTapeView: NSView {
         titleLabel.isBezeled = false
         titleLabel.drawsBackground = false
         titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
-        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.init(400), for: .horizontal)
 
         summaryLabel.translatesAutoresizingMaskIntoConstraints = false
         summaryLabel.isEditable = false
@@ -182,7 +181,7 @@ final class TspTapeView: NSView {
         summaryLabel.drawsBackground = false
         summaryLabel.lineBreakMode = .byTruncatingTail
         summaryLabel.setContentHuggingPriority(.init(1), for: .horizontal)
-        summaryLabel.setContentCompressionResistancePriority(.init(200), for: .horizontal)
+        summaryLabel.setContentCompressionResistancePriority(.init(150), for: .horizontal)
 
         closeButton.translatesAutoresizingMaskIntoConstraints = false
         closeButton.wantsLayer = true
@@ -212,17 +211,30 @@ final class TspTapeView: NSView {
             closeLabel.bottomAnchor.constraint(equalTo: closeButton.bottomAnchor, constant: -3),
         ])
 
+        closeButton.setContentHuggingPriority(.required, for: .horizontal)
+        closeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         headerBar.addSubview(titleLabel)
         headerBar.addSubview(summaryLabel)
         headerBar.addSubview(closeButton)
+        let titleLead = titleLabel.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor, constant: 12)
+        titleLead.priority = .init(900)
+        let summaryGap = summaryLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 8)
+        summaryGap.priority = .init(800)
+        let closeGap = closeButton.leadingAnchor.constraint(greaterThanOrEqualTo: summaryLabel.trailingAnchor, constant: 6)
+        closeGap.priority = .init(900)
+        let closeTitleGap = closeButton.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 6)
+        closeTitleGap.priority = .init(999)
         NSLayoutConstraint.activate([
             headerBar.heightAnchor.constraint(equalToConstant: 40),
-            titleLabel.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor, constant: 14),
+            titleLead,
+            titleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: headerBar.leadingAnchor, constant: 6),
             titleLabel.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
-            summaryLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 10),
+            summaryGap,
+            summaryLabel.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor),
             summaryLabel.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
-            summaryLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -10),
-            closeButton.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor, constant: -12),
+            closeGap,
+            closeTitleGap,
+            closeButton.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor, constant: -8),
             closeButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
         ])
 
@@ -276,7 +288,6 @@ final class TspTapeView: NSView {
         self.surfaceId = surface.id
         self.overlayNodeId = overlayNode.id
         self.tapeNodeId = tapeNode.id
-        self.useSans = sans
         self.identifier = NSUserInterfaceItemIdentifier("tsp:\(overlayNode.id)")
 
         let parsed = TspTapeModel.parse(tapeNode: tapeNode, in: doc)
@@ -337,24 +348,31 @@ final class TspTapeView: NSView {
 /// timeline track (ruler, lane bands, spans, nested commands, and wire-`now` playhead).
 final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
     struct CmdLayout {
+        let cmdIndex: Int
         let cmd: TspTapeModel.Cmd
         let rect: NSRect
-        let tooltip: String
     }
 
     struct SpanLayout {
+        let spanIndex: Int
         let span: TspTapeModel.Span
         let rect: NSRect
         let cmds: [CmdLayout]
-        let tooltip: String
     }
 
     struct LaneLayout {
+        let laneIndex: Int
         let lane: TspTapeModel.Lane
         let rowRect: NSRect
         let headerRect: NSRect
-        let trackRect: NSRect
         let spans: [SpanLayout]
+    }
+
+    private struct ToolTipTarget: Equatable {
+        let laneIndex: Int
+        let spanIndex: Int
+        let cmdIndex: Int // -1 for span itself
+        let rect: NSRect
     }
 
     static let rulerHeight: CGFloat = 28
@@ -371,8 +389,7 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
     private(set) var trackLeft: CGFloat = 172
     private(set) var trackWidth: CGFloat = 200
     private(set) var playheadX: CGFloat = 173
-    private var tooltipStrings: [String] = []
-    private var lastToolTipEntries: [(rect: NSRect, text: String)] = []
+    private var toolTipTargets: [ToolTipTarget] = []
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -413,19 +430,18 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
         var builtLanes: [LaneLayout] = []
         builtLanes.reserveCapacity(model.lanes.count)
 
-        for (index, lane) in model.lanes.enumerated() {
-            let y = Self.rulerHeight + CGFloat(index) * Self.rowHeight
+        for (laneIndex, lane) in model.lanes.enumerated() {
+            let y = Self.rulerHeight + CGFloat(laneIndex) * Self.rowHeight
             let rowRect = NSRect(x: 0, y: y, width: w, height: Self.rowHeight)
             let headerRect = NSRect(x: 0, y: y, width: laneHeaderWidth, height: Self.rowHeight)
-            let trackRect = NSRect(x: trackLeft, y: y, width: trackWidth, height: Self.rowHeight)
 
             let barTop = y + 9
             let barHeight: CGFloat = 24
             let cmdHeight: CGFloat = 5
 
-            let builtSpans: [SpanLayout] = lane.spans.map { span in
+            let builtSpans: [SpanLayout] = lane.spans.enumerated().map { spanIndex, span in
                 let rect = barRect(t0: span.t0, t1: span.t1, y: barTop, height: barHeight, spanMs: spanMs)
-                let builtCmds: [CmdLayout] = span.cmds.map { cmd in
+                let builtCmds: [CmdLayout] = span.cmds.enumerated().map { cmdIndex, cmd in
                     let cRect = barRect(
                         t0: cmd.t0,
                         t1: cmd.t1,
@@ -433,23 +449,16 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
                         height: cmdHeight,
                         spanMs: spanMs
                     )
-                    let dur = TspTapeModel.safeDurationText(max(0, (cmd.t1 ?? model.nowMs) - cmd.t0))
-                    let tip = cmd.label.isEmpty ? "\(cmd.state) (\(dur))" : "\(cmd.label) · \(cmd.state) (\(dur))"
-                    return CmdLayout(cmd: cmd, rect: cRect, tooltip: tip)
+                    return CmdLayout(cmdIndex: cmdIndex, cmd: cmd, rect: cRect)
                 }
-                let dur = TspTapeModel.safeDurationText(max(0, (span.t1 ?? model.nowMs) - span.t0))
-                var parts: [String] = []
-                if !span.label.isEmpty { parts.append(span.label) }
-                if let target = span.target, !target.isEmpty { parts.append(target) }
-                parts.append("\(span.state) · \(dur)")
-                return SpanLayout(span: span, rect: rect, cmds: builtCmds, tooltip: parts.joined(separator: " — "))
+                return SpanLayout(spanIndex: spanIndex, span: span, rect: rect, cmds: builtCmds)
             }
 
             builtLanes.append(LaneLayout(
+                laneIndex: laneIndex,
                 lane: lane,
                 rowRect: rowRect,
                 headerRect: headerRect,
-                trackRect: trackRect,
                 spans: builtSpans
             ))
         }
@@ -474,17 +483,31 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
     }
 
     private func rebuildToolTips() {
-        var nextEntries: [(rect: NSRect, text: String)] = []
+        var nextTargets: [ToolTipTarget] = []
         for lane in laneLayouts {
             for span in lane.spans {
-                nextEntries.append((span.rect, span.tooltip))
+                nextTargets.append(ToolTipTarget(
+                    laneIndex: lane.laneIndex,
+                    spanIndex: span.spanIndex,
+                    cmdIndex: -1,
+                    rect: span.rect
+                ))
                 for cmd in span.cmds {
-                    nextEntries.append((cmd.rect, cmd.tooltip))
+                    nextTargets.append(ToolTipTarget(
+                        laneIndex: lane.laneIndex,
+                        spanIndex: span.spanIndex,
+                        cmdIndex: cmd.cmdIndex,
+                        rect: cmd.rect
+                    ))
                 }
             }
         }
-        let unchanged = nextEntries.count == lastToolTipEntries.count && zip(nextEntries, lastToolTipEntries).allSatisfy { a, b in
-            a.text == b.text
+        // Only re-register AppKit tooltip rects when geometry or target identity changed;
+        // tooltip text is formatted lazily on hover so live duration ticks skip teardown.
+        let unchanged = nextTargets.count == toolTipTargets.count && zip(nextTargets, toolTipTargets).allSatisfy { a, b in
+            a.laneIndex == b.laneIndex
+                && a.spanIndex == b.spanIndex
+                && a.cmdIndex == b.cmdIndex
                 && abs(a.rect.minX - b.rect.minX) < 0.5
                 && abs(a.rect.minY - b.rect.minY) < 0.5
                 && abs(a.rect.width - b.rect.width) < 0.5
@@ -492,22 +515,34 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
         }
         guard !unchanged else { return }
 
-        lastToolTipEntries = nextEntries
+        toolTipTargets = nextTargets
         removeAllToolTips()
-        tooltipStrings.removeAll(keepingCapacity: true)
-        tooltipStrings.reserveCapacity(nextEntries.count)
-        for entry in nextEntries {
-            let idx = tooltipStrings.count
-            tooltipStrings.append(entry.text)
-            addToolTip(entry.rect, owner: self, userData: UnsafeMutableRawPointer(bitPattern: idx + 1))
+        for (idx, target) in nextTargets.enumerated() {
+            addToolTip(target.rect, owner: self, userData: UnsafeMutableRawPointer(bitPattern: idx + 1))
         }
     }
 
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
         guard let data else { return "" }
         let idx = Int(bitPattern: data) - 1
-        guard idx >= 0 && idx < tooltipStrings.count else { return "" }
-        return tooltipStrings[idx]
+        guard idx >= 0 && idx < toolTipTargets.count else { return "" }
+        let target = toolTipTargets[idx]
+        guard target.laneIndex < model.lanes.count else { return "" }
+        let lane = model.lanes[target.laneIndex]
+        guard target.spanIndex < lane.spans.count else { return "" }
+        let span = lane.spans[target.spanIndex]
+        if target.cmdIndex >= 0 {
+            guard target.cmdIndex < span.cmds.count else { return "" }
+            let cmd = span.cmds[target.cmdIndex]
+            let dur = TspTapeModel.safeDurationText(max(0, (cmd.t1 ?? model.nowMs) - cmd.t0))
+            return cmd.label.isEmpty ? "\(cmd.state) (\(dur))" : "\(cmd.label) · \(cmd.state) (\(dur))"
+        }
+        let dur = TspTapeModel.safeDurationText(max(0, (span.t1 ?? model.nowMs) - span.t0))
+        var parts: [String] = []
+        if !span.label.isEmpty { parts.append(span.label) }
+        if let t = span.target, !t.isEmpty { parts.append(t) }
+        parts.append("\(span.state) · \(dur)")
+        return parts.joined(separator: " — ")
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -543,15 +578,21 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
         ]
         ("LANES" as NSString).draw(at: NSPoint(x: 14, y: 7), withAttributes: colHeadingAttrs)
 
-        // Time-axis ticks and subtle vertical gridlines
+        // Time-axis ticks and subtle vertical gridlines (adaptive density based on measured label widths).
         let spanMs = max(0, model.nowMs - model.startMs)
-        let tickCount = 4
         let tickFont = TspPalette.monoFont(size: 10)
         let tickAttrs: [NSAttributedString.Key: Any] = [
             .font: tickFont,
             .foregroundColor: TspPalette.dim,
         ]
+        let sampleMaxW = max(
+            (TspTapeModel.safeDurationText(0) as NSString).size(withAttributes: tickAttrs).width,
+            (TspTapeModel.safeDurationText(spanMs) as NSString).size(withAttributes: tickAttrs).width
+        )
+        let minTickSpacing = sampleMaxW + 14
+        let tickCount = max(1, min(4, Int(floor(trackWidth / max(1, minTickSpacing)))))
         let gridColor = TspPalette.srgb(1, 1, 1, 0.045)
+        var lastLabelMaxX: CGFloat = -.greatestFiniteMagnitude
 
         for i in 0...tickCount {
             let frac = CGFloat(i) / CGFloat(tickCount)
@@ -573,7 +614,10 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
             } else {
                 lx = x - sz.width / 2
             }
-            label.draw(at: NSPoint(x: lx, y: 7), withAttributes: tickAttrs)
+            if lx >= lastLabelMaxX + 6 && lx + sz.width <= bounds.width - 2 {
+                label.draw(at: NSPoint(x: lx, y: 7), withAttributes: tickAttrs)
+                lastLabelMaxX = lx + sz.width
+            }
         }
 
         // Empty state

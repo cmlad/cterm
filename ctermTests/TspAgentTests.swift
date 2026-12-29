@@ -1225,11 +1225,14 @@ final class TspAgentTests: XCTestCase {
         send(session, view, seq: 3, delOps)
         XCTAssertEqual(scroll.contentView.bounds.origin.y, 0, accuracy: 1, "shrinking lanes must clamp scroll offset")
 
-        // Narrow splits (220pt and 120pt) must keep playhead and all span rects inside canvas bounds.
+        // Narrow splits (220pt and 120pt) must keep playhead, spans, and header controls clean and unclipped.
         for narrowWidth in [CGFloat(220), CGFloat(120)] {
             view.frame = NSRect(x: 0, y: 0, width: narrowWidth, height: 360)
             view.updateLayerOverlayLayouts(forSize: view.bounds.size)
             view.layoutSubtreeIfNeeded()
+            let audit = ViewLayoutAudit.audit(tapeView)
+            XCTAssertTrue(audit.invalidFrames.isEmpty, "[\(narrowWidth)pt] invalid frames: \(audit.invalidFrames)")
+            XCTAssertTrue(audit.horizontalOverflows.isEmpty, "[\(narrowWidth)pt] horizontal overflows: \(audit.horizontalOverflows)")
             let canvas = tapeView.canvasView
             XCTAssertLessThanOrEqual(canvas.playheadX, canvas.bounds.width, "playhead must stay inside \(narrowWidth)pt split")
             for lane in canvas.laneLayouts {
@@ -1303,5 +1306,110 @@ final class TspAgentTests: XCTestCase {
         ))
         stopBox.mouseDown(with: clickEv)
         XCTAssertTrue(events.isEmpty, "clicking disabled Stop turn must emit nothing, got \(events)")
+    }
+
+    @MainActor
+    func testTrayModeExitsOnFocusLossAndStaticComposerReplacement() throws {
+        let paneOps = #"""
+        ["add","tray","dock",null,{"id":"tray","k":"col","p":{"role":"omp.tray","batch":true,"focus":1},"c":[
+          {"id":"c1","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a1","status":"running"},"c":[
+            {"id":"c1.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c1.n","k":"text","p":{"role":"omp.tray.name","text":"Alpha"}}]}
+          ]}
+        ]}],
+        ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+          {"id":"input","k":"editor","p":{"text":"","cursor":0}}
+        ]}],
+        ["focus","input"]
+        """#
+        let (viewA, sessionA) = makeView(paneOps, width: 450, height: 600)
+        let (viewB, _) = makeView(paneOps, width: 450, height: 600)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
+        viewA.frame = NSRect(x: 0, y: 0, width: 450, height: 600)
+        viewB.frame = NSRect(x: 450, y: 0, width: 450, height: 600)
+        root.addSubview(viewA)
+        root.addSubview(viewB)
+        window.contentView = root
+        viewA.isActivePaneProvider = { true }
+        viewB.isActivePaneProvider = { false }
+        viewA.renderNow()
+        viewB.renderNow()
+        window.makeFirstResponder(viewA.nativeEditorView)
+
+        // Enter tray mode in split A.
+        send(sessionA, viewA, seq: 2, #"["set","tray",{"focus":2}]"#)
+        XCTAssertTrue(viewA.agentUi.trayModeActive)
+        XCTAssertEqual(viewA.agentUi.trayModeHintLabel?.isHidden, false)
+
+        // Switching first responder to split B exits tray mode in split A immediately.
+        window.makeFirstResponder(viewB.nativeEditorView)
+        XCTAssertFalse(viewA.agentUi.trayModeActive, "losing first responder to another split must exit tray mode")
+        XCTAssertEqual(viewA.agentUi.trayModeHintLabel?.isHidden, true)
+
+        // Returning focus to split A does NOT resume tray mode without another Alt+A.
+        window.makeFirstResponder(viewA.nativeEditorView)
+        XCTAssertFalse(viewA.agentUi.trayModeActive)
+
+        // Re-enter tray mode, then switch composer to readonly/static face -> tray mode must clear.
+        send(sessionA, viewA, seq: 3, #"["set","tray",{"focus":3}]"#)
+        XCTAssertTrue(viewA.agentUi.trayModeActive)
+        send(sessionA, viewA, seq: 4, #"["set","input",{"readonly":true}]"#)
+        XCTAssertFalse(viewA.agentUi.trayModeActive, "static composer replacement must exit tray mode")
+    }
+
+    @MainActor
+    func testTrayLiveRemovalAndReorderRevealsDisplacedFocusedCard() throws {
+        let trayOps = #"""
+        ["add","tray","dock",null,{"id":"tray","k":"col","p":{"role":"omp.tray","focus":1},"c":[
+          {"id":"c1","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a1","status":"running"},"c":[{"id":"c1.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c1.n","k":"text","p":{"role":"omp.tray.name","text":"Card1"}}]}]},
+          {"id":"c2","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a2","status":"running"},"c":[{"id":"c2.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c2.n","k":"text","p":{"role":"omp.tray.name","text":"Card2"}}]}]},
+          {"id":"c3","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a3","status":"running"},"c":[{"id":"c3.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c3.n","k":"text","p":{"role":"omp.tray.name","text":"Card3"}}]}]},
+          {"id":"c4","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a4","status":"running"},"c":[{"id":"c4.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c4.n","k":"text","p":{"role":"omp.tray.name","text":"Card4"}}]}]}
+        ]}],
+        ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+          {"id":"input","k":"editor","p":{"text":"","cursor":0}}
+        ]}],
+        ["focus","input"]
+        """#
+        let (view, session) = makeView(trayOps, width: 320, height: 500)
+        _ = makeMountedWindow(for: view, width: 320, height: 500)
+        send(session, view, seq: 2, #"["set","tray",{"focus":2}]"#)
+        XCTAssertTrue(view.agentUi.trayModeActive)
+
+        let right = try makeKeyEvent(keyCode: 0x7C, chars: "\u{F703}", ignoringMods: "\u{F703}")
+        view.nativeEditorView.keyDown(with: right) // a2
+        view.nativeEditorView.keyDown(with: right) // a3
+        view.nativeEditorView.keyDown(with: right) // a4 (far right)
+        XCTAssertEqual(view.agentUi.trayFocusedRef, "a4")
+        let scrollBeforeDel = try XCTUnwrap(view.agentUi.trayStripScrollView)
+        XCTAssertGreaterThan(scrollBeforeDel.contentView.bounds.origin.x, 100)
+
+        // 1. Removing focused card `c4` falls back to `a1` and reveals `a1` back into view.
+        send(session, view, seq: 3, #"["del","c4"]"#)
+        XCTAssertEqual(view.agentUi.trayFocusedRef, "a1")
+        let scrollAfterDel = try XCTUnwrap(view.agentUi.trayStripScrollView)
+        let card1 = try XCTUnwrap(view.agentUi.trayCardViewsByRef["a1"])
+        let docAfterDel = try XCTUnwrap(scrollAfterDel.documentView)
+        let card1Frame = card1.convert(card1.bounds, to: docAfterDel)
+        XCTAssertTrue(
+            scrollAfterDel.contentView.bounds.intersects(card1Frame) && card1Frame.minX >= scrollAfterDel.contentView.bounds.minX - 1,
+            "fallback focused card a1 must be revealed into view (card=\(card1Frame), visible=\(scrollAfterDel.contentView.bounds))"
+        )
+
+        // 2. Reordering focused card `c1` to the far end reveals `a1` into view on the right.
+        send(session, view, seq: 4, #"["move","c1","tray",null]"#)
+        let scrollAfterMove = try XCTUnwrap(view.agentUi.trayStripScrollView)
+        let movedCard1 = try XCTUnwrap(view.agentUi.trayCardViewsByRef["a1"])
+        let docAfterMove = try XCTUnwrap(scrollAfterMove.documentView)
+        let movedFrame = movedCard1.convert(movedCard1.bounds, to: docAfterMove)
+        XCTAssertTrue(
+            movedFrame.maxX <= scrollAfterMove.contentView.bounds.maxX + 1 && movedFrame.minX >= scrollAfterMove.contentView.bounds.minX - 1,
+            "reordered focused card a1 must be revealed into view (card=\(movedFrame), visible=\(scrollAfterMove.contentView.bounds))"
+        )
     }
 }

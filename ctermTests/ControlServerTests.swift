@@ -3872,6 +3872,242 @@ final class ControlServerTests: XCTestCase {
         XCTAssertTrue(afterPayloads.contains("\"turn-29\""), "Newest turn must remain present")
     }
 
+    func testAgentsTrayAndWorkTapeShortcutsEndToEnd() throws {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let muxBin = productsDir.appendingPathComponent("cterm-mux-products/cterm-mux").path
+        let appBin = productsDir.appendingPathComponent("cTerm.app/Contents/MacOS/cTerm").path
+        guard FileManager.default.isExecutableFile(atPath: muxBin),
+              FileManager.default.isExecutableFile(atPath: appBin) else {
+            throw XCTSkip("Run under the `cterm` scheme to build cterm-mux and cTerm.app")
+        }
+
+        let workDir = URL(fileURLWithPath: "/tmp/cterm-tray-e2e-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        let muxSock = workDir.appendingPathComponent("mux.sock").path
+        let ctrlSock = workDir.appendingPathComponent("ctrl.sock").path
+        let logFile = workDir.appendingPathComponent("events.log").path
+        let readyFile = workDir.appendingPathComponent("ready.txt").path
+        let scriptPath = workDir.appendingPathComponent("omp_stub.py").path
+
+        var cleanEnv = ProcessInfo.processInfo.environment
+        for key in ["CTERM_MUX_SOCKET", "CTERM_CONTROL_SOCKET", "TERN_PANE_SOCKET", "TERN_BLOCK_ID", "OMP_SESSION_ID"] {
+            cleanEnv.removeValue(forKey: key)
+        }
+
+        let mux = Process()
+        mux.executableURL = URL(fileURLWithPath: muxBin)
+        mux.arguments = ["serve", "--socket", muxSock]
+        mux.environment = cleanEnv
+        mux.standardOutput = FileHandle.nullDevice
+        mux.standardError = FileHandle.nullDevice
+        try mux.run()
+        defer {
+            if mux.isRunning { mux.terminate(); mux.waitUntilExit() }
+            try? FileManager.default.removeItem(at: workDir)
+        }
+        XCTAssertTrue(Self.waitForFile(muxSock, timeoutSeconds: 5.0), "cterm-mux failed to bind socket")
+
+        let app = Process()
+        app.executableURL = URL(fileURLWithPath: appBin)
+        app.arguments = ["--mux-socket", muxSock, "--control-socket", ctrlSock, "--no-activate"]
+        app.environment = cleanEnv
+        app.standardOutput = FileHandle.nullDevice
+        app.standardError = FileHandle.nullDevice
+        try app.run()
+        defer {
+            if app.isRunning { app.terminate(); app.waitUntilExit() }
+        }
+        XCTAssertTrue(Self.waitForFile(ctrlSock, timeoutSeconds: 10.0), "cTerm.app failed to bind control socket")
+        _ = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 5000])
+
+        let py = """
+        import os, sys, select, termios, tty, json, time
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        tty.setraw(fd)
+        seq = 1
+        focus_n = 0
+        ed_text = ""
+        hub_open = False
+        tape_open = False
+        def send_tsp(s):
+            os.write(1, ("\\x1b_tsp;" + s + "\\x1b\\\\").encode("utf-8"))
+        def log(line):
+            with open(\(String(reflecting: logFile)), "a") as f:
+                f.write(line + "\\n")
+        def next_seq():
+            global seq
+            seq += 1
+            return seq
+        try:
+            send_tsp('q;{"q":"hello","v":[1],"app":"omp","features":["edit","dock","tray"]}')
+            send_tsp('o;{"id":"s:1","mode":"inline","title":"omp","listen":true}')
+            init_ops = [
+                ["add","main","s:1",None,{"id":"main","k":"col"}],
+                ["add","dock","s:1",None,{"id":"dock","k":"col"}],
+                ["add","layer","s:1",None,{"id":"layer","k":"col"}],
+                ["add","tray","dock",None,{"id":"tray","k":"col","p":{"role":"omp.tray","hub":True,"batch":True,"focus":0},"c":[
+                    {"id":"c1","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a1","status":"running"},"c":[
+                        {"id":"c1.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c1.n","k":"text","p":{"role":"omp.tray.name","text":"Worker1"}}]}
+                    ]}
+                ]}],
+                ["add","ed","dock",None,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+                    {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+                ]}],
+                ["focus","input"]
+            ]
+            send_tsp("f;" + json.dumps({"sf":"s:1","s":1,"ops":init_ops}, separators=(",",":")))
+            with open(\(String(reflecting: readyFile)), "w") as f:
+                f.write("OK")
+            buf = b""
+            end = time.time() + 20.0
+            while time.time() < end:
+                r, _, _ = select.select([fd], [], [], 0.05)
+                if not r:
+                    continue
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while buf:
+                    if buf.startswith(b"\\x1b_tsp;"):
+                        st = buf.find(b"\\x1b\\\\", 6)
+                        if st == -1:
+                            break
+                        payload = buf[6:st].decode("utf-8", "replace")
+                        buf = buf[st+2:]
+                        log("TSP:" + payload)
+                        if payload.startswith("e;"):
+                            ev = json.loads(payload[2:])
+                            if ev.get("ev") == "edit":
+                                fr, to, txt = ev.get("from", 0), ev.get("to", 0), ev.get("text", "")
+                                ed_text = ed_text[:fr] + txt + ed_text[to:]
+                                send_tsp("f;" + json.dumps({"sf":"s:1","s":next_seq(),"ops":[["set","input",{"text":ed_text,"cursor":len(ed_text)}]]}, separators=(",",":")))
+                            elif ev.get("ev") == "action":
+                                act, val = ev.get("act"), ev.get("value")
+                                if act == "fleet.tape" and val == "on" and not tape_open:
+                                    tape_open = True
+                                    ov = {"id":"ov_tape","k":"overlay","p":{"role":"omp.overlay.tape","size":"full","modal":True},"c":[
+                                        {"id":"tape","k":"col","p":{"role":"omp.tape","start":1000,"now":9000,"follow":True},"c":[
+                                            {"id":"l1","k":"row","p":{"role":"omp.tape.lane","ref":"a1","name":"Worker1","kind":"agent","status":"running"},"c":[
+                                                {"id":"sp1","k":"row","p":{"role":"omp.tape.span","t0":1000,"state":"run","label":"build"}}
+                                            ]}
+                                        ]}
+                                    ]}
+                                    send_tsp("f;" + json.dumps({"sf":"s:1","s":next_seq(),"ops":[["add","ov_tape","layer",None,ov]]}, separators=(",",":")))
+                                elif act == "fleet.tape" and val == "off" and tape_open:
+                                    tape_open = False
+                                    send_tsp("f;" + json.dumps({"sf":"s:1","s":next_seq(),"ops":[["del","ov_tape"]]}, separators=(",",":")))
+                        continue
+                    if buf.startswith(b"\\x1ba"):
+                        buf = buf[2:]
+                        log("PTY:ALT_A")
+                        focus_n += 1
+                        send_tsp("f;" + json.dumps({"sf":"s:1","s":next_seq(),"ops":[["set","tray",{"focus":focus_n}]]}, separators=(",",":")))
+                        continue
+                    if buf[0:1] == b"\\x13":
+                        buf = buf[1:]
+                        log("PTY:CTRL_S")
+                        if not hub_open:
+                            hub_open = True
+                            pk = {"id":"pk_hub","k":"picker","p":{"title":"Agent Hub","modal":True},"c":[]}
+                            send_tsp("f;" + json.dumps({"sf":"s:1","s":next_seq(),"ops":[["add","pk_hub","layer",None,pk]]}, separators=(",",":")))
+                        continue
+                    if buf[0:1] == b"\\x1b":
+                        # Could be incomplete ESC_tsp or ESC a; wait briefly if just single ESC at end
+                        if len(buf) == 1:
+                            r2, _, _ = select.select([fd], [], [], 0.03)
+                            if r2:
+                                continue
+                        buf = buf[1:]
+                        log("PTY:ESC")
+                        if hub_open:
+                            hub_open = False
+                            send_tsp("f;" + json.dumps({"sf":"s:1","s":next_seq(),"ops":[["del","pk_hub"]]}, separators=(",",":")))
+                        continue
+                    buf = buf[1:]
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        """
+        try py.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+        let launchRes = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "send_pty",
+            "text": "python3 \(scriptPath)\n",
+        ])
+        XCTAssertEqual(launchRes["ok"] as? Bool, true)
+        XCTAssertTrue(Self.waitForFile(readyFile, timeoutSeconds: 8.0), "omp stub failed to start")
+        Thread.sleep(forTimeInterval: 0.4)
+        _ = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 3000])
+
+        func readLog() -> String {
+            (try? String(contentsOfFile: logFile, encoding: .utf8)) ?? ""
+        }
+        func nativeEditorText() throws -> String {
+            let st = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"])
+            let windows = st["windows"] as? [[String: Any]]
+            let tabs = windows?.first?["tabs"] as? [[String: Any]]
+            let panes = tabs?.first?["panes"] as? [[String: Any]]
+            let tsp = panes?.first?["tsp"] as? [String: Any]
+            return tsp?["native_editor_text"] as? String ?? ""
+        }
+
+        // 1. Hello reply from real cterm-mux advertises `"tray"`.
+        XCTAssertTrue(readLog().contains(#""tray""#), "hello reply must advertise tray: \(readLog())")
+
+        // 2. Composer-focused Alt+A sends ESC a to PTY without inserting `å`.
+        _ = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "key", "chars": "å", "chars_ignoring_mods": "a", "modifiers": ["option"], "key_code": 0,
+        ])
+        Thread.sleep(forTimeInterval: 0.35)
+        XCTAssertTrue(readLog().contains("PTY:ALT_A"), "composer Alt+A must reach PTY as ESC a: \(readLog())")
+        XCTAssertEqual(try nativeEditorText(), "", "Alt+A must not insert å into composer")
+
+        // 3. Composer-focused Ctrl+S reaches PTY (0x13) and opens modal Hub picker (Ghostty becomes responder).
+        _ = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "key", "chars": "\u{13}", "chars_ignoring_mods": "s", "modifiers": ["control"], "key_code": 1,
+        ])
+        Thread.sleep(forTimeInterval: 0.4)
+        XCTAssertTrue(readLog().contains("PTY:CTRL_S"), "composer Ctrl+S must reach PTY: \(readLog())")
+
+        // 4. Ghostty-focused Alt+A (while modal Hub is open) also sends ESC a to PTY.
+        _ = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "key", "chars": "å", "chars_ignoring_mods": "a", "modifiers": ["option"], "key_code": 0,
+        ])
+        Thread.sleep(forTimeInterval: 0.3)
+        let altACount = readLog().components(separatedBy: "PTY:ALT_A").count - 1
+        XCTAssertGreaterThanOrEqual(altACount, 2, "Ghostty-focused Alt+A must also reach PTY: \(readLog())")
+
+        // 5. Esc closes Hub and restores composer typing (`x`).
+        _ = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "key", "chars": "\u{1B}", "chars_ignoring_mods": "\u{1B}", "modifiers": [], "key_code": 53,
+        ])
+        Thread.sleep(forTimeInterval: 0.35)
+        _ = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "key", "chars": "x", "chars_ignoring_mods": "x", "modifiers": [], "key_code": 7,
+        ])
+        Thread.sleep(forTimeInterval: 0.35)
+        XCTAssertEqual(try nativeEditorText(), "x", "composer typing must work after Hub dismissal")
+
+        // 6. Click "Work Tape" button -> overlay mounts & audits clean -> Ghostty-responder Esc emits `fleet.tape=off` & restores typing (`y`).
+        let treeRes = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "view_tree", "target": "tsp", "max_depth": 12])
+        XCTAssertEqual(treeRes["ok"] as? Bool, true)
+        _ = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "inject_tsp",
+            "payload": #"f;{"sf":"s:1","s":900,"ops":[["add","ov_tape","layer",null,{"id":"ov_tape","k":"overlay","p":{"role":"omp.overlay.tape","size":"full","modal":true},"c":[{"id":"tape","k":"col","p":{"role":"omp.tape","start":1000,"now":9000,"follow":true},"c":[{"id":"l1","k":"row","p":{"role":"omp.tape.lane","ref":"a1","name":"Worker1","kind":"agent","status":"running"},"c":[{"id":"sp1","k":"row","p":{"role":"omp.tape.span","t0":1000,"state":"run","label":"build"}}]}]}]}]]}"#,
+        ])
+        Thread.sleep(forTimeInterval: 0.35)
+        let tapeAudit = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "audit", "target": "tsp"])
+        XCTAssertEqual(tapeAudit["clean"] as? Bool, true, "Work Tape audit must be clean: \(tapeAudit)")
+        _ = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "key", "chars": "\u{1B}", "chars_ignoring_mods": "\u{1B}", "modifiers": [], "key_code": 53,
+        ])
+        Thread.sleep(forTimeInterval: 0.35)
+        XCTAssertTrue(
+            readLog().contains(#""act":"fleet.tape""#) && readLog().contains(#""value":"off""#),
+            "Ghostty-responder Esc on Work Tape must emit fleet.tape=off: \(readLog())"
+        )
+    }
+
     private nonisolated static func readJSONLine(from fd: Int32) throws -> [String: Any] {
         var buf = Data()
         var ch: UInt8 = 0

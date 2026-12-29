@@ -127,6 +127,7 @@ final class TspEditorTextView: NSTextView {
     var onSubmit: (() -> Void)?
     var onContentHeightChanged: (() -> Void)?
     var onDidBecomeFirstResponder: (() -> Void)?
+    var onDidResignFirstResponder: (() -> Void)?
     var onDidDrop: (() -> Void)?
 
     private var isSyncingFromProgram = false
@@ -224,6 +225,7 @@ final class TspEditorTextView: NSTextView {
     override func resignFirstResponder() -> Bool {
         if !isReparenting {
             releaseActiveHold()
+            onDidResignFirstResponder?()
         }
         return super.resignFirstResponder()
     }

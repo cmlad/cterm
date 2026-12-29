@@ -875,6 +875,10 @@ final class TspSurfaceView: NSView {
         nativeEditorView.onExitTrayMode = { [weak self] in
             self?.exitTrayMode()
         }
+        nativeEditorView.onDidResignFirstResponder = { [weak self] in
+            guard let self, !self.isBuildingDock else { return }
+            self.exitTrayMode()
+        }
         nativeEditorView.onForwardKey = { [weak self] event in
             self?.onForwardKeyToTerminal?(event)
         }
@@ -1870,7 +1874,14 @@ final class TspSurfaceView: NSView {
                 agentUi.trayModeActive = false
                 updateTrayCardHighlights()
             }
-        } else if agentUi.trayModeActive && (modalOverlayActive || surface !== session.inputSurface || !surface.drawsInline) {
+        } else if agentUi.trayModeActive && (
+            modalOverlayActive
+            || surface !== session.inputSurface
+            || !surface.drawsInline
+            || !isUsingNativeEditor
+            || nativeEditorBox.superview == nil
+            || window?.firstResponder !== nativeEditorView
+        ) {
             agentUi.trayModeActive = false
             updateTrayCardHighlights()
         }

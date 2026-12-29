@@ -88,6 +88,7 @@ final class TspTrayCardView: NSView {
 /// view concrete bounds (surviving dock rebuilds cleanly in both live panes and offscreen tests).
 final class TspTrayScrollView: NSScrollView {
     var pendingRestoreOrigin: NSPoint?
+    weak var pendingRevealView: NSView?
 
     override func layout() {
         super.layout()
@@ -95,20 +96,38 @@ final class TspTrayScrollView: NSScrollView {
     }
 
     func applyPendingRestoreIfPossible() {
-        guard let target = pendingRestoreOrigin, let docView = documentView else { return }
+        guard pendingRestoreOrigin != nil || pendingRevealView != nil,
+              let docView = documentView else { return }
         docView.layoutSubtreeIfNeeded()
         let clipBounds = contentView.bounds
         guard clipBounds.width > 0, clipBounds.height > 0,
               docView.frame.width > 0, docView.frame.height > 0 else { return }
         let maxX = max(0, docView.frame.width - clipBounds.width)
         let maxY = max(0, docView.frame.height - clipBounds.height)
-        let clamped = NSPoint(
-            x: min(max(0, target.x), maxX),
-            y: min(max(0, target.y), maxY)
-        )
-        contentView.scroll(to: clamped)
-        reflectScrolledClipView(contentView)
-        pendingRestoreOrigin = nil
+        var nextOrigin = contentView.bounds.origin
+        if let target = pendingRestoreOrigin {
+            nextOrigin = NSPoint(
+                x: min(max(0, target.x), maxX),
+                y: min(max(0, target.y), maxY)
+            )
+            pendingRestoreOrigin = nil
+        }
+        if let reveal = pendingRevealView, reveal.isDescendant(of: docView) {
+            let frameInDoc = reveal.convert(reveal.bounds, to: docView)
+            let padded = frameInDoc.insetBy(dx: -8, dy: 0)
+            let visibleMinX = nextOrigin.x
+            let visibleMaxX = nextOrigin.x + clipBounds.width
+            if padded.minX < visibleMinX {
+                nextOrigin.x = min(max(0, padded.minX), maxX)
+            } else if padded.maxX > visibleMaxX {
+                nextOrigin.x = min(max(0, padded.maxX - clipBounds.width), maxX)
+            }
+            pendingRevealView = nil
+        }
+        if abs(contentView.bounds.origin.x - nextOrigin.x) > 0.5 || abs(contentView.bounds.origin.y - nextOrigin.y) > 0.5 {
+            contentView.scroll(to: nextOrigin)
+            reflectScrolledClipView(contentView)
+        }
     }
 }
 
@@ -170,6 +189,10 @@ extension TspSurfaceView {
         let peekRef = node.props["peek"]?.stringValue ?? peekNode?.props["ref"]?.stringValue
         let validRefs = Set(descriptors.map(\.ref))
         let eligibleRefs = Set(descriptors.filter(\.isBatchEligible).map(\.ref))
+        let previousFocusedRef = agentUi.trayFocusedRef
+        let previousFocusedIndex = previousFocusedRef.flatMap { ref in
+            agentUi.trayCardDescriptors.firstIndex { $0.ref == ref }
+        }
 
         agentUi.trayNodeId = node.id
         agentUi.traySurfaceId = surface.id
@@ -211,11 +234,18 @@ extension TspSurfaceView {
         header.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
 
         // 2. Horizontal scrollable card strip.
+        let newFocusedIndex = agentUi.trayFocusedRef.flatMap { ref in
+            descriptors.firstIndex { $0.ref == ref }
+        }
+        let focusedCardDisplaced = agentUi.trayModeActive && (
+            agentUi.trayFocusedRef != previousFocusedRef || newFocusedIndex != previousFocusedIndex
+        )
         if !cardNodes.isEmpty {
             let strip = buildTrayCardStrip(
                 cardNodes,
                 descriptors: descriptors,
                 trayNode: node,
+                revealFocused: focusedCardDisplaced,
                 doc: doc,
                 surface: surface,
                 sans: sans,
@@ -325,6 +355,7 @@ extension TspSurfaceView {
         _ cardNodes: [TspNode],
         descriptors: [TspTrayCardDescriptor],
         trayNode: TspNode,
+        revealFocused: Bool,
         doc: TspDocument,
         surface: TspSurface,
         sans: Bool,
@@ -388,6 +419,11 @@ extension TspSurfaceView {
 
         if agentUi.trayStripScrollX > 0 {
             scroll.pendingRestoreOrigin = NSPoint(x: agentUi.trayStripScrollX, y: 0)
+        }
+        if revealFocused,
+           let focusedRef = agentUi.trayFocusedRef,
+           let focusedCard = agentUi.trayCardViewsByRef[focusedRef] {
+            scroll.pendingRevealView = focusedCard
         }
         agentUi.trayStripScrollView = scroll
         return scroll
@@ -679,25 +715,17 @@ extension TspSurfaceView {
         let row = agentStack(.horizontal, spacing: 5)
         let buttons = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
         for btn in buttons {
-            let labelText = btn.props["label"]?.stringValue
-                ?? btn.props["text"]?.stringValue
-                ?? plainText(of: btn)
-            guard !labelText.isEmpty else { continue }
-            let act = btn.props["actions"]?["click"]?.stringValue
-                ?? btn.props["act"]?.stringValue
-                ?? btn.props["action"]?.stringValue
-            let tone = btn.props["tone"]?.stringValue
-            let disabled = btn.props["disabled"]?.boolValue == true
+            guard let parsed = Self.parsedTrayButton(btn, in: doc), !parsed.label.isEmpty else { continue }
             let pill = makeTrayRailButton(
-                title: labelText,
-                tone: tone,
+                title: parsed.label,
+                tone: parsed.tone,
                 sans: sans,
-                enabled: !disabled && act != nil
+                enabled: parsed.enabled
             ) { [weak self] in
-                guard let act else { return }
-                self?.session.sendAction(surfaceId: surface.id, nodeId: btn.id, rawAction: act)
+                guard let act = parsed.action else { return }
+                self?.session.sendAction(surfaceId: surface.id, nodeId: parsed.nodeId, rawAction: act)
             }
-            pill.identifier = NSUserInterfaceItemIdentifier("tsp:\(btn.id)")
+            pill.identifier = NSUserInterfaceItemIdentifier("tsp:\(parsed.nodeId)")
             row.addArrangedSubview(pill)
         }
         return row
@@ -891,18 +919,12 @@ extension TspSurfaceView {
         for child in children {
             if child.kind == "button" || child.role == "omp.tray.acts" || child.kind == "buttons" {
                 if child.kind == "button" {
-                    let labelText = child.props["label"]?.stringValue ?? child.props["text"]?.stringValue ?? plainText(of: child)
-                    let act = child.props["actions"]?["click"]?.stringValue
-                        ?? child.props["act"]?.stringValue
-                        ?? child.props["action"]?.stringValue
-                    let tone = child.props["tone"]?.stringValue
-                    let disabled = child.props["disabled"]?.boolValue == true
-                    if !labelText.isEmpty {
-                        let btn = makeTrayRailButton(title: labelText, tone: tone, sans: sans, enabled: !disabled && act != nil) { [weak self] in
-                            guard let act else { return }
-                            self?.session.sendAction(surfaceId: surface.id, nodeId: child.id, rawAction: act)
+                    if let parsed = Self.parsedTrayButton(child, in: doc), !parsed.label.isEmpty {
+                        let btn = makeTrayRailButton(title: parsed.label, tone: parsed.tone, sans: sans, enabled: parsed.enabled) { [weak self] in
+                            guard let act = parsed.action else { return }
+                            self?.session.sendAction(surfaceId: surface.id, nodeId: parsed.nodeId, rawAction: act)
                         }
-                        btn.identifier = NSUserInterfaceItemIdentifier("tsp:\(child.id)")
+                        btn.identifier = NSUserInterfaceItemIdentifier("tsp:\(parsed.nodeId)")
                         rightViews.append(btn)
                     }
                 } else {
@@ -1351,19 +1373,32 @@ extension TspSurfaceView {
         }
     }
 
+    private static func parsedTrayButton(
+        _ btn: TspNode,
+        in doc: TspDocument
+    ) -> (nodeId: String, label: String, action: String?, tone: String?, enabled: Bool)? {
+        guard !btn.isHidden else { return nil }
+        let label = btn.props["label"]?.stringValue
+            ?? btn.props["text"]?.stringValue
+            ?? joinedTrayText(btn, in: doc)
+        let act = btn.props["actions"]?["click"]?.stringValue
+            ?? btn.props["act"]?.stringValue
+            ?? btn.props["action"]?.stringValue
+        let tone = btn.props["tone"]?.stringValue
+        let disabled = btn.props["disabled"]?.boolValue == true
+        return (nodeId: btn.id, label: label, action: act, tone: tone, enabled: !disabled && act != nil)
+    }
+
     private static func firstTrayButtonAction(in card: TspNode, doc: TspDocument) -> (nodeId: String, action: String)? {
         for cid in card.children {
             guard let child = doc.node(cid), !child.isHidden else { continue }
             if child.role == "omp.tray.acts" || child.kind == "buttons" {
                 for bid in child.children {
                     guard let btn = doc.node(bid),
-                          !btn.isHidden,
-                          btn.props["disabled"]?.boolValue != true else { continue }
-                    if let act = btn.props["actions"]?["click"]?.stringValue
-                        ?? btn.props["act"]?.stringValue
-                        ?? btn.props["action"]?.stringValue {
-                        return (nodeId: btn.id, action: act)
-                    }
+                          let parsed = parsedTrayButton(btn, in: doc),
+                          parsed.enabled,
+                          let act = parsed.action else { continue }
+                    return (nodeId: parsed.nodeId, action: act)
                 }
             }
         }
