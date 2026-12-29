@@ -2898,6 +2898,210 @@ final class UiSnapshotTests: XCTestCase {
             XCTAssertEqual(u3Stack.edgeInsets.bottom, 6, accuracy: 0.01, "[\(font)] code-tail prompt bottom inset")
         }
     }
+
+    // MARK: - Agents Tray & Work Tape Snapshots
+
+    func testSnapshotTspAgentsTrayWideAndNarrow() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","tray"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:tray","mode":"inline","title":"omp"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:tray","s":1,"ops":[
+          ["add","main","s:tray",null,{"id":"main","k":"col"}],
+          ["add","a1","main",null,{"id":"a1","k":"card","p":{"title":"Assistant"},"c":[
+            {"id":"a1/md","k":"md","p":{"text":"Spawned parallel subagents to audit the TSP dock layout, add unit tests, and verify Work Tape rendering."}}
+          ]}],
+          ["add","dock","s:tray",null,{"id":"dock","k":"col"}],
+          ["add","hud","dock",null,{"id":"hud","k":"row","p":{"role":"omp.hud.activity"},"c":[
+            {"id":"cap","k":"text","p":{"role":"omp.tray.caption","text":"3 agents active · 1 unread"}}
+          ]}],
+          ["add","tray","dock",null,{"id":"tray","k":"col","p":{"role":"omp.tray","hub":true,"batch":true,"main":"working"},"c":[
+            {"id":"c1","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a1","status":"running","tone":"accent","switchModel":true,"actions":{"menu":[{"id":"tray.model=a1","label":"Switch model"},{"id":"tray.stop=a1","label":"Stop turn"},{"id":"tray.kill=a1","label":"Kill","danger":true}]}},"c":[
+              {"id":"c1.h","k":"row","p":{"role":"omp.tray.head"},"c":[
+                {"id":"c1.n","k":"text","p":{"role":"omp.tray.name","text":"TrayRenderer"}},
+                {"id":"c1.u","k":"text","p":{"role":"omp.tray.unread","text":"2"}},
+                {"id":"c1.t","k":"elapsed","p":{"role":"omp.tray.time","stopped":42000}},
+                {"id":"c1.tl","k":"text","p":{"role":"omp.tray.tools","text":"7t"}}
+              ]},
+              {"id":"c1.d","k":"text","p":{"role":"omp.tray.doing","text":"edit cterm/Tsp/TspTrayView.swift"}},
+              {"id":"c1.m","k":"text","p":{"role":"omp.tray.meta","text":"gemini-4-neon · 14K tok · $0.03"}}
+            ]},
+            {"id":"c2","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a2","status":"queued","tone":"accent","switchModel":true},"c":[
+              {"id":"c2.h","k":"row","p":{"role":"omp.tray.head"},"c":[
+                {"id":"c2.n","k":"text","p":{"role":"omp.tray.name","text":"SnapshotAudit"}},
+                {"id":"c2.t","k":"elapsed","p":{"role":"omp.tray.time","stopped":4000}}
+              ]},
+              {"id":"c2.d","k":"text","p":{"role":"omp.tray.doing","text":"Queued for build lock"}},
+              {"id":"c2.m","k":"text","p":{"role":"omp.tray.meta","text":"gpt-6.2-sol · queued"}}
+            ]},
+            {"id":"c3","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a3","status":"failed","tone":"error","actions":{"menu":[{"id":"tray.retry=a3","label":"Retry"},{"id":"tray.dismiss=a3","label":"Dismiss"}]}},"c":[
+              {"id":"c3.h","k":"row","p":{"role":"omp.tray.head"},"c":[
+                {"id":"c3.n","k":"text","p":{"role":"omp.tray.name","text":"LintCheck"}},
+                {"id":"c3.t","k":"elapsed","p":{"role":"omp.tray.time","stopped":18500}}
+              ]},
+              {"id":"c3.d","k":"text","p":{"role":"omp.tray.doing","text":"Exit 1: 2 unused variables"}},
+              {"id":"c3.m","k":"text","p":{"role":"omp.tray.meta","text":"kimi-k3.1 · failed"}}
+            ]},
+            {"id":"c4","k":"col","p":{"role":"omp.tray.card","item":"done","ref":"done:rollup","status":"done","tone":"muted","count":4},"c":[
+              {"id":"c4.h","k":"row","p":{"role":"omp.tray.head"},"c":[
+                {"id":"c4.n","k":"text","p":{"role":"omp.tray.name","text":"4 completed"}}
+              ]},
+              {"id":"c4.d","k":"text","p":{"role":"omp.tray.doing","text":"Scout, Review, Docs +1"}}
+            ]}
+          ]}],
+          ["add","to","dock",null,{"id":"to","k":"row","p":{"role":"omp.composer.to","ref":"a1","status":"running"},"c":[
+            {"id":"to.n","k":"text","p":{"role":"omp.composer.to.name","text":"TrayRenderer"}},
+            {"id":"to.d","k":"text","p":{"role":"omp.composer.to.doing","text":"Editing TspTrayView.swift"}}
+          ]}],
+          ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+            {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+              {"id":"input","k":"editor","p":{"text":"Keep the peek drawer scrollable on short panes","cursor":46,"placeholder":"Ask"}}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        for (label, width) in [("wide", CGFloat(960)), ("narrow", CGFloat(560))] {
+            let view = TspSurfaceView(session: session)
+            view.isActivePaneProvider = { true }
+            let window = makeOffscreenWindow(width: width, height: 640, contentView: view)
+            view.renderNow()
+            try renderAndAudit(name: "tsp-agents-tray-\(label)", view: view, window: window)
+        }
+    }
+
+    func testSnapshotTspAgentsTrayPeekAndBatchShortPane() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","tray"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:peek","mode":"inline","title":"omp"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:peek","s":1,"ops":[
+          ["add","main","s:peek",null,{"id":"main","k":"col"}],
+          ["add","a1","main",null,{"id":"a1","k":"card","p":{"title":"Assistant"},"c":[
+            {"id":"a1/md","k":"md","p":{"text":"Monitoring subagents in a compact split pane."}}
+          ]}],
+          ["add","dock","s:peek",null,{"id":"dock","k":"col"}],
+          ["add","hud","dock",null,{"id":"hud","k":"row","p":{"role":"omp.hud.activity"},"c":[
+            {"id":"st","k":"row","p":{"role":"omp.hud.status"},"c":[
+              {"id":"sp","k":"spinner"},
+              {"id":"st.t","k":"text","p":{"text":"Orchestrating 2 agents"}}
+            ]}
+          ]}],
+          ["add","tray","dock",null,{"id":"tray","k":"col","p":{"role":"omp.tray","hub":true,"batch":true,"peek":"a1","focus":1},"c":[
+            {"id":"c1","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a1","status":"running","tone":"accent","switchModel":true,"actions":{"menu":[{"id":"tray.stop=a1","label":"Stop turn"},{"id":"tray.kill=a1","label":"Kill","danger":true}]}},"c":[
+              {"id":"c1.h","k":"row","p":{"role":"omp.tray.head"},"c":[
+                {"id":"c1.n","k":"text","p":{"role":"omp.tray.name","text":"TrayRenderer"}},
+                {"id":"c1.t","k":"elapsed","p":{"role":"omp.tray.time","stopped":61000}}
+              ]},
+              {"id":"c1.d","k":"text","p":{"role":"omp.tray.doing","text":"Running UiSnapshotTests"}}
+            ]},
+            {"id":"c2","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a2","status":"running","tone":"accent","switchModel":true},"c":[
+              {"id":"c2.h","k":"row","p":{"role":"omp.tray.head"},"c":[
+                {"id":"c2.n","k":"text","p":{"role":"omp.tray.name","text":"TapeCanvas"}},
+                {"id":"c2.t","k":"elapsed","p":{"role":"omp.tray.time","stopped":28000}}
+              ]},
+              {"id":"c2.d","k":"text","p":{"role":"omp.tray.doing","text":"Drawing timeline ruler"}}
+            ]},
+            {"id":"pk","k":"col","p":{"role":"omp.tray.peek","ref":"a1"},"c":[
+              {"id":"pk.h","k":"row","p":{"role":"omp.tray.peek.head","status":"running","tone":"accent"},"c":[
+                {"id":"pk.n","k":"text","p":{"text":"TrayRenderer"}},
+                {"id":"pk.m","k":"text","p":{"role":"omp.tray.peek.meta","text":"gemini-4-neon · 12 tools"}},
+                {"id":"pk.t","k":"elapsed","p":{"role":"omp.tray.time","stopped":61000}},
+                {"id":"pk.open","k":"button","p":{"label":"Open","act":"tray.open=a1","tone":"accent"}},
+                {"id":"pk.close","k":"button","p":{"label":"Close","act":"tray.peek="}}
+              ]},
+              {"id":"pk.task","k":"text","p":{"role":"omp.tray.peek.task","text":"Implement docked Agents Tray, contextual batch bar, and height-yielding inline peek drawer with deterministic scroll preservation."}},
+              {"id":"pk.tail","k":"col","p":{"role":"omp.tray.tail"},"c":[
+                {"id":"ev1","k":"text","p":{"role":"omp.tray.ev","text":"[00:08] read cterm/Tsp/TspSurfaceView.swift"}},
+                {"id":"ev2","k":"text","p":{"role":"omp.tray.ev","text":"[00:19] edit cterm/Tsp/TspTrayView.swift (+380 lines)"}},
+                {"id":"ev3","k":"text","p":{"role":"omp.tray.ev","text":"[00:31] edit cterm/Tsp/TspTapeView.swift (+310 lines)"}},
+                {"id":"ev4","k":"text","p":{"role":"omp.tray.ev","text":"[00:44] bash xcodebuild -scheme ctermTests test"}},
+                {"id":"ev5","k":"text","p":{"role":"omp.tray.ev","tone":"success","text":"[00:52] Test Case TspAgentTests passed (18/18)"}},
+                {"id":"ev6","k":"text","p":{"role":"omp.tray.ev","text":"[00:58] rendering 2x Retina snapshots in .build/snapshots-tray"}},
+                {"id":"ev7","k":"text","p":{"role":"omp.tray.ev","text":"[01:01] auditing short-pane dock height compression"}}
+              ]}
+            ]}
+          ]}],
+          ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+            {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+              {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 640, height: 460, contentView: view)
+        view.renderNow()
+        view.agentUi.traySelectedRefs = ["a1", "a2"]
+        view.invalidateDockForChromeUpdate()
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        let peekScroll = try XCTUnwrap(view.agentUi.trayPeekScrollView)
+        let peekDoc = try XCTUnwrap(peekScroll.documentView)
+        XCTAssertGreaterThan(
+            peekDoc.frame.height,
+            peekScroll.contentView.bounds.height,
+            "peek body must yield height and scroll on short 640x460 pane (doc=\(peekDoc.frame.height), clip=\(peekScroll.contentView.bounds.height))"
+        )
+        let editorFrameInView = view.nativeEditorBox.convert(view.nativeEditorBox.bounds, to: view)
+        XCTAssertLessThanOrEqual(editorFrameInView.maxY, view.bounds.maxY + 1, "composer must remain unclipped inside pane bounds")
+        try renderAndAudit(name: "tsp-agents-tray-peek-batch-short", view: view, window: window)
+    }
+
+    func testSnapshotTspWorkTapeOverlayWideAndNarrow() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","tray"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:tape","mode":"inline","title":"omp"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:tape","s":1,"ops":[
+          ["add","main","s:tape",null,{"id":"main","k":"col"}],
+          ["add","dock","s:tape",null,{"id":"dock","k":"col"}],
+          ["add","layer","s:tape",null,{"id":"layer","k":"col"}],
+          ["add","ov","layer",null,{"id":"ov","k":"overlay","p":{"role":"omp.overlay.tape","size":"full","modal":true},"c":[
+            {"id":"tape","k":"col","p":{"role":"omp.tape","start":10000,"now":70000,"follow":true},"c":[
+              {"id":"l1","k":"row","p":{"role":"omp.tape.lane","ref":"a1","name":"ImplAgent","kind":"agent","status":"running","meta":"gemini-4-neon · 14t"},"c":[
+                {"id":"s1","k":"row","p":{"role":"omp.tape.span","t0":10000,"t1":24000,"state":"ok","label":"read plan.md","tool":"read"}},
+                {"id":"s2","k":"row","p":{"role":"omp.tape.span","t0":25000,"t1":51000,"state":"ok","label":"edit TspTrayView.swift","tool":"edit"},"c":[
+                  {"id":"c2a","k":"row","p":{"role":"omp.tape.cmd","t0":26000,"t1":36000,"state":"ok","label":"TspTrayView"}},
+                  {"id":"c2b","k":"row","p":{"role":"omp.tape.cmd","t0":38000,"t1":49000,"state":"ok","label":"TspTapeView"}}
+                ]},
+                {"id":"s3","k":"row","p":{"role":"omp.tape.span","t0":52000,"state":"run","label":"xcodebuild test","tool":"bash"},"c":[
+                  {"id":"c3a","k":"row","p":{"role":"omp.tape.cmd","t0":54000,"state":"run","label":"ctermTests"}}
+                ]}
+              ]},
+              {"id":"l2","k":"row","p":{"role":"omp.tape.lane","ref":"a2","name":"ReviewNeon","kind":"agent","status":"done","meta":"gemini-4-neon · 5t"},"c":[
+                {"id":"s4","k":"row","p":{"role":"omp.tape.span","t0":14000,"t1":42000,"state":"ok","label":"audit wire contract","tool":"find"}}
+              ]},
+              {"id":"l3","k":"row","p":{"role":"omp.tape.lane","ref":"j1","name":"swiftlint","kind":"job","status":"failed","meta":"exit 1 · 18.2s"},"c":[
+                {"id":"s5","k":"row","p":{"role":"omp.tape.span","t0":22000,"t1":40200,"state":"err","label":"swiftlint --strict"}}
+              ]},
+              {"id":"l4","k":"row","p":{"role":"omp.tape.lane","ref":"j2","name":"snapshot-diff","kind":"job","status":"running","meta":"running"},"c":[
+                {"id":"s6","k":"row","p":{"role":"omp.tape.span","t0":56000,"state":"run","label":"magick compare"}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        for (label, width, height) in [("wide", CGFloat(960), CGFloat(640)), ("narrow", CGFloat(560), CGFloat(480))] {
+            let view = TspSurfaceView(session: session)
+            view.isActivePaneProvider = { true }
+            let window = makeOffscreenWindow(width: width, height: height, contentView: view)
+            view.renderNow()
+            try renderAndAudit(name: "tsp-work-tape-\(label)", view: view, window: window)
+        }
+    }
 }
 
 /// Clicks selectable labels the way a user does and measures whether any text moves.

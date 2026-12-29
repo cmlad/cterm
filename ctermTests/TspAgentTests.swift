@@ -730,4 +730,332 @@ final class TspAgentTests: XCTestCase {
         view.layerHost.mouseDown(with: makeMouseDown(at: outsidePt))
         XCTAssertTrue(events.isEmpty, "explicit outside:false should not dismiss, got \(events)")
     }
+
+    // MARK: - Agents Tray (`omp.tray`) & Work Tape (`omp.overlay.tape` / `omp.tape`)
+
+    @MainActor
+    private func makeMountedWindow(for view: TspSurfaceView, width: CGFloat = 900, height: CGFloat = 700) -> NSWindow {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        view.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        window.contentView = view
+        view.isActivePaneProvider = { true }
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+        return window
+    }
+
+    @MainActor
+    private func makeKeyEvent(
+        keyCode: UInt16,
+        chars: String = "",
+        ignoringMods: String = "",
+        mods: NSEvent.ModifierFlags = []
+    ) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: mods,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: chars,
+            charactersIgnoringModifiers: ignoringMods,
+            isARepeat: false,
+            keyCode: keyCode
+        ))
+    }
+
+    @MainActor
+    func testAuthoritativeHelloAdvertisesTrayFeature() {
+        var replies: [String] = []
+        let session = TspSession(role: .authoritative) { data in
+            replies.append(String(decoding: data, as: UTF8.self))
+        }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        XCTAssertTrue(TspCapabilities.supportedFeatures.contains("tray"))
+        XCTAssertTrue(replies.contains { $0.contains(#""r":"hello""#) && $0.contains(#""tray""#) }, "hello reply must advertise tray: \(replies)")
+    }
+
+    @MainActor
+    func testTrayKeyboardNavigationBatchActionsMenuAndScrollReveal() throws {
+        // 4 cards in a 520pt pane so card 4 starts offscreen horizontally.
+        let trayOps = #"""
+        ["add","tray","dock",null,{"id":"tray","k":"col","p":{"role":"omp.tray","hub":true,"batch":true,"focus":1},"c":[
+          {"id":"c1","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a1","status":"running","tone":"accent","switchModel":true,"actions":{"menu":[{"id":"tray.model=a1","label":"Switch model"},{"id":"tray.stop=a1","label":"Stop turn"},{"id":"tray.kill=a1","label":"Kill","danger":true}]}},"c":[
+            {"id":"c1.h","k":"row","p":{"role":"omp.tray.head"},"c":[
+              {"id":"c1.n","k":"text","p":{"role":"omp.tray.name","text":"RefactorAuth"}},
+              {"id":"c1.t","k":"elapsed","p":{"role":"omp.tray.time","age":12000}}
+            ]},
+            {"id":"c1.d","k":"text","p":{"role":"omp.tray.doing","text":"Editing auth.ts"}}
+          ]},
+          {"id":"c2","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a2","status":"queued","tone":"accent","switchModel":false,"actions":{"menu":[{"id":"tray.kill=a2","label":"Kill","danger":true}]}},"c":[
+            {"id":"c2.h","k":"row","p":{"role":"omp.tray.head"},"c":[
+              {"id":"c2.n","k":"text","p":{"role":"omp.tray.name","text":"RunTests"}}
+            ]}
+          ]},
+          {"id":"c3","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a3","status":"running","tone":"accent","switchModel":true,"look":false,"actions":{"click":"tray.open=a3"}},"c":[
+            {"id":"c3.h","k":"row","p":{"role":"omp.tray.head"},"c":[
+              {"id":"c3.n","k":"text","p":{"role":"omp.tray.name","text":"RemoteWorker"}}
+            ]}
+          ]},
+          {"id":"c4","k":"col","p":{"role":"omp.tray.card","item":"done","ref":"done:rollup","status":"done","tone":"muted"},"c":[
+            {"id":"c4.h","k":"row","p":{"role":"omp.tray.head"},"c":[
+              {"id":"c4.n","k":"text","p":{"role":"omp.tray.name","text":"3 finished"}}
+            ]}
+          ]}
+        ]}],
+        ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+          {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+        ]}],
+        ["focus","input"]
+        """#
+        let (view, session) = makeView(trayOps, width: 520, height: 600)
+        let window = makeMountedWindow(for: view, width: 520, height: 600)
+        _ = window
+
+        // Re-trigger focus increment now that view is mounted in a window.
+        send(session, view, seq: 2, #"["set","tray",{"focus":2}]"#)
+        XCTAssertTrue(view.agentUi.trayModeActive)
+        XCTAssertEqual(view.agentUi.trayFocusedRef, "a1")
+        XCTAssertTrue(window.firstResponder === view.nativeEditorView)
+
+        // Arrow right moves focus across cards and scrolls offscreen card 4 into view.
+        let right = try makeKeyEvent(keyCode: 0x7C, chars: "\u{F703}", ignoringMods: "\u{F703}")
+        let left = try makeKeyEvent(keyCode: 0x7B, chars: "\u{F702}", ignoringMods: "\u{F702}")
+        let space = try makeKeyEvent(keyCode: 0x31, chars: " ", ignoringMods: " ")
+        let enter = try makeKeyEvent(keyCode: 0x24, chars: "\r", ignoringMods: "\r")
+        let esc = try makeKeyEvent(keyCode: 0x35, chars: "\u{1B}", ignoringMods: "\u{1B}")
+
+        view.nativeEditorView.keyDown(with: right) // a2
+        XCTAssertEqual(view.agentUi.trayFocusedRef, "a2")
+        view.nativeEditorView.keyDown(with: right) // a3
+        XCTAssertEqual(view.agentUi.trayFocusedRef, "a3")
+        view.nativeEditorView.keyDown(with: right) // done:rollup (offscreen initially)
+        XCTAssertEqual(view.agentUi.trayFocusedRef, "done:rollup")
+        let stripScroll = try XCTUnwrap(view.agentUi.trayStripScrollView)
+        XCTAssertGreaterThan(stripScroll.contentView.bounds.origin.x, 0, "arrowing to offscreen card must scroll strip")
+
+        // Space on `done` rollup card is swallowed as no-op and does not select or type into editor.
+        view.nativeEditorView.keyDown(with: space)
+        XCTAssertTrue(view.agentUi.traySelectedRefs.isEmpty)
+        XCTAssertEqual(view.nativeEditorView.string, "")
+
+        // Enter on `a3` (look: false) emits its primary action (`tray.open=a3`).
+        view.nativeEditorView.keyDown(with: left) // a3
+        events.removeAll()
+        view.nativeEditorView.keyDown(with: enter)
+        XCTAssertTrue(events.contains { $0.contains(#""act":"tray.open""#) && $0.contains(#""value":"a3""#) })
+
+        // Select a1 (switchModel: true, hasStop: true) -> batch bar appears without producer frame!
+        view.nativeEditorView.keyDown(with: left) // a2
+        view.nativeEditorView.keyDown(with: left) // a1
+        XCTAssertEqual(view.agentUi.trayFocusedRef, "a1")
+        view.nativeEditorView.keyDown(with: space)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(view.agentUi.traySelectedRefs, ["a1"])
+        XCTAssertNotNil(label("1 selected", in: view))
+
+        // With only a1 selected, Switch model and Stop turn are both enabled.
+        events.removeAll()
+        try click("Switch model", in: view)
+        XCTAssertTrue(events.contains { $0.contains(#""act":"tray.batch.model""#) && $0.contains(#"[\"a1\"]"#) }, "got \(events)")
+        events.removeAll()
+        try click("Stop turn", in: view)
+        XCTAssertTrue(events.contains { $0.contains(#""act":"tray.batch.stop""#) && $0.contains(#"[\"a1\"]"#) }, "got \(events)")
+
+        // Also select a2 (switchModel: false) -> Switch model becomes disabled, Steer emits ["a1","a2"].
+        view.nativeEditorView.keyDown(with: right) // a2
+        view.nativeEditorView.keyDown(with: space)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(view.agentUi.traySelectedRefs, ["a1", "a2"])
+        XCTAssertNotNil(label("2 selected", in: view))
+
+        events.removeAll()
+        try click("Steer", in: view)
+        XCTAssertTrue(events.contains { $0.contains(#""act":"tray.batch.steer""#) && $0.contains(#"[\"a1\",\"a2\"]"#) }, "got \(events)")
+
+        // Per-agent Switch model via card's shared NSMenu.
+        let card1View = try XCTUnwrap(view.agentUi.trayCardViewsByRef["a1"])
+        let card1Box = try XCTUnwrap(card1View.superview as? TspInteractiveBox)
+        let menuEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        let contextMenu = try XCTUnwrap(card1Box.menu(for: menuEvent))
+        let switchItem = try XCTUnwrap(contextMenu.items.first { $0.title == "Switch model" })
+        events.removeAll()
+        _ = switchItem.target?.perform(switchItem.action, with: switchItem)
+        XCTAssertTrue(events.contains { $0.contains(#""act":"tray.model""#) && $0.contains(#""value":"a1""#) })
+
+        // Clear button removes batch bar without producer frame (match exact "Clear", not "Clear done").
+        let clearField = try XCTUnwrap(labels(in: view).first { $0.stringValue == "Clear" && !$0.isHiddenOrHasHiddenAncestor })
+        let clearBox = try XCTUnwrap(clearField.superview as? TspInteractiveBox)
+        let clearClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        clearBox.onClick?(clearClick)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(view.agentUi.traySelectedRefs.isEmpty)
+        XCTAssertNil(label("selected", in: view))
+
+        // Enter on lookable card a2 toggles peek (`tray.peek=a2`).
+        events.removeAll()
+        view.nativeEditorView.keyDown(with: enter)
+        XCTAssertTrue(events.contains { $0.contains(#""act":"tray.peek""#) && $0.contains(#""value":"a2""#) })
+
+        // Layered Esc unwind: selection -> peek -> tray mode.
+        view.nativeEditorView.keyDown(with: space) // select a2
+        view.renderNow()
+        send(session, view, seq: 3, #"["set","tray",{"peek":"a2"}]"#)
+        XCTAssertEqual(view.agentUi.traySelectedRefs, ["a2"])
+        XCTAssertEqual(view.agentUi.trayPeekRef, "a2")
+
+        // Esc 1: clears selection.
+        view.nativeEditorView.keyDown(with: esc)
+        view.renderNow()
+        XCTAssertTrue(view.agentUi.traySelectedRefs.isEmpty)
+        XCTAssertTrue(view.agentUi.trayModeActive)
+
+        // Esc 2: closes peek (`tray.peek=`).
+        events.removeAll()
+        view.nativeEditorView.keyDown(with: esc)
+        XCTAssertTrue(events.contains { $0.contains(#""act":"tray.peek""#) && $0.contains(#""value":"""#) })
+        send(session, view, seq: 4, #"["set","tray",{"peek":null}]"#)
+
+        // Non-printable function key (e.g. F5) does NOT exit tray mode.
+        let f5 = try makeKeyEvent(keyCode: 0x60, chars: "\u{F708}", ignoringMods: "\u{F708}")
+        view.nativeEditorView.keyDown(with: f5)
+        XCTAssertTrue(view.agentUi.trayModeActive)
+
+        // Esc 3: exits tray mode.
+        view.nativeEditorView.keyDown(with: esc)
+        XCTAssertFalse(view.agentUi.trayModeActive)
+
+        // Re-enter tray mode, then printable typing exits tray mode and enters composer.
+        send(session, view, seq: 5, #"["set","tray",{"focus":3}]"#)
+        XCTAssertTrue(view.agentUi.trayModeActive)
+        let letterH = try makeKeyEvent(keyCode: 0x04, chars: "h", ignoringMods: "h")
+        view.nativeEditorView.keyDown(with: letterH)
+        XCTAssertFalse(view.agentUi.trayModeActive)
+        XCTAssertEqual(view.nativeEditorView.string, "h")
+    }
+
+    @MainActor
+    func testTrayRefreshPreservesStateAndEmptyReappearDoesNotReenterTrayMode() throws {
+        let trayOps = #"""
+        ["add","tray","dock",null,{"id":"tray","k":"col","p":{"role":"omp.tray","batch":true,"focus":1},"c":[
+          {"id":"c1","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a1","status":"running"},"c":[
+            {"id":"c1.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c1.n","k":"text","p":{"role":"omp.tray.name","text":"Alpha"}}]}
+          ]},
+          {"id":"c2","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a2","status":"running"},"c":[
+            {"id":"c2.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c2.n","k":"text","p":{"role":"omp.tray.name","text":"Beta"}}]}
+          ]}
+        ]}],
+        ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+          {"id":"input","k":"editor","p":{"text":"","cursor":0}}
+        ]}],
+        ["focus","input"]
+        """#
+        let (view, session) = makeView(trayOps, width: 640, height: 600)
+        _ = makeMountedWindow(for: view, width: 640, height: 600)
+
+        send(session, view, seq: 2, #"["set","tray",{"focus":2}]"#)
+        XCTAssertTrue(view.agentUi.trayModeActive)
+        let space = try makeKeyEvent(keyCode: 0x31, chars: " ", ignoringMods: " ")
+        view.nativeEditorView.keyDown(with: space) // select a1
+        view.renderNow()
+        XCTAssertEqual(view.agentUi.traySelectedRefs, ["a1"])
+
+        // Live refresh where a1 completes -> a1 pruned from selection, focus preserved.
+        send(session, view, seq: 3, #"["set","c1",{"status":"done"}]"#)
+        XCTAssertTrue(view.agentUi.traySelectedRefs.isEmpty)
+        XCTAssertTrue(view.agentUi.trayModeActive)
+
+        // Tray empties (hidden: true) on the same surface -> tray mode resets, focusCounter preserved.
+        send(session, view, seq: 4, #"["set","tray",{"hidden":true}]"#)
+        XCTAssertFalse(view.agentUi.trayModeActive)
+        XCTAssertEqual(view.agentUi.trayFocusCounter, 2)
+
+        // Tray reappears with same focus counter (2) -> must NOT spontaneously re-enter tray mode!
+        send(session, view, seq: 5, #"["set","tray",{"hidden":false,"focus":2}]"#)
+        XCTAssertFalse(view.agentUi.trayModeActive)
+    }
+
+    @MainActor
+    func testWorkTapeGeometryInPlaceRefreshPruningAndEscape() throws {
+        let tapeOps = #"""
+        ["add","ov","layer",null,{"id":"ov","k":"overlay","p":{"role":"omp.overlay.tape","size":"full","modal":true},"c":[
+          {"id":"tape","k":"col","p":{"role":"omp.tape","start":1000,"now":1000,"follow":true},"c":[
+            {"id":"l1","k":"row","p":{"role":"omp.tape.lane","ref":"a1","name":"Planner","kind":"agent","status":"running","meta":"claude-opus"},"c":[
+              {"id":"s1","k":"row","p":{"role":"omp.tape.span","t0":1000,"state":"run","label":"read","target":"plan.md"},"c":[
+                {"id":"cmd1","k":"row","p":{"role":"omp.tape.cmd","t0":1000,"state":"run","label":"read"}}
+              ]}
+            ]}
+          ]}
+        ]}]
+        """#
+        let (view, session) = makeView(tapeOps, width: 900, height: 600)
+        _ = makeMountedWindow(for: view, width: 900, height: 600)
+
+        let tapeView = try XCTUnwrap(view.tapeViewCache["ov"])
+        XCTAssertTrue(view.layerHost.subviews.first === tapeView)
+
+        // start == now guard: finite non-NaN 4pt pill and finite playhead.
+        let canvas = tapeView.canvasView
+        XCTAssertEqual(canvas.laneLayouts.count, 1)
+        let firstSpanRect = try XCTUnwrap(canvas.laneLayouts.first?.spans.first?.rect)
+        XCTAssertFalse(firstSpanRect.origin.x.isNaN)
+        XCTAssertFalse(firstSpanRect.width.isNaN)
+        XCTAssertGreaterThanOrEqual(firstSpanRect.width, 4)
+        XCTAssertFalse(canvas.playheadX.isNaN)
+
+        // Periodic refresh updates TspTapeView in place (same view identity) and extends running span to new `now`.
+        send(session, view, seq: 2, #"""
+        ["set","tape",{"now":11000}],
+        ["add","l2","tape",null,{"id":"l2","k":"row","p":{"role":"omp.tape.lane","ref":"j1","name":"xcodebuild","kind":"job","status":"done","meta":"exit 0"},"c":[
+          {"id":"s2","k":"row","p":{"role":"omp.tape.span","t0":2000,"t1":8000,"state":"ok","label":"test"}}
+        ]}]
+        """#)
+        XCTAssertTrue(view.tapeViewCache["ov"] === tapeView, "Work Tape must update in place without recreating TspTapeView")
+        XCTAssertEqual(canvas.laneLayouts.count, 2)
+        let updatedRunningSpan = try XCTUnwrap(canvas.laneLayouts[0].spans.first?.rect)
+        XCTAssertGreaterThan(updatedRunningSpan.width, 50)
+
+        // Clicking a lane emits `fleet.open=<ref>`.
+        let lane2Pt = canvas.convert(NSPoint(x: 40, y: canvas.laneLayouts[1].rowRect.midY), to: nil)
+        let laneClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: lane2Pt, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        events.removeAll()
+        canvas.mouseDown(with: laneClick)
+        XCTAssertTrue(events.contains { $0.contains(#""act":"fleet.open""#) && $0.contains(#""value":"j1""#) }, "got \(events)")
+
+        // Ghostty-responder Escape emits `fleet.tape=off`.
+        events.removeAll()
+        XCTAssertTrue(view.handleTopmostTapeEscape())
+        XCTAssertTrue(events.contains { $0.contains(#""act":"fleet.tape""#) && $0.contains(#""value":"off""#) })
+
+        // Close button also emits `fleet.tape=off`.
+        events.removeAll()
+        try click("Close", in: view)
+        XCTAssertTrue(events.contains { $0.contains(#""act":"fleet.tape""#) && $0.contains(#""value":"off""#) })
+
+        // Replacing Work Tape directly with a picker prunes `tapeViewCache` and disables `handleTopmostTapeEscape`.
+        send(session, view, seq: 3, #"""
+        ["del","ov"],
+        ["add","pk","layer",null,{"id":"pk","k":"picker","p":{"title":"Hub","modal":true},"c":[]}]
+        """#)
+        XCTAssertTrue(view.tapeViewCache.isEmpty, "stale TspTapeView must be pruned when replaced by picker")
+        XCTAssertFalse(view.handleTopmostTapeEscape(), "Escape must not fire fleet.tape=off for non-Tape modal")
+    }
 }

@@ -42,6 +42,48 @@ final class TspAgentUiState {
     var toastView: NSView?
     var toastBottom: NSLayoutConstraint?
     var toastDismiss: DispatchWorkItem?
+
+    // Scoped Agents Tray UI state (cleared on surface change/close; cleared with
+    // preserveFocusCounter: true when the tray empties/hides on the same surface).
+    var trayFocusCounter: Int = 0
+    var trayPendingFocusHandoff: Bool = false
+    var trayModeActive: Bool = false
+    var trayFocusedRef: String?
+    var traySelectedRefs: Set<String> = []
+    var trayStripScrollX: CGFloat = 0
+    var trayPeekScrollY: CGFloat = 0
+    var trayPeekScrollRef: String?
+    weak var trayStripScrollView: NSScrollView?
+    weak var trayPeekScrollView: NSScrollView?
+    var trayCardViewsByRef: [String: TspTrayCardView] = [:]
+    var trayCardDescriptors: [TspTrayCardDescriptor] = []
+    var trayNodeId: String?
+    var traySurfaceId: String?
+    var trayBatchEnabled: Bool = false
+    var trayPeekRef: String?
+    var trayRenderedInCurrentDock: Bool = false
+
+    func resetTrayState(preserveFocusCounter: Bool = false) {
+        if !preserveFocusCounter {
+            trayFocusCounter = 0
+        }
+        trayPendingFocusHandoff = false
+        trayModeActive = false
+        trayFocusedRef = nil
+        traySelectedRefs.removeAll()
+        trayStripScrollX = 0
+        trayPeekScrollY = 0
+        trayPeekScrollRef = nil
+        trayStripScrollView = nil
+        trayPeekScrollView = nil
+        trayCardViewsByRef.removeAll()
+        trayCardDescriptors.removeAll()
+        trayNodeId = nil
+        traySurfaceId = nil
+        trayBatchEnabled = false
+        trayPeekRef = nil
+        trayRenderedInCurrentDock = false
+    }
 }
 
 @MainActor
@@ -617,6 +659,10 @@ extension TspSurfaceView {
             return buildErrorAction(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "omp.assistant.rewound":
             return buildRewound(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        case "omp.tray" where node.kind == "col":
+            return buildTray(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        case "omp.composer.to" where node.kind == "row":
+            return buildComposerTo(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         default:
             return nil
         }

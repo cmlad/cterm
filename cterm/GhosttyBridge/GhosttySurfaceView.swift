@@ -564,6 +564,19 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
            tspSession.acceptSelectedAutocomplete() {
             return
         }
+        if tspOverlayView?.isHidden == false,
+           plainMods,
+           event.keyCode == 0x35,
+           tspOverlayView?.handleTopmostTapeEscape() == true {
+            return
+        }
+        if tspOverlayView?.isHidden == false,
+           tspSession.isLiveOmpInput,
+           event.modifierFlags.intersection([.shift, .control, .option, .command]) == .option,
+           event.charactersIgnoringModifiers?.lowercased() == "a" {
+            tspSession.sendRawPty(Data([0x1B, 0x61]))
+            return
+        }
 
         owner?.surfaceDidReceiveUserInput(self)
         let translatedGhostty = ghostty_surface_key_translation_mods(

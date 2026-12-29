@@ -45,6 +45,7 @@ nonisolated enum TspCapabilities {
         "adopt",
         "links",
         "window",
+        "tray",
     ]
 
     nonisolated static func makeHelloReplyPayload(
@@ -282,6 +283,12 @@ final class TspSession {
     var programAppName: String? {
         if case let .live(app, _, _) = programState { return app }
         return nil
+    }
+
+    var isLiveOmpInput: Bool {
+        guard canSendDirectReply, inputSurface != nil else { return false }
+        if case .live(app: "omp", _, _) = programState { return true }
+        return false
     }
 
     private var canSendDirectReply: Bool {

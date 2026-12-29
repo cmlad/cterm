@@ -528,8 +528,8 @@ final class TspInteractiveBox: NSView {
         super.mouseDown(with: event)
     }
 
-    override func menu(for event: NSEvent) -> NSMenu? {
-        guard !contextMenuItems.isEmpty else { return super.menu(for: event) }
+    private func buildContextMenu() -> NSMenu? {
+        guard !contextMenuItems.isEmpty else { return nil }
         let menu = NSMenu()
         for entry in contextMenuItems {
             if entry.isSeparator {
@@ -548,6 +548,15 @@ final class TspInteractiveBox: NSView {
             }
         }
         return menu
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        buildContextMenu() ?? super.menu(for: event)
+    }
+
+    func popUpContextMenu(anchoredTo view: NSView) {
+        guard let menu = buildContextMenu() else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.height + 2), in: view)
     }
 
     @objc private func handleMenuItem(_ sender: NSMenuItem) {

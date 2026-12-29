@@ -113,6 +113,8 @@ final class TspEditorTextView: NSTextView {
         }
     }
     var holdDurationSeconds: TimeInterval = 0.3
+    var onTrayKeyDown: ((NSEvent) -> Bool)?
+    var onExitTrayMode: (() -> Void)?
     var onForwardKey: ((NSEvent) -> Void)?
     var onSendRawPty: ((Data) -> Void)?
     var onForwardTerminalAction: ((TspTerminalMenuAction) -> Void)?
@@ -1498,7 +1500,15 @@ final class TspEditorTextView: NSTextView {
         super.keyUp(with: event)
     }
 
+    override func mouseDown(with event: NSEvent) {
+        onExitTrayMode?()
+        super.mouseDown(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
+        if onTrayKeyDown?(event) == true {
+            return
+        }
         let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
         if mods.isEmpty && (event.keyCode == 0x24 || event.keyCode == 0x4C) {
             let overlayOpen = (hasCaretAnchoredOverlay?() == true)
@@ -1695,13 +1705,21 @@ final class TspEditorTextView: NSTextView {
             }
             return
         }
+        if mods == .option, event.charactersIgnoringModifiers?.lowercased() == "a" {
+            // Alt+A focuses omp's Agents Tray / Agent Hub. Bypass Option-key `å` composition
+            // and send the meta sequence (ESC a) straight to the PTY.
+            whenEditsAcknowledged { [weak self] in
+                self?.onSendRawPty?(Data([0x1B, 0x61]))
+            }
+            return
+        }
         if mods == .control, let ch = event.charactersIgnoringModifiers?.lowercased() {
             let overlayOpen = hasCaretAnchoredOverlay?() == true
             if overlayOpen && (ch == "n" || ch == "p") {
                 onSendOverlayArrow?(ch == "p")
                 return
             }
-            if ch == "c" || ch == "o" || ch == "l" || ch == "r" || ch == "."
+            if ch == "c" || ch == "o" || ch == "l" || ch == "r" || ch == "s" || ch == "."
                 || (ch == "d" && string.isEmpty)
                 || (ch == "f" && !ghostText.isEmpty && isCaretAtEndOfLine) {
                 forwardKey(event)

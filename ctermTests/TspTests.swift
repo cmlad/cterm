@@ -1638,6 +1638,78 @@ final class TspTests: XCTestCase {
     }
 
     @MainActor
+    func testAltASendsMetaAWithoutInsertingAringAndCtrlSForwards() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 80),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+        window.contentView = editor
+        window.makeFirstResponder(editor)
+        var forwardedKeyCodes: [UInt16] = []
+        var rawWrites: [Data] = []
+        editor.onForwardKey = { event in forwardedKeyCodes.append(event.keyCode) }
+        editor.onSendRawPty = { rawWrites.append($0) }
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "hello world", cursorUtf16: 11, decor: [], ghost: "")
+
+        // Option+A types `å` natively; omp's Alt+A binding needs ESC a (0x1B 0x61) and no `å`.
+        let altA = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.option], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "å", charactersIgnoringModifiers: "a",
+            isARepeat: false, keyCode: 0x00
+        ))
+        editor.keyDown(with: altA)
+        XCTAssertEqual(rawWrites, [Data([0x1B, 0x61])])
+        XCTAssertTrue(forwardedKeyCodes.isEmpty)
+        XCTAssertEqual(editor.string, "hello world")
+
+        // Ctrl+S opens omp's Agent Hub via forwardKey.
+        let ctrlS = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.control], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "\u{13}", charactersIgnoringModifiers: "s",
+            isARepeat: false, keyCode: 0x01
+        ))
+        editor.keyDown(with: ctrlS)
+        XCTAssertEqual(forwardedKeyCodes, [0x01])
+        XCTAssertEqual(editor.string, "hello world")
+
+        // Native Cocoa/Emacs Ctrl+A / Ctrl+E / Ctrl+K and Option+Left remain native and unforwarded.
+        forwardedKeyCodes.removeAll()
+        rawWrites.removeAll()
+        let ctrlA = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.control], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "\u{01}", charactersIgnoringModifiers: "a",
+            isARepeat: false, keyCode: 0x00
+        ))
+        editor.keyDown(with: ctrlA)
+        XCTAssertTrue(forwardedKeyCodes.isEmpty)
+        XCTAssertTrue(rawWrites.isEmpty)
+        XCTAssertEqual(editor.selectedRange().location, 0)
+
+        let ctrlE = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.control], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "\u{05}", charactersIgnoringModifiers: "e",
+            isARepeat: false, keyCode: 0x0E
+        ))
+        editor.keyDown(with: ctrlE)
+        XCTAssertTrue(forwardedKeyCodes.isEmpty)
+        XCTAssertEqual(editor.selectedRange().location, 11)
+
+        let optLeft = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.option], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "\u{F702}", charactersIgnoringModifiers: "\u{F702}",
+            isARepeat: false, keyCode: 0x7B
+        ))
+        editor.keyDown(with: optLeft)
+        XCTAssertTrue(forwardedKeyCodes.isEmpty)
+        XCTAssertTrue(rawWrites.isEmpty)
+        XCTAssertLessThan(editor.selectedRange().location, 11)
+    }
+
+    @MainActor
     func testPredictiveGhostTextPrefixStrippingAndRightArrowCtrlFAcceptance() throws {
         let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
         var forwardedKeyCodes: [UInt16] = []

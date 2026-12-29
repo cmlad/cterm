@@ -33,6 +33,7 @@ final class TspSurfaceView: NSView {
             maxHeight: NSLayoutConstraint,
             isLarge: Bool
         )
+        case fullModal(width: NSLayoutConstraint, height: NSLayoutConstraint)
     }
 
     var mainStackWidthConstraint: NSLayoutConstraint?
@@ -136,6 +137,7 @@ final class TspSurfaceView: NSView {
     var dockMaxHeightConstraint: NSLayoutConstraint?
     var dockAskMaxHeightConstraint: NSLayoutConstraint?
     var pickerViewCache: [String: TspPickerView] = [:]
+    var tapeViewCache: [String: TspTapeView] = [:]
     var cachedGitRemoteByCwd: [String: String] = [:]
     var listViewCache: [String: TspListView] = [:]
     let nativeEditorBox = FlippedView()
@@ -864,6 +866,12 @@ final class TspSurfaceView: NSView {
         nativeEditorView.onDictationAnchorInvalidated = { [weak self] sessionID in
             self?.onDictationAnchorInvalidated?(sessionID)
         }
+        nativeEditorView.onTrayKeyDown = { [weak self] event in
+            self?.handleTrayKeyDown(event) ?? false
+        }
+        nativeEditorView.onExitTrayMode = { [weak self] in
+            self?.exitTrayMode()
+        }
         nativeEditorView.onForwardKey = { [weak self] event in
             self?.onForwardKeyToTerminal?(event)
         }
@@ -1213,6 +1221,9 @@ final class TspSurfaceView: NSView {
                 }
                 setIfChanged(width, targetW)
                 setIfChanged(height, targetH)
+            case let .fullModal(width, height):
+                setIfChanged(width, min(w, max(1, w - 32)))
+                setIfChanged(height, min(h, max(1, h - 32)))
             case let .centeredModal(maxWidth, minWidth, maxHeight, isLarge):
                 if isLarge {
                     let targetMaxW = max(1, min(780, w - 32, w * 0.90))
@@ -1575,11 +1586,13 @@ final class TspSurfaceView: NSView {
             lastRenderedComposerCwd = nil
             lastRenderedComposerSessionName = nil
             pickerViewCache.removeAll()
+            tapeViewCache.removeAll()
             listViewCache.removeAll()
             layerOverlayLayouts.removeAll()
             dockLiveClockUpdaters.removeAll()
             dockTextUpdaters.removeAll()
             mainLiveClockUpdaters.removeAll()
+            agentUi.resetTrayState(preserveFocusCounter: false)
             nativeEditorView.resetForNewSurface()
             stopClockTimer()
             focusedEditorView = nil
@@ -1603,8 +1616,10 @@ final class TspSurfaceView: NSView {
             mainItemOrder.removeAll()
             mainItemCache.removeAll()
             pickerViewCache.removeAll()
+            tapeViewCache.removeAll()
             listViewCache.removeAll()
             layerOverlayLayouts.removeAll()
+            agentUi.resetTrayState(preserveFocusCounter: false)
             nativeEditorView.resetForNewSurface()
             mainStack.arrangedSubviews.forEach {
                 mainStack.removeArrangedSubview($0)
@@ -1833,6 +1848,26 @@ final class TspSurfaceView: NSView {
             if !keepingTextSelection && (willRebuildDock || surfaceChanged || focusChanged || window?.firstResponder !== nativeEditorView) {
                 _ = focusNativeEditorIfEligible()
             }
+        }
+
+        if agentUi.trayPendingFocusHandoff {
+            agentUi.trayPendingFocusHandoff = false
+            let handoffOK = !modalOverlayActive
+                && surface.drawsInline
+                && surface === session.inputSurface
+                && nativeEditorBox.superview != nil
+                && focusNativeEditorIfEligible()
+            if handoffOK, let focusedRef = agentUi.trayFocusedRef {
+                agentUi.trayModeActive = true
+                updateTrayCardHighlights()
+                scrollTrayCardIntoView(ref: focusedRef)
+            } else {
+                agentUi.trayModeActive = false
+                updateTrayCardHighlights()
+            }
+        } else if agentUi.trayModeActive && (modalOverlayActive || surface !== session.inputSurface || !surface.drawsInline) {
+            agentUi.trayModeActive = false
+            updateTrayCardHighlights()
         }
 
         if nativeDictationState.isActive {
@@ -2587,6 +2622,13 @@ final class TspSurfaceView: NSView {
 
     private func rebuildDockContent(surface: TspSurface, doc: TspDocument, sans: Bool) {
         captureAskScrollOffset()
+        captureTrayScrollOffset()
+        agentUi.trayRenderedInCurrentDock = false
+        defer {
+            if !agentUi.trayRenderedInCurrentDock {
+                agentUi.resetTrayState(preserveFocusCounter: true)
+            }
+        }
         isUsingNativeEditor = false
         lastMountedDockEditorId = nil
         lastRenderedComposerCwd = workingDirectoryProvider?() ?? ""
@@ -2671,6 +2713,7 @@ final class TspSurfaceView: NSView {
             layerHost.layer?.backgroundColor = NSColor.clear.cgColor
             layerHost.onOutsideClick = nil
             layerOverlayLayouts.removeAll()
+            tapeViewCache.removeAll()
             return had
         }
         let visibleChildren = layer.children.compactMap { doc.node($0) }.filter { hasVisibleContent($0, in: doc) }
@@ -2682,7 +2725,15 @@ final class TspSurfaceView: NSView {
             layerHost.layer?.backgroundColor = NSColor.clear.cgColor
             layerHost.onOutsideClick = nil
             layerOverlayLayouts.removeAll()
+            tapeViewCache.removeAll()
             return had
+        }
+
+        // Prune stale cached Work Tape views before any fast-path early returns so switching
+        // directly from Work Tape to a picker never retains a stale `TspTapeView`.
+        let visibleLayerIds = Set(visibleChildren.map(\.id))
+        if !tapeViewCache.isEmpty {
+            tapeViewCache = tapeViewCache.filter { visibleLayerIds.contains($0.key) }
         }
 
         // Fast path 1: single picker overlay already mounted — update in-place without tearing down layerHost.
@@ -2709,6 +2760,27 @@ final class TspSurfaceView: NSView {
            layerHost.subviews.count == 1,
            existingList.isDescendant(of: layerHost.subviews[0]) {
             TspPalette.withSizeBump(0) { existingList.update(node: listNode, doc: doc, sans: sans) }
+            return false
+        }
+
+        // Fast path 3: single Work Tape overlay already mounted — update in-place across omp's
+        // periodic refresh ticks without resetting scroll or recreating `TspTapeView`.
+        if visibleChildren.count == 1,
+           visibleChildren[0].role == "omp.overlay.tape",
+           let tapeNode = findDescendant(in: doc, root: visibleChildren[0], matching: { $0.role == "omp.tape" }),
+           let existingTape = tapeViewCache[visibleChildren[0].id],
+           layerHost.subviews.count == 1,
+           layerHost.subviews[0] === existingTape {
+            TspPalette.withSizeBump(Self.layerSizeBump(visibleChildren[0])) {
+                existingTape.update(
+                    overlayNode: visibleChildren[0],
+                    tapeNode: tapeNode,
+                    doc: doc,
+                    surface: surface,
+                    sans: sans
+                )
+            }
+            updateLayerOverlayLayouts(forSize: bounds.size)
             return false
         }
 
@@ -2749,8 +2821,34 @@ final class TspSurfaceView: NSView {
         }
 
         for child in visibleChildren {
-            let v = TspPalette.withSizeBump(Self.layerSizeBump(child)) {
-                buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            let v: NSView
+            if child.role == "omp.overlay.tape",
+               let tapeNode = findDescendant(in: doc, root: child, matching: { $0.role == "omp.tape" }) {
+                let tapeView = tapeViewCache[child.id] ?? {
+                    let created = TspTapeView()
+                    created.onOpenRef = { [weak self] surfaceId, nodeId, ref in
+                        self?.session.sendAction(surfaceId: surfaceId, nodeId: nodeId, rawAction: "fleet.open=\(ref)")
+                    }
+                    created.onClose = { [weak self] surfaceId, nodeId in
+                        self?.session.sendAction(surfaceId: surfaceId, nodeId: nodeId, rawAction: "fleet.tape=off")
+                    }
+                    tapeViewCache[child.id] = created
+                    return created
+                }()
+                TspPalette.withSizeBump(Self.layerSizeBump(child)) {
+                    tapeView.update(
+                        overlayNode: child,
+                        tapeNode: tapeNode,
+                        doc: doc,
+                        surface: surface,
+                        sans: sans
+                    )
+                }
+                v = tapeView
+            } else {
+                v = TspPalette.withSizeBump(Self.layerSizeBump(child)) {
+                    buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+                }
             }
             v.translatesAutoresizingMaskIntoConstraints = false
             layerHost.addSubview(v)
@@ -2804,6 +2902,18 @@ final class TspSurfaceView: NSView {
                 } else {
                     layerOverlayLayouts.append(.modalPicker(width: width, height: height, picker: v as? TspPickerView))
                 }
+            } else if child.props["size"]?.stringValue == "full" || child.role == "omp.overlay.tape" {
+                let width = v.widthAnchor.constraint(equalToConstant: 1)
+                width.priority = .init(999)
+                let height = v.heightAnchor.constraint(equalToConstant: 1)
+                height.priority = .init(999)
+                NSLayoutConstraint.activate([
+                    v.centerXAnchor.constraint(equalTo: layerHost.centerXAnchor),
+                    v.centerYAnchor.constraint(equalTo: layerHost.centerYAnchor),
+                    width,
+                    height,
+                ])
+                layerOverlayLayouts.append(.fullModal(width: width, height: height))
             } else {
                 // Centered modal overlay.
                 let maxWidth = v.widthAnchor.constraint(lessThanOrEqualToConstant: 320)
@@ -2829,6 +2939,21 @@ final class TspSurfaceView: NSView {
             }
         }
         updateLayerOverlayLayouts(forSize: bounds.size)
+        return true
+    }
+
+    /// Handles plain Escape when `omp.overlay.tape` is the topmost modal overlay (Ghostty holds
+    /// first responder while a modal overlay is open). Never intercepts Escape from other modals.
+    func handleTopmostTapeEscape() -> Bool {
+        guard let surface = session.activeSurface,
+              let layer = surface.document.layerNode else { return false }
+        let doc = surface.document
+        let visibleChildren = layer.children.compactMap { doc.node($0) }.filter { hasVisibleContent($0, in: doc) }
+        guard let top = visibleChildren.last(where: { TspSession.isModalOverlayNode($0) }),
+              top.role == "omp.overlay.tape" else {
+            return false
+        }
+        session.sendAction(surfaceId: surface.id, nodeId: top.id, rawAction: "fleet.tape=off")
         return true
     }
 
@@ -2891,6 +3016,15 @@ final class TspSurfaceView: NSView {
               node.role != "omp.editor-gap" else { return false }
         if isBuildingDock && node.kind == "spacer" {
             return false
+        }
+        if node.role == "omp.tray" {
+            if node.props["hidden"]?.boolValue == true {
+                return false
+            }
+            return node.children.contains { cid in
+                guard let child = doc.node(cid), !child.isHidden else { return false }
+                return child.role == "omp.tray.card" || child.role == "omp.tray.peek"
+            }
         }
         switch node.kind {
         case "col", "row", "buttons", "status":
