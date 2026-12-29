@@ -63,8 +63,8 @@ private final class ServerListCardView: NSView {
 
     private func updateLayerColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.045).cgColor
-            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.25).cgColor
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
+            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.12).cgColor
         }
     }
 }
@@ -111,7 +111,7 @@ private final class ServerInstanceCellView: NSTableCellView {
         addSubview(divider)
 
         NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
             iconView.widthAnchor.constraint(equalToConstant: 16),
             iconView.heightAnchor.constraint(equalToConstant: 16),
@@ -121,11 +121,11 @@ private final class ServerInstanceCellView: NSTableCellView {
             shortcutLabel.widthAnchor.constraint(equalToConstant: 24),
 
             titleLabel.leadingAnchor.constraint(equalTo: shortcutLabel.trailingAnchor, constant: 6),
-            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            divider.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            divider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            divider.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            divider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             divider.bottomAnchor.constraint(equalTo: bottomAnchor),
             divider.heightAnchor.constraint(equalToConstant: 1),
         ])
@@ -175,7 +175,7 @@ private final class ServerInstanceCellView: NSTableCellView {
             shortcutLabel.textColor = .secondaryLabelColor
             divider.isHidden = !showsDivider || isRowSelected
             effectiveAppearance.performAsCurrentDrawingAppearance {
-                divider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.18).cgColor
+                divider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.12).cgColor
             }
         }
     }
@@ -227,9 +227,8 @@ final class ConnectToServerWindowController: NSWindowController,
 {
     private static let panelWidth: CGFloat = 400
     private static let rowHeight: CGFloat = 30
-    private static let listVerticalPadding: CGFloat = 20
-    private static let minListHeight: CGFloat = 110
-    private static let maxListHeight: CGFloat = 230
+    private static let minListHeight: CGFloat = 90
+    private static let maxListHeight: CGFloat = 330
 
     private let access = RemoteAccess.shared
     private let recentHostsProvider: () -> [String]
@@ -296,11 +295,11 @@ final class ConnectToServerWindowController: NSWindowController,
 
     private func buildContent(in window: NSWindow) {
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("server"))
-        column.width = Self.panelWidth - 36
+        column.width = Self.panelWidth
         column.resizingMask = .autoresizingMask
         tableView.addTableColumn(column)
         tableView.headerView = nil
-        tableView.style = .inset
+        tableView.style = .plain
         tableView.backgroundColor = .clear
         tableView.rowHeight = Self.rowHeight
         tableView.intercellSpacing = .zero
@@ -386,8 +385,8 @@ final class ConnectToServerWindowController: NSWindowController,
         ])
         root.orientation = .vertical
         root.alignment = .leading
-        root.spacing = 12
-        root.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
+        root.spacing = 10
+        root.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
         window.contentView = root
     }
 
@@ -477,7 +476,7 @@ final class ConnectToServerWindowController: NSWindowController,
         }
         isReloadingTable = false
 
-        let naturalHeight = CGFloat(items.count) * Self.rowHeight + Self.listVerticalPadding
+        let naturalHeight = CGFloat(items.count) * Self.rowHeight
         listScrollHeightConstraint?.constant = min(max(naturalHeight, Self.minListHeight), Self.maxListHeight)
 
         if access.isSwarmEnabled, let err = access.lastSwarmError, peers.isEmpty {
