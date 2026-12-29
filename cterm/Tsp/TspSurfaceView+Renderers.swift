@@ -3039,6 +3039,9 @@ extension TspSurfaceView {
         nowMs: Double
     ) -> NSView {
         let visibleChildren = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
+        if node.props["kind"]?.stringValue == "paste" || node.props["expansion"]?.stringValue != nil {
+            return buildComposerPasteChip(node, visibleChildren: visibleChildren, surface: surface, sans: sans)
+        }
         guard let imageNode = visibleChildren.first(where: { $0.kind == "image" }) else {
             return buildCard(node, isOverlay: false, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         }
@@ -3151,7 +3154,288 @@ extension TspSurfaceView {
             metaBox.centerYAnchor.constraint(equalTo: chip.centerYAnchor),
         ])
         return chip
+    }
 
+    /// Compact clickable pasted-text composer chip (`omp.composer.chip` with `kind:"paste"` / `expansion`).
+    /// Clicking opens an editable popover whose Save sends `ev:"change"` with the new text.
+    private func buildComposerPasteChip(
+        _ node: TspNode,
+        visibleChildren: [TspNode],
+        surface: TspSurface,
+        sans: Bool
+    ) -> NSView {
+        let chip = TspInteractiveBox()
+        chip.translatesAutoresizingMaskIntoConstraints = false
+        chip.wantsLayer = true
+        chip.layer?.backgroundColor = TspPalette.cardBg.cgColor
+        chip.layer?.cornerRadius = 8
+        chip.layer?.borderWidth = 1
+        chip.layer?.borderColor = TspPalette.border.cgColor
+        chip.setContentHuggingPriority(.required, for: .horizontal)
+        chip.setContentCompressionResistancePriority(.init(240), for: .horizontal)
+
+        let icon = NSImageView()
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        if let sym = NSImage(systemSymbolName: "doc.text", accessibilityDescription: "Paste") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+            icon.image = sym.withSymbolConfiguration(cfg) ?? sym
+            icon.contentTintColor = TspPalette.accent
+        }
+
+        let headText: NSAttributedString
+        if let headSpans = node.props["head"]?.arrayValue, !headSpans.isEmpty {
+            let attr = NSMutableAttributedString(attributedString: TspTextFormatter.attributedString(
+                forSpans: headSpans, sans: sans, baseSize: 12.5, baseColor: TspPalette.fg
+            ))
+            let full = NSRange(location: 0, length: attr.length)
+            attr.removeAttribute(.underlineStyle, range: full)
+            attr.removeAttribute(.link, range: full)
+            headText = attr
+        } else {
+            let headStr = node.props["head"]?.stringValue ?? "Paste"
+            headText = NSAttributedString(string: headStr.isEmpty ? "Paste" : headStr, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 12.5, weight: .medium),
+                .foregroundColor: TspPalette.fg,
+            ])
+        }
+        let headLbl = makeLabel(headText, selectable: false, wraps: false)
+        headLbl.lineBreakMode = .byTruncatingTail
+
+        let subParts = visibleChildren.map(plainText).filter { !$0.isEmpty }
+        let metaText = node.props["meta"]?.textValue
+        let detail = [metaText, subParts.isEmpty ? nil : subParts.joined(separator: " · ")]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+
+        let stack = NSStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 1
+        stack.addArrangedSubview(headLbl)
+        if !detail.isEmpty {
+            let subLbl = makeLabel(NSAttributedString(string: detail, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 11),
+                .foregroundColor: TspPalette.muted,
+            ]), selectable: false, wraps: false)
+            subLbl.lineBreakMode = .byTruncatingTail
+            stack.addArrangedSubview(subLbl)
+        }
+
+        chip.addSubview(icon)
+        chip.addSubview(stack)
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 9),
+            icon.centerYAnchor.constraint(equalTo: chip.centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 15),
+            icon.heightAnchor.constraint(equalToConstant: 15),
+            stack.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
+            stack.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -10),
+            stack.topAnchor.constraint(equalTo: chip.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -6),
+            chip.widthAnchor.constraint(lessThanOrEqualToConstant: 240),
+        ])
+
+        if let expansion = node.props["expansion"]?.stringValue {
+            chip.toolTip = "Click to preview or edit pasted text"
+            let surfaceId = surface.id
+            let nodeId = node.id
+            chip.onClick = { [weak self, weak chip] _ in
+                guard let self, let anchor = chip else { return }
+                self.showComposerPasteEditor(
+                    text: expansion,
+                    title: headText.string,
+                    from: anchor,
+                    surfaceId: surfaceId,
+                    nodeId: nodeId
+                )
+            }
+        } else if let clickAction = node.props["actions"]?["click"]?.stringValue, !clickAction.isEmpty {
+            let surfaceId = surface.id
+            let nodeId = node.id
+            chip.onClick = { [weak self] _ in
+                self?.session.sendAction(surfaceId: surfaceId, nodeId: nodeId, rawAction: clickAction)
+            }
+        }
+        return chip
+    }
+
+    /// Opens an editable popover for a pasted-text composer chip (`omp.composer.chip` `kind:"paste"`).
+    /// Saving a changed buffer emits `ev:"change"` with the edited string.
+    func showComposerPasteEditor(
+        text: String,
+        title: String,
+        from anchor: NSView,
+        surfaceId: String,
+        nodeId: String
+    ) {
+        markdownWidgetState.expansionPopover?.close()
+        let width: CGFloat = 560
+        let height: CGFloat = 340
+
+        let root = FlippedView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+
+        let header = FlippedView()
+        header.translatesAutoresizingMaskIntoConstraints = false
+        let titleLbl = NSTextField(labelWithString: title.isEmpty ? "Pasted Text" : title)
+        titleLbl.translatesAutoresizingMaskIntoConstraints = false
+        titleLbl.font = TspPalette.bodyFont(sans: true, size: 12.5, weight: .medium)
+        titleLbl.textColor = TspPalette.fg
+        let lineCount = text.isEmpty ? 0 : text.split(separator: "\n", omittingEmptySubsequences: false).count
+        let countLbl = NSTextField(labelWithString: "\(lineCount) \(lineCount == 1 ? "line" : "lines") · \(text.count) chars")
+        countLbl.translatesAutoresizingMaskIntoConstraints = false
+        countLbl.font = TspPalette.monoFont(size: 11)
+        countLbl.textColor = TspPalette.muted
+        header.addSubview(titleLbl)
+        header.addSubview(countLbl)
+
+        let topRule = NSView()
+        topRule.translatesAutoresizingMaskIntoConstraints = false
+        topRule.wantsLayer = true
+        topRule.layer?.backgroundColor = TspPalette.borderMuted.cgColor
+
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+
+        let editor = TspPastePopoverTextView(frame: NSRect(x: 0, y: 0, width: width, height: height - 76))
+        editor.isEditable = true
+        editor.isSelectable = true
+        editor.isRichText = false
+        editor.allowsUndo = true
+        editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.isAutomaticDashSubstitutionEnabled = false
+        editor.isAutomaticTextReplacementEnabled = false
+        editor.drawsBackground = false
+        editor.font = TspPalette.monoFont(size: 12)
+        editor.textColor = TspPalette.fg
+        editor.insertionPointColor = TspPalette.accent
+        editor.textContainerInset = NSSize(width: 10, height: 10)
+        editor.isVerticallyResizable = true
+        editor.isHorizontallyResizable = false
+        editor.autoresizingMask = [.width]
+        editor.textContainer?.widthTracksTextView = true
+        editor.string = text
+        scroll.documentView = editor
+
+        let bottomRule = NSView()
+        bottomRule.translatesAutoresizingMaskIntoConstraints = false
+        bottomRule.wantsLayer = true
+        bottomRule.layer?.backgroundColor = TspPalette.borderMuted.cgColor
+
+        let footer = FlippedView()
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        let cancelBtn = TspInteractiveBox()
+        cancelBtn.translatesAutoresizingMaskIntoConstraints = false
+        cancelBtn.wantsLayer = true
+        cancelBtn.layer?.cornerRadius = 5
+        cancelBtn.layer?.backgroundColor = TspPalette.pillBg.cgColor
+        cancelBtn.layer?.borderWidth = 1
+        cancelBtn.layer?.borderColor = TspPalette.borderMuted.cgColor
+        let cancelLbl = NSTextField(labelWithString: "Cancel")
+        cancelLbl.translatesAutoresizingMaskIntoConstraints = false
+        cancelLbl.font = TspPalette.bodyFont(sans: true, size: 12)
+        cancelLbl.textColor = TspPalette.muted
+        cancelBtn.addSubview(cancelLbl)
+
+        let saveBtn = TspInteractiveBox()
+        saveBtn.translatesAutoresizingMaskIntoConstraints = false
+        saveBtn.wantsLayer = true
+        saveBtn.layer?.cornerRadius = 5
+        saveBtn.layer?.backgroundColor = TspPalette.accent.withAlphaComponent(0.22).cgColor
+        saveBtn.layer?.borderWidth = 1
+        saveBtn.layer?.borderColor = TspPalette.borderAccent.cgColor
+        let saveLbl = NSTextField(labelWithString: "Save  ⌘↵")
+        saveLbl.translatesAutoresizingMaskIntoConstraints = false
+        saveLbl.font = TspPalette.bodyFont(sans: true, size: 12, weight: .medium)
+        saveLbl.textColor = TspPalette.fg
+        saveBtn.addSubview(saveLbl)
+
+        footer.addSubview(cancelBtn)
+        footer.addSubview(saveBtn)
+
+        root.addSubview(header)
+        root.addSubview(topRule)
+        root.addSubview(scroll)
+        root.addSubview(bottomRule)
+        root.addSubview(footer)
+
+        NSLayoutConstraint.activate([
+            header.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            header.topAnchor.constraint(equalTo: root.topAnchor),
+            header.heightAnchor.constraint(equalToConstant: 34),
+            titleLbl.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 12),
+            titleLbl.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            countLbl.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -12),
+            countLbl.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+
+            topRule.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            topRule.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            topRule.topAnchor.constraint(equalTo: header.bottomAnchor),
+            topRule.heightAnchor.constraint(equalToConstant: 1),
+
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: topRule.bottomAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bottomRule.topAnchor),
+
+            bottomRule.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            bottomRule.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            bottomRule.bottomAnchor.constraint(equalTo: footer.topAnchor),
+            bottomRule.heightAnchor.constraint(equalToConstant: 1),
+
+            footer.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            footer.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            footer.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            footer.heightAnchor.constraint(equalToConstant: 40),
+
+            saveBtn.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -12),
+            saveBtn.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+            saveLbl.leadingAnchor.constraint(equalTo: saveBtn.leadingAnchor, constant: 10),
+            saveLbl.trailingAnchor.constraint(equalTo: saveBtn.trailingAnchor, constant: -10),
+            saveLbl.topAnchor.constraint(equalTo: saveBtn.topAnchor, constant: 4),
+            saveLbl.bottomAnchor.constraint(equalTo: saveBtn.bottomAnchor, constant: -4),
+
+            cancelBtn.trailingAnchor.constraint(equalTo: saveBtn.leadingAnchor, constant: -8),
+            cancelBtn.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+            cancelLbl.leadingAnchor.constraint(equalTo: cancelBtn.leadingAnchor, constant: 10),
+            cancelLbl.trailingAnchor.constraint(equalTo: cancelBtn.trailingAnchor, constant: -10),
+            cancelLbl.topAnchor.constraint(equalTo: cancelBtn.topAnchor, constant: 4),
+            cancelLbl.bottomAnchor.constraint(equalTo: cancelBtn.bottomAnchor, constant: -4),
+        ])
+
+        let controller = NSViewController()
+        controller.view = root
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.appearance = NSAppearance(named: .darkAqua)
+        popover.contentViewController = controller
+        popover.contentSize = NSSize(width: width, height: height)
+
+        let closePopover: () -> Void = { [weak self, weak popover] in
+            popover?.close()
+            self?.restoreAppropriateFirstResponder()
+        }
+        let commitEdit: () -> Void = { [weak self, weak editor] in
+            guard let self, let editor else { return }
+            let updated = editor.string
+            if updated != text {
+                self.session.sendChange(surfaceId: surfaceId, nodeId: nodeId, value: .string(updated))
+            }
+            closePopover()
+        }
+        cancelBtn.onClick = { _ in closePopover() }
+        saveBtn.onClick = { _ in commitEdit() }
+        editor.onCommit = commitEdit
+        editor.onCancel = closePopover
+
+        markdownWidgetState.expansionPopover = popover
+        guard anchor.window != nil else { return }
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: anchor.isFlipped ? .minY : .maxY)
+        anchor.window?.makeFirstResponder(editor)
     }
 
     /// Clicking `box` (an image or its thumbnail) opens `image` in the surface's lightbox.
@@ -3474,6 +3758,9 @@ extension TspSurfaceView {
         }
         pickerView.onActivate = { [weak self] itemId in
             self?.session.sendActivate(surfaceId: surface.id, nodeId: node.id, item: itemId)
+        }
+        pickerView.onRange = { [weak self] from, to in
+            self?.session.sendRange(surfaceId: surface.id, nodeId: node.id, from: from, to: to)
         }
         pickerView.update(
             node: node,
@@ -5513,5 +5800,24 @@ final class TspGridTableView: NSView {
             contentHeight = height
             invalidateIntrinsicContentSize()
         }
+    }
+}
+
+/// Editable text view inside a composer paste-chip popover: ⌘↵ commits, Esc cancels.
+private final class TspPastePopoverTextView: NSTextView {
+    var onCommit: (() -> Void)?
+    var onCancel: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 53 { // Escape
+            onCancel?()
+            return
+        }
+        if (event.keyCode == 36 || event.keyCode == 76), mods.contains(.command) {
+            onCommit?()
+            return
+        }
+        super.keyDown(with: event)
     }
 }

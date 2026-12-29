@@ -18,7 +18,7 @@ nonisolated enum TspCapabilities {
         // Text & Code
         "text", "md", "code", "shell", "diff", "ansi", "rows",
         // Data & Media
-        "kv", "stats", "table", "json", "badge", "kbd", "icon", "image",
+        "kv", "stats", "table", "chart", "json", "badge", "kbd", "icon", "image",
         // Lists & Nav
         "list", "item", "tabs", "picker",
         // Progress & Motion
@@ -42,6 +42,9 @@ nonisolated enum TspCapabilities {
         "jobs",
         "inline",
         "hold",
+        "adopt",
+        "links",
+        "window",
     ]
 
     nonisolated static func makeHelloReplyPayload(
@@ -191,6 +194,8 @@ final class TspSession {
 
     private(set) var programState: ProgramState = .none
     private(set) var inlineSurface: TspSurface?
+    /// Last inline surface closed with `keep: true`, available to reopen via `o` with `adopt: true`.
+    private var keptInlineSurface: TspSurface?
     private(set) var screenSurface: TspSurface?
     private(set) var isVisible: Bool = true
     private(set) var isDark: Bool = true
@@ -419,6 +424,7 @@ final class TspSession {
         reassembler.reset()
         screenSurface = nil
         inlineSurface = nil
+        keptInlineSurface = nil
         programState = .none
         localFoldOverrides.removeAll()
         lastSeenCollapsedProps.removeAll()
@@ -1256,6 +1262,26 @@ final class TspSession {
             "on": .bool(on),
         ])
     }
+
+    func sendRange(surfaceId: String, nodeId: String, from: Int, to: Int) {
+        guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        emitEvent(sf: surfaceId, ev: "range", fields: [
+            "id": .string(nodeId),
+            "from": .number(Double(from)),
+            "to": .number(Double(to)),
+        ])
+    }
+
+    func sendChange(surfaceId: String, nodeId: String, value: TspValue, item: String? = nil) {
+        guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        onUserInteraction?()
+        var fields: [String: TspValue] = [
+            "id": .string(nodeId),
+            "value": value,
+        ]
+        if let item { fields["item"] = .string(item) }
+        emitEvent(sf: surfaceId, ev: "change", fields: fields)
+    }
     func forwardClientInteraction(
         surfaceID: String,
         incarnation: UInt64,
@@ -1432,14 +1458,6 @@ final class TspSession {
             programState = .live(app: parsed["title"]?.stringValue, version: nil, features: [])
         }
 
-        // Adopt is not advertised; if requested anyway, report `gone` (§4.2).
-        if parsed["adopt"]?.boolValue == true {
-            if listen && canSendDirectReply {
-                emitEvent(sf: nil, ev: "gone", fields: ["ids": .array([.string(id)])])
-            }
-            return
-        }
-
         let rawMode = parsed["mode"]?.stringValue ?? "inline"
         let mode: TspSurfaceMode = rawMode == "screen" ? .screen : .inline
         let title = parsed["title"]?.stringValue
@@ -1447,6 +1465,42 @@ final class TspSession {
         let closable = parsed["closable"]?.boolValue ?? false
         let chat = (parsed["chat"]?.boolValue ?? false) || (role == "omp.session")
         let font = parsed["font"]?.stringValue ?? "mono"
+
+        if parsed["adopt"]?.boolValue == true {
+            let adopted: TspSurface?
+            if let existing = inlineSurface, existing.id == id {
+                adopted = existing
+            } else if let kept = keptInlineSurface, kept.id == id {
+                adopted = kept
+                keptInlineSurface = nil
+            } else {
+                adopted = nil
+            }
+            guard let surface = adopted else {
+                if listen && canSendDirectReply {
+                    emitEvent(sf: nil, ev: "gone", fields: ["ids": .array([.string(id)])])
+                }
+                return
+            }
+            let wasEmpty = !hasLiveSurface
+            surface.title = title ?? surface.title
+            surface.role = role ?? surface.role
+            surface.listen = listen
+            surface.closable = closable
+            surface.chat = chat || surface.chat
+            surface.font = font
+            screenSurface = nil
+            inlineSurface = surface
+            if wasEmpty, listen, let t = surface.title, !t.isEmpty {
+                onTitleChange?(t)
+            }
+            onUpdate?()
+            if let payload = rawPayload(verb: "o", json: parsed.objectValue ?? [:]) {
+                queueApplied(payload, surface: surface, kind: .open(chat: surface.chat))
+            }
+            return
+        }
+
         let inPlaceOfInline = mode == .screen && parsed["inline"]?.boolValue == true && inlineSurface != nil
 
         let incarnation = applyingCanonicalIncarnation ?? ((incarnationClock[id] ?? 0) &+ 1)
@@ -1471,6 +1525,7 @@ final class TspSession {
             // New inline surface replaces any existing inline AND discards covering screen (§4.2).
             screenSurface = nil
             inlineSurface = surface
+            keptInlineSurface = nil
             localFoldOverrides.removeAll()
             lastSeenCollapsedProps.removeAll()
             localPreviewExpanded.removeAll()
@@ -1570,12 +1625,16 @@ final class TspSession {
             screenSurface = nil
             onUpdate?()
         } else if let inline = inlineSurface, inline.id == id {
+            let keep = parsed["keep"]?.boolValue == true
             inline.document.closeKeepMain()
             inlineSurface = nil
+            keptInlineSurface = keep ? inline : nil
             // With no inline surface beneath it, an in-place screen surface covers the pane as any screen does.
             screenSurface?.inPlaceOfInline = false
             if !hasLiveSurface { onTitleChange?(nil) }
             onUpdate?()
+        } else if let kept = keptInlineSurface, kept.id == id, parsed["keep"]?.boolValue == false {
+            keptInlineSurface = nil
         }
         if let closing, let payload = rawPayload(verb: "x", json: parsed.objectValue ?? [:]) {
             queueApplied(payload, surface: closing)

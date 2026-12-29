@@ -1316,8 +1316,9 @@ extension TspSurfaceView {
                 rv.shadedRows = shadeR
                 return TspSplitDiffView(left: lv, right: rv)
             }
+            let isStreaming = node.props["stream"]?.boolValue == true
             content = TspDiffContainerView(
-                split: node.props["mode"]?.stringValue == "split",
+                split: !isStreaming && node.props["mode"]?.stringValue == "split",
                 makeUnified: makeUnified,
                 makeSplit: makeSplit
             )

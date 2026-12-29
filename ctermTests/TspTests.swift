@@ -4863,5 +4863,227 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertNil(doc.node("p1")?.props["itemsDel"])
     }
 
+    func testCapabilitiesAdvertiseChartAdoptLinksWindow() {
+        XCTAssertTrue(TspCapabilities.supportedKinds.contains("chart"))
+        XCTAssertTrue(TspCapabilities.supportedFeatures.contains("adopt"))
+        XCTAssertTrue(TspCapabilities.supportedFeatures.contains("links"))
+        XCTAssertTrue(TspCapabilities.supportedFeatures.contains("window"))
+    }
+
+    func testAdoptReopensKeptInlineSurfaceAndReportsGoneForUnknown() throws {
+        var writes: [Data] = []
+        let session = TspSession(writePty: { writes.append($0) })
+        session.handleApcPayload(Data(#"o;{"id":"s:adopt","mode":"inline","title":"omp"}"#.utf8))
+        session.handleApcPayload(Data(#"f;{"sf":"s:adopt","s":1,"ops":[["add","main","s:adopt",null,{"id":"main","k":"col"}],["add","t1","main",null,{"id":"t1","k":"text","p":{"text":"kept"}}]]}"#.utf8))
+        XCTAssertEqual(session.inlineSurface?.document.node("t1")?.props["text"]?.stringValue, "kept")
+
+        // Close with keep: true, then adopt.
+        session.handleApcPayload(Data(#"x;{"id":"s:adopt","keep":true}"#.utf8))
+        XCTAssertNil(session.inlineSurface)
+        writes.removeAll()
+
+        session.handleApcPayload(Data(#"o;{"id":"s:adopt","mode":"inline","adopt":true,"title":"omp-reopened"}"#.utf8))
+        XCTAssertEqual(session.inlineSurface?.id, "s:adopt")
+        XCTAssertEqual(session.inlineSurface?.title, "omp-reopened")
+        XCTAssertEqual(session.inlineSurface?.document.node("t1")?.props["text"]?.stringValue, "kept")
+        XCTAssertTrue(writes.isEmpty, "successful adopt must not emit gone")
+
+        // Close with keep: false, then adopt must emit gone.
+        session.handleApcPayload(Data(#"x;{"id":"s:adopt","keep":false}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:adopt","mode":"inline","adopt":true}"#.utf8))
+        XCTAssertNil(session.inlineSurface)
+        let goneText = writes.map { String(decoding: $0, as: UTF8.self) }.joined()
+        XCTAssertTrue(goneText.contains(#""ev":"gone""#))
+        XCTAssertTrue(goneText.contains(#""s:adopt""#))
+    }
+
+    func testStrikeSpanTokenAppliesStrikethroughWithoutDelTint() {
+        let spans: [TspValue] = [
+            .object(["t": .string("$20"), "s": .string("muted strike")]),
+        ]
+        let attr = TspTextFormatter.attributedString(forSpans: spans, sans: true)
+        XCTAssertEqual(attr.string, "$20")
+        let style = attr.attribute(.strikethroughStyle, at: 0, effectiveRange: nil) as? Int
+        XCTAssertEqual(style, NSUnderlineStyle.single.rawValue)
+        XCTAssertNil(attr.attribute(.backgroundColor, at: 0, effectiveRange: nil))
+    }
+
+    @MainActor
+    func testMarkdownCustomLinkSchemesRouteActionLink() throws {
+        var writes: [Data] = []
+        let session = TspSession(writePty: { writes.append($0) })
+        let surfaceView = TspSurfaceView(session: session)
+        session.handleApcPayload(Data(#"o;{"id":"s:md","mode":"inline","title":"omp"}"#.utf8))
+        session.handleApcPayload(Data(#"f;{"sf":"s:md","s":1,"ops":[["add","main","s:md",null,{"id":"main","k":"col"}],["add","m1","main",null,{"id":"m1","k":"md","p":{"text":"See [ticket](ext://open/42?tab=diff)","links":["ext"]}}]]}"#.utf8))
+        let doc = try XCTUnwrap(session.activeSurface?.document)
+        let mdNode = try XCTUnwrap(doc.node("m1"))
+        let ctx = surfaceView.markdownContext(for: mdNode, marks: [])
+        let attr = TspTextFormatter.withMarkdownContext(ctx) {
+            TspTextFormatter.inlineMarkdown("See [ticket](ext://open/42?tab=diff)", sans: true, size: 13, weight: .regular, color: TspPalette.fg)
+        }
+        let ticketRange = (attr.string as NSString).range(of: "ticket")
+        XCTAssertNotEqual(ticketRange.location, NSNotFound)
+        let linkAttr = try XCTUnwrap(attr.attribute(.link, at: ticketRange.location, effectiveRange: nil))
+        writes.removeAll()
+        XCTAssertTrue(surfaceView.handleMarkdownLink(linkAttr, in: nil, at: 0))
+        let sent = writes.map { String(decoding: $0, as: UTF8.self) }.joined()
+        XCTAssertTrue(sent.contains(#""ev":"action""#))
+        XCTAssertTrue(sent.contains(#""act":"link""#))
+        XCTAssertTrue(sent.contains(#""value":"ext://open/42?tab=diff""#))
+    }
+
+    @MainActor
+    func testDiffStreamStaysUnifiedUntilComplete() {
+        let session = TspSession(writePty: { _ in })
+        let surfaceView = TspSurfaceView(session: session)
+        let diffText = "@@ -1,1 +1,1 @@\n-old\n+new\n"
+        let streamingNode = TspNode(
+            id: "d1",
+            kind: "diff",
+            props: ["text": .string(diffText), "mode": .string("split"), "stream": .bool(true)],
+            parentId: nil,
+            version: 1,
+            nowMs: 0
+        )
+        let streamingView = surfaceView.buildDiff(streamingNode, doc: nil)
+        let streamingContainer = streamingView.subviews.compactMap { $0 as? TspDiffContainerView }.first
+        XCTAssertEqual(streamingContainer?.isShowingSplit, false)
+
+        let settledNode = TspNode(
+            id: "d2",
+            kind: "diff",
+            props: ["text": .string(diffText), "mode": .string("split"), "stream": .bool(false)],
+            parentId: nil,
+            version: 1,
+            nowMs: 0
+        )
+        let settledView = surfaceView.buildDiff(settledNode, doc: nil)
+        let settledContainer = settledView.subviews.compactMap { $0 as? TspDiffContainerView }.first
+        XCTAssertEqual(settledContainer?.isShowingSplit, true)
+    }
+
+    @MainActor
+    func testBarsChartRendersWithMarksAndSummary() throws {
+        let session = TspSession(writePty: { _ in })
+        let surfaceView = TspSurfaceView(session: session)
+        session.handleApcPayload(Data(#"o;{"id":"s:ch","mode":"inline"}"#.utf8))
+        let surface = try XCTUnwrap(session.inlineSurface)
+        let node = TspNode(
+            id: "c1",
+            kind: "chart",
+            props: [
+                "kind": .string("bars"),
+                "series": .array([
+                    .object(["label": .string("Mon"), "value": .number(10)]),
+                    .object(["label": .string("Tue"), "value": .number(25), "tone": .string("success")]),
+                ]),
+                "marks": .array([
+                    .object(["value": .number(20), "tone": .string("warning"), "title": .string("target 20")]),
+                ]),
+                "summary": .string("Peak 25"),
+                "size": .string("sm"),
+            ],
+            parentId: nil,
+            version: 1,
+            nowMs: 0
+        )
+        let view = surfaceView.buildChart(node, doc: surface.document, surface: surface, sans: true, nowMs: 0)
+        let stack = try XCTUnwrap(view as? NSStackView)
+        let bars = stack.arrangedSubviews.compactMap { $0 as? TspBarsChartView }.first
+        XCTAssertNotNil(bars)
+        XCTAssertGreaterThan(bars?.intrinsicContentSize.height ?? 0, 50)
+    }
+
+    @MainActor
+    func testWindowedPickerRendersPlaceholdersAndEmitsRangeEvent() throws {
+        var writes: [Data] = []
+        let session = TspSession(writePty: { writes.append($0) })
+        session.handleApcPayload(Data(#"o;{"id":"s:win","mode":"inline"}"#.utf8))
+        let surface = try XCTUnwrap(session.inlineSurface)
+
+        let items: [TspValue] = (0 ..< 5).map { i in
+            .object(["id": .string("item-\(i)"), "label": .string("Session \(i)")])
+        }
+        let order: [TspValue] = (0 ..< 5).map { .string("item-\($0)") }
+        let pickerNode = TspNode(
+            id: "p1",
+            kind: "picker",
+            props: [
+                "title": .string("Sessions"),
+                "items": .array(items),
+                "order": .array(order),
+                "window": .object(["at": .number(0), "size": .number(50)]),
+            ],
+            parentId: nil,
+            version: 1,
+            nowMs: 0
+        )
+
+        let picker = TspPickerView()
+        picker.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+        var requested: [(Int, Int)] = []
+        picker.onRange = { from, to in
+            requested.append((from, to))
+            session.sendRange(surfaceId: surface.id, nodeId: pickerNode.id, from: from, to: to)
+        }
+        picker.update(
+            node: pickerNode,
+            doc: surface.document,
+            surface: surface,
+            sans: true,
+            closeAction: "close",
+            buildPreviewChild: { _ in NSView() }
+        )
+        picker.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(picker.entries.count, 50)
+        if case .item = picker.entries[0] {} else { XCTFail("row 0 should be loaded item") }
+        if case .placeholder = picker.entries[20] {} else { XCTFail("row 20 should be placeholder") }
+
+        writes.removeAll()
+        requested.removeAll()
+        picker.tableView.scrollRowToVisible(30)
+        picker.requestVisiblePlaceholderRangeIfNeeded()
+
+        XCTAssertFalse(requested.isEmpty, "scrolling into placeholder rows must request a range")
+        let sent = writes.map { String(decoding: $0, as: UTF8.self) }.joined()
+        XCTAssertTrue(sent.contains(#""ev":"range""#))
+        XCTAssertTrue(sent.contains(#""id":"p1""#))
+    }
+
+    @MainActor
+    func testComposerPasteChipAndChangeEvent() throws {
+        var writes: [Data] = []
+        let session = TspSession(writePty: { writes.append($0) })
+        let surfaceView = TspSurfaceView(session: session)
+        session.handleApcPayload(Data(#"o;{"id":"s:paste","mode":"inline"}"#.utf8))
+        let surface = try XCTUnwrap(session.inlineSurface)
+
+        let chipNode = TspNode(
+            id: "chip1",
+            kind: "card",
+            props: [
+                "role": .string("omp.composer.chip"),
+                "kind": .string("paste"),
+                "head": .string("Paste #1"),
+                "meta": .string("3 lines"),
+                "expansion": .string("line1\nline2\nline3"),
+            ],
+            parentId: nil,
+            version: 1,
+            nowMs: 0
+        )
+        let chipView = surfaceView.buildComposerChip(chipNode, doc: surface.document, surface: surface, sans: true, nowMs: 0)
+        let box = try XCTUnwrap(chipView as? TspInteractiveBox)
+        XCTAssertNotNil(box.onClick)
+
+        writes.removeAll()
+        session.sendChange(surfaceId: surface.id, nodeId: chipNode.id, value: .string("edited paste"))
+        let sent = writes.map { String(decoding: $0, as: UTF8.self) }.joined()
+        XCTAssertTrue(sent.contains(#""ev":"change""#))
+        XCTAssertTrue(sent.contains(#""id":"chip1""#))
+        XCTAssertTrue(sent.contains(#""value":"edited paste""#))
+    }
+
 }
 

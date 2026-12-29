@@ -2,19 +2,42 @@ import AppKit
 
 // MARK: - Usage Dashboard & Chart Views
 
+/// Horizontal reference mark on a `spark` or `bars` chart (`TspChartMark`).
+struct TspChartMarkItem {
+    let value: Double
+    let color: NSColor
+    let title: String?
+}
+
 /// Vertical bar sparkline (`chart` with `kind: "spark"`).
 final class TspSparkChartView: NSView {
     override var isFlipped: Bool { true }
 
     private let values: [Double]
     private let titles: [String?]
+    private let tones: [NSColor?]
+    private let marks: [TspChartMarkItem]
+    private let minValue: Double?
+    private let maxValue: Double?
     private let tint: NSColor
     private var hoveredIndex: Int?
     private var trackingArea: NSTrackingArea?
 
-    init(values: [Double], titles: [String?], tint: NSColor) {
+    init(
+        values: [Double],
+        titles: [String?],
+        tint: NSColor,
+        tones: [NSColor?] = [],
+        marks: [TspChartMarkItem] = [],
+        minValue: Double? = nil,
+        maxValue: Double? = nil
+    ) {
         self.values = values
         self.titles = titles
+        self.tones = tones
+        self.marks = marks
+        self.minValue = minValue
+        self.maxValue = maxValue
         self.tint = tint
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -69,26 +92,229 @@ final class TspSparkChartView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard !values.isEmpty, bounds.width > 1, bounds.height > 1 else { return }
-        let maxVal = max(values.max() ?? 0, 1e-9)
+        let lo = minValue ?? 0
+        let dataHi = max(values.max() ?? lo, marks.map(\.value).max() ?? lo)
+        let hi = max(maxValue ?? dataHi, lo + 1e-9)
+        let span = hi - lo
         let count = CGFloat(values.count)
         let gap: CGFloat = bounds.width / count >= 3.5 ? 1.0 : 0.5
         let barW = max(1.0, (bounds.width - gap * max(0, count - 1)) / count)
         let h = bounds.height - 2
 
         for (i, raw) in values.enumerated() {
-            let v = max(0, raw)
+            let frac = max(0, min(1, (raw - lo) / span))
             let x = CGFloat(i) * (barW + gap)
-            let barH = v > 0 ? max(2.0, round(h * CGFloat(v / maxVal))) : 1.5
+            let barH = frac > 0 ? max(2.0, round(h * CGFloat(frac))) : 1.5
             let rect = NSRect(x: x, y: bounds.height - barH, width: barW, height: barH)
             let isHovered = (hoveredIndex == i)
+            let baseColor = (i < tones.count ? tones[i] : nil) ?? tint
             let color: NSColor
-            if v <= 0 {
+            if frac <= 0 {
                 color = NSColor(white: 1, alpha: isHovered ? 0.25 : 0.08)
             } else {
-                color = tint.withAlphaComponent(isHovered ? 1.0 : 0.78)
+                color = baseColor.withAlphaComponent(isHovered ? 1.0 : 0.78)
             }
             color.setFill()
             NSBezierPath(roundedRect: rect, xRadius: min(1.0, barW * 0.4), yRadius: min(1.0, barW * 0.4)).fill()
+        }
+
+        for mark in marks {
+            let frac = (mark.value - lo) / span
+            guard frac >= 0, frac <= 1 else { continue }
+            let y = bounds.height - max(1, round(h * CGFloat(frac)))
+            let path = NSBezierPath()
+            path.move(to: NSPoint(x: 0, y: y))
+            path.line(to: NSPoint(x: bounds.width, y: y))
+            path.lineWidth = 1
+            path.setLineDash([3, 2], count: 2, phase: 0)
+            mark.color.withAlphaComponent(0.75).setStroke()
+            path.stroke()
+        }
+    }
+}
+
+/// Full-width vertical bar chart (`chart` with `kind: "bars"`).
+final class TspBarsChartView: NSView {
+    override var isFlipped: Bool { true }
+
+    struct Bar {
+        let label: String?
+        let value: Double
+        let title: String?
+        let color: NSColor?
+    }
+
+    private let bars: [Bar]
+    private let marks: [TspChartMarkItem]
+    private let minValue: Double?
+    private let maxValue: Double?
+    private let tint: NSColor
+    private let plotHeight: CGFloat
+    private let hasLabels: Bool
+    private var hoveredIndex: Int?
+    private var hoveredMarkIndex: Int?
+    private var trackingArea: NSTrackingArea?
+
+    init(
+        bars: [Bar],
+        marks: [TspChartMarkItem],
+        minValue: Double?,
+        maxValue: Double?,
+        tint: NSColor,
+        plotHeight: CGFloat
+    ) {
+        self.bars = bars
+        self.marks = marks
+        self.minValue = minValue
+        self.maxValue = maxValue
+        self.tint = tint
+        self.plotHeight = plotHeight
+        self.hasLabels = bars.contains { !($0.label ?? "").isEmpty }
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var intrinsicContentSize: NSSize {
+        let labelH: CGFloat = hasLabels ? 16 : 0
+        return NSSize(width: NSView.noIntrinsicMetric, height: plotHeight + labelH + 4)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        updateHover(at: pt)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoveredIndex != nil || hoveredMarkIndex != nil {
+            hoveredIndex = nil
+            hoveredMarkIndex = nil
+            tspDynamicToolTip = nil
+            needsDisplay = true
+        }
+    }
+
+    private func domain() -> (lo: Double, hi: Double) {
+        let lo = minValue ?? 0
+        let dataHi = max(bars.map(\.value).max() ?? lo, marks.map(\.value).max() ?? lo)
+        let hi = max(maxValue ?? dataHi, lo + 1e-9)
+        return (lo, hi)
+    }
+
+    private func updateHover(at point: NSPoint) {
+        guard !bars.isEmpty, bounds.width > 1 else { return }
+        let (lo, hi) = domain()
+        let span = hi - lo
+        var newMark: Int?
+        for (idx, mark) in marks.enumerated() where mark.title != nil {
+            let frac = (mark.value - lo) / span
+            guard frac >= 0, frac <= 1 else { continue }
+            let y = 2 + plotHeight * CGFloat(1 - frac)
+            if abs(point.y - y) <= 4 {
+                newMark = idx
+                break
+            }
+        }
+        let idx = max(0, min(bars.count - 1, Int(floor(point.x / bounds.width * CGFloat(bars.count)))))
+        if idx != hoveredIndex || newMark != hoveredMarkIndex {
+            hoveredIndex = idx
+            hoveredMarkIndex = newMark
+            if let m = newMark, let tip = marks[m].title {
+                tspDynamicToolTip = tip
+            } else {
+                let b = bars[idx]
+                if let t = b.title, !t.isEmpty {
+                    tspDynamicToolTip = t
+                } else if let l = b.label, !l.isEmpty {
+                    tspDynamicToolTip = "\(l): \(Self.formatValue(b.value))"
+                } else {
+                    tspDynamicToolTip = Self.formatValue(b.value)
+                }
+            }
+            needsDisplay = true
+        }
+    }
+
+    private static func formatValue(_ v: Double) -> String {
+        if v.isFinite, v.rounded() == v { return String(Int(v)) }
+        return String(format: "%.2f", v)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !bars.isEmpty, bounds.width > 1, plotHeight > 1 else { return }
+        let (lo, hi) = domain()
+        let span = hi - lo
+        let topPad: CGFloat = 2
+        let count = CGFloat(bars.count)
+        let gap: CGFloat = bounds.width / count >= 12 ? 4.0 : (bounds.width / count >= 5 ? 2.0 : 1.0)
+        let barW = max(1.5, (bounds.width - gap * max(0, count - 1)) / count)
+        let baselineY = topPad + plotHeight
+
+        // Subtle baseline rule
+        TspPalette.borderMuted.withAlphaComponent(0.6).setFill()
+        NSRect(x: 0, y: baselineY, width: bounds.width, height: 1).fill()
+
+        let labelAttrs: [NSAttributedString.Key: Any] = [
+            .font: TspPalette.monoFont(size: 9.5),
+            .foregroundColor: TspPalette.dim,
+        ]
+        var lastLabelRight: CGFloat = -100
+
+        for (i, bar) in bars.enumerated() {
+            let frac = max(0, min(1, (bar.value - lo) / span))
+            let x = CGFloat(i) * (barW + gap)
+            let barH = frac > 0 ? max(2.0, round(plotHeight * CGFloat(frac))) : 1.5
+            let rect = NSRect(x: x, y: baselineY - barH, width: barW, height: barH)
+            let isHovered = (hoveredIndex == i)
+            let baseColor = bar.color ?? tint
+            let color: NSColor = frac <= 0
+                ? NSColor(white: 1, alpha: isHovered ? 0.25 : 0.08)
+                : baseColor.withAlphaComponent(isHovered ? 1.0 : 0.80)
+            color.setFill()
+            let r = min(2.5, barW * 0.35)
+            NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r).fill()
+
+            if hasLabels, let label = bar.label, !label.isEmpty {
+                let s = NSAttributedString(string: label, attributes: labelAttrs)
+                let sz = s.size()
+                let lx = max(0, min(bounds.width - sz.width, x + (barW - sz.width) * 0.5))
+                if lx >= lastLabelRight + 4 {
+                    s.draw(at: NSPoint(x: lx, y: baselineY + 3))
+                    lastLabelRight = lx + sz.width
+                }
+            }
+        }
+
+        for (idx, mark) in marks.enumerated() {
+            let frac = (mark.value - lo) / span
+            guard frac >= 0, frac <= 1 else { continue }
+            let y = topPad + round(plotHeight * CGFloat(1 - frac))
+            let path = NSBezierPath()
+            path.move(to: NSPoint(x: 0, y: y))
+            path.line(to: NSPoint(x: bounds.width, y: y))
+            path.lineWidth = (hoveredMarkIndex == idx) ? 1.5 : 1.0
+            path.setLineDash([4, 3], count: 2, phase: 0)
+            mark.color.withAlphaComponent((hoveredMarkIndex == idx) ? 1.0 : 0.78).setStroke()
+            path.stroke()
         }
     }
 }
@@ -850,12 +1076,57 @@ extension TspSurfaceView {
         let token = node.props["token"]?.stringValue ?? "accent"
         let tint = TspPalette.color(forTone: token)
 
+        let marks: [TspChartMarkItem] = (node.props["marks"]?.arrayValue ?? []).compactMap { entry in
+            guard let value = entry["value"]?.numberValue else { return nil }
+            let tone = entry["tone"]?.stringValue ?? "muted"
+            return TspChartMarkItem(
+                value: value,
+                color: TspPalette.color(forTone: tone),
+                title: entry["title"]?.stringValue
+            )
+        }
+        let minVal = node.props["min"]?.numberValue
+        let maxVal = node.props["max"]?.numberValue
+
+        let chartView: NSView
         switch kind {
         case "spark":
             let series = node.props["series"]?.arrayValue ?? []
             let values = series.map { $0["value"]?.numberValue ?? 0 }
             let titles = series.map { $0["title"]?.stringValue }
-            return TspSparkChartView(values: values, titles: titles, tint: tint)
+            let tones: [NSColor?] = series.map { entry in
+                entry["tone"]?.stringValue.map { TspPalette.color(forTone: $0) }
+            }
+            chartView = TspSparkChartView(
+                values: values,
+                titles: titles,
+                tint: tint,
+                tones: tones,
+                marks: marks,
+                minValue: minVal,
+                maxValue: maxVal
+            )
+
+        case "bars":
+            let series = node.props["series"]?.arrayValue ?? []
+            let bars: [TspBarsChartView.Bar] = series.map { entry in
+                TspBarsChartView.Bar(
+                    label: entry["label"]?.stringValue,
+                    value: entry["value"]?.numberValue ?? 0,
+                    title: entry["title"]?.stringValue,
+                    color: entry["tone"]?.stringValue.map { TspPalette.color(forTone: $0) }
+                )
+            }
+            let sizeStr = node.props["size"]?.stringValue ?? "md"
+            let plotH: CGFloat = sizeStr == "sm" ? 56 : (sizeStr == "lg" ? 128 : 88)
+            chartView = TspBarsChartView(
+                bars: bars,
+                marks: marks,
+                minValue: minVal,
+                maxValue: maxVal,
+                tint: tint,
+                plotHeight: plotH
+            )
 
         case "heatmap":
             let rawCells = node.props["cells"]?.arrayValue ?? []
@@ -873,7 +1144,7 @@ extension TspSurfaceView {
             let tips: [[String?]] = (node.props["tips"]?.arrayValue ?? []).map { row in
                 (row.arrayValue ?? []).map { $0.stringValue }
             }
-            return TspHeatmapChartView(
+            chartView = TspHeatmapChartView(
                 cells: cells,
                 rowLabels: rowLabels,
                 colLabels: colLabels,
@@ -900,7 +1171,7 @@ extension TspSurfaceView {
             let sizeStr = node.props["size"]?.stringValue
             let preferredH: CGFloat = (sizeStr == "lg") ? 176 : 150
             let scatterTint = node.props["token"]?.stringValue != nil ? tint : TspPalette.link
-            return TspScatterChartView(
+            chartView = TspScatterChartView(
                 points: points,
                 selectedId: node.props["selected"]?.stringValue,
                 frontierMode: node.props["frontier"]?.stringValue,
@@ -919,6 +1190,35 @@ extension TspSurfaceView {
         default:
             return buildUnknownKind(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         }
+
+        if let summary = node.props["summary"] {
+            let summaryAttr: NSAttributedString
+            if let spans = summary.arrayValue, !spans.isEmpty {
+                summaryAttr = TspTextFormatter.attributedString(
+                    forSpans: spans, sans: sans, baseSize: 11.5, baseColor: TspPalette.muted
+                )
+            } else if let str = summary.stringValue, !str.isEmpty {
+                summaryAttr = NSAttributedString(string: str, attributes: [
+                    .font: TspPalette.bodyFont(sans: sans, size: 11.5),
+                    .foregroundColor: TspPalette.muted,
+                ])
+            } else {
+                summaryAttr = NSAttributedString()
+            }
+            if summaryAttr.length > 0 {
+                let stack = NSStackView()
+                stack.translatesAutoresizingMaskIntoConstraints = false
+                stack.orientation = .vertical
+                stack.alignment = .leading
+                stack.spacing = 4
+                stack.addArrangedSubview(chartView)
+                let lbl = makeLabel(summaryAttr)
+                stack.addArrangedSubview(lbl)
+                chartView.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                return stack
+            }
+        }
+        return chartView
     }
 
     func buildUsageRole(

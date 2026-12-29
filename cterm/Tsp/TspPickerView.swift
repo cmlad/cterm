@@ -7,6 +7,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     enum Entry {
         case group(label: String, count: Int?)
         case item(id: TspValue, item: TspValue, hasDetail: Bool, hasChips: Bool)
+        case placeholder(index: Int)
     }
 
     enum ScopeEntry {
@@ -130,6 +131,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var onAction: ((String) -> Void)?
     var onSelect: ((TspValue) -> Void)?
     var onActivate: ((TspValue) -> Void)?
+    var onRange: ((Int, Int) -> Void)?
 
     private(set) var entries: [Entry] = []
     private var rowByItemId: [TspValue: Int] = [:]
@@ -159,6 +161,11 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     // Diff signatures so arrow-key navigation skips all view/table rebuilds (O(1) per keystroke).
     private var lastItemsProp: TspValue?
     private var lastOrderProp: TspValue?
+    private var lastWindowProp: TspValue?
+    private var windowAt: Int = 0
+    private var windowLoadedCount: Int = 0
+    private var windowTotalSize: Int?
+    private var lastRequestedRange: (from: Int, to: Int)?
     private var lastColumnDefs: [ColumnDef] = []
     private var lastHitsProp: TspValue?
     private var lastCurrentIds: Set<String> = []
@@ -256,6 +263,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     private static let rowCellId = NSUserInterfaceItemIdentifier("TspPickerRowCell")
     private static let groupCellId = NSUserInterfaceItemIdentifier("TspPickerGroupCell")
+    private static let placeholderCellId = NSUserInterfaceItemIdentifier("TspPickerPlaceholderCell")
     private static let scopeCellId = NSUserInterfaceItemIdentifier("TspPickerScopeCell")
     private static let scopeGroupCellId = NSUserInterfaceItemIdentifier("TspPickerScopeGroupCell")
 
@@ -541,6 +549,13 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         tableScroll.contentInsets = NSEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
         tableScroll.automaticallyAdjustsContentInsets = false
         tableScroll.documentView = tableView
+        tableScroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleTableBoundsChanged(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: tableScroll.contentView
+        )
         tableScroll.setContentHuggingPriority(.init(1), for: .vertical)
         tableScroll.setContentCompressionResistancePriority(.init(1), for: .vertical)
 
@@ -1078,7 +1093,18 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
         let itemsProp = node.props["items"]
         let itemsArray = itemsProp?.arrayValue ?? []
-        let totalCount = node.props["total"]?.intValue ?? itemsArray.count
+        let windowObj = node.props["window"]?.objectValue
+        let layoutProp = node.props["layout"]?.stringValue
+        let flowProp = node.props["flow"]?.stringValue
+        let activeWindow: (at: Int, size: Int)? = {
+            guard layoutProp != "tiles", flowProp != "up",
+                  let w = windowObj,
+                  let at = w["at"]?.intValue,
+                  let size = w["size"]?.intValue,
+                  at >= 0, size >= 0 else { return nil }
+            return (at: at, size: size)
+        }()
+        let totalCount = node.props["total"]?.intValue ?? activeWindow?.size ?? itemsArray.count
         let noun = node.props["noun"]?.stringValue ?? "items"
         let countText = totalCount == 1 && noun.hasSuffix("s") ? "1 \(noun.dropLast())" : "\(totalCount) \(noun)"
         if countLabel.stringValue != countText || lastSans != sans {
@@ -1478,6 +1504,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
         // 9. Virtualized item list — O(1) selection-only fast path vs reloadData on list changes
         let orderProp = node.props["order"]
+        let windowProp = node.props["window"]
         let newSelected = node.props["selected"]
         let stateStr = node.props["state"]?.stringValue
         let hitsProp = node.props["hits"]
@@ -1485,6 +1512,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
         let dataChanged = (itemsProp != lastItemsProp)
             || (orderProp != lastOrderProp)
+            || (windowProp != lastWindowProp)
             || (newColDefs != lastColumnDefs)
             || (hitsProp != lastHitsProp)
             || (newCurrentIds != lastCurrentIds)
@@ -1492,21 +1520,26 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             || snugChanged
             || rowInsetChanged
 
+        let wasWindowed = (windowTotalSize != nil)
+        let savedScrollOrigin = tableScroll.contentView.bounds.origin
         lastSans = sans
         let oldSelected = selectedVal
         selectedVal = newSelected
 
         if dataChanged || (entries.isEmpty && stateStr == "loading") {
+            let windowSizeChanged = (windowTotalSize != activeWindow?.size)
             lastItemsProp = itemsProp
             lastOrderProp = orderProp
+            lastWindowProp = windowProp
             lastColumnDefs = newColDefs
             lastHitsProp = hitsProp
             lastCurrentIds = newCurrentIds
+            lastRequestedRange = nil
             columnDefs = newColDefs
             hasColumnHeaders = newHasHeaders
             currentIds = newCurrentIds
             hitsByItemId = Self.parseHits(hitsProp)
-            rebuildEntries(itemsArray: itemsArray, orderArr: orderProp?.arrayValue)
+            rebuildEntries(itemsArray: itemsArray, orderArr: orderProp?.arrayValue, window: activeWindow)
 
             let emptyText: String
             if stateStr == "loading" {
@@ -1522,7 +1555,11 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 emptyLabel.stringValue = emptyText
             }
             tableView.reloadData()
-            if let newSelected, let selRow = rowByItemId[newSelected] {
+            if activeWindow != nil && wasWindowed && !windowSizeChanged && oldSelected == newSelected {
+                // Preserve scroll position when a new slice of the same windowed list arrives.
+                tableScroll.contentView.scroll(to: savedScrollOrigin)
+                tableScroll.reflectScrolledClipView(tableScroll.contentView)
+            } else if let newSelected, let selRow = rowByItemId[newSelected] {
                 tableView.scrollRowToVisible(selRow)
             } else if !entries.isEmpty {
                 tableView.scrollRowToVisible(0)
@@ -1530,6 +1567,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             if isCaretAnchored {
                 invalidateIntrinsicContentSize()
             }
+            requestVisiblePlaceholderRangeIfNeeded()
         } else if oldSelected != newSelected || focusChanged {
             // O(1) arrow-key / focus-switch fast path: update ONLY the affected visible row cells.
             let listFocused = (newFocusZone == nil || newFocusZone == "list")
@@ -1755,7 +1793,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         scopeRowById = map
     }
 
-    private func rebuildEntries(itemsArray: [TspValue], orderArr: [TspValue]?) {
+    private func rebuildEntries(itemsArray: [TspValue], orderArr: [TspValue]?, window: (at: Int, size: Int)?) {
         var newEntries: [Entry] = []
         var newMap: [TspValue: Int] = [:]
         func makeItemEntry(id: TspValue, item: TspValue) -> Entry {
@@ -1763,6 +1801,45 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             let hasChips = !(item["chips"]?.arrayValue ?? []).isEmpty
             return .item(id: id, item: item, hasDetail: !detail.isEmpty, hasChips: hasChips)
         }
+
+        if let window {
+            var itemById: [String: TspValue] = [:]
+            itemById.reserveCapacity(itemsArray.count)
+            for item in itemsArray {
+                if let idStr = item["id"]?.stringValue {
+                    itemById[idStr] = item
+                }
+            }
+            let slice = orderArr ?? []
+            let total = window.size
+            let start = min(window.at, total)
+            let loaded = min(slice.count, max(0, total - start))
+            windowAt = start
+            windowLoadedCount = loaded
+            windowTotalSize = total
+
+            newEntries.reserveCapacity(total)
+            newMap.reserveCapacity(loaded)
+            for idx in 0 ..< total {
+                let offset = idx - start
+                if offset >= 0, offset < loaded,
+                   let idStr = slice[offset].stringValue,
+                   let item = itemById[idStr] {
+                    let idVal: TspValue = .string(idStr)
+                    newMap[idVal] = idx
+                    newEntries.append(makeItemEntry(id: idVal, item: item))
+                } else {
+                    newEntries.append(.placeholder(index: idx))
+                }
+            }
+            entries = newEntries
+            rowByItemId = newMap
+            return
+        }
+
+        windowAt = 0
+        windowLoadedCount = 0
+        windowTotalSize = nil
 
         if let orderArr, !orderArr.isEmpty {
             var itemById: [String: TspValue] = [:]
@@ -1804,6 +1881,38 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         rowByItemId = newMap
     }
 
+    @objc private func handleTableBoundsChanged(_ notification: Notification) {
+        requestVisiblePlaceholderRangeIfNeeded()
+    }
+
+    /// Emits `onRange(from, to)` when any visible row of a windowed picker is a placeholder.
+    func requestVisiblePlaceholderRangeIfNeeded() {
+        guard let total = windowTotalSize, total > 0, let onRange else { return }
+        let visRect = tableView.visibleRect
+        guard visRect.height > 0 else { return }
+        let visible = tableView.rows(in: visRect)
+        guard visible.length > 0 else { return }
+        let visFrom = max(0, visible.location)
+        let visTo = min(total, visible.location + visible.length)
+        guard visFrom < visTo else { return }
+
+        var hasPlaceholder = false
+        for row in visFrom ..< visTo where entries.indices.contains(row) {
+            if case .placeholder = entries[row] {
+                hasPlaceholder = true
+                break
+            }
+        }
+        guard hasPlaceholder else { return }
+
+        let pad = max(12, visible.length)
+        let reqFrom = max(0, visFrom - pad)
+        let reqTo = min(total, visTo + pad)
+        if let last = lastRequestedRange, last.from == reqFrom, last.to == reqTo { return }
+        lastRequestedRange = (reqFrom, reqTo)
+        onRange(reqFrom, reqTo)
+    }
+
     /// The height a content-fitted sheet needs at `width` (head, rows, footer); nil for sheets that
     /// take their full size (screen, side preview, scopes sidebar, strip, caret popups).
     func fittingHeight(forWidth width: CGFloat) -> CGFloat? {
@@ -1836,6 +1945,8 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 return hasChips ? 44 : 28
             }
             return (hasDetail || hasChips) ? 46 : 31
+        case .placeholder:
+            return isSnug ? 28 : 31
         }
     }
 
@@ -1917,6 +2028,12 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 insetX: rowInsetX
             )
             return cell
+
+        case .placeholder:
+            let cell = (tableView.makeView(withIdentifier: Self.placeholderCellId, owner: self) as? TspPickerPlaceholderCell)
+                ?? TspPickerPlaceholderCell(identifier: Self.placeholderCellId)
+            cell.configure(insetX: rowInsetX)
+            return cell
         }
     }
 
@@ -1951,6 +2068,39 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         guard entries.indices.contains(row) else { return }
         guard case let .item(itemId, _, _, _) = entries[row] else { return }
         onActivate?(itemId)
+    }
+}
+
+/// Skeleton row drawn for unloaded entries of a windowed picker (`picker.p.window`).
+private final class TspPickerPlaceholderCell: NSView {
+    override var isFlipped: Bool { true }
+
+    private let bar = NSView()
+    private var leadingConstraint: NSLayoutConstraint?
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        bar.wantsLayer = true
+        bar.layer?.cornerRadius = 4
+        bar.layer?.backgroundColor = TspPalette.pillBg.withAlphaComponent(0.7).cgColor
+        addSubview(bar)
+        let lc = bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12)
+        leadingConstraint = lc
+        NSLayoutConstraint.activate([
+            lc,
+            bar.centerYAnchor.constraint(equalTo: centerYAnchor),
+            bar.widthAnchor.constraint(equalToConstant: 180),
+            bar.heightAnchor.constraint(equalToConstant: 10),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func configure(insetX: CGFloat) {
+        leadingConstraint?.constant = insetX + 8
     }
 }
 

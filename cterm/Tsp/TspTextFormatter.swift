@@ -28,6 +28,7 @@ enum TspTextFormatter {
             var isMono = false
             var isCode = false
             var isIcon = false
+            var isStrike = false
             var bg: TspColor?
 
             for tok in tokens {
@@ -44,6 +45,7 @@ enum TspTextFormatter {
                 case "mark": bg = TspPalette.accent.withAlphaComponent(0.25)
                 case "ins": bg = TspPalette.success.withAlphaComponent(0.14)
                 case "del": bg = TspPalette.error.withAlphaComponent(0.14)
+                case "strike": isStrike = true
                 default: break
                 }
             }
@@ -66,6 +68,10 @@ enum TspTextFormatter {
             }
             if let bg {
                 attrs[.backgroundColor] = bg
+            }
+            if isStrike {
+                attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                attrs[.strikethroughColor] = fg
             }
             if let href = obj["href"]?.stringValue, !href.isEmpty {
                 attrs[.link] = href
@@ -900,10 +906,11 @@ enum TspTextFormatter {
             let ch = text[i]
             if let link = autolink(in: text, at: i) {
                 appendPlain(text[plainStart..<i])
+                let target = markdownContext.linkTarget(for: link.href)
                 out.append(NSAttributedString(string: link.text, attributes: [
                     .font: baseFont,
                     .foregroundColor: TspPalette.hyperlink,
-                    .link: link.href,
+                    .link: target,
                     .tspHoverUnderline: link.href,
                     .paragraphStyle: paraStyle,
                 ]))
@@ -1007,10 +1014,11 @@ enum TspTextFormatter {
                         appendPlain(text[plainStart..<i])
                         let label = restoringMarkPlaceholders(String(text[next..<closeBracket]))
                         let url = String(text[text.index(after: afterBracket)..<closeParen])
+                        let target = markdownContext.linkTarget(for: url)
                         out.append(NSAttributedString(string: label, attributes: [
                             .font: baseFont,
                             .foregroundColor: TspPalette.hyperlink,
-                            .link: url,
+                            .link: target,
                             .tspHoverUnderline: url,
                             .paragraphStyle: paraStyle,
                         ]))
@@ -2189,6 +2197,22 @@ extension TspTextFormatter {
         var cwd: String?
         var nodeId = ""
         var surfaceId: String?
+        /// Lowercased URL schemes routed back to the program via `action` `link` (`md.p.links`).
+        var linkSchemes: Set<String> = []
+
+        func linkTarget(for href: String) -> Any {
+            guard !linkSchemes.isEmpty,
+                  let colon = href.firstIndex(of: ":"),
+                  colon > href.startIndex else { return href }
+            let scheme = String(href[..<colon]).lowercased()
+            guard linkSchemes.contains(scheme),
+                  let routed = TspTextFormatter.markdownActionURL("link", [
+                      ("href", href),
+                      ("node", nodeId),
+                      ("surface", surfaceId),
+                  ]) else { return href }
+            return routed
+        }
     }
 
     /// The context of the `md` node being drawn (main thread only; see `withMarkdownContext`).

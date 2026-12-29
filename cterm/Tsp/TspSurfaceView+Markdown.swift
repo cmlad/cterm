@@ -33,11 +33,17 @@ extension TspSurfaceView {
         } else if !cwd.isEmpty, !cwd.hasPrefix("/"), !pane.isEmpty {
             cwd = (pane as NSString).appendingPathComponent(cwd)
         }
+        let linkSchemes = Set(
+            (node.props["links"]?.arrayValue ?? [])
+                .compactMap { $0.stringValue?.lowercased() }
+                .filter { !$0.isEmpty }
+        )
         return TspTextFormatter.MarkdownContext(
             marks: marks,
             cwd: cwd.hasPrefix("/") ? cwd : nil,
             nodeId: node.id,
-            surfaceId: session.activeSurface?.id
+            surfaceId: session.activeSurface?.id,
+            linkSchemes: linkSchemes
         )
     }
 
@@ -636,6 +642,12 @@ extension TspSurfaceView {
                 if let nodeId = query["node"], let mark = query["mark"].flatMap({ Int($0) }),
                    let text = markdownExpansion(nodeId: nodeId, mark: mark) {
                     showMarkdownExpansion(text, from: textView, at: charIndex)
+                }
+            case "link":
+                if let href = query["href"], !href.isEmpty,
+                   let nodeId = query["node"], !nodeId.isEmpty,
+                   let surfaceId {
+                    session.sendAction(surfaceId: surfaceId, nodeId: nodeId, rawAction: "link=\(href)")
                 }
             default:
                 break
