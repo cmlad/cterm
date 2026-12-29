@@ -429,6 +429,7 @@ extension MuxServer {
         if subscribe {
             paneSubscribers[pane.id, default: []].insert(ObjectIdentifier(candidate))
             candidate.subscribedPanes.insert(pane.id)
+            syncPtyOutputSubscription(for: pane.id)
         }
         if ephemeral {
             candidate.ephemeralPanes.insert(pane.id)
@@ -828,6 +829,7 @@ extension MuxServer {
         if !includeScreen {
             paneSubscribers[paneID, default: []].insert(ObjectIdentifier(candidate))
             candidate.subscribedPanes.insert(paneID)
+            syncPtyOutputSubscription(for: paneID)
             send(.controlSubscribeResult(
                 requestID: requestID,
                 paneID: paneID,
@@ -879,6 +881,7 @@ extension MuxServer {
                 }
                 self.paneSubscribers[paneID, default: []].insert(ObjectIdentifier(candidate))
                 candidate.subscribedPanes.insert(paneID)
+                self.syncPtyOutputSubscription(for: paneID)
             case .failure(let error):
                 self.sendControlError(
                     requestID: requestID,

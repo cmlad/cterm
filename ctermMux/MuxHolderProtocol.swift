@@ -156,6 +156,7 @@ nonisolated enum MuxHolderTspKind: Codable, Equatable, Sendable {
 nonisolated struct MuxHolderStageRequest: Codable, Equatable, Sendable {
     let paneID: MuxPaneID
     let endpointPath: String
+    let workspaceInstance: UUID?
     let launch: MuxPaneLaunch
     let inheritedWorkingDirectory: String?
     let programVersion: String
@@ -171,6 +172,7 @@ nonisolated enum MuxHolderCommand: Codable, Sendable {
     case resize(MuxPaneSize)
     case setFocus(Bool)
     case setVisibility(Bool)
+    case setPtyOutputEnabled(Bool)
     case clear(MuxClearKind)
     case tspInteraction(MuxTspInteraction, queued: Bool)
     case tspRendered(MuxTspRendered)
@@ -219,6 +221,7 @@ nonisolated enum MuxHolderEvent: Codable, Sendable {
         protocolVersion: Int,
         paneID: MuxPaneID?,
         endpointPath: String?,
+        workspaceInstance: UUID?,
         staged: Bool,
         state: MuxHolderPaneState?,
         build: String

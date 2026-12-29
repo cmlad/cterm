@@ -274,6 +274,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
     private var clientsByOriginatorID: [UInt64: Client] = [:]
     private var paneFocusedState: [MuxPaneID: Bool] = [:]
     private var paneVisibleState: [MuxPaneID: Bool] = [:]
+    private var panePtyOutputEnabled: [MuxPaneID: Bool] = [:]
     private var hasAttached = false
     var shuttingDown = false
     private var startupTimer: DispatchSourceTimer?
@@ -589,6 +590,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                         MuxPaneHandle.terminateOrphanIfOwned(
                             socketPath: path,
                             expectedEndpointPath: self.endpoint.path,
+                            expectedWorkspaceInstance: state.workspaceInstance,
                             expectedPaneID: decodedID,
                             deadline: orphanDeadline
                         )
@@ -917,6 +919,18 @@ nonisolated final class MuxServer: @unchecked Sendable {
         if paneVisibleState[paneID] != anyVisible {
             paneVisibleState[paneID] = anyVisible
             pane.setVisibility(anyVisible)
+        }
+    }
+
+    func syncPtyOutputSubscription(for paneID: MuxPaneID) {
+        guard let pane = panes[paneID] else {
+            panePtyOutputEnabled.removeValue(forKey: paneID)
+            return
+        }
+        let needed = !(paneSubscribers[paneID]?.isEmpty ?? true)
+        if panePtyOutputEnabled[paneID] != needed {
+            panePtyOutputEnabled[paneID] = needed
+            pane.setPtyOutputEnabled(needed)
         }
     }
 
@@ -1347,6 +1361,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 let op = MuxPaneHandle.stage(
                     executablePath: self.executablePath,
                     endpointPath: self.endpoint.path,
+                    workspaceInstance: self.instance,
                     socketPath: socketPath,
                     launch: launch,
                     inheritedWorkingDirectory: inherited,
@@ -1555,6 +1570,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 }
                 paneFocusedState.removeValue(forKey: id)
                 paneVisibleState.removeValue(forKey: id)
+                panePtyOutputEnabled.removeValue(forKey: id)
                 clipboardOwners = clipboardOwners.filter { $0.value.paneID != id }
                 let exitStatus = panes[id]?.exitedStatus
                 if let subscribers = paneSubscribers.removeValue(forKey: id) {
@@ -1683,6 +1699,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
             }
             self.paneVisibleState.removeValue(forKey: paneID)
             self.syncAggregatedVisibility(for: paneID)
+            self.panePtyOutputEnabled.removeValue(forKey: paneID)
+            self.syncPtyOutputSubscription(for: paneID)
             _ = self.recomputePaneSize(for: paneID, broadcast: true)
             self.restartBootstrapAfterContinuation(for: paneID)
         }
@@ -1691,7 +1709,18 @@ nonisolated final class MuxServer: @unchecked Sendable {
             let keepOpenFlag: Bool? = pane.shouldRetainInViewerOnExit ? true : nil
             let exitMessage = MuxMessage.paneExit(paneID: paneID, status: status, keepOpen: keepOpenFlag)
             for gui in Array(self.guiClients.values) where gui.attached && !gui.closed {
-                self.sendPaneMessage(exitMessage, paneID: paneID, to: gui)
+                let wasPending = gui.pendingPanes.contains(paneID)
+                    || gui.pendingSnapshot?.paneID == paneID
+                    || gui.activeSpool?.paneID == paneID
+                    || gui.bootstrapQueue.contains(paneID)
+                if wasPending {
+                    _ = self.retireBootstrap(for: paneID, from: gui)
+                    self.send(exitMessage, to: gui)
+                    self.startNextBootstrap(for: gui)
+                    self.finishAttachIfReady(gui)
+                } else {
+                    self.sendPaneMessage(exitMessage, paneID: paneID, to: gui)
+                }
             }
             if let subscribers = self.paneSubscribers[paneID],
                let frame = try? MuxFrameEncoder.control(exitMessage) {
@@ -2796,6 +2825,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 if paneSubscribers[paneID]?.isEmpty == true {
                     paneSubscribers.removeValue(forKey: paneID)
                 }
+                syncPtyOutputSubscription(for: paneID)
             }
             candidate.subscribedPanes.removeAll()
             pendingControlMutations.removeAll { $0.owner == key }

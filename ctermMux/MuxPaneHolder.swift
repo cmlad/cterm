@@ -32,12 +32,41 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         var attachedFD: Int32 = -1
     }
 
+    private enum TspTransferTarget {
+        case live(transferID: UUID, kind: MuxHolderTspKind, hasTspState: Bool, chatSurfaceInfo: MuxHolderChatSurfaceInfo?)
+        case snapshot(snapshotID: UUID)
+        case lazy(requestID: UUID)
+    }
+
+    private enum PendingItem {
+        case encoded(data: Data, attachedFD: Int32)
+        case tspTransfer(
+            target: TspTransferTarget,
+            updates: [MuxTspApplied],
+            updateIndex: Int,
+            payloadOffset: Int,
+            trailingEvent: MuxHolderEvent?
+        )
+
+        var byteCost: Int {
+            switch self {
+            case .encoded(let data, _):
+                return data.count
+            case .tspTransfer(_, let updates, _, _, _):
+                return updates.reduce(0) { $0 + $1.payload.count }
+            }
+        }
+    }
+
     private final class Connection: @unchecked Sendable {
         let fd: Int32
         var decoder = MuxFrameDecoder()
         var readSource: DispatchSourceRead?
         var writeSource: DispatchSourceWrite?
         var handshakeTimer: DispatchSourceTimer?
+        var pending: [PendingItem] = []
+        var pendingIndex = 0
+        var liveBudget = MuxLiveTransferBudget(limit: MuxLimits.holderOutboundQueueBytes)
         var outbound: [OutboundChunk] = []
         var outboundIndex = 0
         var outboundBytes = 0
@@ -49,7 +78,9 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             self.fd = fd
         }
 
-        var hasPendingOutbound: Bool { outboundIndex < outbound.count }
+        var hasPendingOutbound: Bool {
+            outboundIndex < outbound.count || pendingIndex < pending.count
+        }
 
         func closeAllAttachedFDs() {
             for i in outboundIndex..<outbound.count {
@@ -58,9 +89,17 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
                     outbound[i].attachedFD = -1
                 }
             }
+            for i in pendingIndex..<pending.count {
+                if case .encoded(_, let fd) = pending[i], fd >= 0 {
+                    close(fd)
+                }
+            }
             outbound.removeAll(keepingCapacity: false)
             outboundIndex = 0
             outboundBytes = 0
+            pending.removeAll(keepingCapacity: false)
+            pendingIndex = 0
+            liveBudget = MuxLiveTransferBudget(limit: MuxLimits.holderOutboundQueueBytes)
         }
     }
 
@@ -77,8 +116,10 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
     private var activeConnection: Connection?
 
     private var endpointPath: String?
+    private var workspaceInstance: UUID?
     private var pane: MuxPane?
     private var isVisible = false
+    private var ptyOutputEnabled = false
     private var terminating = false
     private var finished = false
 
@@ -288,7 +329,8 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
 
     private func writeReady(_ conn: Connection) {
         guard !conn.closed else { return }
-        while conn.outboundIndex < conn.outbound.count {
+        pumpPending(conn)
+        while !conn.closed && conn.outboundIndex < conn.outbound.count {
             var chunk = conn.outbound[conn.outboundIndex]
             let remaining = chunk.data.count - chunk.offset
             let written: Int = chunk.data.withUnsafeBytes { raw in
@@ -310,6 +352,7 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
                 if chunk.offset >= chunk.data.count {
                     conn.outbound[conn.outboundIndex] = OutboundChunk(data: Data())
                     conn.outboundIndex += 1
+                    pumpPending(conn)
                 } else {
                     conn.outbound[conn.outboundIndex] = chunk
                     break
@@ -328,12 +371,14 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             conn.outbound.removeAll(keepingCapacity: false)
             conn.outboundIndex = 0
             conn.outboundBytes = 0
-            if conn.writeArmed {
-                conn.writeSource?.suspend()
-                conn.writeArmed = false
-            }
-            if conn.closeWhenDrained {
-                closeConnection(conn)
+            if conn.pendingIndex >= conn.pending.count {
+                if conn.writeArmed {
+                    conn.writeSource?.suspend()
+                    conn.writeArmed = false
+                }
+                if conn.closeWhenDrained {
+                    closeConnection(conn)
+                }
             }
         } else if conn.outboundIndex >= 64, conn.outboundIndex * 2 >= conn.outbound.count {
             conn.outbound.removeFirst(conn.outboundIndex)
@@ -341,23 +386,141 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         }
     }
 
-    private func enqueue(_ data: Data, attachedFD: Int32 = -1, to conn: Connection) {
+    private func enqueuePending(_ item: PendingItem, to conn: Connection) {
         guard !conn.closed else {
-            if attachedFD >= 0 { close(attachedFD) }
+            if case .encoded(_, let fd) = item, fd >= 0 { close(fd) }
             return
         }
-        guard conn.outboundBytes <= MuxLimits.holderOutboundQueueBytes - data.count else {
-            if attachedFD >= 0 { close(attachedFD) }
+        guard conn.liveBudget.enqueue(bytes: item.byteCost, occupiedBytes: conn.outboundBytes) else {
+            if case .encoded(_, let fd) = item, fd >= 0 { close(fd) }
             closeConnection(conn)
             return
         }
-        conn.outbound.append(OutboundChunk(data: data, offset: 0, attachedFD: attachedFD))
-        conn.outboundBytes += data.count
-        if !conn.writeArmed {
-            conn.writeSource?.resume()
-            conn.writeArmed = true
+        conn.pending.append(item)
+        pumpPending(conn)
+        if !conn.closed, conn.outboundIndex < conn.outbound.count {
+            if !conn.writeArmed {
+                conn.writeSource?.resume()
+                conn.writeArmed = true
+            }
+            writeReady(conn)
         }
-        writeReady(conn)
+    }
+
+    private func pumpPending(_ conn: Connection) {
+        while !conn.closed, conn.pendingIndex < conn.pending.count {
+            let item = conn.pending[conn.pendingIndex]
+            switch item {
+            case .encoded(let data, let attachedFD):
+                guard data.count <= MuxLimits.holderOutboundQueueBytes - conn.outboundBytes else {
+                    return
+                }
+                conn.outbound.append(OutboundChunk(data: data, offset: 0, attachedFD: attachedFD))
+                conn.outboundBytes += data.count
+                conn.pending[conn.pendingIndex] = .encoded(data: Data(), attachedFD: -1)
+                conn.pendingIndex += 1
+                conn.liveBudget.completeActive()
+
+            case .tspTransfer(let target, let updates, var updateIndex, var payloadOffset, let trailingEvent):
+                // Wait for headroom before encoding the next chunk (512 KiB payload + JSON/base64 overhead ~720 KiB).
+                let minHeadroom = MuxLimits.holderChunkBytes * 2
+                if conn.outboundBytes > 0 && MuxLimits.holderOutboundQueueBytes - conn.outboundBytes < minHeadroom {
+                    return
+                }
+                if updateIndex < updates.count {
+                    let update = updates[updateIndex]
+                    let step = MuxLimits.holderChunkBytes
+                    let end = min(update.payload.count, payloadOffset + step)
+                    let isFinal = end == update.payload.count
+                    let chunkUpdate = MuxTspApplied(
+                        paneID: update.paneID,
+                        surfaceID: update.surfaceID,
+                        incarnation: update.incarnation,
+                        producerSequence: update.producerSequence,
+                        updateSequence: update.updateSequence,
+                        offset: payloadOffset,
+                        final: isFinal,
+                        transient: update.transient,
+                        payload: update.payload.subdata(in: payloadOffset..<end),
+                        reset: payloadOffset == 0 ? update.reset : false,
+                        removedBlobIDs: isFinal ? update.removedBlobIDs : [],
+                        lazyHeader: payloadOffset == 0 ? update.lazyHeader : nil
+                    )
+                    let event: MuxHolderEvent
+                    switch target {
+                    case .live(let transferID, let kind, let hasTsp, let chatInfo):
+                        let isFirst = payloadOffset == 0
+                        event = .tspAppliedChunk(
+                            transferID: transferID,
+                            update: chunkUpdate,
+                            kind: isFirst ? kind : nil,
+                            hasTspState: isFirst ? hasTsp : nil,
+                            chatSurfaceInfo: isFirst ? chatInfo : nil
+                        )
+                    case .snapshot(let snapshotID):
+                        event = .snapshotTspChunk(snapshotID: snapshotID, update: chunkUpdate, done: false)
+                    case .lazy(let requestID):
+                        event = .tspLazyTransferChunk(requestID: requestID, update: chunkUpdate)
+                    }
+                    guard let encoded = try? MuxHolderFrameCodec.encodeEvent(event) else {
+                        closeConnection(conn)
+                        return
+                    }
+                    guard encoded.count <= MuxLimits.holderOutboundQueueBytes - conn.outboundBytes else {
+                        return
+                    }
+                    conn.outbound.append(OutboundChunk(data: encoded, offset: 0, attachedFD: -1))
+                    conn.outboundBytes += encoded.count
+                    if isFinal {
+                        updateIndex += 1
+                        payloadOffset = 0
+                    } else {
+                        payloadOffset = end
+                    }
+                    if updateIndex >= updates.count && trailingEvent == nil {
+                        conn.pending[conn.pendingIndex] = .encoded(data: Data(), attachedFD: -1)
+                        conn.pendingIndex += 1
+                        conn.liveBudget.completeActive()
+                    } else {
+                        conn.pending[conn.pendingIndex] = .tspTransfer(
+                            target: target,
+                            updates: updates,
+                            updateIndex: updateIndex,
+                            payloadOffset: payloadOffset,
+                            trailingEvent: trailingEvent
+                        )
+                    }
+                } else if let trailingEvent {
+                    guard let encoded = try? MuxHolderFrameCodec.encodeEvent(trailingEvent) else {
+                        closeConnection(conn)
+                        return
+                    }
+                    guard encoded.count <= MuxLimits.holderOutboundQueueBytes - conn.outboundBytes else {
+                        return
+                    }
+                    conn.outbound.append(OutboundChunk(data: encoded, offset: 0, attachedFD: -1))
+                    conn.outboundBytes += encoded.count
+                    conn.pending[conn.pendingIndex] = .encoded(data: Data(), attachedFD: -1)
+                    conn.pendingIndex += 1
+                    conn.liveBudget.completeActive()
+                } else {
+                    conn.pending[conn.pendingIndex] = .encoded(data: Data(), attachedFD: -1)
+                    conn.pendingIndex += 1
+                    conn.liveBudget.completeActive()
+                }
+            }
+        }
+        if conn.pendingIndex >= conn.pending.count {
+            conn.pending.removeAll(keepingCapacity: false)
+            conn.pendingIndex = 0
+        } else if conn.pendingIndex >= 64, conn.pendingIndex * 2 >= conn.pending.count {
+            conn.pending.removeFirst(conn.pendingIndex)
+            conn.pendingIndex = 0
+        }
+    }
+
+    private func enqueue(_ data: Data, attachedFD: Int32 = -1, to conn: Connection) {
+        enqueuePending(.encoded(data: data, attachedFD: attachedFD), to: conn)
     }
 
     private func sendEvent(_ event: MuxHolderEvent, attachedFD: Int32 = -1, to conn: Connection) {
@@ -393,6 +556,7 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             activeConnection = nil
             legacyRestoreIterators.removeAll(keepingCapacity: false)
             isVisible = false
+            ptyOutputEnabled = false
             if let pane {
                 pane.denyClipboardRequests()
                 pane.setFocus(false)
@@ -505,6 +669,7 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         }
         activeConnection = conn
         isVisible = false
+        ptyOutputEnabled = false
         if let pane {
             pane.denyClipboardRequests()
             pane.setFocus(false)
@@ -515,6 +680,7 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             protocolVersion: negotiated,
             paneID: pane?.id,
             endpointPath: self.endpointPath,
+            workspaceInstance: self.workspaceInstance,
             staged: pane != nil,
             state: pane.map(makeState),
             build: MuxProtocolVersion.daemonBuildTag
@@ -536,6 +702,8 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         case .setVisibility(let visible):
             isVisible = visible
             pane?.setVisibility(visible)
+        case .setPtyOutputEnabled(let enabled):
+            ptyOutputEnabled = enabled
         case .clear(let kind):
             pane?.clear(kind)
         case .tspInteraction(let interaction, let queued):
@@ -663,6 +831,7 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         unstagedTimer?.cancel()
         unstagedTimer = nil
         endpointPath = (request.endpointPath as NSString).standardizingPath
+        workspaceInstance = request.workspaceInstance
 
         MuxPane.stage(
             launch: request.launch,
@@ -898,17 +1067,32 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             sendEvent(.snapshotTspChunk(snapshotID: snapshotID, update: nil, done: true), to: conn)
             return
         }
-        for chunk in MuxHolderFrameCodec.chunkTspApplied(next) {
-            sendEvent(.snapshotTspChunk(snapshotID: snapshotID, update: chunk, done: false), to: conn)
-        }
+        enqueuePending(.tspTransfer(
+            target: .snapshot(snapshotID: snapshotID),
+            updates: [next],
+            updateIndex: 0,
+            payloadOffset: 0,
+            trailingEvent: nil
+        ), to: conn)
     }
 
-    private func streamLazyUpdates(_ updates: [MuxTspApplied], requestID: UUID, to conn: Connection) {
-        for update in updates {
-            for chunk in MuxHolderFrameCodec.chunkTspApplied(update) {
-                sendEvent(.tspLazyTransferChunk(requestID: requestID, update: chunk), to: conn)
-            }
+    private func enqueueLazyUpdates(
+        _ updates: [MuxTspApplied],
+        requestID: UUID,
+        trailingEvent: MuxHolderEvent,
+        to conn: Connection
+    ) {
+        if updates.isEmpty {
+            sendEvent(trailingEvent, to: conn)
+            return
         }
+        enqueuePending(.tspTransfer(
+            target: .lazy(requestID: requestID),
+            updates: updates,
+            updateIndex: 0,
+            payloadOffset: 0,
+            trailingEvent: trailingEvent
+        ), to: conn)
     }
 
     private func handleTspLazyRestoreHeader(requestID: UUID, sentBlobIDs: [String], from conn: Connection) {
@@ -924,13 +1108,17 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         let initial = Set(sentBlobIDs)
         var sent = initial
         let header = pane.tspLazyRestoreHeader(sentBlobIDs: &sent)
-        streamLazyUpdates(header.updates, requestID: requestID, to: conn)
-        sendEvent(.tspLazyRestoreHeaderDone(
+        enqueueLazyUpdates(
+            header.updates,
             requestID: requestID,
-            chatSurfaceID: header.chatSurfaceID,
-            chatIncarnation: header.chatIncarnation,
-            addedSentBlobIDs: Array(sent.subtracting(initial))
-        ), to: conn)
+            trailingEvent: .tspLazyRestoreHeaderDone(
+                requestID: requestID,
+                chatSurfaceID: header.chatSurfaceID,
+                chatIncarnation: header.chatIncarnation,
+                addedSentBlobIDs: Array(sent.subtracting(initial))
+            ),
+            to: conn
+        )
     }
 
     private func handleTspLazyRestoreMainChild(
@@ -968,13 +1156,17 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             ), to: conn)
             return
         }
-        streamLazyUpdates(child.updates, requestID: requestID, to: conn)
-        sendEvent(.tspLazyRestoreMainChildDone(
+        enqueueLazyUpdates(
+            child.updates,
             requestID: requestID,
-            found: true,
-            encodedBytes: child.encodedBytes,
-            addedSentBlobIDs: Array(sent.subtracting(initial))
-        ), to: conn)
+            trailingEvent: .tspLazyRestoreMainChildDone(
+                requestID: requestID,
+                found: true,
+                encodedBytes: child.encodedBytes,
+                addedSentBlobIDs: Array(sent.subtracting(initial))
+            ),
+            to: conn
+        )
     }
 
     private func handleTspLazyBlobIfNeeded(
@@ -990,14 +1182,21 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         }
         let initial = Set(sentBlobIDs)
         var sent = initial
+        let updates: [MuxTspApplied]
         if pane.tspClientNeedsBlob(blobID, loadedChatChildIDs: Set(loadedChatChildIDs)) {
-            let updates = pane.tspLazyBlobUpdates(for: [blobID], sentBlobIDs: &sent)
-            streamLazyUpdates(updates, requestID: requestID, to: conn)
+            updates = pane.tspLazyBlobUpdates(for: [blobID], sentBlobIDs: &sent)
+        } else {
+            updates = []
         }
-        sendEvent(.tspLazyBlobUpdatesDone(
+        enqueueLazyUpdates(
+            updates,
             requestID: requestID,
-            addedSentBlobIDs: Array(sent.subtracting(initial))
-        ), to: conn)
+            trailingEvent: .tspLazyBlobUpdatesDone(
+                requestID: requestID,
+                addedSentBlobIDs: Array(sent.subtracting(initial))
+            ),
+            to: conn
+        )
     }
 
     private func handleTspLazyBlobUpdates(
@@ -1013,11 +1212,15 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         let initial = Set(sentBlobIDs)
         var sent = initial
         let updates = pane.tspLazyBlobUpdates(for: Set(blobIDs), sentBlobIDs: &sent)
-        streamLazyUpdates(updates, requestID: requestID, to: conn)
-        sendEvent(.tspLazyBlobUpdatesDone(
+        enqueueLazyUpdates(
+            updates,
             requestID: requestID,
-            addedSentBlobIDs: Array(sent.subtracting(initial))
-        ), to: conn)
+            trailingEvent: .tspLazyBlobUpdatesDone(
+                requestID: requestID,
+                addedSentBlobIDs: Array(sent.subtracting(initial))
+            ),
+            to: conn
+        )
     }
 
     private func installPaneCallbacks(_ pane: MuxPane) {
@@ -1031,7 +1234,7 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             }
         }
         pane.onPtyOutput = { [weak self] _, bytes in
-            guard let self, let conn = self.activeConnection else { return }
+            guard let self, self.ptyOutputEnabled, let conn = self.activeConnection else { return }
             for chunk in MuxHolderFrameCodec.splitData(bytes) {
                 if let frame = try? MuxHolderFrameCodec.encodeRaw(tag: .ptyOutput, bytes: chunk) {
                     self.enqueue(frame, to: conn)
@@ -1055,16 +1258,18 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             let kind = MuxHolderTspKind(appliedKind)
             let hasTsp = pane.hasTspState
             let chatInfo = self.makeChatSurfaceInfo(pane)
-            let chunks = MuxHolderFrameCodec.chunkTspApplied(update)
-            for (index, chunk) in chunks.enumerated() {
-                self.sendEvent(.tspAppliedChunk(
+            self.enqueuePending(.tspTransfer(
+                target: .live(
                     transferID: transferID,
-                    update: chunk,
-                    kind: index == 0 ? kind : nil,
-                    hasTspState: index == 0 ? hasTsp : nil,
-                    chatSurfaceInfo: index == 0 ? chatInfo : nil
-                ), to: conn)
-            }
+                    kind: kind,
+                    hasTspState: hasTsp,
+                    chatSurfaceInfo: chatInfo
+                ),
+                updates: [update],
+                updateIndex: 0,
+                payloadOffset: 0,
+                trailingEvent: nil
+            ), to: conn)
             return self.activeConnection === conn && self.isVisible
         }
         pane.onClipboardRequest = { [weak self] request, payloads in

@@ -187,6 +187,7 @@ private enum HolderBlockingIO {
         let protocolVersion: Int
         let paneID: MuxPaneID?
         let endpointPath: String?
+        let workspaceInstance: UUID?
         let staged: Bool
         let state: MuxHolderPaneState?
         let build: String
@@ -212,11 +213,12 @@ private enum HolderBlockingIO {
             return .failure(error)
         }
         switch readNextEvent(fd, decoder: &decoder, pendingFrames: &pendingFrames, deadline: deadline) {
-        case .success(.helloAck(let proto, let paneID, let ep, let staged, let state, let build)):
+        case .success(.helloAck(let proto, let paneID, let ep, let wsInstance, let staged, let state, let build)):
             return .success(HelloResponse(
                 protocolVersion: proto,
                 paneID: paneID,
                 endpointPath: ep,
+                workspaceInstance: wsInstance,
                 staged: staged,
                 state: state,
                 build: build
@@ -505,6 +507,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
     static func stage(
         executablePath: String,
         endpointPath: String,
+        workspaceInstance: UUID,
         socketPath: String,
         launch: MuxPaneLaunch,
         inheritedWorkingDirectory: String?,
@@ -519,6 +522,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
         let stageRequest = MuxHolderStageRequest(
             paneID: launch.paneID,
             endpointPath: endpointPath,
+            workspaceInstance: workspaceInstance,
             launch: launch,
             inheritedWorkingDirectory: inheritedWorkingDirectory,
             programVersion: programVersion,
@@ -705,6 +709,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
     static func terminateOrphanIfOwned(
         socketPath: String,
         expectedEndpointPath: String,
+        expectedWorkspaceInstance: UUID,
         expectedPaneID: MuxPaneID,
         deadline: DispatchTime
     ) {
@@ -732,7 +737,10 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
         case .success(let hello):
             let endpointMatches = hello.endpointPath == nil || hello.endpointPath == canonicalExpected
             let paneMatches = hello.paneID == nil || hello.paneID == expectedPaneID
-            if endpointMatches && paneMatches {
+            // Never kill a staged holder belonging to a different workspace instance
+            // (e.g. an unadopted live holder that survived a missing-state startup).
+            let instanceMatches = !hello.staged || hello.workspaceInstance == expectedWorkspaceInstance
+            if endpointMatches && paneMatches && instanceMatches {
                 HolderBlockingIO.sendTerminateAndClose(fd)
             } else {
                 close(fd)
@@ -782,6 +790,10 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
         guard linkState != .terminated else { return }
         linkState = .terminated
         let currentFD = fd
+        let atFrameBoundary = (outboundOffset == 0)
+        let socketPath = self.socketPath
+        let endpointPath = self.endpointPath
+        let paneID = self.id
         cancelSourcesWithoutClosingFD()
         fd = -1
         closeAllReceivedFDs()
@@ -791,8 +803,53 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
         outboundOffset = 0
         outboundBytes = 0
         failAllPendingRPCs(HandleError.disconnected)
-        if currentFD >= 0 {
-            HolderBlockingIO.sendTerminateAndClose(currentFD)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            if currentFD >= 0 {
+                if atFrameBoundary,
+                   let frame = try? MuxHolderFrameCodec.encodeCommand(.terminate),
+                   HolderBlockingIO.writeAll(currentFD, data: frame, deadline: .now() + .milliseconds(50)) {
+                    _ = shutdown(currentFD, Int32(SHUT_WR))
+                    close(currentFD)
+                    return
+                }
+                // Either mid-frame partial write or write failed: close so holder discards
+                // any partial frame, then reconnect cleanly to deliver `.terminate`.
+                close(currentFD)
+            }
+
+            // Ordered, retryable termination path (also covers panes closed while reconnecting).
+            let deadline = DispatchTime.now() + .seconds(2)
+            let canonicalEndpoint = (endpointPath as NSString).standardizingPath
+            while DispatchTime.now() < deadline {
+                switch HolderBlockingIO.connect(path: socketPath) {
+                case .connected(let freshFD):
+                    var dec = MuxFrameDecoder()
+                    var pending: [MuxFrame] = []
+                    switch HolderBlockingIO.performHello(
+                        fd: freshFD,
+                        endpointPath: canonicalEndpoint,
+                        decoder: &dec,
+                        pendingFrames: &pending,
+                        deadline: deadline
+                    ) {
+                    case .success(let hello):
+                        if hello.paneID == nil || hello.paneID == paneID {
+                            HolderBlockingIO.sendTerminateAndClose(freshFD)
+                        } else {
+                            close(freshFD)
+                        }
+                        return
+                    case .failure:
+                        close(freshFD)
+                        usleep(50_000)
+                    }
+                case .dead:
+                    return
+                case .failed:
+                    usleep(50_000)
+                }
+            }
         }
     }
 
@@ -847,6 +904,10 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
 
     func setVisibility(_ visible: Bool) {
         sendCommand(.setVisibility(visible))
+    }
+
+    func setPtyOutputEnabled(_ enabled: Bool) {
+        sendCommand(.setPtyOutputEnabled(enabled))
     }
 
     func clear(_ kind: MuxClearKind) {
@@ -1251,72 +1312,73 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
         attemptReconnect()
     }
 
-    private func attemptReconnect() {
+    private func attemptReconnect(delayMs: UInt32 = 0) {
         let endpointPath = self.endpointPath
         let socketPath = self.socketPath
         let paneID = self.id
         let queue = self.queue
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let delaysMs: [UInt32] = [0, 50, 100, 200, 400, 800]
-            var confirmedDead = false
-            for delay in delaysMs {
-                if delay > 0 { usleep(delay * 1000) }
-                guard let self else { return }
-                let outcome = HolderBlockingIO.connect(path: socketPath)
-                switch outcome {
-                case .connected(let newFD):
-                    var newDecoder = MuxFrameDecoder()
-                    var pending: [MuxFrame] = []
-                    let deadline = DispatchTime.now() + .seconds(2)
-                    switch HolderBlockingIO.performHello(
-                        fd: newFD,
-                        endpointPath: endpointPath,
-                        decoder: &newDecoder,
-                        pendingFrames: &pending,
-                        deadline: deadline
-                    ) {
-                    case .success(let hello) where hello.staged && hello.state?.paneID == paneID:
-                        let state = hello.state!
-                        let finalDecoder = newDecoder
-                        let finalPending = pending
-                        queue.async { [weak self] in
-                            guard let self else {
-                                close(newFD)
-                                return
-                            }
-                            guard self.linkState == .reconnecting else {
-                                close(newFD)
-                                return
-                            }
-                            self.fd = newFD
-                            self.decoder = finalDecoder
-                            self.initialFrames = finalPending
-                            self.applyFullState(state, build: hello.build)
-                            self.linkState = .connected
-                            self.attachSources()
-                            self.onHolderReconnected?(self.id)
+            if delayMs > 0 { usleep(delayMs * 1000) }
+            guard let self else { return }
+            let outcome = HolderBlockingIO.connect(path: socketPath)
+            switch outcome {
+            case .connected(let newFD):
+                var newDecoder = MuxFrameDecoder()
+                var pending: [MuxFrame] = []
+                let deadline = DispatchTime.now() + .seconds(2)
+                switch HolderBlockingIO.performHello(
+                    fd: newFD,
+                    endpointPath: endpointPath,
+                    decoder: &newDecoder,
+                    pendingFrames: &pending,
+                    deadline: deadline
+                ) {
+                case .success(let hello) where hello.staged && hello.state?.paneID == paneID:
+                    let state = hello.state!
+                    let finalDecoder = newDecoder
+                    let finalPending = pending
+                    queue.async { [weak self] in
+                        guard let self else {
+                            close(newFD)
+                            return
                         }
-                        return
-                    default:
-                        close(newFD)
+                        guard self.linkState == .reconnecting else {
+                            close(newFD)
+                            return
+                        }
+                        self.fd = newFD
+                        self.decoder = finalDecoder
+                        self.initialFrames = finalPending
+                        self.applyFullState(state, build: hello.build)
+                        self.linkState = .connected
+                        self.attachSources()
+                        self.onHolderReconnected?(self.id)
                     }
-                case .dead:
-                    confirmedDead = true
-                    break
-                case .failed:
-                    continue
+                    return
+                default:
+                    close(newFD)
                 }
-                if confirmedDead { break }
+            case .dead:
+                // Only confirmed ENOENT / ECONNREFUSED transitions the handle to `.dead`.
+                queue.async { [weak self] in
+                    guard let self, self.linkState == .reconnecting else { return }
+                    self.linkState = .dead
+                    let status = self.exitedStatus ?? -1
+                    self.exitedStatus = status
+                    if !self.exitEmitted {
+                        self.exitEmitted = true
+                        self.onHolderDead?(self.id, status)
+                    }
+                }
+                return
+            case .failed:
+                break
             }
+            // Transient failure (timeout, busy, handshake error): keep retrying without false exit.
+            let nextDelay: UInt32 = delayMs == 0 ? 50 : min(1000, delayMs * 2)
             queue.async { [weak self] in
                 guard let self, self.linkState == .reconnecting else { return }
-                self.linkState = .dead
-                let status = self.exitedStatus ?? -1
-                self.exitedStatus = status
-                if !self.exitEmitted {
-                    self.exitEmitted = true
-                    self.onHolderDead?(self.id, status)
-                }
+                self.attemptReconnect(delayMs: nextDelay)
             }
         }
     }
@@ -1673,7 +1735,8 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
 
         case .tspLazyTransferChunk(let requestID, let chunk):
             var transfer = pendingLazyTransfers[requestID] ?? PendingLazyTransfer()
-            guard transfer.totalBytes <= MuxLimits.tspMessageBytes - chunk.payload.count else {
+            guard chunk.payload.count <= MuxLimits.tspMessageBytes,
+                  transfer.totalBytes <= MuxLimits.retainedBytes - chunk.payload.count else {
                 pendingLazyTransfers.removeValue(forKey: requestID)
                 handleLinkLoss()
                 return
@@ -1685,7 +1748,8 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
                 transfer.current = chunk
                 transfer.currentPayload = chunk.payload
             } else if var current = transfer.current,
-                      transfer.currentPayload.count == chunk.offset {
+                      transfer.currentPayload.count == chunk.offset,
+                      transfer.currentPayload.count <= MuxLimits.tspMessageBytes - chunk.payload.count {
                 transfer.currentPayload.append(chunk.payload)
                 if chunk.final {
                     current.offset = 0

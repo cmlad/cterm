@@ -2630,17 +2630,43 @@ final class MuxTests: XCTestCase {
         return encoded + ".s"
     }
 
+    private func probeHolderBuildTag(socketPath holderSocket: String, endpointPath: String) throws -> String {
+        let fd = try connectUnixSocket(path: holderSocket, timeout: 2.0)
+        defer { close(fd) }
+        let json = #"{"hello":{"protocolVersion":1,"minVersion":1,"endpointPath":"\#(endpointPath)"}}"#
+        let frame = try MuxFrameEncoder.encode(tag: 1, payload: Data(json.utf8))
+        try sendAll(frame, fd: fd)
+        var decoder = MuxFrameDecoder()
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            guard poll(&pfd, 1, 200) > 0 else { continue }
+            let n = recv(fd, &buffer, buffer.count, 0)
+            guard n > 0 else { break }
+            let frames = try decoder.append(Data(bytes: buffer, count: n))
+            for f in frames where f.tag == 1 {
+                if let obj = try JSONSerialization.jsonObject(with: f.payload) as? [String: Any],
+                   let ack = obj["helloAck"] as? [String: Any],
+                   let build = ack["build"] as? String {
+                    return build
+                }
+            }
+        }
+        throw NSError(domain: "MuxTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "no helloAck from \(holderSocket)"])
+    }
+
     func testTwoBuildCoordinatorRestartPreservesActivePtyTspAndQuickOmp() throws {
         let sourceBin = try muxExecutablePath()
         let dir = URL(fileURLWithPath: "/tmp/cterm-mux-2bld-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let binA = dir.appendingPathComponent("cterm-mux-A").path
-        let binB = dir.appendingPathComponent("cterm-mux-B").path
-        try makePatchedMuxBinary(from: sourceBin, to: binA, buildTag: "cterm-mux 1.98")
-        try makePatchedMuxBinary(from: sourceBin, to: binB, buildTag: "cterm-mux 1.99")
+        let installedBin = dir.appendingPathComponent("cterm-mux").path
+        let stagedBinB = dir.appendingPathComponent("cterm-mux-B.tmp").path
+        try makePatchedMuxBinary(from: sourceBin, to: installedBin, buildTag: "cterm-mux 1.98")
+        try makePatchedMuxBinary(from: sourceBin, to: stagedBinB, buildTag: "cterm-mux 1.99")
 
         let socketPath = dir.appendingPathComponent("mux.sock").path
-        var activeProcess = try launchDaemon(executable: binA, socketPath: socketPath)
+        var activeProcess = try launchDaemon(executable: installedBin, socketPath: socketPath)
         defer {
             stopIsolatedDaemonClosingPanes(socketPath: socketPath, process: activeProcess)
             try? FileManager.default.removeItem(at: dir)
@@ -2728,18 +2754,53 @@ final class MuxTests: XCTestCase {
             return false
         }
 
-        // Let the script produce some output before restarting the coordinator.
+        // Let the script produce some output, then atomically replace the installed binary
+        // on disk while coordinator A is STILL running and create a new split.
         usleep(250_000)
+        XCTAssertEqual(rename(stagedBinB, installedBin), 0, "atomic in-place binary replacement must succeed")
+
+        let (ctrlPreFD, ctrlPreDec0) = try openControlConnection(socketPath: socketPath)
+        var ctrlPreDec = ctrlPreDec0
+        let preRestartSplit = MuxPaneID()
+        let preSplitReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlSplitPane(
+            requestID: preSplitReq,
+            targetPaneID: pane2,
+            axis: .sideBySide,
+            ratio: 0.5,
+            launch: .init(paneID: preRestartSplit, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+            focus: false,
+            subscribe: false,
+            ephemeral: false
+        )), fd: ctrlPreFD)
+        _ = try receiveMessages(fd: ctrlPreFD, decoder: &ctrlPreDec) {
+            if case .controlCreateResult(let id, _, _, _) = $0 { return id == preSplitReq }
+            return false
+        }
+        close(ctrlPreFD)
 
         let holder1Socket = dir.appendingPathComponent("mux.sock.h/\(encodeHolderPaneFilename(pane1))").path
-        let cmdBefore = try XCTUnwrap(holderProcessCommand(forSocketPath: holder1Socket))
-        XCTAssertTrue(cmdBefore.contains("cterm-mux-A"), "pane1 holder should run build A: \(cmdBefore)")
+        let holderPreSplitSocket = dir.appendingPathComponent("mux.sock.h/\(encodeHolderPaneFilename(preRestartSplit))").path
 
-        // 3. SIGTERM build A coordinator (non-destructive) and start build B coordinator.
+        // 3. SIGTERM build A coordinator (non-destructive). While no coordinator is attached,
+        //    verify directly via holder helloAck that pane1 is on build A (1.98) and the
+        //    split created after in-place binary replacement is already on build B (1.99)!
         close(fd1)
         activeProcess.terminate()
         activeProcess.waitUntilExit()
-        activeProcess = try launchDaemon(executable: binB, socketPath: socketPath)
+
+        XCTAssertEqual(
+            try probeHolderBuildTag(socketPath: holder1Socket, endpointPath: socketPath),
+            "cterm-mux 1.98",
+            "existing pane1 holder must remain on build A"
+        )
+        XCTAssertEqual(
+            try probeHolderBuildTag(socketPath: holderPreSplitSocket, endpointPath: socketPath),
+            "cterm-mux 1.99",
+            "pane split after in-place binary replacement must run build B even before coordinator restart"
+        )
+
+        activeProcess = try launchDaemon(executable: installedBin, socketPath: socketPath)
 
         // 4. Reconnect with .resume on build B; verify instance preserved, Quick OMP preserved, TSP restored.
         let fd2 = try connectUnixSocket(path: socketPath, timeout: 5.0)
@@ -2779,11 +2840,11 @@ final class MuxTests: XCTestCase {
             default:
                 break
             }
-            return resumedBootstrapped.count == 3 && sawTspPayload
+            return resumedBootstrapped.count == 4 && sawTspPayload
         }
 
         let manifestAfter = try XCTUnwrap(resumedManifest)
-        XCTAssertEqual(Set(manifestAfter.paneIDs), Set([pane1, pane2, quickPane]))
+        XCTAssertEqual(Set(manifestAfter.paneIDs), Set([pane1, pane2, quickPane, preRestartSplit]))
         XCTAssertTrue(manifestAfter.windows.contains { $0.isQuickOmp == true }, "Quick OMP window must survive restart")
         XCTAssertTrue(sawTspPayload, "TSP document must be restored after coordinator restart")
 
@@ -2835,11 +2896,9 @@ final class MuxTests: XCTestCase {
             return false
         }
 
-        let holder1CmdAfter = try XCTUnwrap(holderProcessCommand(forSocketPath: holder1Socket))
         let holderSplitSocket = dir.appendingPathComponent("mux.sock.h/\(encodeHolderPaneFilename(splitPane))").path
-        let holderSplitCmd = try XCTUnwrap(holderProcessCommand(forSocketPath: holderSplitSocket))
-        XCTAssertTrue(holder1CmdAfter.contains("cterm-mux-A"), "existing pane1 must remain on build A: \(holder1CmdAfter)")
-        XCTAssertTrue(holderSplitCmd.contains("cterm-mux-B"), "new split must launch on build B: \(holderSplitCmd)")
+        XCTAssertNotNil(holderProcessCommand(forSocketPath: holder1Socket))
+        XCTAssertNotNil(holderProcessCommand(forSocketPath: holderSplitSocket))
     }
 
     func testIosResumeAndLegacyTakeoverTokenInvalidationAcrossRestart() throws {
@@ -3101,11 +3160,33 @@ final class MuxTests: XCTestCase {
             if case .controlListResult(let id, let m, _) = $0, id == listMissing { return m.paneIDs.isEmpty }
             return false
         })
+        // Create a pane under the new missing-state workspace (writing a valid state.json with a
+        // new workspaceInstance that omits pane1), then restart AGAIN: unadopted pane1 MUST survive!
+        let newAfterMissing = MuxPaneID()
+        let reqNewAfterMissing = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlCreateTab(
+            requestID: reqNewAfterMissing, windowID: nil, title: "NewAfterMissing",
+            launch: .init(paneID: newAfterMissing, inheritWorkingDirectoryFrom: nil, initialSize: .initial, command: ["/bin/sleep", "30"]),
+            focus: true, subscribe: false, ephemeral: false
+        )), fd: ctrlMissing)
+        _ = try receiveMessages(fd: ctrlMissing, decoder: &decMissing) {
+            if case .controlCreateResult(let id, _, _, _) = $0 { return id == reqNewAfterMissing }
+            return false
+        }
         close(ctrlMissing)
         missingProc.terminate()
         missingProc.waitUntilExit()
         XCTAssertFalse(FileManager.default.fileExists(atPath: staleDeadSocket), "stale ECONNREFUSED socket should be unlinked")
         XCTAssertNotNil(holderProcessCommand(forSocketPath: holder1Socket), "live holder must survive missing-state startup")
+
+        // Second restart after missing-state wrote a new state.json: pane1 belongs to the prior
+        // workspaceInstance and must NOT be terminated by orphan reconciliation!
+        let missingProc2 = try launchDaemon(executable: executable, socketPath: d1.socketPath)
+        stopIsolatedDaemonClosingPanes(socketPath: d1.socketPath, process: missingProc2)
+        XCTAssertNotNil(
+            holderProcessCommand(forSocketPath: holder1Socket),
+            "unadopted live holder from prior workspaceInstance must survive subsequent restarts"
+        )
 
         // Subcase C: Restore valid state + inject a confirmed-dead pane -> adopts pane1, prunes deadPane, kills orphan ephem1, leaves d2 untouched.
         var jsonObj = try XCTUnwrap(JSONSerialization.jsonObject(with: savedStateData) as? [String: Any])
@@ -3202,19 +3283,50 @@ final class MuxTests: XCTestCase {
 
         usleep(120_000)
 
-        // Attach a second GUI mid-stream to exercise SCM_RIGHTS checkpoint + buffered live handoff.
-        let (gui2FD, dec2Raw, _, _) = try openMultiClientGui(socketPath: daemon.socketPath)
+        // Attach a second GUI mid-stream and inspect its ACTUAL checkpoint + live byte stream
+        // directly from frame 0 to prove zero dropped/duplicated bytes across the SCM_RIGHTS boundary.
+        let gui2FD = try connectUnixSocket(path: daemon.socketPath, timeout: 5.0)
         defer { close(gui2FD) }
-        var dec2 = dec2Raw
-        var sawSnapEndOnGui2 = false
-        _ = try receiveMessages(fd: gui2FD, decoder: &dec2) { msg in
-            if case .paneBootstrapEnd(let id, let gen) = msg, id == pane1 {
-                try? sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: id, generation: gen)), fd: gui2FD)
-                return true
+        let gui2Caps = [MuxCapability.workspaceSync, MuxCapability.multiClient, MuxCapability.tspWindow]
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major, capabilities: gui2Caps)), fd: gui2FD)
+        var gui2RawDecoder = MuxFrameDecoder()
+        var gui2StreamBytes = Data()
+        var gui2StreamText = ""
+        var gui2Attached = false
+        let gui2Deadline = Date().addingTimeInterval(5.0)
+        var readBuf = [UInt8](repeating: 0, count: 64 * 1024)
+        while Date() < gui2Deadline && !gui2StreamText.contains("SNAP_END") {
+            var pfd = pollfd(fd: gui2FD, events: Int16(POLLIN), revents: 0)
+            guard poll(&pfd, 1, 100) > 0 else { continue }
+            let n = recv(gui2FD, &readBuf, readBuf.count, 0)
+            guard n > 0 else { break }
+            let frames = try gui2RawDecoder.append(Data(bytes: readBuf, count: n))
+            for frame in frames {
+                if frame.tag == MuxFrameTag.paneCheckpoint.rawValue || frame.tag == MuxFrameTag.paneDisplayLive.rawValue {
+                    let (pid, _, bytes) = try MuxFrameEncoder.decodePaneBytes(frame.payload)
+                    if pid == pane1 {
+                        gui2StreamBytes.append(bytes)
+                        gui2StreamText = String(decoding: gui2StreamBytes, as: UTF8.self)
+                    }
+                } else if frame.tag == MuxFrameTag.control.rawValue,
+                          let msg = try? MuxFrameEncoder.decodeControl(frame.payload) {
+                    if case .serverHello = msg, !gui2Attached {
+                        gui2Attached = true
+                        try sendAll(try MuxFrameEncoder.control(.attach(kind: .newOrReplace, token: UUID())), fd: gui2FD)
+                    } else if case .paneBootstrapEnd(let id, let gen) = msg, id == pane1 {
+                        try sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: id, generation: gen)), fd: gui2FD)
+                    }
+                }
             }
-            return false
         }
-        // Check controlSubscribe(includeScreen: true) mid/post-stream.
+        XCTAssertTrue(gui2StreamText.contains("SNAP_END"), "gui2 checkpoint+live stream must receive SNAP_END")
+        for i in 1...60 {
+            let tok = String(format: "SNAP_%04d", i)
+            let count = gui2StreamText.components(separatedBy: tok).count - 1
+            XCTAssertEqual(count, 1, "gui2 checkpoint+live stream must contain \(tok) exactly once (got \(count))")
+        }
+
+        // Also verify controlSubscribe(includeScreen: true) returns the screen cleanly.
         let (ctrlFD, ctrlDec0) = try openControlConnection(socketPath: daemon.socketPath)
         defer { close(ctrlFD) }
         var ctrlDec = ctrlDec0
@@ -3223,33 +3335,6 @@ final class MuxTests: XCTestCase {
         _ = try receiveMessages(fd: ctrlFD, decoder: &ctrlDec) {
             if case .controlSubscribeResult(let id, _, _, _, _, _, _) = $0 { return id == subReq }
             return false
-        }
-        let readReq = UUID()
-        let waitDeadline = Date().addingTimeInterval(4.0)
-        var screenText = ""
-        while Date() < waitDeadline {
-            let r = UUID()
-            try sendAll(try MuxFrameEncoder.control(.controlReadScreen(requestID: r, paneID: pane1, format: .plain, scrollback: true, lines: nil)), fd: ctrlFD)
-            let msgs = try receiveMessages(fd: ctrlFD, decoder: &ctrlDec) {
-                if case .controlReadScreenResult(let id, _, _, _, _, _, _) = $0 { return id == r }
-                return false
-            }
-            for msg in msgs {
-                if case .controlReadScreenResult(let id, _, let data, _, _, _, _) = msg, id == r {
-                    screenText = String(decoding: data, as: UTF8.self)
-                }
-            }
-            if screenText.contains("SNAP_END") {
-                sawSnapEndOnGui2 = true
-                break
-            }
-            usleep(50_000)
-        }
-        _ = readReq
-        XCTAssertTrue(sawSnapEndOnGui2)
-        for i in 1...60 {
-            let tok = String(format: "SNAP_%04d", i)
-            XCTAssertEqual(screenText.components(separatedBy: tok).count - 1, 1, "expected exactly 1 \(tok)")
         }
 
         // Subcase B: Make daemon directory read-only so state persistence fails -> staged holder must roll back.

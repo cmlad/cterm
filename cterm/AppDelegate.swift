@@ -375,7 +375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         alert.informativeText = """
         Running terminals on \(host) stay open while the server restarts to \
         \(MuxProtocolVersion.daemonBuildTag). New tabs and splits will use the updated server. \
-        (Restarting from an older server prior to 1.16 closes its terminals once.)
+        (Restarting from an older server prior to 1.17 closes its terminals once.)
         """
         alert.addButton(withTitle: "Restart")
         alert.addButton(withTitle: "Cancel")
@@ -402,7 +402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             alert.informativeText = """
             Running local terminals stay open while the server restarts to \
             \(MuxProtocolVersion.daemonBuildTag). New tabs and splits will use the updated server. \
-            (Restarting from an older server prior to 1.16 closes its terminals once.)
+            (Restarting from an older server prior to 1.17 closes its terminals once.)
             """
             alert.addButton(withTitle: "Restart")
             alert.addButton(withTitle: "Cancel")
