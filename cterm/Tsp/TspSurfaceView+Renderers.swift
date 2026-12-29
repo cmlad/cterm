@@ -1573,9 +1573,9 @@ extension TspSurfaceView {
         nativeDictationSans = sans
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.normalSpacing = 12
+        row.normalSpacing = 16
         row.tightSpacing = 8
-        row.spacing = 12
+        row.spacing = 16
         // Keep vertical edgeInsets symmetric on a `.centerY`-aligned NSStackView so AppKit's
         // equal-priority Min.Top / Min.Bottom constraints never become ambiguous (±6pt jitter);
         // top spacing is applied via the outer wrapper below. Reserve the 22pt height of the

@@ -711,10 +711,10 @@ final class TspTests: XCTestCase {
         let wideBar = try XCTUnwrap(findBarRow(view))
         let wideModelRect = view.convert(wideModel.bounds, from: wideModel)
         let wideEffortRect = view.convert(wideEffort.bounds, from: wideEffort)
-        // Effort sits right after model name (6pt alignment-rect gap ≈ 1-2 spaces, vs 12pt normal spacing).
+        // Effort sits right after model name (6pt alignment-rect gap ≈ 1-2 spaces, vs 16pt normal spacing).
         XCTAssertEqual(wideBar.customSpacing(after: try XCTUnwrap(wideBar.modelView)), 6, accuracy: 0.5)
         XCTAssertLessThan(wideEffortRect.minX - wideModelRect.maxX, 8)
-        XCTAssertEqual(wideBar.spacing, 12, accuracy: 0.5)
+        XCTAssertEqual(wideBar.spacing, 16, accuracy: 0.5)
         XCTAssertFalse(wideCtx.isHidden)
         XCTAssertEqual(branchLbl.lineBreakMode, .byTruncatingTail)
 

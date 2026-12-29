@@ -1905,10 +1905,10 @@ enum TspGitPrHelper {
 }
 
 /// Responsive composer footer bar: keeps model + effort tightly paired (`6pt`), narrows inter-item
-/// spacing (`12pt` → `8pt`) when horizontal space gets tight, and completely hides context summary
+/// spacing (`16pt` → `8pt`) when horizontal space gets tight, and completely hides context summary
 /// before dir/branch get crushed.
 final class TspComposerBarRow: NSStackView {
-    var normalSpacing: CGFloat = 12
+    var normalSpacing: CGFloat = 16
     var tightSpacing: CGFloat = 8
     var modelEffortSpacing: CGFloat = 6
     weak var modelView: NSView?
