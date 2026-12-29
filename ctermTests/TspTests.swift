@@ -612,11 +612,11 @@ final class TspTests: XCTestCase {
         interactiveParent.mouseDown(with: click)
         XCTAssertTrue(emitted.contains { $0.contains(#""act":"status.model""#) && $0.contains(#""id":"bar/model""#) }, "Expected status.model action event, got: \(emitted)")
 
-        // 2. Blurring editor (focus -> null) keeps nativeEditorBox mounted with identical 78pt height (no fallback swap/jump).
+        // 2. Blurring editor (focus -> null) keeps nativeEditorBox mounted with identical 64pt height (no fallback swap/jump).
         let editorBefore = try XCTUnwrap(findEditor(view))
         let boxBefore = try XCTUnwrap(editorBefore.enclosingScrollView?.superview)
         let heightBefore = boxBefore.frame.height
-        XCTAssertEqual(heightBefore, 78, accuracy: 0.5)
+        XCTAssertEqual(heightBefore, 64, accuracy: 0.5)
 
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["focus",null]]}"#.utf8))
         view.renderNow()
@@ -711,10 +711,10 @@ final class TspTests: XCTestCase {
         let wideBar = try XCTUnwrap(findBarRow(view))
         let wideModelRect = view.convert(wideModel.bounds, from: wideModel)
         let wideEffortRect = view.convert(wideEffort.bounds, from: wideEffort)
-        // Effort sits right after model name (6pt alignment-rect gap ≈ 1-2 spaces, vs 16pt normal spacing).
+        // Effort sits right after model name (6pt alignment-rect gap ≈ 1-2 spaces, vs 12pt normal spacing).
         XCTAssertEqual(wideBar.customSpacing(after: try XCTUnwrap(wideBar.modelView)), 6, accuracy: 0.5)
         XCTAssertLessThan(wideEffortRect.minX - wideModelRect.maxX, 8)
-        XCTAssertEqual(wideBar.spacing, 16, accuracy: 0.5)
+        XCTAssertEqual(wideBar.spacing, 12, accuracy: 0.5)
         XCTAssertFalse(wideCtx.isHidden)
         XCTAssertEqual(branchLbl.lineBreakMode, .byTruncatingTail)
 
@@ -2392,7 +2392,7 @@ final class TspTests: XCTestCase {
         let headingRange = ns.range(of: "Phase 1:")
         XCTAssertNotEqual(headingRange.location, NSNotFound)
         let style = try XCTUnwrap(attr.attribute(.paragraphStyle, at: headingRange.location, effectiveRange: nil) as? NSParagraphStyle)
-        XCTAssertGreaterThanOrEqual(style.paragraphSpacingBefore, 14, "Heading must have clear top margin above it")
+        XCTAssertGreaterThanOrEqual(style.paragraphSpacingBefore, 11, "Heading must have clear top margin above it")
         XCTAssertLessThanOrEqual(style.paragraphSpacing, 6, "Heading must have tight bottom margin to its body")
         XCTAssertGreaterThan(style.paragraphSpacingBefore, style.paragraphSpacing * 2)
 
@@ -2426,14 +2426,14 @@ final class TspTests: XCTestCase {
         let mdStack = try XCTUnwrap(findMdStack(view))
         let ruleView = mdStack.arrangedSubviews[1]
         let headingView = mdStack.arrangedSubviews[2]
-        // Rule wrapper has 13pt height (6pt top + 1pt line + 6pt bottom) plus custom spacing >= 14pt before heading.
-        XCTAssertGreaterThanOrEqual(ruleView.frame.height, 12)
+        // Rule wrapper has 7pt height (3pt top + 1pt line + 3pt bottom) plus custom spacing >= 11pt before heading.
+        XCTAssertGreaterThanOrEqual(ruleView.frame.height, 7)
         // NSStackView uses bottom-up coordinates when non-flipped; measure visual vertical gap cleanly either way.
         let ruleCenterY = ruleView.frame.midY
         let visualGap = mdStack.isFlipped
             ? (headingView.frame.minY - ruleCenterY)
             : (ruleCenterY - headingView.frame.maxY)
-        XCTAssertGreaterThanOrEqual(visualGap, 20, "Heading after horizontal rule must have generous clearance from rule line")
+        XCTAssertGreaterThanOrEqual(visualGap, 14, "Heading after horizontal rule must have clear separation from rule line")
     }
 
     @MainActor
@@ -3536,9 +3536,9 @@ f;{"sf":"s:1","s":1,"ops":[
         let labels = findLabels(view)
         let quoteLabel = try XCTUnwrap(labels.first { $0.stringValue.contains("Dead B200 GPU") })
         let quoteContainer = try XCTUnwrap(quoteLabel.superview)
-        XCTAssertGreaterThanOrEqual(quoteLabel.frame.minY, 8, "Blockquote must have generous top padding")
-        XCTAssertGreaterThanOrEqual(quoteLabel.alignmentRect(forFrame: quoteLabel.frame).minX, 14, "Blockquote must have left rail + padding")
-        XCTAssertGreaterThanOrEqual(quoteContainer.bounds.height - quoteLabel.frame.maxY, 8, "Blockquote must have generous bottom padding")
+        XCTAssertGreaterThanOrEqual(quoteLabel.frame.minY, 6, "Blockquote must have clear top padding")
+        XCTAssertGreaterThanOrEqual(quoteLabel.alignmentRect(forFrame: quoteLabel.frame).minX, 12, "Blockquote must have left rail + padding")
+        XCTAssertGreaterThanOrEqual(quoteContainer.bounds.height - quoteLabel.frame.maxY, 6, "Blockquote must have clear bottom padding")
 
         // Verify clicking BOTH the caption (starting with inline code) and the blockquote label does not shift text vertically.
         let captionLabel = try XCTUnwrap(labels.first { $0.stringValue.contains("198.13.252.83") })
@@ -4616,11 +4616,11 @@ f;{"sf":"s:1","s":1,"ops":[
             return nil
         }
 
-        // 1. Copy button hitbox is padded (20x18, not stretched across the row) and metadata stays left-aligned next to it.
+        // 1. Copy button hitbox is padded (16x16, not stretched across the row) and metadata stays left-aligned next to it.
         let copyBox = try XCTUnwrap(findView(id: "tsp:main/2/turn-usage/copy", in: view) as? TspInteractiveBox)
-        XCTAssertGreaterThanOrEqual(copyBox.bounds.width, 20)
+        XCTAssertGreaterThanOrEqual(copyBox.bounds.width, 16)
         XCTAssertLessThanOrEqual(copyBox.bounds.width, 24)
-        XCTAssertGreaterThanOrEqual(copyBox.bounds.height, 18)
+        XCTAssertGreaterThanOrEqual(copyBox.bounds.height, 16)
         XCTAssertLessThanOrEqual(copyBox.bounds.height, 22)
         let dotLabel = try XCTUnwrap(findView(id: "tsp:main/2/turn-usage/dot", in: view) as? TspSelectableLabel)
         XCTAssertFalse(dotLabel.isSelectable)

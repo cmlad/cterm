@@ -13,7 +13,7 @@ final class TspSurfaceView: NSView {
         }
     }
 
-    static let contentMaxWidth: CGFloat = 1000
+    static let contentMaxWidth: CGFloat = 1200
     static let narrowComposerThreshold: CGFloat = 700
     var lastComposerNarrow = false
     var mainIsFullScreenPicker = false
@@ -140,7 +140,7 @@ final class TspSurfaceView: NSView {
     var listViewCache: [String: TspListView] = [:]
     let nativeEditorBox = FlippedView()
     let nativeEditorScroll = NSScrollView()
-    let nativeEditorView = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 78))
+    let nativeEditorView = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 64))
 
     let nativeEditorPlaceholder = NSTextField(labelWithString: "")
     var nativeEditorHeightConstraint: NSLayoutConstraint?
@@ -812,10 +812,10 @@ final class TspSurfaceView: NSView {
             .backgroundColor: TspPalette.editorSelectionBg,
             .foregroundColor: NSColor(srgbRed: 0.96, green: 0.96, blue: 0.96, alpha: 1),
         ]
-        nativeEditorView.textContainerInset = NSSize(width: 10, height: 10)
+        nativeEditorView.textContainerInset = NSSize(width: 8, height: 7)
         nativeEditorView.isVerticallyResizable = true
         nativeEditorView.isHorizontallyResizable = false
-        nativeEditorView.minSize = NSSize(width: 0, height: 78)
+        nativeEditorView.minSize = NSSize(width: 0, height: 64)
         nativeEditorView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         nativeEditorView.autoresizingMask = [.width]
         nativeEditorView.textContainer?.lineFragmentPadding = 0
@@ -936,7 +936,7 @@ final class TspSurfaceView: NSView {
         nativeEditorBox.addSubview(nativeEditorScroll)
         nativeEditorBox.addSubview(nativeEditorPlaceholder)
 
-        let heightConstraint = nativeEditorBox.heightAnchor.constraint(equalToConstant: 78)
+        let heightConstraint = nativeEditorBox.heightAnchor.constraint(equalToConstant: 64)
         nativeEditorHeightConstraint = heightConstraint
 
         NSLayoutConstraint.activate([
@@ -945,9 +945,9 @@ final class TspSurfaceView: NSView {
             nativeEditorScroll.trailingAnchor.constraint(equalTo: nativeEditorBox.trailingAnchor),
             nativeEditorScroll.topAnchor.constraint(equalTo: nativeEditorBox.topAnchor),
             nativeEditorScroll.bottomAnchor.constraint(equalTo: nativeEditorBox.bottomAnchor),
-            nativeEditorPlaceholder.leadingAnchor.constraint(equalTo: nativeEditorBox.leadingAnchor, constant: 10),
-            nativeEditorPlaceholder.trailingAnchor.constraint(lessThanOrEqualTo: nativeEditorBox.trailingAnchor, constant: -10),
-            nativeEditorPlaceholder.topAnchor.constraint(equalTo: nativeEditorBox.topAnchor, constant: 10),
+            nativeEditorPlaceholder.leadingAnchor.constraint(equalTo: nativeEditorBox.leadingAnchor, constant: 8),
+            nativeEditorPlaceholder.trailingAnchor.constraint(lessThanOrEqualTo: nativeEditorBox.trailingAnchor, constant: -8),
+            nativeEditorPlaceholder.topAnchor.constraint(equalTo: nativeEditorBox.topAnchor, constant: 7),
         ])
     }
 
@@ -985,8 +985,8 @@ final class TspSurfaceView: NSView {
         let isEmpty = nativeEditorView.string.isEmpty
         nativeEditorPlaceholder.isHidden = !isEmpty || nativeEditorView.hasMarkedText() || !nativeEditorView.ghostText.isEmpty
         if isEmpty {
-            if nativeEditorHeightConstraint?.constant != 78 {
-                nativeEditorHeightConstraint?.constant = 78
+            if nativeEditorHeightConstraint?.constant != 64 {
+                nativeEditorHeightConstraint?.constant = 64
                 return true
             }
             return false
@@ -999,7 +999,7 @@ final class TspSurfaceView: NSView {
         }
         lm.ensureLayout(for: tc)
         let usedHeight = lm.usedRect(for: tc).height + nativeEditorView.textContainerInset.height * 2
-        let clamped = max(78, min(176, ceil(usedHeight)))
+        let clamped = max(64, min(176, ceil(usedHeight)))
         if nativeEditorHeightConstraint?.constant != clamped {
             nativeEditorHeightConstraint?.constant = clamped
             return true
@@ -1024,8 +1024,8 @@ final class TspSurfaceView: NSView {
         mainStack.translatesAutoresizingMaskIntoConstraints = false
         mainStack.orientation = .vertical
         mainStack.alignment = .leading
-        mainStack.spacing = 6
-        mainStack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 12, right: 12)
+        mainStack.spacing = 4
+        mainStack.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 10, right: 8)
 
         mainContentView.addSubview(mainStack)
         mainScrollView.documentView = mainContentView
@@ -1147,7 +1147,7 @@ final class TspSurfaceView: NSView {
     func composerContentLeadingInset(forWidth width: CGFloat? = nil) -> CGFloat {
         let available = max(0, width ?? bounds.width)
         let dockTarget = min(available, Self.contentMaxWidth)
-        return max(0, floor((available - dockTarget) / 2)) + 12
+        return max(0, floor((available - dockTarget) / 2)) + 8
     }
 
     func updateContentWidths(forWidth width: CGFloat? = nil) {
@@ -1622,7 +1622,7 @@ final class TspSurfaceView: NSView {
             .flatMap { doc.node($0)?.role } == "omp.user"
         mainStack.edgeInsets = isFullScreenPicker
             ? NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-            : NSEdgeInsets(top: 10, left: 12, bottom: endsWithUserPrompt ? 0 : 24, right: 12)
+            : NSEdgeInsets(top: 6, left: 8, bottom: endsWithUserPrompt ? 0 : 10, right: 8)
         let savedScrollOrigin = mainScrollView.contentView.bounds.origin
         let foldChanged = (session.localFoldVersion != lastRenderedFoldVersion)
         lastRenderedFoldVersion = session.localFoldVersion
@@ -2420,7 +2420,7 @@ final class TspSurfaceView: NSView {
             resolvedEntries.append((node: node, view: view))
         }
 
-        let widthDelta: CGFloat = isFullScreenPicker ? 0 : -24
+        let widthDelta: CGFloat = isFullScreenPicker ? 0 : -16
         func setSpacingIfChanged(_ spacing: CGFloat, after view: NSView) {
             if abs(mainStack.customSpacing(after: view) - spacing) > 0.01 {
                 mainStack.setCustomSpacing(spacing, after: view)
@@ -2453,7 +2453,7 @@ final class TspSurfaceView: NSView {
                 let isNotice = role.hasPrefix("omp.notice.")
                 let isTurn = role == "omp.user" || role == "omp.assistant"
                 if isNotice && lastIntroWasWelcome, let prev = lastIntroView {
-                    setSpacingIfChanged(12, after: prev)
+                    setSpacingIfChanged(8, after: prev)
                 }
                 if (isWelcome || isNotice) && !sawConversation {
                     lastIntroView = view
@@ -2461,7 +2461,7 @@ final class TspSurfaceView: NSView {
                 } else if isTurn && !sawConversation {
                     sawConversation = true
                     if let intro = lastIntroView {
-                        setSpacingIfChanged(28, after: intro)
+                        setSpacingIfChanged(14, after: intro)
                     }
                 }
                 if role == "omp.user" {
@@ -2474,9 +2474,9 @@ final class TspSurfaceView: NSView {
                     let hasUsage = entry.node.children.contains { doc.node($0).map { $0.role == "omp.turn.usage" && !$0.isHidden } ?? false }
                     let nextRole = index + 1 < resolvedEntries.count ? (resolvedEntries[index + 1].node.role ?? "") : nil
                     if hasUsage {
-                        setSpacingIfChanged(4, after: view)
+                        setSpacingIfChanged(2, after: view)
                     } else if nextRole == "omp.user" {
-                        setSpacingIfChanged(20, after: view)
+                        setSpacingIfChanged(18, after: view)
                     } else {
                         setSpacingIfChanged(mainStack.spacing, after: view)
                     }
@@ -2615,8 +2615,8 @@ final class TspSurfaceView: NSView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 6
-        stack.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 10, right: 12)
+        stack.spacing = 4
+        stack.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 6, right: 8)
         stack.setHuggingPriority(.required, for: .vertical)
 
         for child in visibleChildren {
@@ -2626,7 +2626,7 @@ final class TspSurfaceView: NSView {
             }
             let v = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
             stack.addArrangedSubview(v)
-            v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
+            v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16).isActive = true
         }
         dockContainer.addSubview(stack)
         stack.setContentHuggingPriority(.init(1), for: .horizontal)
@@ -2769,7 +2769,7 @@ final class TspSurfaceView: NSView {
                     prefWidth,
                     minWidth,
                     maxWidth,
-                    v.bottomAnchor.constraint(equalTo: dockSeparator.topAnchor, constant: -6),
+                    v.bottomAnchor.constraint(equalTo: dockSeparator.topAnchor, constant: -4),
                     maxHeight,
                 ])
                 layerOverlayLayouts.append(.caret(

@@ -643,14 +643,14 @@ enum TspTextFormatter {
     /// `lineSpacing` of every paragraph in one markdown label. The label's cell adds a line's
     /// spacing below it, while the TextKit 2 field editor a click installs adds it above, so a line
     /// whose paragraph spacing differs from the first line's jumps by the difference on click.
-    static let markdownLineSpacing: CGFloat = 4.5
+    static let markdownLineSpacing: CGFloat = 3.5
 
     static func headingSpacing(level: Int) -> (before: CGFloat, after: CGFloat) {
         switch level {
-        case 1: return (18, 6)
-        case 2: return (16, 5)
-        case 3: return (14, 4)
-        default: return (12, 4)
+        case 1: return (12, 4)
+        case 2: return (11, 3.5)
+        case 3: return (9, 3)
+        default: return (8, 3)
         }
     }
 
@@ -731,8 +731,8 @@ enum TspTextFormatter {
             if trimmed == "---" || trimmed == "***" || trimmed == "___" {
                 let pStyle = NSMutableParagraphStyle()
                 pStyle.lineSpacing = Self.markdownLineSpacing
-                pStyle.paragraphSpacingBefore = 8
-                pStyle.paragraphSpacing = 8 - Self.markdownLineSpacing
+                pStyle.paragraphSpacingBefore = 5
+                pStyle.paragraphSpacing = 5 - Self.markdownLineSpacing
                 out.append(NSAttributedString(string: "────────────────────────────────" + suffix, attributes: [
                     .font: TspPalette.monoFont(size: baseSize - 2),
                     .foregroundColor: TspPalette.border,
@@ -770,11 +770,11 @@ enum TspTextFormatter {
 
             if trimmed.hasPrefix("> ") {
                 let pStyle = NSMutableParagraphStyle()
-                pStyle.headIndent = 14
-                pStyle.firstLineHeadIndent = 14
+                pStyle.headIndent = 11
+                pStyle.firstLineHeadIndent = 11
                 pStyle.lineSpacing = Self.markdownLineSpacing
-                pStyle.paragraphSpacingBefore = 4
-                pStyle.paragraphSpacing = 4
+                pStyle.paragraphSpacingBefore = 2
+                pStyle.paragraphSpacing = 2
                 let q = NSMutableAttributedString(attributedString: inlineMarkdown(String(trimmed.dropFirst(2)) + suffix, sans: sans, size: baseSize, weight: .light, color: TspPalette.muted))
                 q.addAttribute(.paragraphStyle, value: pStyle, range: NSRange(location: 0, length: q.length))
                 out.append(q)
@@ -789,7 +789,7 @@ enum TspTextFormatter {
                 pStyle.headIndent = textOffset
                 pStyle.tabStops = [NSTextTab(textAlignment: .left, location: textOffset)]
                 pStyle.lineSpacing = Self.markdownLineSpacing
-                pStyle.paragraphSpacing = 3
+                pStyle.paragraphSpacing = 2
                 // A tab is a line-break opportunity in TextKit. Without the joiner it
                 // can leave the marker alone when the first word needs character wrapping.
                 // Geist lacks U+25E6 (`◦`), and on iOS its CoreText fallback triggers a
@@ -817,7 +817,7 @@ enum TspTextFormatter {
                 pStyle.headIndent = textOffset
                 pStyle.tabStops = [NSTextTab(textAlignment: .left, location: textOffset)]
                 pStyle.lineSpacing = Self.markdownLineSpacing
-                pStyle.paragraphSpacing = 3
+                pStyle.paragraphSpacing = 2
                 let num = NSMutableAttributedString(string: "\(ordered.marker)\t\(wordJoiner)", attributes: [
                     .font: TspPalette.bodyFont(sans: sans, size: baseSize),
                     .foregroundColor: TspPalette.muted,
@@ -834,8 +834,8 @@ enum TspTextFormatter {
             if case .blank = lineRole {
                 if !isLast {
                     let gapStyle = NSMutableParagraphStyle()
-                    gapStyle.minimumLineHeight = 7
-                    gapStyle.maximumLineHeight = 7
+                    gapStyle.minimumLineHeight = 5
+                    gapStyle.maximumLineHeight = 5
                     out.append(NSAttributedString(string: "\n", attributes: [
                         .font: TspPalette.bodyFont(sans: sans, size: 5),
                         .paragraphStyle: gapStyle,
@@ -850,7 +850,7 @@ enum TspTextFormatter {
                 pStyle.firstLineHeadIndent = offset
                 pStyle.headIndent = offset
                 pStyle.lineSpacing = Self.markdownLineSpacing
-                pStyle.paragraphSpacing = 3
+                pStyle.paragraphSpacing = 2
                 let content = NSMutableAttributedString(attributedString: inlineMarkdown(
                     trimmed + suffix, sans: sans, size: baseSize, weight: .regular, color: baseColor
                 ))

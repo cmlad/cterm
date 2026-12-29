@@ -105,21 +105,21 @@ extension TspSurfaceView {
         case "omp.ask.question" where node.kind == "md":
             let text = (node.props["text"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let label = makeLabel(TspTextFormatter.inlineMarkdown(text, sans: sans, size: 15, weight: .semibold, color: TspPalette.fg))
-            return askPadded(label, NSEdgeInsets(top: 2, left: 12, bottom: 2, right: 12))
+            return askPadded(label, NSEdgeInsets(top: 2, left: 8, bottom: 2, right: 8))
         case "omp.ask.preview" where node.kind == "md":
-            let box = askPadded(buildMarkdown(node, sans: sans), NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12))
+            let box = askPadded(buildMarkdown(node, sans: sans), NSEdgeInsets(top: 7, left: 10, bottom: 7, right: 10))
             box.wantsLayer = true
             box.layer?.backgroundColor = TspAskStyle.fill.cgColor
             box.layer?.cornerRadius = 10
-            return askPadded(box, NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 12))
+            return askPadded(box, NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8))
         case "omp.ask.answers" where node.kind == "kv":
             return buildAskAnswers(node, sans: sans)
         case "omp.ask.form":
             // In the docked ask the form sits at the question's inset; the inline card pads it already.
             let inShell = node.parentId.flatMap { doc.node($0) }.flatMap { $0.parentId }.flatMap { doc.node($0) }?.role
                 == "omp.editor.ask"
-            let stack = askChildStack(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: inShell ? 24 : 14)
-            return inShell ? askPadded(stack, NSEdgeInsets(top: 6, left: 12, bottom: 4, right: 12)) : stack
+            let stack = askChildStack(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: inShell ? 14 : 10)
+            return inShell ? askPadded(stack, NSEdgeInsets(top: 4, left: 8, bottom: 2, right: 8)) : stack
         case "omp.tool.answer", "omp.tool.answer.off":
             return node.kind == "row" ? buildToolAnswerRow(node, doc: doc, sans: sans) : nil
         case "omp.ask.section" where node.kind == "section":
@@ -127,8 +127,8 @@ extension TspSurfaceView {
         case "omp.ask.card":
             return buildAskCard(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "omp.ask.open":
-            let stack = askChildStack(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 12)
-            let face = askPadded(stack, NSEdgeInsets(top: 14, left: 18, bottom: 14, right: 18))
+            let stack = askChildStack(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 8)
+            let face = askPadded(stack, NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12))
             face.wantsLayer = true
             face.layer?.backgroundColor = TspAskStyle.raised.cgColor
             face.layer?.cornerRadius = 10
@@ -159,7 +159,7 @@ extension TspSurfaceView {
             guard node.kind == "text", let style = askTextStyle(role) else { return nil }
             let label = askLabel(node, doc: doc, sans: sans, size: style.size, weight: style.weight, color: style.color, wraps: style.wraps)
             if role == "omp.ask.notice" {
-                return askPadded(label, NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 12))
+                return askPadded(label, NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8))
             }
             if role == "omp.ask.fold.mark" {
                 label.alignment = .center
@@ -360,13 +360,13 @@ extension TspSurfaceView {
         let footer = children.last.flatMap { $0.role == "omp.actions" ? $0 : nil }
         let middle = children.filter { $0.id != head?.id && $0.id != footer?.id }
 
-        let shell = askVerticalStack(spacing: 10)
-        shell.edgeInsets = NSEdgeInsets(top: 12, left: 0, bottom: 0, right: 0)
+        let shell = askVerticalStack(spacing: 7)
+        shell.edgeInsets = NSEdgeInsets(top: 6, left: 0, bottom: 0, right: 0)
         if let head {
             askAppend(buildAskHead(head, doc: doc, surface: surface, sans: sans, nowMs: nowMs), node: head, to: shell)
         }
         if !middle.isEmpty {
-            let content = askVerticalStack(spacing: 10)
+            let content = askVerticalStack(spacing: 7)
             for child in middle {
                 askAppend(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs), node: child, to: content)
             }
@@ -383,9 +383,9 @@ extension TspSurfaceView {
             shell.addArrangedSubview(padded)
             padded.widthAnchor.constraint(equalTo: shell.widthAnchor).isActive = true
             if let previous = shell.arrangedSubviews.dropLast(2).last {
-                shell.setCustomSpacing(12, after: previous)
+                shell.setCustomSpacing(7, after: previous)
             }
-            shell.setCustomSpacing(10, after: line)
+            shell.setCustomSpacing(6, after: line)
         }
         return shell
     }
@@ -619,32 +619,32 @@ extension TspSurfaceView {
         }
 
         var constraints: [NSLayoutConstraint] = [
-            mark.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
-            mark.topAnchor.constraint(equalTo: box.topAnchor, constant: 10),
+            mark.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
+            mark.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
             mark.widthAnchor.constraint(equalToConstant: 16),
             mark.heightAnchor.constraint(equalToConstant: 16),
-            label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 38),
-            label.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
-            box.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
+            label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 32),
+            label.topAnchor.constraint(equalTo: box.topAnchor, constant: 6),
+            box.heightAnchor.constraint(greaterThanOrEqualToConstant: 32),
         ]
         if let tagView {
             constraints += [
-                tagView.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -12),
+                tagView.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
                 tagView.centerYAnchor.constraint(equalTo: mark.centerYAnchor),
                 label.trailingAnchor.constraint(lessThanOrEqualTo: tagView.leadingAnchor, constant: -10),
             ]
         } else {
-            constraints.append(label.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -12))
+            constraints.append(label.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -10))
         }
         if let detailLabel {
             constraints += [
                 detailLabel.leadingAnchor.constraint(equalTo: label.leadingAnchor),
-                detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -12),
+                detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -10),
                 detailLabel.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 1),
-                detailLabel.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8),
+                detailLabel.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -6),
             ]
         } else {
-            constraints.append(label.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8))
+            constraints.append(label.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -6))
         }
         if isHighlighted {
             let edge = NSView()
@@ -656,8 +656,8 @@ extension TspSurfaceView {
             constraints += [
                 edge.leadingAnchor.constraint(equalTo: box.leadingAnchor),
                 edge.widthAnchor.constraint(equalToConstant: 2),
-                edge.topAnchor.constraint(equalTo: box.topAnchor, constant: 11),
-                edge.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -11),
+                edge.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
+                edge.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8),
             ]
         }
         NSLayoutConstraint.activate(constraints)
@@ -712,13 +712,13 @@ extension TspSurfaceView {
             let pair = askVerticalStack(spacing: 2)
             pair.addArrangedSubview(key)
             pair.addArrangedSubview(value)
-            let row = askPadded(pair, NSEdgeInsets(top: 9, left: 12, bottom: 10, right: 12))
+            let row = askPadded(pair, NSEdgeInsets(top: 6, left: 10, bottom: 7, right: 10))
             stack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             if index < entries.count - 1 {
                 let line = askHairline()
                 stack.addArrangedSubview(line)
-                line.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
+                line.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -20).isActive = true
             }
         }
         return askPadded(stack, NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0))
@@ -727,7 +727,7 @@ extension TspSurfaceView {
     /// A form fieldset: its legend as the title (the question's type), no disclosure, its fields under it.
     func buildAskSection(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
         let headNode = sectionHeadNode(node, in: doc)
-        let stack = askVerticalStack(spacing: 14)
+        let stack = askVerticalStack(spacing: 10)
         if let headSpans = node.props["head"]?.arrayValue {
             let attr = askReweighted(
                 TspTextFormatter.attributedString(forSpans: headSpans, sans: sans, baseSize: 15, baseColor: TspPalette.fg),
@@ -755,12 +755,12 @@ extension TspSurfaceView {
     func buildAskCard(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
         let children = askVisibleChildren(node, doc: doc)
         let footer = children.last.flatMap { $0.role == "omp.actions" ? $0 : nil }
-        let content = askVerticalStack(spacing: 14)
+        let content = askVerticalStack(spacing: 10)
         for child in children where child.id != footer?.id {
             askAppend(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs), node: child, to: content)
         }
         let column = askVerticalStack(spacing: 0)
-        let body = askPadded(content, NSEdgeInsets(top: 12, left: 16, bottom: footer == nil ? 14 : 12, right: 16))
+        let body = askPadded(content, NSEdgeInsets(top: 8, left: 12, bottom: footer == nil ? 10 : 8, right: 12))
         column.addArrangedSubview(body)
         body.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
         if let footer {
@@ -769,7 +769,7 @@ extension TspSurfaceView {
             line.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
             let bar = askPadded(
                 buildView(for: footer, in: doc, surface: surface, sans: sans, nowMs: nowMs),
-                NSEdgeInsets(top: 10, left: 16, bottom: 12, right: 16)
+                NSEdgeInsets(top: 7, left: 12, bottom: 8, right: 12)
             )
             column.addArrangedSubview(bar)
             bar.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
@@ -797,7 +797,7 @@ extension TspSurfaceView {
                 indented.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
         }
-        return askPadded(stack, NSEdgeInsets(top: 7, left: 0, bottom: 8, right: 0))
+        return askPadded(stack, NSEdgeInsets(top: 4, left: 0, bottom: 4, right: 0))
     }
 
     /// A folded question's answers as a joined track: words on one fill, the chosen one on a plate.
@@ -857,7 +857,7 @@ extension TspSurfaceView {
             } else if child.role == "omp.swipe.copy" {
                 view = askPadded(
                     askChildStack(child, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 6),
-                    NSEdgeInsets(top: 16, left: 18, bottom: 18, right: 18)
+                    NSEdgeInsets(top: 12, left: 14, bottom: 14, right: 14)
                 )
             } else {
                 view = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)

@@ -75,7 +75,7 @@ extension TspSurfaceView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 8
+        stack.spacing = 6
         stack.setClippingResistancePriority(.init(1), for: .horizontal)
         stack.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         stack.setHuggingPriority(.required, for: .vertical)
@@ -87,12 +87,12 @@ extension TspSurfaceView {
             if let headingLevel = item.headingLevel {
                 stack.setCustomSpacing(TspTextFormatter.headingSpacing(level: headingLevel).before, after: previous.view)
             } else if item.isBoxed || previous.isBoxed {
-                stack.setCustomSpacing(10, after: previous.view)
+                stack.setCustomSpacing(6, after: previous.view)
             } else if let level = previous.endsWithHeadingLevel {
-                stack.setCustomSpacing(TspTextFormatter.headingSpacing(level: level).after + 2, after: previous.view)
+                stack.setCustomSpacing(TspTextFormatter.headingSpacing(level: level).after + 1, after: previous.view)
             } else if item.isProse && previous.isProse {
                 // Paragraphs split apart while streaming keep the in-label paragraph gap.
-                stack.setCustomSpacing(10, after: previous.view)
+                stack.setCustomSpacing(6, after: previous.view)
             }
         }
         stack.addArrangedSubview(item.view)
@@ -256,20 +256,20 @@ extension TspSurfaceView {
             bar.topAnchor.constraint(equalTo: box.topAnchor),
             bar.bottomAnchor.constraint(equalTo: box.bottomAnchor),
             bar.widthAnchor.constraint(equalToConstant: 2),
-            titleLabel.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -12),
-            titleLabel.topAnchor.constraint(equalTo: box.topAnchor, constant: 9),
+            titleLabel.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 11),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -10),
+            titleLabel.topAnchor.constraint(equalTo: box.topAnchor, constant: 6),
         ]
         if trimmedBody.isEmpty {
-            constraints.append(titleLabel.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -9))
+            constraints.append(titleLabel.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -6))
         } else {
             let content = buildMarkdownContent(trimmedBody, sans: sans)
             box.addSubview(content)
             constraints += [
-                content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14),
-                content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -12),
-                content.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
-                content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -10),
+                content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 11),
+                content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
+                content.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 3),
+                content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -7),
             ]
         }
         NSLayoutConstraint.activate(constraints)
@@ -346,17 +346,17 @@ extension TspSurfaceView {
             return view
         case let .panes(.column, panes):
             let items = panes.map { pane in buildMarkdownPane(pane, sans: sans, card: false) }
-            return TspMarkdownGridView(items: items, minItemWidth: 200, spacing: 16, allOrOne: true)
+            return TspMarkdownGridView(items: items, minItemWidth: 200, spacing: 12, allOrOne: true)
         case let .panes(.card, panes):
             let items = panes.map { pane in buildMarkdownPane(pane, sans: sans, card: true) }
-            return TspMarkdownGridView(items: items, minItemWidth: 220, spacing: 10, allOrOne: false)
+            return TspMarkdownGridView(items: items, minItemWidth: 220, spacing: 8, allOrOne: false)
         case let .steps(parts):
             return buildMarkdownSteps(parts, sans: sans)
         case let .stats(before, tiles, after):
             let grid = TspMarkdownGridView(
                 items: tiles.map { buildMarkdownStatTile($0, sans: sans) },
                 minItemWidth: 140,
-                spacing: 10,
+                spacing: 8,
                 allOrOne: false
             )
             return markdownAround(grid, before: before, after: after, sans: sans)
@@ -381,7 +381,7 @@ extension TspSurfaceView {
     /// A column (title over body) or a card (the same in a bordered box).
     func buildMarkdownPane(_ pane: TspTextFormatter.MarkdownPane, sans: Bool, card: Bool) -> NSView {
         let stack = makeMarkdownStack()
-        stack.spacing = 6
+        stack.spacing = 4
         if !pane.title.isEmpty {
             let title = makeLabel(markdownTitle(
                 pane.title, sans: sans, font: TspPalette.bodyFont(sans: sans, size: 13, weight: .semibold), color: TspPalette.fg
@@ -407,10 +407,10 @@ extension TspSurfaceView {
         box.setContentHuggingPriority(.required, for: .vertical)
         box.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -12),
-            stack.topAnchor.constraint(equalTo: box.topAnchor, constant: 10),
-            stack.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -10),
+            stack.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
+            stack.topAnchor.constraint(equalTo: box.topAnchor, constant: 7),
+            stack.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -7),
         ])
         return box
     }
@@ -419,7 +419,7 @@ extension TspSurfaceView {
 
     func buildMarkdownSteps(_ parts: [TspTextFormatter.MarkdownStepsPart], sans: Bool) -> NSView {
         let stack = makeMarkdownStack()
-        stack.spacing = 7
+        stack.spacing = 5
         var number = 0
         for part in parts {
             let views: [NSView]
@@ -475,7 +475,7 @@ extension TspSurfaceView {
             badge.bottomAnchor.constraint(lessThanOrEqualTo: row.bottomAnchor),
             glyphLabel.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
             glyphLabel.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
-            content.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 10),
+            content.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 8),
             content.trailingAnchor.constraint(equalTo: row.trailingAnchor),
             content.topAnchor.constraint(equalTo: row.topAnchor),
             content.bottomAnchor.constraint(equalTo: row.bottomAnchor),
@@ -523,10 +523,10 @@ extension TspSurfaceView {
         box.setContentHuggingPriority(.required, for: .vertical)
         box.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -12),
-            stack.topAnchor.constraint(equalTo: box.topAnchor, constant: 9),
-            stack.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -9),
+            stack.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
+            stack.topAnchor.constraint(equalTo: box.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -6),
         ])
         return box
     }
@@ -561,9 +561,9 @@ extension TspSurfaceView {
                 color: node.isDirectory ? TspPalette.fg : TspPalette.footerFg
             ))
             let paragraph = NSMutableParagraphStyle()
-            paragraph.firstLineHeadIndent = CGFloat(depth) * 18
-            paragraph.headIndent = CGFloat(depth) * 18 + 20
-            paragraph.lineSpacing = 3.5
+            paragraph.firstLineHeadIndent = CGFloat(depth) * 14
+            paragraph.headIndent = CGFloat(depth) * 14 + 16
+            paragraph.lineSpacing = 2.5
             out.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: start, length: out.length - start))
             for child in node.children { add(child, depth: depth + 1) }
         }
@@ -576,7 +576,7 @@ extension TspSurfaceView {
     /// A diff fence's file sections: each a path head over cterm's diff view of its hunks.
     func buildMarkdownDiff(_ files: [TspTextFormatter.MarkdownDiffFile], sans: Bool) -> NSView {
         let stack = makeMarkdownStack()
-        stack.spacing = 6
+        stack.spacing = 4
         for (index, file) in files.enumerated() {
             if let path = file.path {
                 let head = NSMutableAttributedString()
@@ -599,7 +599,7 @@ extension TspSurfaceView {
                     .font: TspPalette.monoFont(size: 12, weight: .medium), .foregroundColor: TspPalette.fg,
                 ]))
                 let label = makeLabel(head, selectable: true, wraps: false)
-                if index > 0 { stack.setCustomSpacing(12, after: stack.arrangedSubviews.last ?? label) }
+                if index > 0 { stack.setCustomSpacing(8, after: stack.arrangedSubviews.last ?? label) }
                 stack.addArrangedSubview(label)
                 label.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
@@ -841,7 +841,7 @@ final class TspMarkdownDetailsView: NSView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 6
+        stack.spacing = 4
         stack.setClippingResistancePriority(.init(1), for: .horizontal)
         stack.addArrangedSubview(header)
         header.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -869,7 +869,7 @@ final class TspMarkdownDetailsView: NSView {
         chevron.image = NSImage(systemSymbolName: symbol, accessibilityDescription: open ? "Collapse" : "Expand")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold))
         if open, body == nil {
-            let built = TspSurfaceView.markdownInset(makeBody(), leading: 18)
+            let built = TspSurfaceView.markdownInset(makeBody(), leading: 14)
             stack.addArrangedSubview(built)
             built.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             body = built
@@ -937,7 +937,7 @@ final class TspMarkdownTabsView: NSView {
             strip.topAnchor.constraint(equalTo: topAnchor),
             panelHost.leadingAnchor.constraint(equalTo: leadingAnchor),
             panelHost.trailingAnchor.constraint(equalTo: trailingAnchor),
-            panelHost.topAnchor.constraint(equalTo: strip.bottomAnchor, constant: 10),
+            panelHost.topAnchor.constraint(equalTo: strip.bottomAnchor, constant: 6),
             panelHost.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
         show(max(0, min(selected, titles.count - 1)))

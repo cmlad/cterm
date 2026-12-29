@@ -5,9 +5,9 @@ import AppKit
 @MainActor
 enum TspOptionMenuStyle {
     static let cornerRadius: CGFloat = 10
-    static let containerPad: CGFloat = 4
-    static let rowHeight: CGFloat = 30
-    static let rowInsetX: CGFloat = 4
+    static let containerPad: CGFloat = 3
+    static let rowHeight: CGFloat = 28
+    static let rowInsetX: CGFloat = 2
     static let highlightCornerRadius: CGFloat = 6
     static let selectionBarWidth: CGFloat = 2
     static let contentLeftPadding: CGFloat = rowInsetX + 8

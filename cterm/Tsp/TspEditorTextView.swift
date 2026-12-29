@@ -382,7 +382,7 @@ final class TspEditorTextView: NSTextView {
         let attrs: [NSAttributedString.Key: Any] = [
             .font: TspPalette.unscaledBodyFont(size: 14),
             .foregroundColor: TspPalette.fg,
-            .paragraphStyle: TspPalette.bodyParagraphStyle(lineSpacing: 4),
+            .paragraphStyle: TspPalette.bodyParagraphStyle(lineSpacing: 3),
         ]
         textStorage?.replaceCharacters(in: range, with: NSAttributedString(string: text, attributes: attrs))
         typingAttributes = attrs
@@ -585,7 +585,7 @@ final class TspEditorTextView: NSTextView {
 
     func applyDefaultTypingAttributes() {
         let baseFont = TspPalette.unscaledBodyFont(size: 14)
-        let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
+        let para = TspPalette.bodyParagraphStyle(lineSpacing: 3)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: baseFont,
             .foregroundColor: TspPalette.fg,
@@ -786,7 +786,7 @@ final class TspEditorTextView: NSTextView {
 
         // Draw inline ghost predictive text at the caret when at end of line/buffer.
         if let drawRect = ghostTextDrawRect() {
-            let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
+            let para = TspPalette.bodyParagraphStyle(lineSpacing: 3)
             let ghostAttrs: [NSAttributedString.Key: Any] = [
                 .font: TspPalette.unscaledBodyFont(size: 14),
                 .foregroundColor: TspPalette.dim,
@@ -1115,7 +1115,7 @@ final class TspEditorTextView: NSTextView {
         } else {
 
             let baseFont = TspPalette.unscaledBodyFont(size: 14)
-            let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
+            let para = TspPalette.bodyParagraphStyle(lineSpacing: 3)
             typingAttributes = [
                 .font: baseFont,
                 .foregroundColor: TspPalette.fg,
@@ -1880,11 +1880,11 @@ enum TspGitPrHelper {
     }
 }
 
-/// Responsive composer footer bar: keeps model + effort tightly paired (`6pt`), halves inter-item
-/// spacing (`16pt` → `8pt`) when horizontal space gets tight, and completely hides context summary
+/// Responsive composer footer bar: keeps model + effort tightly paired (`6pt`), narrows inter-item
+/// spacing (`12pt` → `8pt`) when horizontal space gets tight, and completely hides context summary
 /// before dir/branch get crushed.
 final class TspComposerBarRow: NSStackView {
-    var normalSpacing: CGFloat = 16
+    var normalSpacing: CGFloat = 12
     var tightSpacing: CGFloat = 8
     var modelEffortSpacing: CGFloat = 6
     weak var modelView: NSView?

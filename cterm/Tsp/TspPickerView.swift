@@ -147,7 +147,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private var isCaretAnchored: Bool = false
     private var isSnug: Bool = false
     private var isLargeSize: Bool = false
-    private var rowInsetX: CGFloat = 16
+    private var rowInsetX: CGFloat = 8
     private var fitsContent = false
     private var isQuestion = false
     private var closeAction: String = "close"
@@ -176,6 +176,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     // Persistent view hierarchy (built once, updated in-place).
     private let headerStack = NSStackView()
+    private var headerChildWidthConstraints: [NSLayoutConstraint] = []
     private let titleRow = NSStackView()
     private let titleIconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
@@ -304,7 +305,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         headerStack.orientation = .vertical
         headerStack.alignment = .leading
         headerStack.spacing = 8
-        headerStack.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 10, right: 16)
+        headerStack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 8, right: 12)
         headerStack.setClippingResistancePriority(.init(1), for: .horizontal)
         headerStack.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         headerStack.setContentHuggingPriority(.required, for: .vertical)
@@ -374,7 +375,9 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         titleRow.addArrangedSubview(countLabel)
         titleRow.addArrangedSubview(closeBtn)
         headerStack.addArrangedSubview(titleRow)
-        titleRow.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -32).isActive = true
+        let titleRowWidth = titleRow.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -24)
+        titleRowWidth.isActive = true
+        headerChildWidthConstraints.append(titleRowWidth)
 
         questionLabel.translatesAutoresizingMaskIntoConstraints = false
         questionLabel.isSelectable = true
@@ -384,7 +387,9 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         questionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         questionLabel.setContentHuggingPriority(.required, for: .vertical)
         headerStack.addArrangedSubview(questionLabel)
-        questionLabel.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -32).isActive = true
+        let questionLabelWidth = questionLabel.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -24)
+        questionLabelWidth.isActive = true
+        headerChildWidthConstraints.append(questionLabelWidth)
 
         // Search display box
         searchBox.translatesAutoresizingMaskIntoConstraints = false
@@ -417,7 +422,9 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             searchLabel.bottomAnchor.constraint(equalTo: searchBox.bottomAnchor, constant: -6),
         ])
         headerStack.addArrangedSubview(searchBox)
-        searchBox.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -32).isActive = true
+        let searchBoxWidth = searchBox.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -24)
+        searchBoxWidth.isActive = true
+        headerChildWidthConstraints.append(searchBoxWidth)
 
         // Tabs / scope chips row wrapped in a borderless horizontal scroller so narrow popups never overflow.
         chipsRow.translatesAutoresizingMaskIntoConstraints = false
@@ -436,7 +443,9 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         chipsScroll.isHidden = true
         chipsScroll.heightAnchor.constraint(equalToConstant: 26).isActive = true
         headerStack.addArrangedSubview(chipsScroll)
-        chipsScroll.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -32).isActive = true
+        let chipsScrollWidth = chipsScroll.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -24)
+        chipsScrollWidth.isActive = true
+        headerChildWidthConstraints.append(chipsScrollWidth)
 
         // Inline delete / destructive confirm bar (hidden unless `confirm` prop set)
         confirmBox.translatesAutoresizingMaskIntoConstraints = false
@@ -475,7 +484,9 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             confirmBtn.centerYAnchor.constraint(equalTo: confirmBox.centerYAnchor),
         ])
         headerStack.addArrangedSubview(confirmBox)
-        confirmBox.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -32).isActive = true
+        let confirmBoxWidth = confirmBox.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -24)
+        confirmBoxWidth.isActive = true
+        headerChildWidthConstraints.append(confirmBoxWidth)
 
         // Dividers
         for div in [topDivider, bottomDivider, vertRule, scopesRule, stripDivider, levelDivider] {
@@ -559,7 +570,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         previewStack.orientation = .vertical
         previewStack.alignment = .leading
         previewStack.spacing = 8
-        previewStack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+        previewStack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
         previewDoc.addSubview(previewStack)
         previewScroll.documentView = previewDoc
         let pvClip = previewScroll.contentView
@@ -660,7 +671,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         levelBar.orientation = .horizontal
         levelBar.alignment = .centerY
         levelBar.spacing = 8
-        levelBar.edgeInsets = NSEdgeInsets(top: 7, left: 16, bottom: 7, right: 16)
+        levelBar.edgeInsets = NSEdgeInsets(top: 5, left: 12, bottom: 5, right: 12)
         levelBar.setClippingResistancePriority(.init(1), for: .horizontal)
         levelBar.setContentHuggingPriority(.required, for: .vertical)
         levelBar.isHidden = true
@@ -794,20 +805,20 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         stripInputWell.isHidden = !isInputMode
         if isInputMode {
             stripConstraints = [
-                stripInputWell.leadingAnchor.constraint(equalTo: stripContainer.leadingAnchor, constant: 16),
-                stripInputWell.trailingAnchor.constraint(equalTo: stripContainer.trailingAnchor, constant: -16),
-                stripInputWell.topAnchor.constraint(equalTo: stripContainer.topAnchor, constant: 10),
-                stripInputWell.bottomAnchor.constraint(equalTo: stripContainer.bottomAnchor, constant: -10),
+                stripInputWell.leadingAnchor.constraint(equalTo: stripContainer.leadingAnchor, constant: 12),
+                stripInputWell.trailingAnchor.constraint(equalTo: stripContainer.trailingAnchor, constant: -12),
+                stripInputWell.topAnchor.constraint(equalTo: stripContainer.topAnchor, constant: 8),
+                stripInputWell.bottomAnchor.constraint(equalTo: stripContainer.bottomAnchor, constant: -8),
             ]
         } else {
             stripConstraints = [
-                stripHeaderRow.leadingAnchor.constraint(equalTo: stripContainer.leadingAnchor, constant: 16),
-                stripHeaderRow.trailingAnchor.constraint(equalTo: stripContainer.trailingAnchor, constant: -16),
-                stripHeaderRow.topAnchor.constraint(equalTo: stripContainer.topAnchor, constant: 10),
-                stripFlowScroll.leadingAnchor.constraint(equalTo: stripContainer.leadingAnchor, constant: 16),
-                stripFlowScroll.trailingAnchor.constraint(equalTo: stripContainer.trailingAnchor, constant: -16),
+                stripHeaderRow.leadingAnchor.constraint(equalTo: stripContainer.leadingAnchor, constant: 12),
+                stripHeaderRow.trailingAnchor.constraint(equalTo: stripContainer.trailingAnchor, constant: -12),
+                stripHeaderRow.topAnchor.constraint(equalTo: stripContainer.topAnchor, constant: 8),
+                stripFlowScroll.leadingAnchor.constraint(equalTo: stripContainer.leadingAnchor, constant: 12),
+                stripFlowScroll.trailingAnchor.constraint(equalTo: stripContainer.trailingAnchor, constant: -12),
                 stripFlowScroll.topAnchor.constraint(equalTo: stripHeaderRow.bottomAnchor, constant: 8),
-                stripFlowScroll.bottomAnchor.constraint(equalTo: stripContainer.bottomAnchor, constant: -10),
+                stripFlowScroll.bottomAnchor.constraint(equalTo: stripContainer.bottomAnchor, constant: -8),
             ]
         }
         NSLayoutConstraint.activate(stripConstraints)
@@ -1249,10 +1260,14 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         topDivider.isHidden = !anyHeaderVisible
         headerStack.edgeInsets = !anyHeaderVisible
             ? NSEdgeInsets()
-            : (newIsCaret ? NSEdgeInsets(top: 8, left: 10, bottom: 7, right: 10) : NSEdgeInsets(top: 12, left: 16, bottom: 10, right: 16))
+            : (newIsCaret ? NSEdgeInsets(top: 6, left: 8, bottom: 5, right: 8) : NSEdgeInsets(top: 10, left: 12, bottom: 8, right: 12))
+        let headerHInset = -(headerStack.edgeInsets.left + headerStack.edgeInsets.right)
+        for constraint in headerChildWidthConstraints where constraint.constant != headerHInset {
+            constraint.constant = headerHInset
+        }
         let newRowInsetX: CGFloat = !newIsCaret
-            ? 12
-            : (anyHeaderVisible ? 10 : TspOptionMenuStyle.rowInsetX)
+            ? 8
+            : (anyHeaderVisible ? 6 : 4)
         let rowInsetChanged = (newRowInsetX != rowInsetX)
         rowInsetX = newRowInsetX
 
@@ -1429,7 +1444,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 for child in previewChildren {
                     let cv = buildPreviewChild(child)
                     previewStack.addArrangedSubview(cv)
-                    cv.widthAnchor.constraint(equalTo: previewStack.widthAnchor, constant: -28).isActive = true
+                    cv.widthAnchor.constraint(equalTo: previewStack.widthAnchor, constant: -24).isActive = true
                 }
             }
         } else {
@@ -1818,9 +1833,9 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             return isSnug ? 22 : 26
         case let .item(_, _, hasDetail, hasChips):
             if isSnug {
-                return hasChips ? 46 : 30
+                return hasChips ? 44 : 28
             }
-            return (hasDetail || hasChips) ? 50 : 34
+            return (hasDetail || hasChips) ? 46 : 31
         }
     }
 
@@ -1841,7 +1856,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             case .scope: return 29
             }
         }
-        guard entries.indices.contains(row) else { return isSnug ? 30 : 34 }
+        guard entries.indices.contains(row) else { return isSnug ? 28 : 31 }
         return rowHeight(for: entries[row])
     }
 
@@ -2276,8 +2291,8 @@ private final class TspPickerFooterView: NSView {
     private var lastWidth: CGFloat = 0
     private var computedHeight: CGFloat = 0
 
-    private let padH: CGFloat = 16
-    private let padV: CGFloat = 8
+    private let padH: CGFloat = 12
+    private let padV: CGFloat = 6
     private let trailingSpacing: CGFloat = 6
 
     override init(frame: NSRect) {
@@ -2975,7 +2990,7 @@ private final class TspPickerRowCell: NSView {
         let rightLimit: CGFloat = max(leftX, w - insetX - 8)
         let twoLine = hasDetail || hasChips
         let titleH = max(18, ceil(titleLabel.intrinsicContentSize.height))
-        let topY: CGFloat = twoLine ? 5 : floor((h - titleH) / 2)
+        let topY: CGFloat = twoLine ? 4 : floor((h - titleH) / 2)
 
         if hasIcon {
             iconView.frame = NSRect(x: leftX, y: topY + floor((titleH - TspOptionMenuStyle.iconSize) / 2), width: TspOptionMenuStyle.iconSize, height: TspOptionMenuStyle.iconSize)
@@ -3055,11 +3070,11 @@ private final class TspPickerRowCell: NSView {
         let secondLineX = hasMark ? (insetX + 8 + 25) : (insetX + 10)
         let secondLineW = max(0, rightLimit - secondLineX)
         if hasChips {
-            let chipY = isSnug ? 25 : 27
+            let chipY = isSnug ? 23 : 24
             chipsView.frame = NSRect(x: secondLineX, y: CGFloat(chipY), width: secondLineW, height: 18)
         } else if hasDetail {
             let detH = max(16, ceil(detailLabel.intrinsicContentSize.height))
-            detailLabel.frame = NSRect(x: contentLeftX, y: 27, width: max(0, rightLimit - contentLeftX), height: detH)
+            detailLabel.frame = NSRect(x: contentLeftX, y: 24, width: max(0, rightLimit - contentLeftX), height: detH)
         }
     }
 }

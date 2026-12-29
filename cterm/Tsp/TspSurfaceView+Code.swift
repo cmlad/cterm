@@ -336,8 +336,8 @@ final class TspCodeLinesView: NSView {
         gutterPadding: CGFloat,
         showsMarkers: Bool,
         textInsetLeft: CGFloat,
-        textInsetRight: CGFloat = 12,
-        verticalPadding: CGFloat = 4,
+        textInsetRight: CGFloat = 9,
+        verticalPadding: CGFloat = 3,
         wraps: Bool
     ) {
         self.rows = rows
@@ -995,15 +995,18 @@ extension TspSurfaceView {
         let hasGapGutter = rows.contains { if case .ellipsis = $0.gapBefore { return true } else { return false } }
         // Inside a tool body / run box the host pads each segment; the code adds none of its own.
         let flush = !fence && doc.map { isFlushInToolBody(node, in: $0) } == true
+        let path = node.props["path"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+        let lang = langProp.flatMap { $0.isEmpty ? nil : $0.lowercased() }
+        let hasHeader = path != nil || lang != nil || fence
         let linesView = TspCodeLinesView(
             rows: rows,
             label: label,
             gutterDigits: numbered ? digits : 0,
             gutterPadding: 20,
             showsMarkers: false,
-            textInsetLeft: numbered ? 2 : (hasGapGutter ? 20 : (flush ? 0 : 12)),
-            textInsetRight: flush ? 0 : 12,
-            verticalPadding: flush ? 0 : 4,
+            textInsetLeft: numbered ? 2 : (hasGapGutter ? 20 : (flush ? 0 : 9)),
+            textInsetRight: flush ? 0 : (hasHeader ? 9 : 4),
+            verticalPadding: flush ? 0 : 3,
             wraps: wraps
         )
         var body: NSView = linesView
@@ -1033,8 +1036,6 @@ extension TspSurfaceView {
         let copyButton = TspCodeCopyButton(codeText: rawCode)
         copyButton.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
 
-        let path = node.props["path"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
-        let lang = langProp.flatMap { $0.isEmpty ? nil : $0.lowercased() }
         let headerText: NSAttributedString?
         if let path {
             let dir = (path as NSString).deletingLastPathComponent
@@ -1076,8 +1077,8 @@ extension TspSurfaceView {
                 header.topAnchor.constraint(equalTo: box.topAnchor),
                 header.leadingAnchor.constraint(equalTo: box.leadingAnchor),
                 header.trailingAnchor.constraint(equalTo: box.trailingAnchor),
-                header.heightAnchor.constraint(equalToConstant: 28),
-                title.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 12),
+                header.heightAnchor.constraint(equalToConstant: 24),
+                title.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 10),
                 title.centerYAnchor.constraint(equalTo: header.centerYAnchor),
                 title.trailingAnchor.constraint(lessThanOrEqualTo: copyButton.leadingAnchor, constant: -8),
                 copyButton.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -6),
@@ -1225,10 +1226,10 @@ extension TspSurfaceView {
             pad.translatesAutoresizingMaskIntoConstraints = false
             pad.addSubview(label)
             NSLayoutConstraint.activate([
-                label.leadingAnchor.constraint(equalTo: pad.leadingAnchor, constant: 12),
-                label.trailingAnchor.constraint(lessThanOrEqualTo: pad.trailingAnchor, constant: -12),
-                label.topAnchor.constraint(equalTo: pad.topAnchor, constant: 6),
-                label.bottomAnchor.constraint(equalTo: pad.bottomAnchor, constant: -6),
+                label.leadingAnchor.constraint(equalTo: pad.leadingAnchor, constant: 10),
+                label.trailingAnchor.constraint(lessThanOrEqualTo: pad.trailingAnchor, constant: -10),
+                label.topAnchor.constraint(equalTo: pad.topAnchor, constant: 4),
+                label.bottomAnchor.constraint(equalTo: pad.bottomAnchor, constant: -4),
             ])
             content = pad
         } else {
@@ -1249,6 +1250,8 @@ extension TspSurfaceView {
                     gutterPadding: 14,
                     showsMarkers: true,
                     textInsetLeft: 0,
+                    textInsetRight: flush ? 0 : 9,
+                    verticalPadding: flush ? 0 : 3,
                     wraps: wraps
                 )
             }

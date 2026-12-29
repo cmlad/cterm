@@ -1456,9 +1456,9 @@ final class UiSnapshotTests: XCTestCase {
         let docHeight = try XCTUnwrap(state["document_height"] as? Double)
         let viewport = try XCTUnwrap(state["viewport_height"] as? Double)
         XCTAssertGreaterThan(docHeight, viewport, "fixture must scroll so the prompt sits flush above the dock")
-        // Hover-tools strip (18) + dock top inset (6); no extra main bottom inset.
+        // Hover-tools strip (18) + dock top inset (4); no extra main bottom inset.
         let gap = rect(card).minY - rect(working).maxY
-        XCTAssertEqual(gap, 24, accuracy: 1, "card→working gap \(gap)")
+        XCTAssertEqual(gap, 22, accuracy: 1, "card→working gap \(gap)")
     }
 
     // MARK: - Fixture 7: Autocomplete Dropdown (`TspListView`) + Option Menu Popover

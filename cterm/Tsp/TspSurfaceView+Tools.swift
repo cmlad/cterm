@@ -167,7 +167,7 @@ extension TspSurfaceView {
         case "omp.run" where node.kind == "col":
             return buildRunBox(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "omp.run.foot":
-            return buildToolRow(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 8, minHeight: 28)
+            return buildToolRow(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 8, minHeight: 24)
         case "omp.run.state" where node.kind == "text":
             return buildRunState(node, sans: sans)
         case "omp.run.caption" where node.kind == "text":
@@ -212,7 +212,7 @@ extension TspSurfaceView {
             return nil
         case "omp.tool.sources":
             guard node.kind == "col" else { return nil }
-            return buildToolColumn(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 8)
+            return buildToolColumn(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 5)
         case "omp.tool.source" where node.kind == "row":
             return buildToolSource(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "omp.tool.chip" where node.kind == "text":
@@ -281,14 +281,14 @@ extension TspSurfaceView {
         let preview = Self.toolPreview(node)
         let hasConfirm = node.props["confirm"] != nil
         let isInline = node.props["frame"]?.stringValue == "inline"
-        let hPad: CGFloat = hasConfirm ? 10 : (isInsideAssistantTurn(node, in: doc) ? 0 : 10)
-        let vPad: CGFloat = hasConfirm ? 5 : 1
+        let hPad: CGFloat = hasConfirm ? 8 : (isInsideAssistantTurn(node, in: doc) ? 0 : 8)
+        let vPad: CGFloat = hasConfirm ? 4 : 1
 
         let stack = NSStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 4
+        stack.spacing = 3
         stack.edgeInsets = NSEdgeInsets(top: vPad, left: hPad, bottom: vPad, right: hPad)
 
         let visibleChildren = node.children.compactMap { doc.node($0) }.filter { hasVisibleContent($0, in: doc) }
@@ -320,7 +320,7 @@ extension TspSurfaceView {
             body.translatesAutoresizingMaskIntoConstraints = false
             body.orientation = .vertical
             body.alignment = .leading
-            body.spacing = 6
+            body.spacing = 4
             body.setHuggingPriority(.required, for: .vertical)
             let dividers = !(folded && preview == .children)
             let kinds = visibleChildren.map(\.kind)
@@ -663,7 +663,7 @@ extension TspSurfaceView {
             row.centerYAnchor.constraint(equalTo: tap.centerYAnchor),
             row.topAnchor.constraint(greaterThanOrEqualTo: tap.topAnchor),
             row.bottomAnchor.constraint(lessThanOrEqualTo: tap.bottomAnchor),
-            tap.heightAnchor.constraint(greaterThanOrEqualToConstant: 22),
+            tap.heightAnchor.constraint(greaterThanOrEqualToConstant: 20),
         ])
 
         guard !hoverGroup.arrangedSubviews.isEmpty else { return tap }
@@ -1115,10 +1115,10 @@ extension TspSurfaceView {
             }
             let insets: NSEdgeInsets
             switch child.role {
-            case "omp.run.foot": insets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
-            case "omp.run.caption": insets = NSEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
-            case "omp.tool.bash.step": insets = NSEdgeInsets(top: 6, left: 12, bottom: 0, right: 12)
-            default: insets = NSEdgeInsets(top: afterStep ? 4 : 8, left: 12, bottom: 8, right: 12)
+            case "omp.run.foot": insets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+            case "omp.run.caption": insets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
+            case "omp.tool.bash.step": insets = NSEdgeInsets(top: 4, left: 10, bottom: 0, right: 10)
+            default: insets = NSEdgeInsets(top: afterStep ? 3 : 5, left: 10, bottom: 5, right: 10)
             }
             let segment = askPadded(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs), insets)
             stack.addArrangedSubview(segment)
@@ -1314,7 +1314,7 @@ extension TspSurfaceView {
                 row.addArrangedSubview(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs))
             }
         }
-        row.heightAnchor.constraint(greaterThanOrEqualToConstant: 22).isActive = true
+        row.heightAnchor.constraint(greaterThanOrEqualToConstant: 20).isActive = true
         guard node.props["actions"] == nil, let url = Self.toolOpenURL(node) else { return row }
         let tap = TspInteractiveBox()
         tap.translatesAutoresizingMaskIntoConstraints = false

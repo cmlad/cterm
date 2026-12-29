@@ -170,11 +170,11 @@ extension TspSurfaceView {
     func gapPoints(_ raw: String?) -> CGFloat {
         switch raw {
         case "none": return 0
-        case "xs": return 4
-        case "sm": return 6
-        case "md": return 10
-        case "lg": return 14
-        default: return 6
+        case "xs": return 3
+        case "sm": return 5
+        case "md": return 8
+        case "lg": return 12
+        default: return 5
         }
     }
 
@@ -286,11 +286,11 @@ extension TspSurfaceView {
             stack.alignment = .leading
         }
         let isAssistantTurn = (orientation == .vertical && node.role == "omp.assistant")
-        let assistantHPad: CGFloat = isAssistantTurn ? 10 : 0
+        let assistantHPad: CGFloat = isAssistantTurn ? 8 : 0
         if isAssistantTurn {
-            stack.edgeInsets = NSEdgeInsets(top: 2, left: assistantHPad, bottom: 0, right: assistantHPad)
+            stack.edgeInsets = NSEdgeInsets(top: 1, left: assistantHPad, bottom: 0, right: assistantHPad)
         } else if node.role == "omp.welcome.block" {
-            stack.spacing = 12
+            stack.spacing = 8
         } else if isWorkingRow {
             stack.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
         }
@@ -447,7 +447,7 @@ extension TspSurfaceView {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 3
-        stack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 2, right: 10)
+        stack.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 2, right: 8)
 
         let headerText = version.isEmpty ? wordmark : "\(wordmark) \(version)"
         stack.addArrangedSubview(makeLabel(NSAttributedString(string: headerText, attributes: [
@@ -461,7 +461,7 @@ extension TspSurfaceView {
                 tip, sans: sans, size: 12.5, weight: .regular, color: TspPalette.dim
             ))
             stack.addArrangedSubview(tipLabel)
-            tipLabel.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -20).isActive = true
+            tipLabel.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16).isActive = true
         }
         return stack
     }
@@ -564,7 +564,7 @@ extension TspSurfaceView {
         row.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         row.addSubview(textStack)
         // Icon sits in its own column, top-aligned with the first text line (omp sends `align: start`).
-        var textLeading: CGFloat = 10
+        var textLeading: CGFloat = 8
         if let iconNode {
             let tone = iconNode.props["tone"]?.stringValue ?? node.props["tone"]?.stringValue
             let iconColor = (tone == "warning" || tone == "error") ? TspPalette.color(forTone: tone) : TspPalette.dim
@@ -572,7 +572,7 @@ extension TspSurfaceView {
             icon.translatesAutoresizingMaskIntoConstraints = false
             row.addSubview(icon)
             NSLayoutConstraint.activate([
-                icon.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 10),
+                icon.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 8),
                 icon.topAnchor.constraint(equalTo: row.topAnchor, constant: 2),
                 icon.widthAnchor.constraint(equalToConstant: 14),
             ])
@@ -580,9 +580,9 @@ extension TspSurfaceView {
         }
         NSLayoutConstraint.activate([
             textStack.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: textLeading),
-            textStack.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -10),
+            textStack.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -8),
             textStack.topAnchor.constraint(equalTo: row.topAnchor),
-            textStack.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -4),
+            textStack.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -2),
         ])
         return row
     }
@@ -595,7 +595,7 @@ extension TspSurfaceView {
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         let insideAssistant = isInsideAssistantTurn(node, in: doc)
-        let hPad: CGFloat = insideAssistant ? 0 : 10
+        let hPad: CGFloat = insideAssistant ? 0 : 8
 
         let displayText: String
         if recapText.isEmpty {
@@ -619,8 +619,8 @@ extension TspSurfaceView {
         NSLayoutConstraint.activate([
             lbl.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: hPad),
             lbl.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -hPad),
-            lbl.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 4),
-            lbl.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -4),
+            lbl.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 2),
+            lbl.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -2),
         ])
         return wrap
     }
@@ -761,7 +761,7 @@ extension TspSurfaceView {
             }
 
         let insideAssistant = isInsideAssistantTurn(node, in: doc)
-        let hPad: CGFloat = insideAssistant ? 0 : 10
+        let hPad: CGFloat = insideAssistant ? 0 : 8
         let attr = NSAttributedString(string: cleanLabel, attributes: [
             .font: TspPalette.bodyFont(sans: sans, size: 12, weight: .regular),
             .foregroundColor: TspPalette.dim,
@@ -776,8 +776,8 @@ extension TspSurfaceView {
             NSLayoutConstraint.activate([
                 lbl.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: hPad),
                 lbl.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -hPad),
-                lbl.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 6),
-                lbl.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -6),
+                lbl.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 2),
+                lbl.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -2),
             ])
             return wrap
         }
@@ -787,8 +787,8 @@ extension TspSurfaceView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 4
-        stack.edgeInsets = NSEdgeInsets(top: 4, left: hPad, bottom: 4, right: hPad)
+        stack.spacing = 3
+        stack.edgeInsets = NSEdgeInsets(top: 2, left: hPad, bottom: 2, right: hPad)
         stack.setHuggingPriority(.required, for: .vertical)
 
         let headerTap = TspInteractiveBox()
@@ -839,7 +839,7 @@ extension TspSurfaceView {
         }
 
         let insideAssistant = isInsideAssistantTurn(node, in: doc)
-        let hPad: CGFloat = insideAssistant ? 0 : 10
+        let hPad: CGFloat = insideAssistant ? 0 : 8
         let showBang = node.role == "omp.marker.request" || node.role == "omp.marker.served-model"
         let attr = NSMutableAttributedString()
         if showBang {
@@ -862,8 +862,8 @@ extension TspSurfaceView {
         NSLayoutConstraint.activate([
             lbl.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: hPad),
             lbl.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -hPad),
-            lbl.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 5),
-            lbl.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -5),
+            lbl.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 2),
+            lbl.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -2),
         ])
         return wrap
     }
@@ -969,7 +969,7 @@ extension TspSurfaceView {
         outer.translatesAutoresizingMaskIntoConstraints = false
         outer.orientation = .vertical
         outer.alignment = .leading
-        outer.spacing = 5
+        outer.spacing = 3
         outer.setClippingResistancePriority(.init(1), for: .horizontal)
         outer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
@@ -1019,7 +1019,7 @@ extension TspSurfaceView {
             inputRow.translatesAutoresizingMaskIntoConstraints = false
             inputRow.orientation = .horizontal
             inputRow.alignment = .bottom
-            inputRow.spacing = 6
+            inputRow.spacing = 5
             inputRow.setClippingResistancePriority(.init(1), for: .horizontal)
             inputRow.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
@@ -1027,7 +1027,7 @@ extension TspSurfaceView {
             inputCol.translatesAutoresizingMaskIntoConstraints = false
             inputCol.orientation = .vertical
             inputCol.alignment = .leading
-            inputCol.spacing = 5
+            inputCol.spacing = 4
             inputCol.setContentHuggingPriority(.init(1), for: .horizontal)
             inputCol.setContentCompressionResistancePriority(.init(1), for: .horizontal)
             for child in inputNodes {
@@ -1130,8 +1130,8 @@ extension TspSurfaceView {
 
         box.addSubview(iconView)
         NSLayoutConstraint.activate([
-            box.widthAnchor.constraint(equalToConstant: 38),
-            box.heightAnchor.constraint(equalToConstant: 36),
+            box.widthAnchor.constraint(equalToConstant: 36),
+            box.heightAnchor.constraint(equalToConstant: 30),
             iconView.centerXAnchor.constraint(equalTo: box.centerXAnchor),
             iconView.centerYAnchor.constraint(equalTo: box.centerYAnchor),
         ])
@@ -1302,13 +1302,13 @@ extension TspSurfaceView {
         return pill
     }
 
-    /// Stacks the microphone button (top) and submit button (bottom) to match the 78pt composer height.
+    /// Stacks the microphone button (top) and submit button (bottom) to match the 64pt composer height.
     private func buildComposerActionColumn(micButton: NSView) -> NSView {
         let col = NSStackView()
         col.translatesAutoresizingMaskIntoConstraints = false
         col.orientation = .vertical
         col.alignment = .centerX
-        col.spacing = 6
+        col.spacing = 4
         col.setHuggingPriority(.required, for: .horizontal)
         col.setContentCompressionResistancePriority(.required, for: .horizontal)
         col.addArrangedSubview(micButton)
@@ -1332,8 +1332,8 @@ extension TspSurfaceView {
         sendIcon.contentTintColor = TspPalette.footerFg
         submitBox.addSubview(sendIcon)
         NSLayoutConstraint.activate([
-            submitBox.widthAnchor.constraint(equalToConstant: 38),
-            submitBox.heightAnchor.constraint(equalToConstant: 36),
+            submitBox.widthAnchor.constraint(equalToConstant: 36),
+            submitBox.heightAnchor.constraint(equalToConstant: 30),
             sendIcon.centerXAnchor.constraint(equalTo: submitBox.centerXAnchor),
             sendIcon.centerYAnchor.constraint(equalTo: submitBox.centerYAnchor),
         ])
@@ -1358,8 +1358,8 @@ extension TspSurfaceView {
         iconView.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(iconView)
         NSLayoutConstraint.activate([
-            box.widthAnchor.constraint(equalToConstant: 38),
-            box.heightAnchor.constraint(equalToConstant: 36),
+            box.widthAnchor.constraint(equalToConstant: 36),
+            box.heightAnchor.constraint(equalToConstant: 30),
             iconView.centerXAnchor.constraint(equalTo: box.centerXAnchor),
             iconView.centerYAnchor.constraint(equalTo: box.centerYAnchor),
         ])
@@ -1552,9 +1552,9 @@ extension TspSurfaceView {
         nativeDictationSans = sans
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.normalSpacing = 16
+        row.normalSpacing = 12
         row.tightSpacing = 8
-        row.spacing = 16
+        row.spacing = 12
         // Keep vertical edgeInsets symmetric on a `.centerY`-aligned NSStackView so AppKit's
         // equal-priority Min.Top / Min.Bottom constraints never become ambiguous (±6pt jitter);
         // top spacing is applied via the outer wrapper below. Reserve the 22pt height of the
@@ -1743,7 +1743,7 @@ extension TspSurfaceView {
         NSLayoutConstraint.activate([
             row.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
             row.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
-            row.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 3),
+            row.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 1),
             row.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor),
         ])
         return wrapper
@@ -1949,9 +1949,9 @@ extension TspSurfaceView {
         ]), selectable: false, wraps: false)
     }
 
-    /// Horizontal padding inside a `20×20` action-icon hitbox around its `14pt` icon box
-    /// (`(20 - 14) / 2`), used to pull the hover footer flush with the prompt/response text above.
-    private static let turnMetaIconPadInset: CGFloat = 3
+    /// Horizontal padding inside a `16×16` action-icon hitbox around its `14pt` icon box
+    /// (`(16 - 14) / 2`), used to pull the hover footer flush with the prompt/response text above.
+    private static let turnMetaIconPadInset: CGFloat = 1
 
     /// Shared hover-revealed metadata/action footer for both user prompts (`omp.user.tools`)
     /// and assistant turns (`omp.turn.usage`).
@@ -1993,19 +1993,19 @@ extension TspSurfaceView {
                 let iconView = buildIcon(child, overrideColor: metaColor, pointSize: 11.5)
                 let hasActions = !(child.props["actions"]?.objectValue?.isEmpty ?? true)
                 if hasActions {
-                    // Align the icon inside the 20×20 hitbox directly via constraints so it matches
+                    // Align the icon inside the 16×18 hitbox directly via constraints so it matches
                     // text ink without overhanging the hitbox frame.
                     (iconView as? TspAlignedIconView)?.verticalNudge = 0
                     let pad = FlippedView()
                     pad.translatesAutoresizingMaskIntoConstraints = false
                     pad.addSubview(iconView)
-                    let idealW = pad.widthAnchor.constraint(equalToConstant: 20)
+                    let idealW = pad.widthAnchor.constraint(equalToConstant: 16)
                     idealW.priority = .defaultHigh
-                    let idealH = pad.heightAnchor.constraint(equalToConstant: 20)
+                    let idealH = pad.heightAnchor.constraint(equalToConstant: 18)
                     idealH.priority = .defaultHigh
                     NSLayoutConstraint.activate([
-                        pad.widthAnchor.constraint(greaterThanOrEqualToConstant: 20),
-                        pad.heightAnchor.constraint(greaterThanOrEqualToConstant: 20),
+                        pad.widthAnchor.constraint(greaterThanOrEqualToConstant: 16),
+                        pad.heightAnchor.constraint(greaterThanOrEqualToConstant: 18),
                         idealW,
                         idealH,
                         iconView.centerXAnchor.constraint(equalTo: pad.centerXAnchor),
@@ -2029,8 +2029,9 @@ extension TspSurfaceView {
             }
             row.addArrangedSubview(itemView)
             if isPaddedIcon {
-                // The 20×20 hitbox already includes horizontal padding around the 14pt icon box.
-                row.setCustomSpacing(0, after: itemView)
+                // The 16×16 hitbox includes 1pt trailing padding around the 14pt icon box; add 2pt so
+                // icon-to-dot visual gap (3pt) stays symmetric with dot-to-text spacing (4pt).
+                row.setCustomSpacing(2, after: itemView)
             }
         }
         return row
@@ -2074,16 +2075,16 @@ extension TspSurfaceView {
             TspOptionMenuStyle.applyContainerChrome(to: container)
             container.layer?.masksToBounds = true
         }
-        let hPad: CGFloat = isAutocompleteOverlay ? TspOptionMenuStyle.containerPad : (isUserPrompt ? 10 : 11)
-        let topPad: CGFloat = isAutocompleteOverlay ? TspOptionMenuStyle.containerPad : (isUserPrompt ? 9 : 8)
+        let hPad: CGFloat = isAutocompleteOverlay ? TspOptionMenuStyle.containerPad : (isUserPrompt ? 8 : 9)
+        let topPad: CGFloat = isAutocompleteOverlay ? TspOptionMenuStyle.containerPad : 6
         // Text labels include bottom glyph/line-spacing buffer (and attachment height when paired with an image);
-        // non-text tails (e.g. reaction chips) keep full 10pt.
-        let bottomPad: CGFloat = isAutocompleteOverlay ? TspOptionMenuStyle.containerPad : (isUserPrompt ? (lastBodyIsText ? (hasInlineImage ? 5 : 7) : 10) : 8)
+        // non-text tails (e.g. reaction chips) keep full 6pt.
+        let bottomPad: CGFloat = isAutocompleteOverlay ? TspOptionMenuStyle.containerPad : (isUserPrompt ? (lastBodyIsText ? (hasInlineImage ? 4 : 5) : 6) : 6)
         let stack = NSStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 6
+        stack.spacing = 4
         stack.edgeInsets = NSEdgeInsets(top: topPad, left: hPad, bottom: bottomPad, right: hPad)
 
         if let headSpans = node.props["head"]?.arrayValue, !headSpans.isEmpty {
@@ -2122,7 +2123,7 @@ extension TspSurfaceView {
             NSLayoutConstraint.activate([
                 toolsView.leadingAnchor.constraint(equalTo: toolsRow.leadingAnchor, constant: max(0, hPad - Self.turnMetaIconPadInset)),
                 toolsView.trailingAnchor.constraint(lessThanOrEqualTo: toolsRow.trailingAnchor, constant: -hPad),
-                toolsView.topAnchor.constraint(equalTo: toolsRow.topAnchor, constant: 2),
+                toolsView.topAnchor.constraint(equalTo: toolsRow.topAnchor, constant: 1),
                 toolsView.bottomAnchor.constraint(equalTo: toolsRow.bottomAnchor, constant: 0),
             ])
 
@@ -2207,7 +2208,7 @@ extension TspSurfaceView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 4
+        stack.spacing = 3
         stack.setHuggingPriority(.required, for: .vertical)
 
         if hasHeader {
@@ -2291,13 +2292,13 @@ extension TspSurfaceView {
 
 
         if !collapsed && !bodyChildren.isEmpty {
-            let leftIndent: CGFloat = hasHeader ? 14 : 0
+            let leftIndent: CGFloat = hasHeader ? 12 : 0
             let bodyStack = NSStackView()
             bodyStack.translatesAutoresizingMaskIntoConstraints = false
             bodyStack.orientation = .vertical
             bodyStack.alignment = .leading
-            bodyStack.spacing = 4
-            bodyStack.edgeInsets = NSEdgeInsets(top: hasHeader ? 2 : 0, left: leftIndent, bottom: 2, right: 0)
+            bodyStack.spacing = 3
+            bodyStack.edgeInsets = NSEdgeInsets(top: hasHeader ? 1 : 0, left: leftIndent, bottom: 1, right: 0)
             bodyStack.setHuggingPriority(.required, for: .vertical)
             for child in bodyChildren {
                 let cv = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
@@ -2321,8 +2322,8 @@ extension TspSurfaceView {
         NSLayoutConstraint.activate([
             line.leadingAnchor.constraint(equalTo: wrap.leadingAnchor),
             line.trailingAnchor.constraint(equalTo: wrap.trailingAnchor),
-            line.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 6),
-            line.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -6),
+            line.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 3),
+            line.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -3),
             line.heightAnchor.constraint(equalToConstant: 1),
         ])
         return wrap
@@ -2549,13 +2550,13 @@ extension TspSurfaceView {
         container.addSubview(label)
         NSLayoutConstraint.activate([
             rail.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 0),
-            rail.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
-            rail.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
+            rail.topAnchor.constraint(equalTo: container.topAnchor, constant: 4),
+            rail.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -4),
             rail.widthAnchor.constraint(equalToConstant: 3),
-            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 15),
-            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
-            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 9),
-            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -9),
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
         ])
         return container
     }
@@ -3940,7 +3941,7 @@ extension TspSurfaceView {
         let isEmpty = text.isEmpty && currentPreedit.isEmpty
 
         func makeNonEmptyEditorAttr(showCaret: Bool) -> NSAttributedString {
-            let para = TspPalette.bodyParagraphStyle(lineSpacing: 4)
+            let para = TspPalette.bodyParagraphStyle(lineSpacing: 3)
             let baseAttrs: [NSAttributedString.Key: Any] = [
                 .font: font, .foregroundColor: TspPalette.fg, .paragraphStyle: para,
             ]
@@ -4007,15 +4008,15 @@ extension TspSurfaceView {
             let label = makeLabel(placeholderAttr, selectable: false)
             box.addSubview(label)
             NSLayoutConstraint.activate([
-                caretBar.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
-                caretBar.topAnchor.constraint(equalTo: box.topAnchor, constant: 10),
+                caretBar.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 8),
+                caretBar.topAnchor.constraint(equalTo: box.topAnchor, constant: 7),
                 caretBar.widthAnchor.constraint(equalToConstant: 1.5),
                 caretBar.heightAnchor.constraint(equalToConstant: 16),
-                label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
-                label.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
-                label.topAnchor.constraint(equalTo: box.topAnchor, constant: 10),
-                label.bottomAnchor.constraint(lessThanOrEqualTo: box.bottomAnchor, constant: -10),
-                box.heightAnchor.constraint(equalToConstant: 78),
+                label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 8),
+                label.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -8),
+                label.topAnchor.constraint(equalTo: box.topAnchor, constant: 7),
+                label.bottomAnchor.constraint(lessThanOrEqualTo: box.bottomAnchor, constant: -7),
+                box.heightAnchor.constraint(equalToConstant: 64),
             ])
             if isFocused {
                 focusedEditorView = box
@@ -4027,11 +4028,11 @@ extension TspSurfaceView {
             let label = makeLabel(makeNonEmptyEditorAttr(showCaret: caretVisible), selectable: false)
             box.addSubview(label)
             NSLayoutConstraint.activate([
-                label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
-                label.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
-                label.topAnchor.constraint(equalTo: box.topAnchor, constant: 10),
-                label.bottomAnchor.constraint(lessThanOrEqualTo: box.bottomAnchor, constant: -10),
-                box.heightAnchor.constraint(equalToConstant: 78),
+                label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 8),
+                label.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -8),
+                label.topAnchor.constraint(equalTo: box.topAnchor, constant: 7),
+                label.bottomAnchor.constraint(lessThanOrEqualTo: box.bottomAnchor, constant: -7),
+                box.heightAnchor.constraint(equalToConstant: 64),
             ])
             if isFocused {
                 focusedEditorView = box
@@ -5233,8 +5234,8 @@ final class TspGridTableView: NSView {
     private(set) var columnWidths: [CGFloat] = []
     private(set) var contentWidth: CGFloat = 0
 
-    private var gap: CGFloat { mode == .prose ? 16 : 14 }
-    private var verticalPad: CGFloat { mode == .prose ? 5 : 3 }
+    private var gap: CGFloat { mode == .prose ? 12 : 10 }
+    private var verticalPad: CGFloat { mode == .prose ? 4 : 2.5 }
 
     init(mode: Mode, columns: [Column], rows: [[NSAttributedString]], floorEm: CGFloat) {
         self.mode = mode

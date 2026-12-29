@@ -754,7 +754,7 @@ extension TspSurfaceView {
         let status = p["status"]?.stringValue.flatMap { Self.agentStatuses.contains($0) ? $0 : nil } ?? "pending"
         let collapsible = p["collapsible"]?.boolValue == true
         let collapsed = isFoldCollapsed(node)
-        let indent = CGFloat(min(6, max(0, p["depth"]?.intValue ?? 0))) * 22
+        let indent = CGFloat(min(6, max(0, p["depth"]?.intValue ?? 0))) * 18
 
         let outer = agentStack(.vertical, spacing: 0)
         outer.edgeInsets = NSEdgeInsets(top: 0, left: indent, bottom: 0, right: 0)
@@ -773,7 +773,9 @@ extension TspSurfaceView {
 
         // Line 1: glyph, name, badges, task, then stats on the right.
         let row = agentStack(.horizontal, spacing: 8)
-        row.addArrangedSubview(agentStatusGlyph(status))
+        let glyph = agentStatusGlyph(status)
+        row.addArrangedSubview(glyph)
+        row.setCustomSpacing(4, after: glyph)
         let name = agentLabel(p["name"]?.stringValue ?? "", sans: sans, size: 13, weight: .medium, color: TspPalette.fg, compression: 760)
         row.addArrangedSubview(name)
         if let kind = p["agent"]?.stringValue, !kind.isEmpty {
@@ -808,11 +810,11 @@ extension TspSurfaceView {
         rowBox.translatesAutoresizingMaskIntoConstraints = false
         rowBox.addSubview(row)
         NSLayoutConstraint.activate([
-            rowBox.heightAnchor.constraint(greaterThanOrEqualToConstant: 34),
+            rowBox.heightAnchor.constraint(greaterThanOrEqualToConstant: 26),
             row.leadingAnchor.constraint(equalTo: rowBox.leadingAnchor),
             row.trailingAnchor.constraint(equalTo: rowBox.trailingAnchor),
             row.centerYAnchor.constraint(equalTo: rowBox.centerYAnchor),
-            row.topAnchor.constraint(greaterThanOrEqualTo: rowBox.topAnchor, constant: 4),
+            row.topAnchor.constraint(greaterThanOrEqualTo: rowBox.topAnchor, constant: 2),
         ])
         let hover = p["hovercard"]?["p"]?["text"]?.textValue ?? (p["hovercard"]?["p"]?["spans"]).flatMap { $0.textValue }
         if let tip = hover ?? (taskPlain.isEmpty ? nil : taskPlain) {
@@ -821,19 +823,19 @@ extension TspSurfaceView {
         append(rowBox)
 
         if let line2 = buildAgentNow(node, status: status, sans: sans, nowMs: nowMs) {
-            append(askPadded(line2, NSEdgeInsets(top: -2, left: 22, bottom: 8, right: 0)))
+            append(askPadded(line2, NSEdgeInsets(top: -2, left: 18, bottom: 5, right: 0)))
         }
 
         if !collapsed {
             let kids = node.children.compactMap { doc.node($0) }.filter { hasVisibleContent($0, in: doc) }
             if !kids.isEmpty {
-                let stack = agentStack(.vertical, spacing: 8)
+                let stack = agentStack(.vertical, spacing: 5)
                 for child in kids {
                     let view = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
                     stack.addArrangedSubview(view)
                     pinVerticalChildWidth(view, node: child, to: stack)
                 }
-                append(agentGuided(stack, lineX: 7, contentInset: 22, top: 0, bottom: 10))
+                append(agentGuided(stack, lineX: 7, contentInset: 18, top: 0, bottom: 6))
             }
         }
         return outer
@@ -1020,7 +1022,7 @@ extension TspSurfaceView {
     }
 
     func buildChecklistFull(_ node: TspNode, phases: [TspChecklistPhaseModel], doc: TspDocument, sans: Bool) -> NSStackView {
-        let stack = agentStack(.vertical, spacing: 6)
+        let stack = agentStack(.vertical, spacing: 4)
         if phases.count == 1 && phases[0].titleText.isEmpty {
             appendChecklistItems(phases[0].items, to: stack, inset: 0, sans: sans)
             return stack
@@ -1049,7 +1051,7 @@ extension TspSurfaceView {
             }
             box.addSubview(header)
             NSLayoutConstraint.activate([
-                box.heightAnchor.constraint(greaterThanOrEqualToConstant: 26),
+                box.heightAnchor.constraint(greaterThanOrEqualToConstant: 22),
                 header.leadingAnchor.constraint(equalTo: box.leadingAnchor),
                 header.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor),
                 header.centerYAnchor.constraint(equalTo: box.centerYAnchor),
@@ -1145,7 +1147,7 @@ extension TspSurfaceView {
         }
         box.addSubview(header)
         NSLayoutConstraint.activate([
-            box.heightAnchor.constraint(greaterThanOrEqualToConstant: 24),
+            box.heightAnchor.constraint(greaterThanOrEqualToConstant: 20),
             header.leadingAnchor.constraint(equalTo: box.leadingAnchor),
             header.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor),
             header.centerYAnchor.constraint(equalTo: box.centerYAnchor),
@@ -1190,7 +1192,7 @@ extension TspSurfaceView {
         }
         pill.addSubview(row)
         NSLayoutConstraint.activate([
-            pill.heightAnchor.constraint(equalToConstant: inActivity ? 24 : 26),
+            pill.heightAnchor.constraint(equalToConstant: inActivity ? 20 : 22),
             row.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: inActivity ? 6 : 8),
             row.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: inActivity ? -6 : -10),
             row.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
@@ -1276,7 +1278,7 @@ extension TspSurfaceView {
 
     /// The activity line: the working row flexes on the left, the todo pill hugs its content on the right.
     func buildHudActivity(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
-        let row = agentStack(.horizontal, spacing: 12)
+        let row = agentStack(.horizontal, spacing: 8)
         let children = node.children.compactMap { doc.node($0) }.filter { hasVisibleContent($0, in: doc) }
         let hasStatus = children.contains { $0.role == "omp.hud.status" }
         if !hasStatus {
@@ -1297,13 +1299,13 @@ extension TspSurfaceView {
                 view.setContentHuggingPriority(.defaultHigh, for: .horizontal)
             }
         }
-        row.heightAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
+        row.heightAnchor.constraint(greaterThanOrEqualToConstant: 22).isActive = true
         return row
     }
 
     // MARK: - Job lines (`omp.hud.jobs`)
 
-    static let hudJobLineHeight: CGFloat = 22
+    static let hudJobLineHeight: CGFloat = 20
     /// The working row's spinner center from the dock's content edge: a hooked line's trunk drops
     /// from it, an unhooked line's dot sits in its column.
     static let hudJobTrunkX: CGFloat = 4.5
@@ -1332,7 +1334,7 @@ extension TspSurfaceView {
         return col
     }
 
-    /// One job line: `[hook] dot · name · tail … time`, a single 22pt line whose tail truncates first.
+    /// One job line: `[hook] dot · name · tail … time`, a single 20pt line whose tail truncates first.
     func buildHudJobLine(_ node: TspNode, last: Bool, doc: TspDocument, sans: Bool, nowMs: Double) -> NSView {
         let row = agentStack(.horizontal, spacing: 8)
         let children = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
@@ -1440,7 +1442,7 @@ extension TspSurfaceView {
             ? session.effectiveCollapsed(node: node, defaultValue: node.props["collapsed"]?.boolValue ?? false)
             : false
 
-        let stack = agentStack(.vertical, spacing: 4)
+        let stack = agentStack(.vertical, spacing: 2)
         let head = agentStack(.horizontal, spacing: 6)
         head.setClippingResistancePriority(.required, for: .horizontal)
         func italicLabel(_ attr: NSAttributedString) -> NSTextField {
@@ -1488,7 +1490,7 @@ extension TspSurfaceView {
             }
             box.addSubview(head)
             NSLayoutConstraint.activate([
-                box.heightAnchor.constraint(greaterThanOrEqualToConstant: 22),
+                box.heightAnchor.constraint(greaterThanOrEqualToConstant: 18),
                 head.leadingAnchor.constraint(equalTo: box.leadingAnchor),
                 head.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor),
                 head.centerYAnchor.constraint(equalTo: box.centerYAnchor),
@@ -1500,7 +1502,7 @@ extension TspSurfaceView {
 
         if !collapsed && !body.isEmpty {
             let current = isLastVisibleSibling(node, in: doc)
-            let bodyStack = agentStack(.vertical, spacing: 6)
+            let bodyStack = agentStack(.vertical, spacing: 4)
             var hasRail = false
             for child in body {
                 let view: NSView
@@ -1649,7 +1651,7 @@ extension TspSurfaceView {
                 let row = agentStack(.horizontal, spacing: 0)
                 row.alignment = .top
                 let gutter = TspStepGutterView(first: index == 0, last: newest, open: open)
-                let padded = askPadded(content, NSEdgeInsets(top: 0, left: 0, bottom: newest ? 0 : 6, right: 0))
+                let padded = askPadded(content, NSEdgeInsets(top: 0, left: 0, bottom: newest ? 0 : 4, right: 0))
                 row.addArrangedSubview(gutter)
                 row.addArrangedSubview(padded)
                 gutter.heightAnchor.constraint(equalTo: row.heightAnchor).isActive = true
@@ -1681,8 +1683,8 @@ extension TspSurfaceView {
         bar.layer?.backgroundColor = TspPalette.error.cgColor
         frame.addSubview(bar)
 
-        let stack = agentStack(.vertical, spacing: 10)
-        stack.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 12)
+        let stack = agentStack(.vertical, spacing: 6)
+        stack.edgeInsets = NSEdgeInsets(top: 7, left: 11, bottom: 7, right: 10)
         let headNode = sectionHeadNode(node, in: doc)
         let head = agentStack(.horizontal, spacing: 8)
         if let icon = agentSymbol("xmark.circle", size: 14, color: TspPalette.error) {
@@ -1698,7 +1700,7 @@ extension TspSurfaceView {
             head.addArrangedSubview(agentLabel(title, sans: sans, size: 13, weight: .medium, color: TspPalette.error))
         }
         stack.addArrangedSubview(head)
-        head.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -26).isActive = true
+        head.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -21).isActive = true
 
         let bodyNodes = node.children.filter { $0 != headNode?.id }
             .compactMap { doc.node($0) }
@@ -1707,7 +1709,7 @@ extension TspSurfaceView {
             let view = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
             let indented = askPadded(view, NSEdgeInsets(top: 0, left: 24, bottom: 0, right: 0))
             stack.addArrangedSubview(indented)
-            indented.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -26).isActive = true
+            indented.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -21).isActive = true
         }
 
         frame.addSubview(stack)
@@ -1790,10 +1792,10 @@ extension TspSurfaceView {
 
     /// An answer TTSR rewound: its prose recedes; the `↺ rewound` tag stays legible.
     func buildRewound(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
-        let stack = agentStack(node.kind == "row" ? .horizontal : .vertical, spacing: 6)
+        let stack = agentStack(node.kind == "row" ? .horizontal : .vertical, spacing: 4)
         // In place of an `omp.assistant` turn it keeps that turn's inset.
         if !isInsideAssistantTurn(node, in: doc) {
-            stack.edgeInsets = NSEdgeInsets(top: 2, left: 10, bottom: 0, right: 10)
+            stack.edgeInsets = NSEdgeInsets(top: 1, left: 8, bottom: 0, right: 8)
         }
         for child in node.children.compactMap({ doc.node($0) }) where hasVisibleContent(child, in: doc) {
             let view = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)

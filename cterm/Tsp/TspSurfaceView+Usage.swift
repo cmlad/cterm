@@ -978,20 +978,20 @@ extension TspSurfaceView {
             items = topChildren
         }
 
-        let hPad: CGFloat = 16
-        let vPad: CGFloat = 14
+        let hPad: CGFloat = 12
+        let vPad: CGFloat = 10
         let outer = NSStackView()
         outer.translatesAutoresizingMaskIntoConstraints = false
         outer.orientation = .vertical
         outer.alignment = .leading
-        outer.spacing = 12
+        outer.spacing = 8
         outer.edgeInsets = NSEdgeInsets(top: vPad, left: hPad, bottom: vPad, right: hPad)
 
         for item in items {
             if item.role == "omp.usage.body" {
                 let bodyView = buildStack(item, orientation: .vertical, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
                 if let bodyStack = bodyView as? NSStackView {
-                    bodyStack.spacing = 14
+                    bodyStack.spacing = 10
                 }
                 let scroll = TspUsageBodyScrollView()
                 scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -1164,7 +1164,7 @@ extension TspSurfaceView {
         wrap.translatesAutoresizingMaskIntoConstraints = false
         wrap.orientation = .vertical
         wrap.alignment = .leading
-        wrap.spacing = 8
+        wrap.spacing = 5
 
         let rule = NSView()
         rule.translatesAutoresizingMaskIntoConstraints = false

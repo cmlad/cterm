@@ -447,7 +447,7 @@ enum TspPalette {
         TspFont.monospacedDigitSystemFont(ofSize: size + sizeBump, weight: weight)
     }
 
-    static func bodyParagraphStyle(lineSpacing: CGFloat = 4.5) -> NSParagraphStyle {
+    static func bodyParagraphStyle(lineSpacing: CGFloat = 3.5) -> NSParagraphStyle {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = lineSpacing
         return style
