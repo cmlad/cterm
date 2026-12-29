@@ -1,12 +1,129 @@
 import AppKit
 
-// MARK: - Virtualized High-Performance Picker (`omp -r`, `/model`, `/resume`, autocomplete)
+// MARK: - Virtualized High-Performance Picker (`omp -r`, `/model`, `/resume`, `Alt+P`, autocomplete)
 
 @MainActor
 final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     enum Entry {
         case group(label: String, count: Int?)
-        case item(id: TspValue, item: TspValue, hasDetail: Bool)
+        case item(id: TspValue, item: TspValue, hasDetail: Bool, hasChips: Bool)
+    }
+
+    enum ScopeEntry {
+        case group(label: String)
+        case scope(id: String, item: TspValue)
+    }
+
+    struct ColumnDef: Equatable {
+        let id: String
+        let head: String
+        let format: String
+        let priority: Int
+
+        var isRightAligned: Bool {
+            id != "model" && format != "text"
+        }
+
+        var preferredWidth: CGFloat {
+            switch id {
+            case "int": return 30
+            case "speed": return 42
+            case "ctx": return 42
+            case "price": return 66
+            case "thinking": return 60
+            case "model": return 185
+            default:
+                switch format {
+                case "price": return 66
+                case "num": return 44
+                case "dim": return 60
+                default: return 100
+                }
+            }
+        }
+
+        var minWidth: CGFloat {
+            id == "model" ? 105 : preferredWidth
+        }
+
+        static func resolveVisible(
+            defs: [ColumnDef],
+            availableRowWidth: CGFloat,
+            minLeadingTitleWidth: CGFloat
+        ) -> [(def: ColumnDef, width: CGFloat)] {
+            guard !defs.isEmpty else { return [] }
+            let colGap: CGFloat = 8
+            let budget = max(0, availableRowWidth - minLeadingTitleWidth)
+            guard budget >= 30 else { return [] }
+
+            // Select columns by descending priority (ties broken by original order).
+            let ranked = defs.enumerated().sorted { lhs, rhs in
+                if lhs.element.priority != rhs.element.priority {
+                    return lhs.element.priority > rhs.element.priority
+                }
+                return lhs.offset < rhs.offset
+            }
+
+            var chosen: [Int: CGFloat] = [:]
+            var used: CGFloat = 0
+            for (idx, col) in ranked {
+                let gap = chosen.isEmpty ? 0 : colGap
+                let remaining = budget - used - gap
+                if remaining >= col.preferredWidth {
+                    chosen[idx] = col.preferredWidth
+                    used += gap + col.preferredWidth
+                } else if remaining >= col.minWidth {
+                    chosen[idx] = floor(remaining)
+                    used += gap + floor(remaining)
+                }
+            }
+
+            return defs.enumerated().compactMap { idx, col in
+                guard let w = chosen[idx] else { return nil }
+                return (col, w)
+            }
+        }
+
+        static func formatValue(_ val: TspValue, col: ColumnDef) -> String? {
+            if let s = val.stringValue {
+                return s.isEmpty ? nil : s
+            }
+            guard let n = val.numberValue, n.isFinite else { return nil }
+            if col.id == "ctx" || (col.format == "num" && n >= 1000) {
+                return formatCompactCount(n)
+            }
+            if n.rounded() == n {
+                return "\(Int(n))"
+            }
+            return String(format: "%.1f", n)
+        }
+
+        static func formatCompactCount(_ n: Double) -> String {
+            if n >= 1_000_000 {
+                // Exact binary megabytes (e.g. 1,048,576 -> 1M, 2,097,152 -> 2M).
+                let mib = n / 1_048_576.0
+                if abs(mib - mib.rounded()) < 0.01 {
+                    return "\(Int(mib.rounded()))M"
+                }
+                let m = n / 1_000_000.0
+                if abs(m - m.rounded()) < 0.05 {
+                    return "\(Int(m.rounded()))M"
+                }
+                return String(format: "%.1fM", m)
+            }
+            if n >= 1_000 {
+                // Common power-of-2 context windows (131072 -> 128k, 262144 -> 256k, etc.).
+                let kib = n / 1024.0
+                if kib >= 8, abs(kib - kib.rounded()) < 0.01 {
+                    let kInt = Int(kib.rounded())
+                    if kInt.nonzeroBitCount == 1 {
+                        return "\(kInt)k"
+                    }
+                }
+                return "\(Int((n / 1_000.0).rounded()))k"
+            }
+            return "\(Int(n.rounded()))"
+        }
     }
 
     var onFocusTerminal: (() -> Void)?
@@ -16,37 +133,60 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     private(set) var entries: [Entry] = []
     private var rowByItemId: [TspValue: Int] = [:]
+    private(set) var scopeEntries: [ScopeEntry] = []
+    private var scopeRowById: [String: Int] = [:]
     private var selectedVal: TspValue?
-    private var columns: [String] = []
+    private var currentIds: Set<String> = []
+    private var hitsByItemId: [String: [(Int, Int)]] = [:]
+    private var columnDefs: [ColumnDef] = []
+    private var hasColumnHeaders: Bool = false
+    private var focusZone: String? // "scopes" | "list" | "strip" | nil
+    private var activeScopeId: String?
     private var sans: Bool = true
     private var isScreen: Bool = false
     private var isCaretAnchored: Bool = false
     private var isSnug: Bool = false
+    private var isLargeSize: Bool = false
     private var rowInsetX: CGFloat = 16
     private var fitsContent = false
     private var isQuestion = false
     private var closeAction: String = "close"
 
+    var prefersLargeModal: Bool {
+        isLargeSize || (wantsScopesSidebar && wantsSidePreview)
+    }
+
     // Diff signatures so arrow-key navigation skips all view/table rebuilds (O(1) per keystroke).
     private var lastItemsProp: TspValue?
     private var lastOrderProp: TspValue?
-    private var lastColumnsProp: [String] = []
+    private var lastColumnDefs: [ColumnDef] = []
+    private var lastHitsProp: TspValue?
+    private var lastCurrentIds: Set<String> = []
     private var lastChipsSignature: String = ""
+    private var lastScopesProp: TspValue?
+    private var lastHeadActionsSignature: String = ""
     private var lastConfirmSignature: String = ""
+    private var lastStripItemsSignature: String = ""
+    private var lastStripSelected: String?
+    private var lastLevelSignature: String = ""
     private var lastActionsSignature: String = ""
     private var lastPreviewSignature: String = ""
     private var lastSans: Bool?
+    private var lastFocusZone: String?
 
     // Persistent view hierarchy (built once, updated in-place).
     private let headerStack = NSStackView()
     private let titleRow = NSStackView()
+    private let titleIconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
+    private let headActionsRow = NSStackView()
     /// A query-less sheet (a hook's question): the title wraps whole, the subtitle on its lines under it.
     private let questionLabel = NSTextField(wrappingLabelWithString: "")
     private let countLabel = NSTextField(labelWithString: "")
     private let closeBtn = TspInteractiveBox()
-    private let searchBox = FlippedView()
+    private let searchBox = TspInteractiveBox()
+    private let searchIconView = NSImageView()
     private let searchLabel = NSTextField(labelWithString: "")
     private let chipsScroll = NSScrollView()
     private let chipsRow = NSStackView()
@@ -57,7 +197,13 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private var confirmAction: String = "confirm"
     private let topDivider = NSView()
 
+    // Body: optional Scopes sidebar + Center (column header + virtualized table) + optional Side preview
     private let bodyView = FlippedView()
+    private let scopesScroll = NSScrollView()
+    private let scopesTableView = NSTableView()
+    private let scopesRule = NSView()
+    private let centerBox = FlippedView()
+    private let columnHeader = TspPickerColumnHeaderView()
     let tableScroll = NSScrollView()
     let tableView = NSTableView()
     private let emptyLabel = NSTextField(labelWithString: "")
@@ -66,17 +212,51 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let previewDoc = FlippedView()
     private let previewStack = NSStackView()
     private var bodyConstraints: [NSLayoutConstraint] = []
+    private var centerConstraints: [NSLayoutConstraint] = []
     private var rootConstraints: [NSLayoutConstraint] = []
+    private var wantsScopesSidebar = false
+    private var wantsSidePreview = false
+    private var showingScopesSidebar = false
     private var showingSidePreview = false
+    private var showingColumnHeader = false
+    private var showingStrip = false
+    private var showingLevel = false
     private var showingFooter = false
     /// `TspPalette.sizeBump` at the last `update`, reapplied when the table lazily builds rows.
     private var sizeBump = TspPalette.sizeBump
 
+    // Inline interactive Strip panel (Role assignment, Thinking level, New role / Compaction / Preset input)
+    private let stripDivider = NSView()
+    private let stripContainer = FlippedView()
+    private let stripHeaderRow = NSStackView()
+    private let stripPromptLabel = NSTextField(labelWithString: "")
+    private let stripHintLabel = NSTextField(labelWithString: "")
+    private let stripInputWell = FlippedView()
+    private let stripInputLabel = NSTextField(wrappingLabelWithString: "")
+    private let stripFlowScroll = NSScrollView()
+    private let stripFlowDoc = FlippedView()
+    private let stripFlow = TspFlowView(hSpacing: 6, vSpacing: 6)
+    private var stripFlowHeightConstraint: NSLayoutConstraint?
+    private var stripChipViews: [String: TspStripChipView] = [:]
+    private var stripIsInputMode = false
+    private var stripConstraints: [NSLayoutConstraint] = []
+
+    // Thinking level bar (`p.level` in `Alt+P`)
+    private let levelDivider = NSView()
+    private let levelBar = NSStackView()
+    private let levelIconView = NSImageView()
+    private let levelTitleLabel = NSTextField(labelWithString: "")
+    private let levelStepsRow = NSStackView()
+    private let levelKeysLabel = NSTextField(labelWithString: "")
+
+    // Wrapping footer action bar
     private let bottomDivider = NSView()
-    private let footerBar = NSStackView()
+    private let footerContainer = TspPickerFooterView()
 
     private static let rowCellId = NSUserInterfaceItemIdentifier("TspPickerRowCell")
     private static let groupCellId = NSUserInterfaceItemIdentifier("TspPickerGroupCell")
+    private static let scopeCellId = NSUserInterfaceItemIdentifier("TspPickerScopeCell")
+    private static let scopeGroupCellId = NSUserInterfaceItemIdentifier("TspPickerScopeGroupCell")
 
     override var isFlipped: Bool { true }
 
@@ -119,7 +299,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     private func setupViews() {
-        // Header
+        // MARK: Header
         headerStack.translatesAutoresizingMaskIntoConstraints = false
         headerStack.orientation = .vertical
         headerStack.alignment = .leading
@@ -135,10 +315,25 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         titleRow.spacing = 8
         titleRow.setClippingResistancePriority(.init(1), for: .horizontal)
 
+        titleIconView.translatesAutoresizingMaskIntoConstraints = false
+        titleIconView.imageScaling = .scaleProportionallyDown
+        titleIconView.isHidden = true
+        titleIconView.widthAnchor.constraint(equalToConstant: 15).isActive = true
+        titleIconView.heightAnchor.constraint(equalToConstant: 15).isActive = true
+
         configureLabel(titleLabel)
+        titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         configureLabel(subtitleLabel)
         configureLabel(countLabel)
         countLabel.setContentHuggingPriority(.required, for: .horizontal)
+        countLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+
+        headActionsRow.translatesAutoresizingMaskIntoConstraints = false
+        headActionsRow.orientation = .horizontal
+        headActionsRow.alignment = .centerY
+        headActionsRow.spacing = 6
+        headActionsRow.isHidden = true
+        headActionsRow.setContentHuggingPriority(.required, for: .horizontal)
 
         let titleSpacer = NSView()
         titleSpacer.translatesAutoresizingMaskIntoConstraints = false
@@ -161,6 +356,8 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         configureLabel(closeLbl)
         closeLbl.font = TspPalette.monoFont(size: 11)
         closeLbl.textColor = TspPalette.muted
+        closeLbl.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        closeLbl.setContentHuggingPriority(.required, for: .horizontal)
         closeBtn.addSubview(closeLbl)
         NSLayoutConstraint.activate([
             closeLbl.leadingAnchor.constraint(equalTo: closeBtn.leadingAnchor, constant: 6),
@@ -169,9 +366,11 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             closeLbl.bottomAnchor.constraint(equalTo: closeBtn.bottomAnchor, constant: -2),
         ])
 
+        titleRow.addArrangedSubview(titleIconView)
         titleRow.addArrangedSubview(titleLabel)
         titleRow.addArrangedSubview(subtitleLabel)
         titleRow.addArrangedSubview(titleSpacer)
+        titleRow.addArrangedSubview(headActionsRow)
         titleRow.addArrangedSubview(countLabel)
         titleRow.addArrangedSubview(closeBtn)
         headerStack.addArrangedSubview(titleRow)
@@ -194,10 +393,25 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         searchBox.layer?.cornerRadius = 6
         searchBox.layer?.borderWidth = 1
         searchBox.layer?.borderColor = TspPalette.border.cgColor
+        searchBox.onFocusTerminal = { [weak self] in self?.onFocusTerminal?() }
+        searchBox.onClick = { [weak self] _ in self?.onFocusTerminal?() }
+
+        searchIconView.translatesAutoresizingMaskIntoConstraints = false
+        searchIconView.imageScaling = .scaleProportionallyDown
+        if let img = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Search") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+            searchIconView.image = img.withSymbolConfiguration(cfg) ?? img
+            searchIconView.contentTintColor = TspPalette.dim
+        }
         configureLabel(searchLabel)
+        searchBox.addSubview(searchIconView)
         searchBox.addSubview(searchLabel)
         NSLayoutConstraint.activate([
-            searchLabel.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 10),
+            searchIconView.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 10),
+            searchIconView.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor),
+            searchIconView.widthAnchor.constraint(equalToConstant: 14),
+            searchIconView.heightAnchor.constraint(equalToConstant: 14),
+            searchLabel.leadingAnchor.constraint(equalTo: searchIconView.trailingAnchor, constant: 7),
             searchLabel.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor, constant: -10),
             searchLabel.topAnchor.constraint(equalTo: searchBox.topAnchor, constant: 6),
             searchLabel.bottomAnchor.constraint(equalTo: searchBox.bottomAnchor, constant: -6),
@@ -205,7 +419,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         headerStack.addArrangedSubview(searchBox)
         searchBox.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -32).isActive = true
 
-        // Tabs / scopes row wrapped in a borderless horizontal scroller so narrow popups never overflow.
+        // Tabs / scope chips row wrapped in a borderless horizontal scroller so narrow popups never overflow.
         chipsRow.translatesAutoresizingMaskIntoConstraints = false
         chipsRow.orientation = .horizontal
         chipsRow.alignment = .centerY
@@ -264,18 +478,43 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         confirmBox.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -32).isActive = true
 
         // Dividers
-        for div in [topDivider, bottomDivider, vertRule] {
+        for div in [topDivider, bottomDivider, vertRule, scopesRule, stripDivider, levelDivider] {
             div.translatesAutoresizingMaskIntoConstraints = false
             div.wantsLayer = true
             div.layer?.backgroundColor = TspPalette.borderMuted.cgColor
         }
         topDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
         bottomDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        stripDivider.heightAnchor.constraint(equalToConstant: 1.5).isActive = true
+        levelDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
-        // Body: virtualized NSTableView + optional side preview
+        // MARK: Body
         bodyView.translatesAutoresizingMaskIntoConstraints = false
         bodyView.setContentHuggingPriority(.init(1), for: .vertical)
         bodyView.setContentCompressionResistancePriority(.init(1), for: .vertical)
+
+        // Left Scopes Sidebar
+        TspOptionMenuStyle.configureTableView(scopesTableView, dataSource: self, delegate: self, target: self)
+        scopesTableView.action = #selector(handleScopeSingleClick)
+        scopesScroll.translatesAutoresizingMaskIntoConstraints = false
+        scopesScroll.drawsBackground = false
+        scopesScroll.hasVerticalScroller = true
+        scopesScroll.hasHorizontalScroller = false
+        scopesScroll.autohidesScrollers = true
+        scopesScroll.scrollerStyle = .overlay
+        scopesScroll.borderType = .noBorder
+        scopesScroll.contentInsets = NSEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
+        scopesScroll.automaticallyAdjustsContentInsets = false
+        scopesScroll.documentView = scopesTableView
+        scopesScroll.wantsLayer = true
+        scopesScroll.layer?.backgroundColor = NSColor(white: 1, alpha: 0.015).cgColor
+
+        // Center Column (Optional Column Header + Main Virtualized Table + Empty State)
+        centerBox.translatesAutoresizingMaskIntoConstraints = false
+        centerBox.setContentHuggingPriority(.init(1), for: .vertical)
+        centerBox.setContentCompressionResistancePriority(.init(1), for: .vertical)
+        columnHeader.translatesAutoresizingMaskIntoConstraints = false
+        columnHeader.isHidden = true
 
         TspOptionMenuStyle.configureTableView(tableView, dataSource: self, delegate: self, target: self)
         tableView.action = #selector(handleTableSingleClick)
@@ -297,6 +536,17 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         configureLabel(emptyLabel, wraps: true)
         emptyLabel.isHidden = true
 
+        centerBox.addSubview(columnHeader)
+        centerBox.addSubview(tableScroll)
+        centerBox.addSubview(emptyLabel)
+        NSLayoutConstraint.activate([
+            emptyLabel.leadingAnchor.constraint(equalTo: centerBox.leadingAnchor, constant: 16),
+            emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: centerBox.trailingAnchor, constant: -16),
+            emptyLabel.topAnchor.constraint(equalTo: centerBox.topAnchor, constant: 16),
+        ])
+        rebuildCenterLayout(showColumnHeader: false)
+
+        // Side Preview
         previewScroll.translatesAutoresizingMaskIntoConstraints = false
         previewScroll.drawsBackground = false
         previewScroll.hasVerticalScroller = true
@@ -308,7 +558,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         previewStack.translatesAutoresizingMaskIntoConstraints = false
         previewStack.orientation = .vertical
         previewStack.alignment = .leading
-        previewStack.spacing = 10
+        previewStack.spacing = 8
         previewStack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
         previewDoc.addSubview(previewStack)
         previewScroll.documentView = previewDoc
@@ -324,30 +574,144 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             previewStack.bottomAnchor.constraint(equalTo: previewDoc.bottomAnchor),
         ])
 
-        bodyView.addSubview(tableScroll)
-        bodyView.addSubview(emptyLabel)
+        bodyView.addSubview(centerBox)
+
+        // MARK: Strip Panel (`p.strip` — Role assignment, Thinking level, Text input)
+        stripContainer.translatesAutoresizingMaskIntoConstraints = false
+        stripContainer.wantsLayer = true
+        stripContainer.layer?.backgroundColor = NSColor(white: 1, alpha: 0.035).cgColor
+        stripContainer.setContentHuggingPriority(.required, for: .vertical)
+        stripContainer.setContentCompressionResistancePriority(.required, for: .vertical)
+        stripContainer.isHidden = true
+        stripDivider.isHidden = true
+
+        stripHeaderRow.translatesAutoresizingMaskIntoConstraints = false
+        stripHeaderRow.orientation = .horizontal
+        stripHeaderRow.alignment = .centerY
+        stripHeaderRow.spacing = 8
+        stripHeaderRow.setClippingResistancePriority(.init(1), for: .horizontal)
+
+        configureLabel(stripPromptLabel)
+        stripPromptLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        configureLabel(stripHintLabel)
+        stripHintLabel.setContentHuggingPriority(.required, for: .horizontal)
+        stripHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let stripSpacer = NSView()
+        stripSpacer.translatesAutoresizingMaskIntoConstraints = false
+        stripSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        stripSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        stripSpacer.heightAnchor.constraint(equalToConstant: 0).isActive = true
+
+        stripHeaderRow.addArrangedSubview(stripPromptLabel)
+        stripHeaderRow.addArrangedSubview(stripSpacer)
+        stripHeaderRow.addArrangedSubview(stripHintLabel)
+
+        stripInputWell.translatesAutoresizingMaskIntoConstraints = false
+        stripInputWell.wantsLayer = true
+        stripInputWell.layer?.backgroundColor = TspPalette.editorBg.cgColor
+        stripInputWell.layer?.cornerRadius = 6
+        stripInputWell.layer?.borderWidth = 1.5
+        stripInputWell.layer?.borderColor = TspPalette.accent.withAlphaComponent(0.75).cgColor
+        stripInputWell.isHidden = true
+        configureLabel(stripInputLabel, wraps: true)
+        stripInputWell.addSubview(stripInputLabel)
         NSLayoutConstraint.activate([
-            emptyLabel.leadingAnchor.constraint(equalTo: bodyView.leadingAnchor, constant: 16),
-            emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: bodyView.trailingAnchor, constant: -16),
-            emptyLabel.topAnchor.constraint(equalTo: bodyView.topAnchor, constant: 16),
+            stripInputLabel.leadingAnchor.constraint(equalTo: stripInputWell.leadingAnchor, constant: 10),
+            stripInputLabel.trailingAnchor.constraint(equalTo: stripInputWell.trailingAnchor, constant: -10),
+            stripInputLabel.topAnchor.constraint(equalTo: stripInputWell.topAnchor, constant: 7),
+            stripInputLabel.bottomAnchor.constraint(equalTo: stripInputWell.bottomAnchor, constant: -7),
         ])
 
-        // Footer action bar
-        footerBar.translatesAutoresizingMaskIntoConstraints = false
-        footerBar.orientation = .horizontal
-        footerBar.alignment = .centerY
-        footerBar.spacing = 8
-        footerBar.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
-        footerBar.setClippingResistancePriority(.init(1), for: .horizontal)
-        footerBar.setContentHuggingPriority(.required, for: .vertical)
+        stripFlowScroll.translatesAutoresizingMaskIntoConstraints = false
+        stripFlowScroll.drawsBackground = false
+        stripFlowScroll.borderType = .noBorder
+        stripFlowScroll.hasVerticalScroller = true
+        stripFlowScroll.hasHorizontalScroller = false
+        stripFlowScroll.autohidesScrollers = true
+        stripFlowScroll.scrollerStyle = .overlay
+        stripFlowDoc.translatesAutoresizingMaskIntoConstraints = false
+        stripFlow.translatesAutoresizingMaskIntoConstraints = false
+        stripFlowDoc.addSubview(stripFlow)
+        stripFlowScroll.documentView = stripFlowDoc
+        let sfClip = stripFlowScroll.contentView
+        let sfHeight = stripFlowScroll.heightAnchor.constraint(equalToConstant: 32)
+        sfHeight.priority = .init(999)
+        stripFlowHeightConstraint = sfHeight
+        NSLayoutConstraint.activate([
+            sfHeight,
+            stripFlowDoc.leadingAnchor.constraint(equalTo: sfClip.leadingAnchor),
+            stripFlowDoc.trailingAnchor.constraint(equalTo: sfClip.trailingAnchor),
+            stripFlowDoc.topAnchor.constraint(equalTo: sfClip.topAnchor),
+            stripFlowDoc.widthAnchor.constraint(equalTo: sfClip.widthAnchor),
+            stripFlow.leadingAnchor.constraint(equalTo: stripFlowDoc.leadingAnchor),
+            stripFlow.trailingAnchor.constraint(equalTo: stripFlowDoc.trailingAnchor),
+            stripFlow.topAnchor.constraint(equalTo: stripFlowDoc.topAnchor),
+            stripFlow.bottomAnchor.constraint(equalTo: stripFlowDoc.bottomAnchor),
+        ])
+
+        stripContainer.addSubview(stripHeaderRow)
+        stripContainer.addSubview(stripFlowScroll)
+        stripContainer.addSubview(stripInputWell)
+        rebuildStripLayout(isInputMode: false)
+
+        // MARK: Thinking Level Bar (`p.level` in `Alt+P`)
+        levelBar.translatesAutoresizingMaskIntoConstraints = false
+        levelBar.orientation = .horizontal
+        levelBar.alignment = .centerY
+        levelBar.spacing = 8
+        levelBar.edgeInsets = NSEdgeInsets(top: 7, left: 16, bottom: 7, right: 16)
+        levelBar.setClippingResistancePriority(.init(1), for: .horizontal)
+        levelBar.setContentHuggingPriority(.required, for: .vertical)
+        levelBar.isHidden = true
+        levelDivider.isHidden = true
+
+        levelIconView.translatesAutoresizingMaskIntoConstraints = false
+        levelIconView.imageScaling = .scaleProportionallyDown
+        levelIconView.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        levelIconView.heightAnchor.constraint(equalToConstant: 14).isActive = true
+
+        configureLabel(levelTitleLabel)
+        levelTitleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        levelTitleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+
+        levelStepsRow.translatesAutoresizingMaskIntoConstraints = false
+        levelStepsRow.orientation = .horizontal
+        levelStepsRow.alignment = .centerY
+        levelStepsRow.spacing = 4
+        levelStepsRow.setContentHuggingPriority(.required, for: .horizontal)
+
+        let levelSpacer = NSView()
+        levelSpacer.translatesAutoresizingMaskIntoConstraints = false
+        levelSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        levelSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        levelSpacer.heightAnchor.constraint(equalToConstant: 0).isActive = true
+
+        configureLabel(levelKeysLabel)
+        levelKeysLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        levelBar.addArrangedSubview(levelIconView)
+        levelBar.addArrangedSubview(levelTitleLabel)
+        levelBar.addArrangedSubview(levelStepsRow)
+        levelBar.addArrangedSubview(levelSpacer)
+        levelBar.addArrangedSubview(levelKeysLabel)
+
+        // MARK: Wrapping Footer Action Bar
+        footerContainer.translatesAutoresizingMaskIntoConstraints = false
+        footerContainer.setContentHuggingPriority(.required, for: .vertical)
+        footerContainer.setContentCompressionResistancePriority(.required, for: .vertical)
 
         addSubview(headerStack)
         addSubview(topDivider)
         addSubview(bodyView)
+        addSubview(stripDivider)
+        addSubview(stripContainer)
+        addSubview(levelDivider)
+        addSubview(levelBar)
         addSubview(bottomDivider)
-        addSubview(footerBar)
-        rebuildBodyLayout(showSidePreview: false)
-        rebuildRootLayout(showFooter: false)
+        addSubview(footerContainer)
+        rebuildBodyLayout(showScopes: false, showSidePreview: false)
+        rebuildRootLayout(showStrip: false, showLevel: false, showFooter: false)
     }
 
     override func layout() {
@@ -355,27 +719,142 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         if !questionLabel.isHidden, abs(questionLabel.preferredMaxLayoutWidth - questionWidth) > 0.5 {
             questionLabel.preferredMaxLayoutWidth = questionWidth
         }
+
+        // Responsive collapse of scopes rail / side preview on very narrow panes so nothing overflows.
+        let effScopes = wantsScopesSidebar && (bounds.width <= 1 || bounds.width >= 580)
+        let effPreview = wantsSidePreview && (bounds.width <= 1 || bounds.width >= (effScopes ? 720 : 540))
+        if effScopes != showingScopesSidebar || effPreview != showingSidePreview {
+            rebuildBodyLayout(showScopes: effScopes, showSidePreview: effPreview)
+        }
+
+        if showingStrip {
+            let stripAvailW = max(1, bounds.width - 32)
+            if stripIsInputMode {
+                let inputW = max(1, stripAvailW - 20)
+                if abs(stripInputLabel.preferredMaxLayoutWidth - inputW) > 0.5 {
+                    stripInputLabel.preferredMaxLayoutWidth = inputW
+                }
+            } else if let hc = stripFlowHeightConstraint {
+                let needed = ceil(stripFlow.height(forWidth: stripAvailW)) + 2
+                let clamped = min(132, max(28, needed))
+                if abs(hc.constant - clamped) > 0.5 {
+                    hc.constant = clamped
+                }
+                stripHintLabel.isHidden = stripAvailW < 420
+            }
+        }
+
         super.layout()
+
         let targetColW = max(1, tableScroll.contentView.bounds.width)
         if let col = tableView.tableColumns.first, abs(col.width - targetColW) > 0.5 {
             col.width = targetColW
         }
+        if showingScopesSidebar {
+            let scopeColW = max(1, scopesScroll.contentView.bounds.width)
+            if let col = scopesTableView.tableColumns.first, abs(col.width - scopeColW) > 0.5 {
+                col.width = scopeColW
+            }
+        }
     }
 
-    private func rebuildBodyLayout(showSidePreview: Bool) {
+    private func rebuildCenterLayout(showColumnHeader: Bool) {
+        NSLayoutConstraint.deactivate(centerConstraints)
+        centerConstraints.removeAll()
+        showingColumnHeader = showColumnHeader
+        columnHeader.isHidden = !showColumnHeader
+        if showColumnHeader {
+            centerConstraints = [
+                columnHeader.leadingAnchor.constraint(equalTo: centerBox.leadingAnchor),
+                columnHeader.trailingAnchor.constraint(equalTo: centerBox.trailingAnchor),
+                columnHeader.topAnchor.constraint(equalTo: centerBox.topAnchor),
+                columnHeader.heightAnchor.constraint(equalToConstant: 24),
+                tableScroll.leadingAnchor.constraint(equalTo: centerBox.leadingAnchor),
+                tableScroll.trailingAnchor.constraint(equalTo: centerBox.trailingAnchor),
+                tableScroll.topAnchor.constraint(equalTo: columnHeader.bottomAnchor),
+                tableScroll.bottomAnchor.constraint(equalTo: centerBox.bottomAnchor),
+            ]
+        } else {
+            centerConstraints = [
+                tableScroll.leadingAnchor.constraint(equalTo: centerBox.leadingAnchor),
+                tableScroll.trailingAnchor.constraint(equalTo: centerBox.trailingAnchor),
+                tableScroll.topAnchor.constraint(equalTo: centerBox.topAnchor),
+                tableScroll.bottomAnchor.constraint(equalTo: centerBox.bottomAnchor),
+            ]
+        }
+        NSLayoutConstraint.activate(centerConstraints)
+    }
+
+    private func rebuildStripLayout(isInputMode: Bool) {
+        NSLayoutConstraint.deactivate(stripConstraints)
+        stripConstraints.removeAll()
+        stripIsInputMode = isInputMode
+        stripHeaderRow.isHidden = isInputMode
+        stripFlowScroll.isHidden = isInputMode
+        stripInputWell.isHidden = !isInputMode
+        if isInputMode {
+            stripConstraints = [
+                stripInputWell.leadingAnchor.constraint(equalTo: stripContainer.leadingAnchor, constant: 16),
+                stripInputWell.trailingAnchor.constraint(equalTo: stripContainer.trailingAnchor, constant: -16),
+                stripInputWell.topAnchor.constraint(equalTo: stripContainer.topAnchor, constant: 10),
+                stripInputWell.bottomAnchor.constraint(equalTo: stripContainer.bottomAnchor, constant: -10),
+            ]
+        } else {
+            stripConstraints = [
+                stripHeaderRow.leadingAnchor.constraint(equalTo: stripContainer.leadingAnchor, constant: 16),
+                stripHeaderRow.trailingAnchor.constraint(equalTo: stripContainer.trailingAnchor, constant: -16),
+                stripHeaderRow.topAnchor.constraint(equalTo: stripContainer.topAnchor, constant: 10),
+                stripFlowScroll.leadingAnchor.constraint(equalTo: stripContainer.leadingAnchor, constant: 16),
+                stripFlowScroll.trailingAnchor.constraint(equalTo: stripContainer.trailingAnchor, constant: -16),
+                stripFlowScroll.topAnchor.constraint(equalTo: stripHeaderRow.bottomAnchor, constant: 8),
+                stripFlowScroll.bottomAnchor.constraint(equalTo: stripContainer.bottomAnchor, constant: -10),
+            ]
+        }
+        NSLayoutConstraint.activate(stripConstraints)
+    }
+
+    private func rebuildBodyLayout(showScopes: Bool, showSidePreview: Bool) {
         NSLayoutConstraint.deactivate(bodyConstraints)
         bodyConstraints.removeAll()
+        showingScopesSidebar = showScopes
         showingSidePreview = showSidePreview
+
+        if showScopes {
+            if scopesScroll.superview == nil { bodyView.addSubview(scopesScroll) }
+            if scopesRule.superview == nil { bodyView.addSubview(scopesRule) }
+            let scopesW = scopesScroll.widthAnchor.constraint(equalToConstant: 174)
+            scopesW.priority = .init(999)
+            bodyConstraints.append(contentsOf: [
+                scopesScroll.leadingAnchor.constraint(equalTo: bodyView.leadingAnchor),
+                scopesScroll.topAnchor.constraint(equalTo: bodyView.topAnchor),
+                scopesScroll.bottomAnchor.constraint(equalTo: bodyView.bottomAnchor),
+                scopesW,
+                scopesRule.leadingAnchor.constraint(equalTo: scopesScroll.trailingAnchor),
+                scopesRule.widthAnchor.constraint(equalToConstant: 1),
+                scopesRule.topAnchor.constraint(equalTo: bodyView.topAnchor),
+                scopesRule.bottomAnchor.constraint(equalTo: bodyView.bottomAnchor),
+                centerBox.leadingAnchor.constraint(equalTo: scopesRule.trailingAnchor),
+            ])
+        } else {
+            scopesScroll.removeFromSuperview()
+            scopesRule.removeFromSuperview()
+            bodyConstraints.append(centerBox.leadingAnchor.constraint(equalTo: bodyView.leadingAnchor))
+        }
+
+        bodyConstraints.append(contentsOf: [
+            centerBox.topAnchor.constraint(equalTo: bodyView.topAnchor),
+            centerBox.bottomAnchor.constraint(equalTo: bodyView.bottomAnchor),
+        ])
+
         if showSidePreview {
             if vertRule.superview == nil { bodyView.addSubview(vertRule) }
             if previewScroll.superview == nil { bodyView.addSubview(previewScroll) }
-            let pvWidth = previewScroll.widthAnchor.constraint(equalTo: bodyView.widthAnchor, multiplier: 0.38)
+            let multiplier: CGFloat = showScopes ? 0.30 : 0.36
+            let pvWidth = previewScroll.widthAnchor.constraint(equalTo: bodyView.widthAnchor, multiplier: multiplier)
             pvWidth.priority = .defaultHigh
-            bodyConstraints = [
-                tableScroll.leadingAnchor.constraint(equalTo: bodyView.leadingAnchor),
-                tableScroll.topAnchor.constraint(equalTo: bodyView.topAnchor),
-                tableScroll.bottomAnchor.constraint(equalTo: bodyView.bottomAnchor),
-                tableScroll.trailingAnchor.constraint(equalTo: vertRule.leadingAnchor),
+            let maxW: CGFloat = showScopes ? 345 : 370
+            bodyConstraints.append(contentsOf: [
+                centerBox.trailingAnchor.constraint(equalTo: vertRule.leadingAnchor),
                 vertRule.widthAnchor.constraint(equalToConstant: 1),
                 vertRule.topAnchor.constraint(equalTo: bodyView.topAnchor),
                 vertRule.bottomAnchor.constraint(equalTo: bodyView.bottomAnchor),
@@ -384,60 +863,82 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 previewScroll.topAnchor.constraint(equalTo: bodyView.topAnchor),
                 previewScroll.bottomAnchor.constraint(equalTo: bodyView.bottomAnchor),
                 pvWidth,
-                previewScroll.widthAnchor.constraint(lessThanOrEqualToConstant: 380),
-            ]
+                previewScroll.widthAnchor.constraint(lessThanOrEqualToConstant: maxW),
+            ])
         } else {
             vertRule.removeFromSuperview()
             previewScroll.removeFromSuperview()
-            bodyConstraints = [
-                tableScroll.leadingAnchor.constraint(equalTo: bodyView.leadingAnchor),
-                tableScroll.trailingAnchor.constraint(equalTo: bodyView.trailingAnchor),
-                tableScroll.topAnchor.constraint(equalTo: bodyView.topAnchor),
-                tableScroll.bottomAnchor.constraint(equalTo: bodyView.bottomAnchor),
-            ]
+            bodyConstraints.append(centerBox.trailingAnchor.constraint(equalTo: bodyView.trailingAnchor))
         }
         NSLayoutConstraint.activate(bodyConstraints)
     }
 
-    private func rebuildRootLayout(showFooter: Bool) {
+    private func rebuildRootLayout(showStrip: Bool, showLevel: Bool, showFooter: Bool) {
         NSLayoutConstraint.deactivate(rootConstraints)
         rootConstraints.removeAll()
+        showingStrip = showStrip
+        showingLevel = showLevel
         showingFooter = showFooter
+        stripDivider.isHidden = !showStrip
+        stripContainer.isHidden = !showStrip
+        levelDivider.isHidden = !showLevel
+        levelBar.isHidden = !showLevel
         bottomDivider.isHidden = !showFooter
-        footerBar.isHidden = !showFooter
+        footerContainer.isHidden = !showFooter
+
+        var cs: [NSLayoutConstraint] = [
+            headerStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            headerStack.topAnchor.constraint(equalTo: topAnchor),
+            topDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
+            topDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
+            topDivider.topAnchor.constraint(equalTo: headerStack.bottomAnchor),
+            bodyView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bodyView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bodyView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+        ]
+
+        // Chain bottom chrome from bottomAnchor upward to bodyView.bottomAnchor.
+        var lowerTopAnchor: NSLayoutYAxisAnchor = bottomAnchor
+
         if showFooter {
-            rootConstraints = [
-                headerStack.leadingAnchor.constraint(equalTo: leadingAnchor),
-                headerStack.trailingAnchor.constraint(equalTo: trailingAnchor),
-                headerStack.topAnchor.constraint(equalTo: topAnchor),
-                topDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
-                topDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
-                topDivider.topAnchor.constraint(equalTo: headerStack.bottomAnchor),
-                bodyView.leadingAnchor.constraint(equalTo: leadingAnchor),
-                bodyView.trailingAnchor.constraint(equalTo: trailingAnchor),
-                bodyView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
-                bodyView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor),
+            cs.append(contentsOf: [
+                footerContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
+                footerContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
+                footerContainer.bottomAnchor.constraint(equalTo: lowerTopAnchor),
                 bottomDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
                 bottomDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
-                bottomDivider.bottomAnchor.constraint(equalTo: footerBar.topAnchor),
-                footerBar.leadingAnchor.constraint(equalTo: leadingAnchor),
-                footerBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-                footerBar.bottomAnchor.constraint(equalTo: bottomAnchor),
-            ]
-        } else {
-            rootConstraints = [
-                headerStack.leadingAnchor.constraint(equalTo: leadingAnchor),
-                headerStack.trailingAnchor.constraint(equalTo: trailingAnchor),
-                headerStack.topAnchor.constraint(equalTo: topAnchor),
-                topDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
-                topDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
-                topDivider.topAnchor.constraint(equalTo: headerStack.bottomAnchor),
-                bodyView.leadingAnchor.constraint(equalTo: leadingAnchor),
-                bodyView.trailingAnchor.constraint(equalTo: trailingAnchor),
-                bodyView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
-                bodyView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            ]
+                bottomDivider.bottomAnchor.constraint(equalTo: footerContainer.topAnchor),
+            ])
+            lowerTopAnchor = bottomDivider.topAnchor
         }
+
+        if showLevel {
+            cs.append(contentsOf: [
+                levelBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+                levelBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+                levelBar.bottomAnchor.constraint(equalTo: lowerTopAnchor),
+                levelDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
+                levelDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
+                levelDivider.bottomAnchor.constraint(equalTo: levelBar.topAnchor),
+            ])
+            lowerTopAnchor = levelDivider.topAnchor
+        }
+
+        if showStrip {
+            cs.append(contentsOf: [
+                stripContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
+                stripContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
+                stripContainer.bottomAnchor.constraint(equalTo: lowerTopAnchor),
+                stripDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
+                stripDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
+                stripDivider.bottomAnchor.constraint(equalTo: stripContainer.topAnchor),
+            ])
+            lowerTopAnchor = stripDivider.topAnchor
+        }
+
+        cs.append(bodyView.bottomAnchor.constraint(equalTo: lowerTopAnchor))
+        rootConstraints = cs
         NSLayoutConstraint.activate(rootConstraints)
     }
 
@@ -452,13 +953,21 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         self.sans = sans
         self.closeAction = closeAction
         sizeBump = TspPalette.sizeBump
-        let newIsScreen = !surface.drawsInline || node.props["size"]?.stringValue == "screen"
+        let sizeProp = node.props["size"]?.stringValue
+        let newIsScreen = !surface.drawsInline || sizeProp == "screen"
         let newIsCaret = node.props["anchor"]?["caret"] != nil
         let newIsSnug = newIsCaret || (node.props["density"]?.stringValue == "snug")
         let snugChanged = (newIsSnug != isSnug)
         isScreen = newIsScreen
         isCaretAnchored = newIsCaret
         isSnug = newIsSnug
+        isLargeSize = (sizeProp == "lg")
+
+        let newFocusZone = node.props["focus"]?.stringValue
+        let focusChanged = (newFocusZone != lastFocusZone)
+        focusZone = newFocusZone
+        lastFocusZone = newFocusZone
+
         layer?.backgroundColor = (newIsScreen ? TspPalette.canvasBg : TspPalette.overlayBg).cgColor
         if newIsScreen {
             layer?.cornerRadius = 0
@@ -469,28 +978,71 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             layer?.borderColor = TspPalette.borderAccent.cgColor
         }
 
-        // 1. Header text (compact for caret-anchored popups like `@` mention picker)
+        // 1. Header text, icon, styled subtitle, and `head: true` action pills
         let title = node.props["title"]?.stringValue ?? ""
         titleLabel.isHidden = title.isEmpty
-        if !title.isEmpty && titleLabel.stringValue != title {
-            titleLabel.font = TspPalette.bodyFont(sans: sans, size: 15)
+        if !title.isEmpty && (titleLabel.stringValue != title || lastSans != sans) {
+            titleLabel.font = TspPalette.bodyFont(sans: sans, size: 15, weight: .medium)
             titleLabel.textColor = TspPalette.fg
             titleLabel.stringValue = title
         }
-        let subtitle = node.props["subtitle"]?.stringValue ?? ""
-        subtitleLabel.isHidden = subtitle.isEmpty
-        if !subtitle.isEmpty && subtitleLabel.stringValue != subtitle {
-            subtitleLabel.font = TspPalette.bodyFont(sans: sans, size: 13)
-            subtitleLabel.textColor = TspPalette.dim
-            subtitleLabel.stringValue = subtitle
+
+        if let iconName = node.props["icon"]?.stringValue,
+           !title.isEmpty,
+           let sym = TspPalette.symbolName(forIcon: iconName),
+           let img = NSImage(systemSymbolName: sym, accessibilityDescription: iconName) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+            titleIconView.image = img.withSymbolConfiguration(cfg) ?? img
+            titleIconView.contentTintColor = TspPalette.accent
+            titleIconView.isHidden = false
+        } else {
+            titleIconView.isHidden = true
         }
-        titleRow.isHidden = newIsCaret && title.isEmpty && subtitle.isEmpty
+
+        let subtitleProp = node.props["subtitle"]
+        let subtitlePlain = subtitleProp?.textValue ?? ""
+        subtitleLabel.isHidden = subtitlePlain.isEmpty
+        if !subtitlePlain.isEmpty {
+            if let spans = subtitleProp?.arrayValue, !spans.isEmpty {
+                let attr = TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: 13, baseColor: TspPalette.muted)
+                if subtitleLabel.attributedStringValue != attr {
+                    subtitleLabel.attributedStringValue = attr
+                }
+            } else if subtitleLabel.stringValue != subtitlePlain || lastSans != sans {
+                subtitleLabel.font = TspPalette.bodyFont(sans: sans, size: 13)
+                subtitleLabel.textColor = TspPalette.dim
+                subtitleLabel.stringValue = subtitlePlain
+            }
+        }
+
+        let actionDefs = node.props["actions"]?.arrayValue ?? []
+        let headActions = actionDefs.filter { $0["head"]?.boolValue == true }
+        let footerActions = actionDefs.filter { $0["head"]?.boolValue != true }
+        let headSig = "\(headActions)|\(sans)"
+        if headSig != lastHeadActionsSignature {
+            lastHeadActionsSignature = headSig
+            headActionsRow.arrangedSubviews.forEach {
+                headActionsRow.removeArrangedSubview($0)
+                $0.removeFromSuperview()
+            }
+            headActionsRow.isHidden = headActions.isEmpty
+            for act in headActions {
+                if let p = makeActionPill(act, sans: sans) {
+                    headActionsRow.addArrangedSubview(p)
+                }
+            }
+        }
+
+        titleRow.isHidden = newIsCaret && title.isEmpty && subtitlePlain.isEmpty && headActions.isEmpty
+
+        let previewProp = node.props["preview"]?.stringValue
+        let hasPreviewProp = (previewProp == "side" || previewProp == "aside")
 
         // No `query` (as opposed to an empty one): nothing to search, the head is the question.
-        isQuestion = !newIsCaret && !newIsScreen && node.props["query"]?.stringValue == nil
-            && (node.props["size"]?.stringValue ?? "md") == "md"
-            && node.props["preview"]?.stringValue != "side"
-            && !(title.isEmpty && subtitle.isEmpty)
+        isQuestion = !newIsCaret && !newIsScreen && node.props["query"] == nil
+            && (sizeProp ?? "md") == "md"
+            && !hasPreviewProp
+            && !(title.isEmpty && subtitlePlain.isEmpty)
         questionLabel.isHidden = !isQuestion
         if isQuestion {
             titleRow.isHidden = true
@@ -498,11 +1050,11 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 .font: TspPalette.bodyFont(sans: sans, size: 15, weight: .medium),
                 .foregroundColor: TspPalette.fg,
             ])
-            if !subtitle.isEmpty {
+            if !subtitlePlain.isEmpty {
                 let para = NSMutableParagraphStyle()
                 para.paragraphSpacingBefore = 4
                 para.lineSpacing = 2
-                text.append(NSAttributedString(string: (title.isEmpty ? "" : "\n") + subtitle, attributes: [
+                text.append(NSAttributedString(string: (title.isEmpty ? "" : "\n") + subtitlePlain, attributes: [
                     .font: TspPalette.bodyFont(sans: sans, size: 13),
                     .foregroundColor: TspPalette.muted,
                     .paragraphStyle: para,
@@ -524,74 +1076,155 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             countLabel.stringValue = countText
         }
 
+        // Search box with live cursor caret
         let searchMode = node.props["search"]?.stringValue
         let hideSearchBox = (searchMode == "none") || (newIsCaret && searchMode == "bar") || isQuestion
         searchBox.isHidden = hideSearchBox
         if !hideSearchBox {
             let query = node.props["query"]?.stringValue ?? ""
             let placeholder = node.props["placeholder"]?.stringValue ?? "Search…"
-            let searchText = query.isEmpty ? placeholder : query
-            let searchColor = query.isEmpty ? TspPalette.dim : TspPalette.fg
-            if searchLabel.stringValue != searchText || searchLabel.textColor != searchColor || lastSans != sans {
-                searchLabel.font = TspPalette.bodyFont(sans: sans, size: 13.5)
-                searchLabel.textColor = searchColor
-                searchLabel.stringValue = searchText
+            let cursorIdx = node.props["cursor"]?.intValue ?? query.count
+            let isSearching = !query.isEmpty
+            searchBox.layer?.borderColor = (isSearching ? TspPalette.accent.withAlphaComponent(0.65) : TspPalette.border).cgColor
+            searchIconView.contentTintColor = isSearching ? TspPalette.accent : TspPalette.dim
+
+            let font = TspPalette.bodyFont(sans: sans, size: 13.5)
+            let attr = NSMutableAttributedString()
+            if query.isEmpty {
+                attr.append(NSAttributedString(string: placeholder, attributes: [
+                    .font: font,
+                    .foregroundColor: TspPalette.dim,
+                ]))
+            } else {
+                let chars = Array(query)
+                let clamped = max(0, min(chars.count, cursorIdx))
+                let head = String(chars[..<clamped])
+                let tail = String(chars[clamped...])
+                if !head.isEmpty {
+                    attr.append(NSAttributedString(string: head, attributes: [
+                        .font: font,
+                        .foregroundColor: TspPalette.fg,
+                    ]))
+                }
+                if newFocusZone != "strip" && newFocusZone != "scopes" {
+                    attr.append(NSAttributedString(string: "▏", attributes: [
+                        .font: font,
+                        .foregroundColor: TspPalette.link,
+                    ]))
+                }
+                if !tail.isEmpty {
+                    attr.append(NSAttributedString(string: tail, attributes: [
+                        .font: font,
+                        .foregroundColor: TspPalette.fg,
+                    ]))
+                }
+            }
+            if searchLabel.attributedStringValue != attr {
+                searchLabel.attributedStringValue = attr
             }
         }
 
-        // 2. Tabs / scopes chips (rebuild only when changed)
+        // 2. Scopes sidebar vs Tabs/Scope horizontal chips
         let tabItems = node.props["tabs"]?.arrayValue ?? []
         let scopeItems = node.props["scopes"]?.arrayValue ?? []
-        let chipsSig = "\(tabItems)|\(scopeItems)|\(String(describing: node.props["tab"]))|\(String(describing: node.props["scope"]))|\(sans)"
+        let newScopeId = node.props["scope"]?.stringValue
+        let hasGroupedScopes = scopeItems.contains { $0["group"] != nil }
+        wantsScopesSidebar = !scopeItems.isEmpty
+            && (!tabItems.isEmpty || hasGroupedScopes)
+            && !newIsCaret
+            && !isQuestion
+
+        // Rebuild scopes sidebar data when scopes or active scope or focus changes
+        let oldScopeId = activeScopeId
+        activeScopeId = newScopeId
+        if wantsScopesSidebar {
+            let scopesDataChanged = (node.props["scopes"] != lastScopesProp) || (lastSans != sans)
+            if scopesDataChanged {
+                lastScopesProp = node.props["scopes"]
+                rebuildScopeEntries(scopeItems)
+                scopesTableView.reloadData()
+                if let newScopeId, let row = scopeRowById[newScopeId] {
+                    scopesTableView.scrollRowToVisible(row <= 2 ? 0 : row)
+                }
+            } else if oldScopeId != newScopeId || focusChanged {
+                let scopesFocused = (newFocusZone == "scopes")
+                if let oldScopeId, let oldRow = scopeRowById[oldScopeId],
+                   let oldCell = scopesTableView.view(atColumn: 0, row: oldRow, makeIfNecessary: false) as? TspPickerScopeCell {
+                    oldCell.setActive(oldScopeId == newScopeId, focused: scopesFocused)
+                }
+                if let newScopeId, let newRow = scopeRowById[newScopeId] {
+                    if let newCell = scopesTableView.view(atColumn: 0, row: newRow, makeIfNecessary: false) as? TspPickerScopeCell {
+                        newCell.setActive(true, focused: scopesFocused)
+                    }
+                    if oldScopeId != newScopeId {
+                        scopesTableView.scrollRowToVisible(newRow <= 2 ? 0 : newRow)
+                    }
+                }
+            }
+            scopesRule.layer?.backgroundColor = (newFocusZone == "scopes"
+                ? TspPalette.link.withAlphaComponent(0.55)
+                : TspPalette.borderMuted).cgColor
+        } else {
+            lastScopesProp = nil
+            scopeEntries = []
+            scopeRowById = [:]
+        }
+
+        // Horizontal chips bar: shows `tabs` when present, else `scopes` when sidebar is not used (e.g. Alt+P, @ mentions).
+        let showChipsTabs = !tabItems.isEmpty
+        let showChipsScopes = !showChipsTabs && !wantsScopesSidebar && !scopeItems.isEmpty
+        let chipsSig = "\(showChipsTabs ? tabItems : (showChipsScopes ? scopeItems : []))|\(String(describing: node.props["tab"]))|\(String(describing: node.props["scope"]))|\(sans)"
         if chipsSig != lastChipsSignature {
             lastChipsSignature = chipsSig
             chipsRow.arrangedSubviews.forEach {
                 chipsRow.removeArrangedSubview($0)
                 $0.removeFromSuperview()
             }
-            if tabItems.isEmpty && scopeItems.isEmpty {
+            if !showChipsTabs && !showChipsScopes {
                 chipsScroll.isHidden = true
             } else {
                 chipsScroll.isHidden = false
-                let isTabs = !tabItems.isEmpty
-                let source = isTabs ? tabItems : Array(scopeItems.prefix(12))
-                let activeVal = isTabs ? node.props["tab"] : node.props["scope"]
-                let actKey = isTabs ? "tab" : "scope"
+                let source = showChipsTabs ? tabItems : scopeItems
+                let activeVal = showChipsTabs ? node.props["tab"]?.stringValue : newScopeId
+                let actKey = showChipsTabs ? "tab" : "scope"
+
+                // In compact provider rails (like Alt+P), `scope == "all"` isn't listed in `scopes`:
+                // add a leading "All" pill so mouse users can always clear a provider filter.
+                if showChipsScopes, !source.contains(where: { $0["id"]?.stringValue == "all" }) {
+                    let isAllActive = (activeVal == nil || activeVal == "all")
+                    chipsRow.addArrangedSubview(makeChipPill(
+                        label: "All",
+                        count: nil,
+                        markSeed: nil,
+                        markText: nil,
+                        isActive: isAllActive,
+                        sans: sans,
+                        action: "scope=all"
+                    ))
+                }
+
                 for item in source {
                     guard let idStr = item["id"]?.stringValue else { continue }
                     let label = item["label"]?.stringValue ?? idStr
                     let count = item["count"]?.intValue
-                    let titleText = count.map { "\(label) \($0)" } ?? label
-                    let isActive = (activeVal?.stringValue == idStr)
-                    let chip = TspInteractiveBox()
-                    chip.translatesAutoresizingMaskIntoConstraints = false
-                    chip.wantsLayer = true
-                    chip.layer?.cornerRadius = 5
-                    chip.layer?.backgroundColor = (isActive ? TspPalette.selectedBg : TspPalette.pillBg).cgColor
-                    chip.layer?.borderWidth = 1
-                    chip.layer?.borderColor = (isActive ? TspPalette.borderAccent : TspPalette.borderMuted).cgColor
-                    chip.onFocusTerminal = { [weak self] in self?.onFocusTerminal?() }
-                    chip.onClick = { [weak self] _ in
-                        self?.onAction?("\(actKey)=\(idStr)")
-                    }
-                    let chipLbl = NSTextField(labelWithString: titleText)
-                    configureLabel(chipLbl)
-                    chipLbl.font = TspPalette.bodyFont(sans: sans, size: 11.5, weight: isActive ? .medium : .regular)
-                    chipLbl.textColor = isActive ? TspPalette.fg : TspPalette.muted
-                    chip.addSubview(chipLbl)
-                    NSLayoutConstraint.activate([
-                        chipLbl.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 7),
-                        chipLbl.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -7),
-                        chipLbl.topAnchor.constraint(equalTo: chip.topAnchor, constant: 3),
-                        chipLbl.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -3),
-                    ])
-                    chipsRow.addArrangedSubview(chip)
+                    let isActive = (activeVal == idStr)
+                    let markObj = item["mark"]?.objectValue
+                    chipsRow.addArrangedSubview(makeChipPill(
+                        label: label,
+                        count: count,
+                        markSeed: markObj?["seed"]?.stringValue,
+                        markText: markObj?["text"]?.stringValue,
+                        isActive: isActive,
+                        sans: sans,
+                        action: "\(actKey)=\(idStr)"
+                    ))
                 }
                 chipsRow.layoutSubtreeIfNeeded()
                 let fit = chipsRow.fittingSize
                 chipsRow.frame = NSRect(x: 0, y: 0, width: max(1, fit.width), height: 26)
             }
         }
+
         // 3. Inline confirm banner (e.g. Delete session confirmation in `omp -r`)
         let confirmObj = node.props["confirm"]?.objectValue
         let confirmSig = "\(String(describing: confirmObj))|\(sans)"
@@ -618,81 +1251,174 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             ? NSEdgeInsets()
             : (newIsCaret ? NSEdgeInsets(top: 8, left: 10, bottom: 7, right: 10) : NSEdgeInsets(top: 12, left: 16, bottom: 10, right: 16))
         let newRowInsetX: CGFloat = !newIsCaret
-            ? 16
+            ? 12
             : (anyHeaderVisible ? 10 : TspOptionMenuStyle.rowInsetX)
         let rowInsetChanged = (newRowInsetX != rowInsetX)
         rowInsetX = newRowInsetX
 
-        // 4. Footer actions (rebuild only when changed)
-        let actionDefs = node.props["actions"]?.arrayValue ?? []
-        let actionsSig = "\(actionDefs)|\(sans)"
+        // 4. Interactive Strip Panel (`p.strip` — Role assignment, Thinking level, Text input)
+        let stripObj = node.props["strip"]?.objectValue
+        let showStrip = (stripObj != nil)
+        if let stripObj {
+            let stripItems = stripObj["items"]?.arrayValue ?? []
+            let stripLabelVal = stripObj["label"]
+            let stripSelected = stripObj["selected"]?.stringValue
+            let isInput = stripItems.isEmpty
+            let stripFocused = (newFocusZone == "strip")
+            stripDivider.layer?.backgroundColor = (stripFocused ? TspPalette.link : TspPalette.borderMuted).cgColor
+
+            if isInput != stripIsInputMode {
+                rebuildStripLayout(isInputMode: isInput)
+            }
+
+            let itemsSig = "\(String(describing: stripLabelVal))|\(stripItems)|\(sans)"
+            if itemsSig != lastStripItemsSignature {
+                lastStripItemsSignature = itemsSig
+                lastStripSelected = stripSelected
+
+                let promptAttr = Self.attributedStripLabel(stripLabelVal, sans: sans, size: isInput ? 13 : 13)
+                if isInput {
+                    stripInputLabel.attributedStringValue = promptAttr
+                    stripFlow.clear()
+                    stripChipViews.removeAll()
+                } else {
+                    stripPromptLabel.attributedStringValue = promptAttr
+                    stripHintLabel.font = TspPalette.bodyFont(sans: sans, size: 11)
+                    stripHintLabel.textColor = TspPalette.dim
+                    stripHintLabel.stringValue = "← → choose · enter apply · esc cancel"
+
+                    stripFlow.clear()
+                    stripChipViews.removeAll(keepingCapacity: true)
+                    for item in stripItems {
+                        guard let itemId = item["id"]?.stringValue,
+                              let label = item["label"]?.stringValue else { continue }
+                        let isOn = item["on"]?.boolValue == true
+                        let dotTone = item["dot"]?.stringValue
+                        let isSel = (stripSelected == itemId)
+                        let chip = TspStripChipView(
+                            label: label,
+                            dotTone: dotTone,
+                            isOn: isOn,
+                            isSelected: isSel,
+                            sans: sans
+                        )
+                        chip.box.onFocusTerminal = { [weak self] in self?.onFocusTerminal?() }
+                        chip.box.onClick = { [weak self] _ in
+                            self?.onAction?("strip=\(itemId)")
+                        }
+                        stripFlow.addItem(chip.box)
+                        stripChipViews[itemId] = chip
+                    }
+                    needsLayout = true
+                }
+            } else if stripSelected != lastStripSelected {
+                // O(1) Left/Right arrow fast path in strip!
+                if let oldSel = lastStripSelected, let oldChip = stripChipViews[oldSel] {
+                    oldChip.setSelected(false)
+                }
+                if let newSel = stripSelected, let newChip = stripChipViews[newSel] {
+                    newChip.setSelected(true)
+                    stripFlow.scrollToVisible(newChip.box.frame)
+                }
+                lastStripSelected = stripSelected
+            }
+        } else {
+            lastStripItemsSignature = ""
+            lastStripSelected = nil
+            stripChipViews.removeAll()
+        }
+
+        // 5. Thinking Level Bar (`p.level` in `Alt+P`)
+        let levelObj = node.props["level"]?.objectValue
+        let showLevel = (levelObj != nil) && !showStrip
+        if showLevel, let levelObj {
+            let levelSig = "\(levelObj)|\(sans)"
+            if levelSig != lastLevelSignature {
+                lastLevelSignature = levelSig
+                let iconName = levelObj["icon"]?.stringValue ?? "brain"
+                if let sym = TspPalette.symbolName(forIcon: iconName),
+                   let img = NSImage(systemSymbolName: sym, accessibilityDescription: iconName) {
+                    let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .regular)
+                    levelIconView.image = img.withSymbolConfiguration(cfg) ?? img
+                    levelIconView.contentTintColor = TspPalette.muted
+                    levelIconView.isHidden = false
+                } else {
+                    levelIconView.isHidden = true
+                }
+                let lblText = levelObj["label"]?.stringValue ?? "Thinking"
+                levelTitleLabel.font = TspPalette.bodyFont(sans: sans, size: 12, weight: .medium)
+                levelTitleLabel.textColor = TspPalette.muted
+                levelTitleLabel.stringValue = lblText
+
+                let activeVal = levelObj["value"]?.stringValue
+                levelStepsRow.arrangedSubviews.forEach {
+                    levelStepsRow.removeArrangedSubview($0)
+                    $0.removeFromSuperview()
+                }
+                for step in levelObj["steps"]?.arrayValue ?? [] {
+                    guard let stepId = step["id"]?.stringValue,
+                          let stepLabel = step["label"]?.stringValue else { continue }
+                    let isSel = (stepId == activeVal)
+                    let dotTone = Self.thinkingTone(forStepId: stepId)
+                    let pill = TspStripChipView(
+                        label: stepLabel,
+                        dotTone: dotTone,
+                        isOn: isSel,
+                        isSelected: isSel,
+                        sans: sans
+                    )
+                    pill.box.onFocusTerminal = { [weak self] in self?.onFocusTerminal?() }
+                    pill.box.onClick = { [weak self] _ in
+                        self?.onAction?("level=\(stepId)")
+                    }
+                    levelStepsRow.addArrangedSubview(pill.box)
+                }
+
+                let keys = levelObj["keys"]?.arrayValue?.compactMap(\.stringValue) ?? []
+                let hint = keys.isEmpty ? "" : Self.formatKeyGlyphs(keys)
+                levelKeysLabel.isHidden = hint.isEmpty
+                if !hint.isEmpty {
+                    levelKeysLabel.font = TspPalette.monoFont(size: 11)
+                    levelKeysLabel.textColor = TspPalette.dim
+                    levelKeysLabel.stringValue = hint
+                }
+            }
+        } else {
+            lastLevelSignature = ""
+        }
+
+        // 6. Wrapping Footer Actions
+        let showFooter = !footerActions.isEmpty
+        let actionsSig = "\(footerActions)|\(sans)"
         if actionsSig != lastActionsSignature {
             lastActionsSignature = actionsSig
-            footerBar.arrangedSubviews.forEach {
-                footerBar.removeArrangedSubview($0)
-                $0.removeFromSuperview()
-            }
-            let showFooter = !actionDefs.isEmpty
-            if showFooter != showingFooter {
-                rebuildRootLayout(showFooter: showFooter)
-            }
             if showFooter {
-                let leadingActs = actionDefs.filter { $0["end"]?.boolValue != true }
-                let trailingActs = actionDefs.filter { $0["end"]?.boolValue == true }
-                func makePill(_ act: TspValue) -> NSView? {
-                    guard let actId = act["id"]?.stringValue,
-                          let label = act["label"]?.stringValue else { return nil }
-                    let isPrimary = act["primary"]?.boolValue == true
-                    let keys = (act["keys"]?.arrayValue?.compactMap(\.stringValue) ?? []).joined(separator: " ")
-                    let text = keys.isEmpty ? label : "\(label)  \(keys)"
-                    let pill = TspInteractiveBox()
-                    pill.translatesAutoresizingMaskIntoConstraints = false
-                    pill.wantsLayer = true
-                    pill.layer?.cornerRadius = 5
-                    pill.layer?.backgroundColor = (isPrimary ? TspPalette.selectedBg : TspPalette.pillBg).cgColor
-                    pill.layer?.borderWidth = 1
-                    pill.layer?.borderColor = (isPrimary ? TspPalette.borderAccent : TspPalette.borderMuted).cgColor
-                    pill.onFocusTerminal = { [weak self] in self?.onFocusTerminal?() }
-                    pill.onClick = { [weak self] _ in
-                        self?.onAction?(actId)
-                    }
-                    let lbl = NSTextField(labelWithString: text)
-                    configureLabel(lbl)
-                    lbl.font = TspPalette.bodyFont(sans: sans, size: 12)
-                    lbl.textColor = isPrimary ? TspPalette.fg : TspPalette.muted
-                    pill.addSubview(lbl)
-                    NSLayoutConstraint.activate([
-                        lbl.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 8),
-                        lbl.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8),
-                        lbl.topAnchor.constraint(equalTo: pill.topAnchor, constant: 3),
-                        lbl.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -3),
-                    ])
-                    return pill
-                }
-                for act in leadingActs {
-                    if let p = makePill(act) { footerBar.addArrangedSubview(p) }
-                }
-                let spacer = NSView()
-                spacer.translatesAutoresizingMaskIntoConstraints = false
-                spacer.setContentHuggingPriority(.init(1), for: .horizontal)
-                spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-                spacer.heightAnchor.constraint(equalToConstant: 0).isActive = true
-                footerBar.addArrangedSubview(spacer)
-                for act in trailingActs {
-                    if let p = makePill(act) { footerBar.addArrangedSubview(p) }
-                }
+                let leadingActs = footerActions.filter { $0["end"]?.boolValue != true }
+                let trailingActs = footerActions.filter { $0["end"]?.boolValue == true }
+                let leadingViews = leadingActs.compactMap { makeActionPill($0, sans: sans) }
+                let trailingViews = trailingActs.compactMap { makeActionPill($0, sans: sans) }
+                footerContainer.configure(leading: leadingViews, trailing: trailingViews)
+            } else {
+                footerContainer.configure(leading: [], trailing: [])
             }
         }
 
-        // 5. Optional side preview pane (rebuild only when preview children change)
-        let previewChildren = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
-        let showSidePreview = (node.props["preview"]?.stringValue == "side") && !previewChildren.isEmpty
-        if showSidePreview != showingSidePreview {
-            rebuildBodyLayout(showSidePreview: showSidePreview)
+        if showStrip != showingStrip || showLevel != showingLevel || showFooter != showingFooter {
+            rebuildRootLayout(showStrip: showStrip, showLevel: showLevel, showFooter: showFooter)
         }
-        fitsContent = !newIsScreen && !newIsCaret && !showSidePreview
-            && (node.props["size"]?.stringValue ?? "md") == "md"
-        if showSidePreview {
+
+        // 7. Side preview pane (`preview: "side"` or `"aside"`)
+        let previewChildren = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
+        wantsSidePreview = hasPreviewProp && !previewChildren.isEmpty
+        let effScopes = wantsScopesSidebar && (bounds.width <= 1 || bounds.width >= 580)
+        let effPreview = wantsSidePreview && (bounds.width <= 1 || bounds.width >= (effScopes ? 720 : 540))
+        if effScopes != showingScopesSidebar || effPreview != showingSidePreview {
+            rebuildBodyLayout(showScopes: effScopes, showSidePreview: effPreview)
+        }
+        fitsContent = !newIsScreen && !newIsCaret && !wantsSidePreview && !wantsScopesSidebar
+            && !showStrip && !showLevel
+            && (sizeProp ?? "md") == "md"
+        if wantsSidePreview {
             let pvSig = previewChildren.map { "\($0.id):\($0.subtreeVersion)" }.joined(separator: ",")
             if pvSig != lastPreviewSignature {
                 lastPreviewSignature = pvSig
@@ -710,14 +1436,43 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             lastPreviewSignature = ""
         }
 
-        // 6. Virtualized item list — O(1) selection-only fast path vs reloadData on list changes
+        // 8. Column definitions & Column header bar
+        let newColDefs: [ColumnDef] = (node.props["columns"]?.arrayValue ?? []).compactMap { col in
+            guard let id = col["id"]?.stringValue else { return nil }
+            return ColumnDef(
+                id: id,
+                head: col["head"]?.stringValue ?? "",
+                format: col["format"]?.stringValue ?? "",
+                priority: col["priority"]?.intValue ?? 0
+            )
+        }
+        let newHasHeaders = newColDefs.contains { !$0.head.isEmpty }
+        if newHasHeaders != showingColumnHeader {
+            rebuildCenterLayout(showColumnHeader: newHasHeaders)
+        }
+        if newHasHeaders {
+            let primaryHead = (newScopeId == "roles") ? "Role" : "Model"
+            columnHeader.configure(
+                primaryHead: primaryHead,
+                columns: newColDefs,
+                sans: sans,
+                insetX: rowInsetX,
+                listFocused: (newFocusZone == nil || newFocusZone == "list")
+            )
+        }
+
+        // 9. Virtualized item list — O(1) selection-only fast path vs reloadData on list changes
         let orderProp = node.props["order"]
-        let newColumns = (node.props["columns"]?.arrayValue ?? []).compactMap { $0["id"]?.stringValue }
         let newSelected = node.props["selected"]
         let stateStr = node.props["state"]?.stringValue
+        let hitsProp = node.props["hits"]
+        let newCurrentIds = Set((node.props["current"]?.arrayValue ?? []).compactMap(\.stringValue))
+
         let dataChanged = (itemsProp != lastItemsProp)
             || (orderProp != lastOrderProp)
-            || (newColumns != lastColumnsProp)
+            || (newColDefs != lastColumnDefs)
+            || (hitsProp != lastHitsProp)
+            || (newCurrentIds != lastCurrentIds)
             || (lastSans != sans)
             || snugChanged
             || rowInsetChanged
@@ -729,8 +1484,13 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         if dataChanged || (entries.isEmpty && stateStr == "loading") {
             lastItemsProp = itemsProp
             lastOrderProp = orderProp
-            lastColumnsProp = newColumns
-            columns = newColumns
+            lastColumnDefs = newColDefs
+            lastHitsProp = hitsProp
+            lastCurrentIds = newCurrentIds
+            columnDefs = newColDefs
+            hasColumnHeaders = newHasHeaders
+            currentIds = newCurrentIds
+            hitsByItemId = Self.parseHits(hitsProp)
             rebuildEntries(itemsArray: itemsArray, orderArr: orderProp?.arrayValue)
 
             let emptyText: String
@@ -755,24 +1515,240 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             if isCaretAnchored {
                 invalidateIntrinsicContentSize()
             }
-        } else if oldSelected != newSelected {
-            // O(1) arrow-key fast path: update ONLY the 2 visible row cells & scroll selection into view.
+        } else if oldSelected != newSelected || focusChanged {
+            // O(1) arrow-key / focus-switch fast path: update ONLY the affected visible row cells.
+            let listFocused = (newFocusZone == nil || newFocusZone == "list")
             if let oldSelected, let oldRow = rowByItemId[oldSelected],
                let oldCell = tableView.view(atColumn: 0, row: oldRow, makeIfNecessary: false) as? TspPickerRowCell {
-                oldCell.setSelected(false)
+                oldCell.setSelected(oldSelected == newSelected, listFocused: listFocused)
             }
             if let newSelected, let newRow = rowByItemId[newSelected] {
                 if let newCell = tableView.view(atColumn: 0, row: newRow, makeIfNecessary: false) as? TspPickerRowCell {
-                    newCell.setSelected(true)
+                    newCell.setSelected(true, listFocused: listFocused)
                 }
-                tableView.scrollRowToVisible(newRow)
+                if oldSelected != newSelected {
+                    tableView.scrollRowToVisible(newRow)
+                }
             }
         }
+    }
+
+    private func makeChipPill(
+        label: String,
+        count: Int?,
+        markSeed: String?,
+        markText: String?,
+        isActive: Bool,
+        sans: Bool,
+        action: String
+    ) -> NSView {
+        let chip = TspInteractiveBox()
+        chip.translatesAutoresizingMaskIntoConstraints = false
+        chip.wantsLayer = true
+        chip.layer?.cornerRadius = 5
+        chip.layer?.backgroundColor = (isActive ? TspPalette.selectedBg : TspPalette.pillBg).cgColor
+        chip.layer?.borderWidth = 1
+        chip.layer?.borderColor = (isActive ? TspPalette.borderAccent : TspPalette.borderMuted).cgColor
+        chip.onFocusTerminal = { [weak self] in self?.onFocusTerminal?() }
+        chip.onClick = { [weak self] _ in
+            self?.onAction?(action)
+        }
+
+        let titleText = count.map { "\(label) \($0)" } ?? label
+        let chipLbl = NSTextField(labelWithString: titleText)
+        configureLabel(chipLbl)
+        chipLbl.font = TspPalette.bodyFont(sans: sans, size: 11.5, weight: isActive ? .medium : .regular)
+        chipLbl.textColor = isActive ? TspPalette.fg : TspPalette.muted
+        chipLbl.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        chipLbl.setContentHuggingPriority(.required, for: .horizontal)
+
+        if let seed = markSeed, !seed.isEmpty {
+            let dot = NSView()
+            dot.translatesAutoresizingMaskIntoConstraints = false
+            dot.wantsLayer = true
+            dot.layer?.cornerRadius = 3
+            dot.layer?.backgroundColor = TspMarkBadgeView.tintColor(forSeed: seed).cgColor
+            chip.addSubview(dot)
+            chip.addSubview(chipLbl)
+            NSLayoutConstraint.activate([
+                dot.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 7),
+                dot.centerYAnchor.constraint(equalTo: chip.centerYAnchor),
+                dot.widthAnchor.constraint(equalToConstant: 6),
+                dot.heightAnchor.constraint(equalToConstant: 6),
+                chipLbl.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 5),
+                chipLbl.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -7),
+                chipLbl.topAnchor.constraint(equalTo: chip.topAnchor, constant: 3),
+                chipLbl.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -3),
+            ])
+        } else {
+            chip.addSubview(chipLbl)
+            NSLayoutConstraint.activate([
+                chipLbl.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 7),
+                chipLbl.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -7),
+                chipLbl.topAnchor.constraint(equalTo: chip.topAnchor, constant: 3),
+                chipLbl.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -3),
+            ])
+        }
+        return chip
+    }
+
+    private func makeActionPill(_ act: TspValue, sans: Bool) -> NSView? {
+        guard let actId = act["id"]?.stringValue,
+              let label = act["label"]?.stringValue else { return nil }
+        let isPrimary = act["primary"]?.boolValue == true
+        let isOn = act["on"]?.boolValue == true
+        let emphasized = isPrimary || isOn
+        let keys = act["keys"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        let keyText = Self.formatKeyGlyphs(keys)
+
+        let pill = TspInteractiveBox()
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        pill.wantsLayer = true
+        pill.layer?.cornerRadius = 5
+        pill.layer?.backgroundColor = (emphasized
+            ? (isOn ? TspPalette.accent.withAlphaComponent(0.20) : TspPalette.selectedBg)
+            : TspPalette.pillBg).cgColor
+        pill.layer?.borderWidth = 1
+        pill.layer?.borderColor = (emphasized ? TspPalette.borderAccent : TspPalette.borderMuted).cgColor
+        pill.onFocusTerminal = { [weak self] in self?.onFocusTerminal?() }
+        pill.onClick = { [weak self] _ in
+            self?.onAction?(actId)
+        }
+
+        let attr = NSMutableAttributedString(string: label, attributes: [
+            .font: TspPalette.bodyFont(sans: sans, size: 11.5, weight: emphasized ? .medium : .regular),
+            .foregroundColor: emphasized ? TspPalette.fg : TspPalette.muted,
+        ])
+        if !keyText.isEmpty {
+            attr.append(NSAttributedString(string: "  \(keyText)", attributes: [
+                .font: TspPalette.monoFont(size: 10.5),
+                .foregroundColor: emphasized ? TspPalette.muted : TspPalette.dim,
+            ]))
+        }
+
+        let lbl = NSTextField(labelWithAttributedString: attr)
+        configureLabel(lbl)
+        lbl.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        lbl.setContentHuggingPriority(.required, for: .horizontal)
+
+        if let iconName = act["icon"]?.stringValue,
+           let sym = TspPalette.symbolName(forIcon: iconName),
+           let img = NSImage(systemSymbolName: sym, accessibilityDescription: iconName) {
+            let iv = NSImageView()
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
+            iv.image = img.withSymbolConfiguration(cfg) ?? img
+            iv.contentTintColor = emphasized ? TspPalette.accent : TspPalette.muted
+            pill.addSubview(iv)
+            pill.addSubview(lbl)
+            NSLayoutConstraint.activate([
+                iv.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 7),
+                iv.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
+                iv.widthAnchor.constraint(equalToConstant: 12),
+                iv.heightAnchor.constraint(equalToConstant: 12),
+                lbl.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 5),
+                lbl.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8),
+                lbl.topAnchor.constraint(equalTo: pill.topAnchor, constant: 3),
+                lbl.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -3),
+            ])
+        } else {
+            pill.addSubview(lbl)
+            NSLayoutConstraint.activate([
+                lbl.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 8),
+                lbl.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8),
+                lbl.topAnchor.constraint(equalTo: pill.topAnchor, constant: 3),
+                lbl.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -3),
+            ])
+        }
+        return pill
+    }
+
+    private static func formatKeyGlyphs(_ keys: [String]) -> String {
+        keys.map { key in
+            switch key.lowercased() {
+            case "left": return "←"
+            case "right": return "→"
+            case "up": return "↑"
+            case "down": return "↓"
+            case "alt": return "⌥"
+            default: return key
+            }
+        }.joined(separator: " ")
+    }
+
+    private static func thinkingTone(forStepId stepId: String) -> String? {
+        switch stepId.lowercased() {
+        case "off": return "thinkingOff"
+        case "min", "minimal": return "thinkingMinimal"
+        case "low": return "thinkingLow"
+        case "medium", "med": return "thinkingMedium"
+        case "high": return "thinkingHigh"
+        case "xhigh": return "thinkingXhigh"
+        case "max": return "thinkingMax"
+        default: return nil
+        }
+    }
+
+    private static func attributedStripLabel(_ val: TspValue?, sans: Bool, size: CGFloat) -> NSAttributedString {
+        if let spans = val?.arrayValue, !spans.isEmpty {
+            return TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: size, baseColor: TspPalette.fg)
+        }
+        let text = val?.stringValue ?? ""
+        return NSAttributedString(string: text, attributes: [
+            .font: TspPalette.bodyFont(sans: sans, size: size, weight: .medium),
+            .foregroundColor: TspPalette.fg,
+        ])
+    }
+
+    private static func parseHits(_ val: TspValue?) -> [String: [(Int, Int)]] {
+        guard let obj = val?.objectValue else { return [:] }
+        var out: [String: [(Int, Int)]] = [:]
+        out.reserveCapacity(obj.count)
+        for (id, rangesVal) in obj {
+            guard let arr = rangesVal.arrayValue else { continue }
+            var ranges: [(Int, Int)] = []
+            for r in arr {
+                if let pair = r.arrayValue, pair.count >= 2,
+                   let s = pair[0].intValue, let e = pair[1].intValue, e > s {
+                    ranges.append((s, e))
+                }
+            }
+            if !ranges.isEmpty {
+                out[id] = ranges
+            }
+        }
+        return out
+    }
+
+    private func rebuildScopeEntries(_ items: [TspValue]) {
+        var out: [ScopeEntry] = []
+        var map: [String: Int] = [:]
+        var lastGroup: String?
+        out.reserveCapacity(items.count + 4)
+        map.reserveCapacity(items.count)
+        for item in items {
+            guard let id = item["id"]?.stringValue else { continue }
+            let group = item["group"]?.stringValue
+            if let group, !group.isEmpty, group != lastGroup {
+                out.append(.group(label: group))
+                lastGroup = group
+            }
+            map[id] = out.count
+            out.append(.scope(id: id, item: item))
+        }
+        scopeEntries = out
+        scopeRowById = map
     }
 
     private func rebuildEntries(itemsArray: [TspValue], orderArr: [TspValue]?) {
         var newEntries: [Entry] = []
         var newMap: [TspValue: Int] = [:]
+        func makeItemEntry(id: TspValue, item: TspValue) -> Entry {
+            let detail = item["detail"]?.stringValue ?? item["desc"]?.stringValue ?? ""
+            let hasChips = !(item["chips"]?.arrayValue ?? []).isEmpty
+            return .item(id: id, item: item, hasDetail: !detail.isEmpty, hasChips: hasChips)
+        }
+
         if let orderArr, !orderArr.isEmpty {
             var itemById: [String: TspValue] = [:]
             itemById.reserveCapacity(itemsArray.count)
@@ -786,9 +1762,8 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             for entry in orderArr {
                 if let idStr = entry.stringValue, let item = itemById[idStr] {
                     let idVal: TspValue = .string(idStr)
-                    let detail = item["detail"]?.stringValue ?? item["desc"]?.stringValue ?? ""
                     newMap[idVal] = newEntries.count
-                    newEntries.append(.item(id: idVal, item: item, hasDetail: !detail.isEmpty))
+                    newEntries.append(makeItemEntry(id: idVal, item: item))
                 } else if let obj = entry.objectValue, obj["group"] != nil {
                     newEntries.append(.group(label: obj["label"]?.stringValue ?? "", count: obj["count"]?.intValue))
                 }
@@ -798,18 +1773,16 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             newMap.reserveCapacity(itemsArray.count)
             for (idx, item) in itemsArray.enumerated() {
                 let idVal = item["id"] ?? item["value"] ?? .number(Double(idx))
-                let detail = item["detail"]?.stringValue ?? item["desc"]?.stringValue ?? ""
                 newMap[idVal] = newEntries.count
-                newEntries.append(.item(id: idVal, item: item, hasDetail: !detail.isEmpty))
+                newEntries.append(makeItemEntry(id: idVal, item: item))
             }
         }
         // Guard against a stale `order` array whose IDs don't match newly updated `items`.
         if newEntries.isEmpty && !itemsArray.isEmpty {
             for (idx, item) in itemsArray.enumerated() {
                 let idVal = item["id"] ?? item["value"] ?? .number(Double(idx))
-                let detail = item["detail"]?.stringValue ?? item["desc"]?.stringValue ?? ""
                 newMap[idVal] = newEntries.count
-                newEntries.append(.item(id: idVal, item: item, hasDetail: !detail.isEmpty))
+                newEntries.append(makeItemEntry(id: idVal, item: item))
             }
         }
         entries = newEntries
@@ -817,7 +1790,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     /// The height a content-fitted sheet needs at `width` (head, rows, footer); nil for sheets that
-    /// take their full size (screen, side preview, caret popups).
+    /// take their full size (screen, side preview, scopes sidebar, strip, caret popups).
     func fittingHeight(forWidth width: CGFloat) -> CGFloat? {
         guard fitsContent else { return nil }
         if !questionLabel.isHidden {
@@ -825,40 +1798,78 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
         let anyHeaderVisible = !topDivider.isHidden
         let header = anyHeaderVisible ? headerStack.fittingSize.height + 1 : 0
+        let colH: CGFloat = showingColumnHeader ? 24 : 0
         let list = entries.isEmpty ? 56 : totalRowsHeight() + 8
-        let footer = showingFooter ? 1 + footerBar.fittingSize.height : 0
-        return ceil(header + list + footer)
+        let footer = showingFooter ? 1 + footerContainer.height(forWidth: width) : 0
+        return ceil(header + colH + list + footer)
     }
 
     private func totalRowsHeight() -> CGFloat {
         var total: CGFloat = 0
         for entry in entries {
-            switch entry {
-            case .group: total += isSnug ? 22 : 26
-            case let .item(_, _, hasDetail):
-                total += isSnug ? 30 : (hasDetail ? 48 : 32)
-            }
+            total += rowHeight(for: entry)
         }
         return total
+    }
+
+    private func rowHeight(for entry: Entry) -> CGFloat {
+        switch entry {
+        case .group:
+            return isSnug ? 22 : 26
+        case let .item(_, _, hasDetail, hasChips):
+            if isSnug {
+                return hasChips ? 46 : 30
+            }
+            return (hasDetail || hasChips) ? 50 : 34
+        }
     }
 
     // MARK: NSTableViewDataSource / NSTableViewDelegate
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        entries.count
+        if tableView === scopesTableView {
+            return scopeEntries.count
+        }
+        return entries.count
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        guard entries.indices.contains(row) else { return isSnug ? 30 : 32 }
-        switch entries[row] {
-        case .group: return isSnug ? 22 : 26
-        case let .item(_, _, hasDetail):
-            return isSnug ? 30 : (hasDetail ? 48 : 32)
+        if tableView === scopesTableView {
+            guard scopeEntries.indices.contains(row) else { return 28 }
+            switch scopeEntries[row] {
+            case .group: return 24
+            case .scope: return 29
+            }
         }
+        guard entries.indices.contains(row) else { return isSnug ? 30 : 34 }
+        return rowHeight(for: entries[row])
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        TspPalette.withSizeBump(sizeBump) { rowView(row: row) }
+        TspPalette.withSizeBump(sizeBump) {
+            if tableView === scopesTableView {
+                return scopeRowView(row: row)
+            }
+            return rowView(row: row)
+        }
+    }
+
+    private func scopeRowView(row: Int) -> NSView? {
+        guard scopeEntries.indices.contains(row) else { return nil }
+        switch scopeEntries[row] {
+        case let .group(label):
+            let cell = (scopesTableView.makeView(withIdentifier: Self.scopeGroupCellId, owner: self) as? TspPickerGroupCell)
+                ?? TspPickerGroupCell(identifier: Self.scopeGroupCellId)
+            cell.configure(text: label.uppercased(), sans: sans, insetX: 8, isUppercase: true)
+            return cell
+        case let .scope(id, item):
+            let cell = (scopesTableView.makeView(withIdentifier: Self.scopeCellId, owner: self) as? TspPickerScopeCell)
+                ?? TspPickerScopeCell(identifier: Self.scopeCellId)
+            let isActive = (activeScopeId == id)
+            let isFocused = (focusZone == "scopes")
+            cell.configure(item: item, sans: sans, isActive: isActive, isFocused: isFocused)
+            return cell
+        }
     }
 
     private func rowView(row: Int) -> NSView? {
@@ -867,14 +1878,29 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         case let .group(label, count):
             let cell = (tableView.makeView(withIdentifier: Self.groupCellId, owner: self) as? TspPickerGroupCell)
                 ?? TspPickerGroupCell(identifier: Self.groupCellId)
-            cell.configure(text: count.map { "\(label) · \($0)" } ?? label, sans: sans, insetX: rowInsetX)
+            cell.configure(text: count.map { "\(label) · \($0)" } ?? label, sans: sans, insetX: rowInsetX, isUppercase: false)
             return cell
 
-        case let .item(itemId, item, _):
+        case let .item(itemId, item, _, _):
             let cell = (tableView.makeView(withIdentifier: Self.rowCellId, owner: self) as? TspPickerRowCell)
                 ?? TspPickerRowCell(identifier: Self.rowCellId)
             let isSelected = (selectedVal == itemId) || (item["selected"]?.boolValue == true)
-            cell.configure(item: item, columns: columns, sans: sans, isSelected: isSelected, snug: isSnug, insetX: rowInsetX)
+            let listFocused = (focusZone == nil || focusZone == "list")
+            let idStr = itemId.stringValue
+            let isCurrent = idStr.map { currentIds.contains($0) } ?? false
+            let hits = idStr.flatMap { hitsByItemId[$0] } ?? []
+            cell.configure(
+                item: item,
+                columnDefs: columnDefs,
+                alignedColumns: hasColumnHeaders,
+                sans: sans,
+                isSelected: isSelected,
+                listFocused: listFocused,
+                isCurrent: isCurrent,
+                hits: hits,
+                snug: isSnug,
+                insetX: rowInsetX
+            )
             return cell
         }
     }
@@ -883,11 +1909,20 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         false
     }
 
+    @objc private func handleScopeSingleClick() {
+        onFocusTerminal?()
+        let row = scopesTableView.clickedRow
+        guard scopeEntries.indices.contains(row) else { return }
+        guard case let .scope(id, item) = scopeEntries[row] else { return }
+        if item["disabled"]?.stringValue != nil { return }
+        onAction?("scope=\(id)")
+    }
+
     @objc private func handleTableSingleClick() {
         onFocusTerminal?()
         let row = tableView.clickedRow
         guard entries.indices.contains(row) else { return }
-        guard case let .item(itemId, _, _) = entries[row] else { return }
+        guard case let .item(itemId, _, _, _) = entries[row] else { return }
         if selectedVal == itemId {
             onActivate?(itemId)
         } else {
@@ -899,15 +1934,455 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         onFocusTerminal?()
         let row = tableView.clickedRow
         guard entries.indices.contains(row) else { return }
-        guard case let .item(itemId, _, _) = entries[row] else { return }
+        guard case let .item(itemId, _, _, _) = entries[row] else { return }
         onActivate?(itemId)
     }
 }
 
+// MARK: - Provider Monogram Mark (`{text, seed}`)
+
+private final class TspMarkBadgeView: NSView {
+    override var isFlipped: Bool { true }
+
+    private var text: String = ""
+    private var tint: NSColor = TspPalette.accent
+    private var statusDotColor: NSColor?
+    private var dimmed: Bool = false
+
+    private static let seedPalette: [NSColor] = [
+        NSColor(srgbRed: 0.42, green: 0.66, blue: 0.98, alpha: 1), // blue
+        NSColor(srgbRed: 0.36, green: 0.78, blue: 0.62, alpha: 1), // emerald
+        NSColor(srgbRed: 0.88, green: 0.56, blue: 0.36, alpha: 1), // amber/coral
+        NSColor(srgbRed: 0.72, green: 0.54, blue: 0.96, alpha: 1), // violet
+        NSColor(srgbRed: 0.90, green: 0.46, blue: 0.64, alpha: 1), // rose
+        NSColor(srgbRed: 0.34, green: 0.76, blue: 0.86, alpha: 1), // cyan
+        NSColor(srgbRed: 0.82, green: 0.74, blue: 0.38, alpha: 1), // gold
+        NSColor(srgbRed: 0.58, green: 0.78, blue: 0.42, alpha: 1), // sage
+    ]
+
+    static func tintColor(forSeed seed: String) -> NSColor {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in seed.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return seedPalette[Int(hash % UInt64(seedPalette.count))]
+    }
+
+    func configure(text: String, seed: String, statusDotTone: String? = nil, dimmed: Bool = false) {
+        self.text = String(text.prefix(2))
+        self.tint = Self.tintColor(forSeed: seed.isEmpty ? text : seed)
+        self.statusDotColor = statusDotTone.flatMap { $0.isEmpty ? nil : (TspPalette.tokenColor($0) ?? TspPalette.color(forTone: $0)) }
+        self.dimmed = dimmed
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard bounds.width > 4, bounds.height > 4 else { return }
+        let alpha: CGFloat = dimmed ? 0.45 : 1.0
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 4.5, yRadius: 4.5)
+        tint.withAlphaComponent(0.16 * alpha).setFill()
+        path.fill()
+        tint.withAlphaComponent(0.34 * alpha).setStroke()
+        path.lineWidth = 0.8
+        path.stroke()
+
+        let font = NSFont.monospacedSystemFont(ofSize: 9.0, weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: tint.withAlphaComponent(0.95 * alpha),
+        ]
+        let ns = text as NSString
+        let sz = ns.size(withAttributes: attrs)
+        ns.draw(
+            at: NSPoint(x: floor((bounds.width - sz.width) / 2), y: floor((bounds.height - sz.height) / 2)),
+            withAttributes: attrs
+        )
+
+        if let dotColor = statusDotColor, !dimmed {
+            let dr: CGFloat = 4.5
+            let dotRect = NSRect(x: bounds.width - dr + 0.5, y: bounds.height - dr + 0.5, width: dr, height: dr)
+            TspPalette.overlayBg.setFill()
+            NSBezierPath(ovalIn: dotRect.insetBy(dx: -1, dy: -1)).fill()
+            dotColor.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+        }
+    }
+}
+
+// MARK: - Self-Drawn Inline Role Chips Row (`item.chips`)
+
+private final class TspRowChipsView: NSView {
+    struct Chip {
+        let text: String
+        let dotColor: NSColor?
+        let isOn: Bool
+    }
+
+    override var isFlipped: Bool { true }
+    private var chips: [Chip] = []
+
+    func configure(rawChips: [TspValue]) {
+        chips = rawChips.compactMap { entry in
+            guard let text = entry["text"]?.stringValue, !text.isEmpty else { return nil }
+            let isOn = entry["on"]?.boolValue == true
+            let dotColor = entry["dot"]?.stringValue.flatMap { $0.isEmpty ? nil : (TspPalette.tokenColor($0) ?? TspPalette.color(forTone: $0)) }
+            return Chip(text: text, dotColor: dotColor, isOn: isOn)
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !chips.isEmpty, bounds.width > 12, bounds.height > 8 else { return }
+        let onFont = TspPalette.bodyFont(sans: true, size: 10.5, weight: .medium)
+        let offFont = TspPalette.bodyFont(sans: true, size: 10.5, weight: .regular)
+        let h: CGFloat = min(17, bounds.height)
+        let y = floor((bounds.height - h) / 2)
+        let gap: CGFloat = 5
+        let overflowReserve: CGFloat = 30
+        var x: CGFloat = 0
+
+        for (idx, chip) in chips.enumerated() {
+            let font = chip.isOn ? onFont : offFont
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: chip.isOn ? TspPalette.fg : TspPalette.dim,
+            ]
+            let ns = chip.text as NSString
+            let textSz = ns.size(withAttributes: attrs)
+            let dotSlot: CGFloat = chip.dotColor != nil ? 9 : 0
+            let pillW = ceil(textSz.width) + dotSlot + 11
+            let remaining = chips.count - idx - 1
+            let limit = remaining > 0 ? (bounds.width - overflowReserve) : bounds.width
+            if x > 0 && x + pillW > limit {
+                let moreStr = "+\(chips.count - idx)" as NSString
+                let moreAttrs: [NSAttributedString.Key: Any] = [
+                    .font: offFont,
+                    .foregroundColor: TspPalette.dim,
+                ]
+                let moreSz = moreStr.size(withAttributes: moreAttrs)
+                let moreW = ceil(moreSz.width) + 8
+                if x + moreW <= bounds.width {
+                    let mr = NSRect(x: x, y: y, width: moreW, height: h)
+                    let mp = NSBezierPath(roundedRect: mr, xRadius: 4, yRadius: 4)
+                    TspPalette.pillBg.setFill()
+                    mp.fill()
+                    moreStr.draw(at: NSPoint(x: x + 4, y: y + floor((h - moreSz.height) / 2)), withAttributes: moreAttrs)
+                }
+                break
+            }
+
+            let rect = NSRect(x: x, y: y, width: min(pillW, bounds.width - x), height: h)
+            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4)
+            if chip.isOn {
+                TspPalette.accent.withAlphaComponent(0.14).setFill()
+                path.fill()
+                TspPalette.accent.withAlphaComponent(0.32).setStroke()
+                path.lineWidth = 0.75
+                path.stroke()
+            } else {
+                NSColor(white: 1, alpha: 0.04).setFill()
+                path.fill()
+                TspPalette.borderMuted.withAlphaComponent(0.6).setStroke()
+                path.lineWidth = 0.75
+                path.stroke()
+            }
+
+            var tx = x + 5.5
+            if let dotColor = chip.dotColor {
+                let dotR: CGFloat = 5
+                let dotRect = NSRect(x: tx, y: y + floor((h - dotR) / 2), width: dotR, height: dotR)
+                dotColor.withAlphaComponent(chip.isOn ? 1.0 : 0.45).setFill()
+                NSBezierPath(ovalIn: dotRect).fill()
+                tx += 9
+            }
+            ns.draw(at: NSPoint(x: tx, y: y + floor((h - textSz.height) / 2)), withAttributes: attrs)
+            x += pillW + gap
+        }
+    }
+}
+
+// MARK: - Interactive Strip / Level Chip (`TspStripChipView`)
+
+@MainActor
+private final class TspStripChipView {
+    let box = TspInteractiveBox()
+    private let dotView = NSView()
+    private let labelField = NSTextField(labelWithString: "")
+    private let dotTone: String?
+    private let isOn: Bool
+    private var isSelectedChip: Bool
+    private let sans: Bool
+
+    init(label: String, dotTone: String?, isOn: Bool, isSelected: Bool, sans: Bool) {
+        self.dotTone = dotTone
+        self.isOn = isOn
+        self.isSelectedChip = isSelected
+        self.sans = sans
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 6
+
+        labelField.translatesAutoresizingMaskIntoConstraints = false
+        labelField.isEditable = false
+        labelField.isSelectable = false
+        labelField.drawsBackground = false
+        labelField.isBordered = false
+        labelField.lineBreakMode = .byTruncatingTail
+        labelField.maximumNumberOfLines = 1
+        labelField.stringValue = label
+        labelField.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        labelField.setContentHuggingPriority(.required, for: .horizontal)
+        labelField.setContentHuggingPriority(.required, for: .vertical)
+
+        if let dotTone, !dotTone.isEmpty {
+            dotView.translatesAutoresizingMaskIntoConstraints = false
+            dotView.wantsLayer = true
+            dotView.layer?.cornerRadius = 3.5
+            dotView.layer?.backgroundColor = (TspPalette.tokenColor(dotTone) ?? TspPalette.color(forTone: dotTone)).cgColor
+            box.addSubview(dotView)
+            box.addSubview(labelField)
+            NSLayoutConstraint.activate([
+                dotView.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 8),
+                dotView.centerYAnchor.constraint(equalTo: box.centerYAnchor),
+                dotView.widthAnchor.constraint(equalToConstant: 7),
+                dotView.heightAnchor.constraint(equalToConstant: 7),
+                labelField.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 5),
+                labelField.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -9),
+                labelField.topAnchor.constraint(equalTo: box.topAnchor, constant: 4),
+                labelField.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -4),
+            ])
+        } else {
+            box.addSubview(labelField)
+            NSLayoutConstraint.activate([
+                labelField.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 9),
+                labelField.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -9),
+                labelField.topAnchor.constraint(equalTo: box.topAnchor, constant: 4),
+                labelField.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -4),
+            ])
+        }
+        applyVisualState()
+    }
+
+    func setSelected(_ selected: Bool) {
+        guard selected != isSelectedChip else { return }
+        isSelectedChip = selected
+        applyVisualState()
+    }
+
+    private func applyVisualState() {
+        if isSelectedChip {
+            box.layer?.backgroundColor = TspPalette.link.withAlphaComponent(0.22).cgColor
+            box.layer?.borderWidth = 1.5
+            box.layer?.borderColor = TspPalette.link.cgColor
+            labelField.font = TspPalette.bodyFont(sans: sans, size: 12, weight: .semibold)
+            labelField.textColor = TspPalette.fg
+        } else if isOn {
+            box.layer?.backgroundColor = TspPalette.selectedBg.cgColor
+            box.layer?.borderWidth = 1
+            box.layer?.borderColor = TspPalette.borderAccent.withAlphaComponent(0.85).cgColor
+            labelField.font = TspPalette.bodyFont(sans: sans, size: 12, weight: .medium)
+            labelField.textColor = TspPalette.fg
+        } else {
+            box.layer?.backgroundColor = TspPalette.pillBg.cgColor
+            box.layer?.borderWidth = 1
+            box.layer?.borderColor = TspPalette.borderMuted.cgColor
+            labelField.font = TspPalette.bodyFont(sans: sans, size: 12, weight: .regular)
+            labelField.textColor = TspPalette.muted
+        }
+    }
+}
+
+// MARK: - Column Header Bar (`TspPickerColumnHeaderView`)
+
+@MainActor
+private final class TspPickerColumnHeaderView: NSView {
+    override var isFlipped: Bool { true }
+
+    private var primaryHead: String = ""
+    private var columns: [TspPickerView.ColumnDef] = []
+    private var sans: Bool = true
+    private var insetX: CGFloat = 12
+    private var listFocused: Bool = true
+
+    func configure(
+        primaryHead: String,
+        columns: [TspPickerView.ColumnDef],
+        sans: Bool,
+        insetX: CGFloat,
+        listFocused: Bool
+    ) {
+        self.primaryHead = primaryHead
+        self.columns = columns
+        self.sans = sans
+        self.insetX = insetX
+        self.listFocused = listFocused
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard bounds.width > 20, bounds.height > 10 else { return }
+        NSColor(white: 1, alpha: 0.015).setFill()
+        bounds.fill()
+        TspPalette.borderMuted.withAlphaComponent(0.7).setFill()
+        NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
+
+        let leftX = insetX + 8
+        let rightLimit = max(leftX, bounds.width - insetX - 8)
+        let availW = max(0, rightLimit - leftX)
+        let visible = TspPickerView.ColumnDef.resolveVisible(
+            defs: columns,
+            availableRowWidth: availW,
+            minLeadingTitleWidth: primaryHead == "Role" ? 116 : 165
+        )
+
+        let font = TspPalette.bodyFont(sans: sans, size: 10.5, weight: .medium)
+        let primaryAttrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: listFocused ? TspPalette.muted : TspPalette.dim,
+        ]
+        let colAttrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: TspPalette.dim,
+        ]
+        let textY = floor((bounds.height - 14) / 2)
+
+        if !primaryHead.isEmpty {
+            (primaryHead.uppercased() as NSString).draw(at: NSPoint(x: leftX, y: textY), withAttributes: primaryAttrs)
+        }
+
+        var cursorRight = rightLimit
+        for entry in visible.reversed() {
+            let colRect = NSRect(x: cursorRight - entry.width, y: textY, width: entry.width, height: 15)
+            let headStr = entry.def.head as NSString
+            let sz = headStr.size(withAttributes: colAttrs)
+            let drawX = entry.def.isRightAligned ? (colRect.maxX - sz.width) : colRect.minX
+            headStr.draw(at: NSPoint(x: max(colRect.minX, drawX), y: textY), withAttributes: colAttrs)
+            cursorRight -= entry.width + 8
+        }
+    }
+}
+
+// MARK: - Wrapping Footer Container (`TspPickerFooterView`)
+
+@MainActor
+private final class TspPickerFooterView: NSView {
+    override var isFlipped: Bool { true }
+
+    private let flow = TspFlowView(hSpacing: 6, vSpacing: 5)
+    private var trailingViews: [(view: NSView, size: NSSize)] = []
+    private var hasLeading = false
+    private var lastWidth: CGFloat = 0
+    private var computedHeight: CGFloat = 0
+
+    private let padH: CGFloat = 16
+    private let padV: CGFloat = 8
+    private let trailingSpacing: CGFloat = 6
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        flow.translatesAutoresizingMaskIntoConstraints = true
+        addSubview(flow)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func configure(leading: [NSView], trailing: [NSView]) {
+        flow.clear()
+        for v in leading { flow.addItem(v) }
+        hasLeading = !leading.isEmpty
+        flow.isHidden = !hasLeading
+
+        for entry in trailingViews { entry.view.removeFromSuperview() }
+        trailingViews.removeAll(keepingCapacity: true)
+        for v in trailing {
+            let fit = v.fittingSize
+            let sz = NSSize(width: max(1, ceil(fit.width)), height: max(1, ceil(fit.height)))
+            v.translatesAutoresizingMaskIntoConstraints = true
+            v.autoresizingMask = []
+            v.frame = NSRect(origin: .zero, size: sz)
+            addSubview(v)
+            trailingViews.append((v, sz))
+        }
+
+        lastWidth = 0
+        computedHeight = 0
+        needsLayout = true
+        invalidateIntrinsicContentSize()
+    }
+
+    private func trailingTotalSize() -> NSSize {
+        guard !trailingViews.isEmpty else { return .zero }
+        var w: CGFloat = 0
+        var h: CGFloat = 0
+        for (i, entry) in trailingViews.enumerated() {
+            if i > 0 { w += trailingSpacing }
+            w += entry.size.width
+            h = max(h, entry.size.height)
+        }
+        return NSSize(width: w, height: h)
+    }
+
+    func height(forWidth width: CGFloat) -> CGFloat {
+        let avail = max(1, width - padH * 2)
+        let trailingSize = trailingTotalSize()
+        let gap: CGFloat = (hasLeading && !trailingViews.isEmpty) ? 10 : 0
+        let flowAvail = max(60, avail - trailingSize.width - gap)
+        let flowH = hasLeading ? flow.height(forWidth: flowAvail) : 0
+        let contentH = max(flowH, trailingSize.height)
+        return contentH > 0 ? ceil(contentH + padV * 2) : 0
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        guard w > 1 else { return }
+        let avail = max(1, w - padH * 2)
+        let trailingSize = trailingTotalSize()
+        let gap: CGFloat = (hasLeading && !trailingViews.isEmpty) ? 10 : 0
+        let flowAvail = max(40, avail - trailingSize.width - gap)
+        let flowH = hasLeading ? ceil(flow.height(forWidth: flowAvail)) : 0
+        let contentH = max(flowH, ceil(trailingSize.height))
+
+        if hasLeading {
+            let fy = padV + floor((contentH - flowH) / 2)
+            flow.frame = NSRect(x: padH, y: fy, width: flowAvail, height: flowH)
+            flow.layoutSubtreeIfNeeded()
+        }
+        if !trailingViews.isEmpty {
+            var x = w - padH - trailingSize.width
+            for entry in trailingViews {
+                let ty = padV + floor((contentH - entry.size.height) / 2)
+                entry.view.frame = NSRect(x: x, y: ty, width: entry.size.width, height: entry.size.height)
+                entry.view.layoutSubtreeIfNeeded()
+                x += entry.size.width + trailingSpacing
+            }
+        }
+
+        let newH = contentH > 0 ? ceil(contentH + padV * 2) : 0
+        if abs(w - lastWidth) > 0.5 || abs(newH - computedHeight) > 0.5 {
+            lastWidth = w
+            computedHeight = newH
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let h = computedHeight > 0 ? computedHeight : height(forWidth: bounds.width > 1 ? bounds.width : 600)
+        return NSSize(width: NSView.noIntrinsicMetric, height: h)
+    }
+}
+
+// MARK: - Group Header Cell
+
 @MainActor
 private final class TspPickerGroupCell: NSView {
     private let label = NSTextField(labelWithString: "")
-    private var insetX: CGFloat = 16
+    private var insetX: CGFloat = 12
 
     override var isFlipped: Bool { true }
 
@@ -928,9 +2403,9 @@ private final class TspPickerGroupCell: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    func configure(text: String, sans: Bool, insetX: CGFloat) {
+    func configure(text: String, sans: Bool, insetX: CGFloat, isUppercase: Bool = false) {
         self.insetX = insetX
-        label.font = TspPalette.bodyFont(sans: sans, size: 11.5)
+        label.font = TspPalette.bodyFont(sans: sans, size: isUppercase ? 10.5 : 11.5, weight: isUppercase ? .semibold : .regular)
         label.textColor = TspPalette.dim
         label.stringValue = text
         needsLayout = true
@@ -939,31 +2414,210 @@ private final class TspPickerGroupCell: NSView {
     override func layout() {
         super.layout()
         let textX = insetX + 8
+        let lblH = max(16, ceil(label.intrinsicContentSize.height))
         label.frame = NSRect(
             x: textX,
-            y: 7,
+            y: max(2, bounds.height - lblH - 2),
             width: max(0, bounds.width - textX * 2),
-            height: 16
+            height: lblH
         )
     }
 }
+
+// MARK: - Scopes Sidebar Row Cell
+
+@MainActor
+private final class TspPickerScopeCell: NSView {
+    private let highlightBox = NSView()
+    private let selectionBar = NSView()
+    private let iconView = NSImageView()
+    private let markView = TspMarkBadgeView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let countLabel = NSTextField(labelWithString: "")
+    private var hasIcon = false
+    private var hasMark = false
+    private var hasCount = false
+    private var isDisabled = false
+
+    override var isFlipped: Bool { true }
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        highlightBox.wantsLayer = true
+        highlightBox.layer?.cornerRadius = 5
+        addSubview(highlightBox)
+
+        selectionBar.wantsLayer = true
+        selectionBar.layer?.cornerRadius = 1
+        selectionBar.isHidden = true
+        addSubview(selectionBar)
+
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.imageAlignment = .alignCenter
+        iconView.isHidden = true
+        addSubview(iconView)
+
+        markView.isHidden = true
+        addSubview(markView)
+
+        for lbl in [titleLabel, countLabel] {
+            lbl.isEditable = false
+            lbl.isSelectable = false
+            lbl.drawsBackground = false
+            lbl.isBordered = false
+            lbl.lineBreakMode = .byTruncatingTail
+            lbl.maximumNumberOfLines = 1
+            lbl.usesSingleLineMode = true
+            addSubview(lbl)
+        }
+        countLabel.alignment = .right
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func setActive(_ active: Bool, focused: Bool) {
+        if active {
+            highlightBox.layer?.backgroundColor = (focused
+                ? TspPalette.selectedBg
+                : NSColor(white: 1, alpha: 0.05)).cgColor
+            selectionBar.isHidden = false
+            selectionBar.layer?.backgroundColor = (focused
+                ? TspPalette.link
+                : TspPalette.borderAccent).cgColor
+            titleLabel.textColor = TspPalette.fg
+        } else {
+            highlightBox.layer?.backgroundColor = NSColor.clear.cgColor
+            selectionBar.isHidden = true
+            titleLabel.textColor = isDisabled ? TspPalette.dim : TspPalette.muted
+        }
+    }
+
+    func configure(item: TspValue, sans: Bool, isActive: Bool, isFocused: Bool) {
+        let disabledMsg = item["disabled"]?.stringValue
+        isDisabled = (disabledMsg != nil)
+        let label = item["label"]?.stringValue ?? item["id"]?.stringValue ?? ""
+        tspDynamicToolTip = disabledMsg ?? label
+
+        if let iconName = item["icon"]?.stringValue,
+           let sym = TspPalette.symbolName(forIcon: iconName),
+           let baseImg = NSImage(systemSymbolName: sym, accessibilityDescription: iconName) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+            iconView.image = baseImg.withSymbolConfiguration(cfg) ?? baseImg
+            iconView.contentTintColor = isActive ? TspPalette.accent : TspPalette.muted
+            iconView.isHidden = false
+            markView.isHidden = true
+            hasIcon = true
+            hasMark = false
+        } else if let mark = item["mark"]?.objectValue,
+                  let markText = mark["text"]?.stringValue, !markText.isEmpty {
+            markView.configure(
+                text: markText,
+                seed: mark["seed"]?.stringValue ?? markText,
+                statusDotTone: item["dot"]?.stringValue,
+                dimmed: isDisabled
+            )
+            markView.isHidden = false
+            iconView.isHidden = true
+            hasMark = true
+            hasIcon = false
+        } else {
+            iconView.isHidden = true
+            markView.isHidden = true
+            hasIcon = false
+            hasMark = false
+        }
+
+        titleLabel.font = TspPalette.bodyFont(sans: sans, size: 12, weight: isActive ? .medium : .regular)
+        titleLabel.stringValue = label
+
+        if let count = item["count"]?.intValue {
+            hasCount = true
+            countLabel.isHidden = false
+            countLabel.font = TspPalette.monoFont(size: 10.5)
+            countLabel.textColor = isActive ? TspPalette.muted : TspPalette.dim
+            countLabel.stringValue = "\(count)"
+        } else {
+            hasCount = false
+            countLabel.isHidden = true
+        }
+
+        setActive(isActive, focused: isFocused)
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = bounds.height
+        let insetX: CGFloat = 8
+        highlightBox.frame = NSRect(x: insetX, y: 1, width: max(0, w - insetX * 2), height: max(0, h - 2))
+        selectionBar.frame = NSRect(x: insetX, y: 5, width: 2.5, height: max(0, h - 10))
+
+        var leftX: CGFloat = insetX + 7
+        let rightLimit: CGFloat = max(leftX, w - insetX - 7)
+
+        if hasIcon {
+            iconView.frame = NSRect(x: leftX, y: floor((h - 14) / 2), width: 14, height: 14)
+            leftX += 20
+        } else if hasMark {
+            markView.frame = NSRect(x: leftX, y: floor((h - 17) / 2), width: 19, height: 17)
+            leftX += 25
+        }
+
+        var countW: CGFloat = 0
+        if hasCount {
+            let attrSz = countLabel.attributedStringValue.size()
+            let lblH = max(15, ceil(max(attrSz.height, countLabel.intrinsicContentSize.height)))
+            countW = min(46, ceil(max(attrSz.width, countLabel.intrinsicContentSize.width)) + 6)
+            countLabel.frame = NSRect(x: rightLimit - countW, y: floor((h - lblH) / 2), width: countW, height: lblH)
+        }
+
+        let titleH = max(16, ceil(titleLabel.intrinsicContentSize.height))
+        let titleRight = hasCount ? max(leftX, rightLimit - countW - 6) : rightLimit
+        titleLabel.frame = NSRect(x: leftX, y: floor((h - titleH) / 2), width: max(0, titleRight - leftX), height: titleH)
+    }
+}
+
+// MARK: - Main Picker Item Row Cell
 
 @MainActor
 private final class TspPickerRowCell: NSView {
     private let highlightBox = NSView()
     private let selectionBar = NSView()
     private let iconView = NSImageView()
+    private let markView = TspMarkBadgeView()
     private let dotView = NSView()
+    private let currentDotView = NSView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let factsLabel = NSTextField(labelWithString: "")
+    private var columnLabels: [NSTextField] = []
     private let detailLabel = NSTextField(labelWithString: "")
+    private let chipsView = TspRowChipsView()
+
     private var hasIcon = false
+    private var hasMark = false
     private var hasDot = false
+    private var hasCurrentDot = false
     private var hasFacts = false
     private var hasDetail = false
+    private var hasChips = false
     private var isSnug = false
-    private var insetX: CGFloat = 16
+    private var alignedColumns = false
+    private var columnDefs: [TspPickerView.ColumnDef] = []
+    private var columnValues: [String: String] = [:]
+    private var insetX: CGFloat = 12
     private var currentIconName: String?
+    /// Full vs compact (provider-prefix-elided) title variants so long `Provider/model` labels
+    /// never hide the model name on compact panes when a `[Mark]` badge already names the provider.
+    private var fullTitleAttr: NSAttributedString?
+    private var compactTitleAttr: NSAttributedString?
+    private var fullTitleWidth: CGFloat = 0
+    private var showingCompactTitle = false
 
     override var isFlipped: Bool { true }
 
@@ -986,10 +2640,19 @@ private final class TspPickerRowCell: NSView {
         iconView.isHidden = true
         addSubview(iconView)
 
+        markView.isHidden = true
+        addSubview(markView)
+
         dotView.wantsLayer = true
         dotView.layer?.cornerRadius = 3
         dotView.isHidden = true
         addSubview(dotView)
+
+        currentDotView.wantsLayer = true
+        currentDotView.layer?.cornerRadius = 3
+        currentDotView.layer?.backgroundColor = TspPalette.success.cgColor
+        currentDotView.isHidden = true
+        addSubview(currentDotView)
 
         for lbl in [titleLabel, factsLabel, detailLabel] {
             lbl.isEditable = false
@@ -998,9 +2661,13 @@ private final class TspPickerRowCell: NSView {
             lbl.isBordered = false
             lbl.lineBreakMode = .byTruncatingTail
             lbl.maximumNumberOfLines = 1
+            lbl.usesSingleLineMode = true
             addSubview(lbl)
         }
         factsLabel.alignment = .right
+
+        chipsView.isHidden = true
+        addSubview(chipsView)
     }
 
     @available(*, unavailable)
@@ -1008,111 +2675,293 @@ private final class TspPickerRowCell: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    func setSelected(_ selected: Bool) {
-        highlightBox.layer?.backgroundColor = (selected ? TspPalette.selectedBg : .clear).cgColor
-        selectionBar.isHidden = !selected
-        if let iconName = currentIconName {
-            iconView.contentTintColor = TspPalette.iconTint(forIcon: iconName, isSelected: selected)
-            selectionBar.layer?.backgroundColor = (iconName == "skill" ? TspPalette.skill : TspPalette.accent).cgColor
+    func setSelected(_ selected: Bool, listFocused: Bool = true) {
+        if selected {
+            highlightBox.layer?.backgroundColor = (listFocused
+                ? TspPalette.selectedBg
+                : NSColor(white: 1, alpha: 0.05)).cgColor
+            selectionBar.isHidden = false
+            let activeColor = (currentIconName == "skill") ? TspPalette.skill : TspPalette.link
+            selectionBar.layer?.backgroundColor = (listFocused
+                ? activeColor
+                : TspPalette.borderAccent).cgColor
         } else {
-            selectionBar.layer?.backgroundColor = TspPalette.accent.cgColor
+            highlightBox.layer?.backgroundColor = NSColor.clear.cgColor
+            selectionBar.isHidden = true
+        }
+        if let iconName = currentIconName {
+            iconView.contentTintColor = TspPalette.iconTint(forIcon: iconName, isSelected: selected && listFocused)
         }
     }
 
-    func configure(item: TspValue, columns: [String], sans: Bool, isSelected: Bool, snug: Bool = false, insetX: CGFloat = 16) {
+    func configure(
+        item: TspValue,
+        columnDefs: [TspPickerView.ColumnDef],
+        alignedColumns: Bool,
+        sans: Bool,
+        isSelected: Bool,
+        listFocused: Bool,
+        isCurrent: Bool,
+        hits: [(Int, Int)],
+        snug: Bool = false,
+        insetX: CGFloat = 12
+    ) {
         isSnug = snug
         self.insetX = insetX
+        self.columnDefs = columnDefs
+        self.alignedColumns = alignedColumns
         currentIconName = item["icon"]?.stringValue
-        setSelected(isSelected)
+        tspDynamicToolTip = item["title"]?.stringValue
+        setSelected(isSelected, listFocused: listFocused)
 
+        // Leading icon / provider mark / dot
         if let iconName = currentIconName,
            let sym = TspPalette.symbolName(forIcon: iconName),
            let baseImg = NSImage(systemSymbolName: sym, accessibilityDescription: iconName) {
             let cfg = NSImage.SymbolConfiguration(pointSize: snug ? 12.5 : 13, weight: .regular)
             iconView.image = baseImg.withSymbolConfiguration(cfg) ?? baseImg
-            iconView.contentTintColor = TspPalette.iconTint(forIcon: iconName, isSelected: isSelected)
+            iconView.contentTintColor = TspPalette.iconTint(forIcon: iconName, isSelected: isSelected && listFocused)
             iconView.isHidden = false
+            markView.isHidden = true
             hasIcon = true
+            hasMark = false
+        } else if let mark = item["mark"]?.objectValue,
+                  let markText = mark["text"]?.stringValue, !markText.isEmpty {
+            markView.configure(text: markText, seed: mark["seed"]?.stringValue ?? markText)
+            markView.isHidden = false
+            iconView.isHidden = true
+            hasMark = true
+            hasIcon = false
         } else {
             iconView.isHidden = true
+            markView.isHidden = true
             hasIcon = false
+            hasMark = false
         }
 
         if let dotTone = item["dot"]?.stringValue, !dotTone.isEmpty {
             hasDot = true
             dotView.isHidden = false
-            dotView.layer?.backgroundColor = TspPalette.color(forTone: dotTone).cgColor
+            dotView.layer?.backgroundColor = (TspPalette.tokenColor(dotTone) ?? TspPalette.color(forTone: dotTone)).cgColor
         } else {
             hasDot = false
             dotView.isHidden = true
         }
 
+        hasCurrentDot = isCurrent
+        currentDotView.isHidden = !isCurrent
+
+        // Title + fuzzy search match highlights + inline badges
         let isMono = item["mono"]?.boolValue == true
-        let baseFontSize: CGFloat = snug ? 13 : 13.5
+        let isMutedTone = (item["tone"]?.stringValue == "muted" || item["tone"]?.stringValue == "dim")
+        let baseFontSize: CGFloat = snug ? 12.5 : 13
         let baseFont = isMono
-            ? TspPalette.monoFont(size: snug ? 12.5 : 13)
+            ? TspPalette.monoFont(size: snug ? 12 : 12.5)
             : TspPalette.bodyFont(sans: sans, size: baseFontSize)
+        let boldFont = isMono
+            ? TspPalette.monoFont(size: snug ? 12 : 12.5, weight: .semibold)
+            : TspPalette.bodyFont(sans: sans, size: baseFontSize, weight: .semibold)
+        let baseColor = isMutedTone ? TspPalette.dim : TspPalette.fg
+
+        let rawChips = item["chips"]?.arrayValue ?? []
+        let detailText = item["detail"]?.stringValue ?? item["desc"]?.stringValue ?? ""
+        let badgeList = item["badges"]?.arrayValue ?? []
+
+        func appendSuffixes(to attr: NSMutableAttributedString) {
+            for badge in badgeList {
+                if let bText = badge["text"]?.stringValue, !bText.isEmpty {
+                    let bTone = badge["tone"]?.stringValue
+                    let bColor = bTone.map { TspPalette.color(forTone: $0) } ?? TspPalette.muted
+                    attr.append(NSAttributedString(string: "  \(bText)", attributes: [
+                        .font: TspPalette.bodyFont(sans: sans, size: 11, weight: bTone != nil ? .medium : .regular),
+                        .foregroundColor: bColor,
+                    ]))
+                }
+            }
+            if !rawChips.isEmpty && !detailText.isEmpty {
+                attr.append(NSAttributedString(string: "  \(detailText)", attributes: [
+                    .font: TspPalette.bodyFont(sans: sans, size: 11.5),
+                    .foregroundColor: TspPalette.dim,
+                ]))
+            } else if rawChips.isEmpty && snug && !detailText.isEmpty {
+                attr.append(NSAttributedString(string: "  \(detailText)", attributes: [
+                    .font: TspPalette.bodyFont(sans: sans, size: 12),
+                    .foregroundColor: TspPalette.dim,
+                ]))
+            }
+        }
+
+        func applyHighlights(_ ranges: [(Int, Int)], shift: Int, to attr: NSMutableAttributedString) {
+            guard !ranges.isEmpty else { return }
+            let utf16Len = attr.length
+            for (start, end) in ranges {
+                let s = max(0, min(utf16Len, start - shift))
+                let e = max(s, min(utf16Len, end - shift))
+                if e > s {
+                    attr.addAttributes([
+                        .foregroundColor: TspPalette.link,
+                        .font: boldFont,
+                    ], range: NSRange(location: s, length: e - s))
+                }
+            }
+        }
+
+        fullTitleAttr = nil
+        compactTitleAttr = nil
+        fullTitleWidth = 0
+        showingCompactTitle = false
 
         let titleAttr: NSMutableAttributedString
         if let spans = item["label"]?.arrayValue {
-            titleAttr = NSMutableAttributedString(attributedString: TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: baseFontSize))
+            titleAttr = NSMutableAttributedString(attributedString: TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: baseFontSize, baseColor: baseColor))
+            appendSuffixes(to: titleAttr)
+            titleLabel.lineBreakMode = .byTruncatingTail
         } else {
             let text = item["label"]?.stringValue ?? item.stringValue ?? ""
             titleAttr = NSMutableAttributedString(attributedString: TspTextFormatter.attributedStringReplacingAttachmentGlyphs(
                 text,
                 attributes: [
                     .font: baseFont,
-                    .foregroundColor: TspPalette.fg,
+                    .foregroundColor: baseColor,
                 ],
                 font: baseFont
             ))
-        }
-        for badge in item["badges"]?.arrayValue ?? [] {
-            if let bText = badge["text"]?.stringValue, !bText.isEmpty {
-                titleAttr.append(NSAttributedString(string: "  \(bText)", attributes: [
-                    .font: TspPalette.bodyFont(sans: sans, size: 11),
-                    .foregroundColor: TspPalette.muted,
-                ]))
+
+            // For `Provider/model-id` rows that already have a `[Mark]` provider badge:
+            // 1. Subtly dim the leading `Provider/` prefix when showing the full label.
+            // 2. Prepare a compact `model-id` variant (used automatically in `layout()` when the full
+            //    label doesn't fit) unless a search hit lies inside the provider prefix itself.
+            if hasMark, let slashIdx = text.firstIndex(of: "/") {
+                let afterSlash = text.index(after: slashIdx)
+                let prefixUtf16 = text[..<afterSlash].utf16.count
+                let suffix = String(text[afterSlash...])
+                if !suffix.isEmpty && prefixUtf16 < titleAttr.length {
+                    titleAttr.addAttribute(.foregroundColor, value: TspPalette.dim, range: NSRange(location: 0, length: prefixUtf16))
+                    let hasPrefixHit = hits.contains { $0.0 < prefixUtf16 }
+                    if !hasPrefixHit {
+                        let compact = NSMutableAttributedString(attributedString: TspTextFormatter.attributedStringReplacingAttachmentGlyphs(
+                            suffix,
+                            attributes: [
+                                .font: baseFont,
+                                .foregroundColor: baseColor,
+                            ],
+                            font: baseFont
+                        ))
+                        applyHighlights(hits, shift: prefixUtf16, to: compact)
+                        appendSuffixes(to: compact)
+                        compactTitleAttr = compact
+                    }
+                }
+                titleLabel.lineBreakMode = .byTruncatingMiddle
+            } else {
+                titleLabel.lineBreakMode = .byTruncatingTail
+            }
+
+            applyHighlights(hits, shift: 0, to: titleAttr)
+            appendSuffixes(to: titleAttr)
+            if compactTitleAttr != nil {
+                fullTitleAttr = titleAttr
+                fullTitleWidth = ceil(titleAttr.size().width)
             }
         }
-        let detailText = item["detail"]?.stringValue ?? item["desc"]?.stringValue ?? ""
-        if snug && !detailText.isEmpty {
-            titleAttr.append(NSAttributedString(string: "  \(detailText)", attributes: [
-                .font: TspPalette.bodyFont(sans: sans, size: 12),
-                .foregroundColor: TspPalette.dim,
-            ]))
+
+        if !rawChips.isEmpty {
+            hasChips = true
+            chipsView.isHidden = false
+            chipsView.configure(rawChips: rawChips)
             hasDetail = false
             detailLabel.isHidden = true
-        } else if !detailText.isEmpty {
-            hasDetail = true
-            detailLabel.isHidden = false
-            detailLabel.font = TspPalette.bodyFont(sans: sans, size: 12)
-            detailLabel.textColor = TspPalette.muted
-            detailLabel.stringValue = detailText
         } else {
-            hasDetail = false
-            detailLabel.isHidden = true
+            hasChips = false
+            chipsView.isHidden = true
+            if snug && !detailText.isEmpty {
+                hasDetail = false
+                detailLabel.isHidden = true
+            } else if !detailText.isEmpty {
+                hasDetail = true
+                detailLabel.isHidden = false
+                detailLabel.font = TspPalette.bodyFont(sans: sans, size: 11.5)
+                detailLabel.textColor = TspPalette.muted
+                detailLabel.stringValue = detailText
+            } else {
+                hasDetail = false
+                detailLabel.isHidden = true
+            }
         }
         titleLabel.attributedStringValue = titleAttr
 
+        // Facts / aligned columns
+        columnValues.removeAll(keepingCapacity: true)
         if let factsObj = item["facts"]?.objectValue {
-            let keys = columns.isEmpty ? Array(factsObj.keys.sorted()) : columns
-            let pieces = keys.compactMap { factsObj[$0]?.stringValue }.filter { !$0.isEmpty }
-            if !pieces.isEmpty {
-                hasFacts = true
-                factsLabel.isHidden = false
-                factsLabel.font = TspPalette.bodyFont(sans: sans, size: 11.5)
-                factsLabel.textColor = TspPalette.dim
-                factsLabel.stringValue = pieces.joined(separator: "  ·  ")
-            } else {
+            if alignedColumns && !columnDefs.isEmpty {
                 hasFacts = false
                 factsLabel.isHidden = true
+                for col in columnDefs {
+                    if let raw = factsObj[col.id], let formatted = TspPickerView.ColumnDef.formatValue(raw, col: col) {
+                        columnValues[col.id] = formatted
+                    }
+                }
+                ensureColumnLabels(count: columnDefs.count, sans: sans)
+            } else {
+                hideAllColumnLabels()
+                let defs = columnDefs.isEmpty
+                    ? factsObj.keys.sorted().map { TspPickerView.ColumnDef(id: $0, head: "", format: "", priority: 0) }
+                    : columnDefs
+                let pieces = defs.compactMap { col -> String? in
+                    guard let raw = factsObj[col.id] else { return nil }
+                    return TspPickerView.ColumnDef.formatValue(raw, col: col)
+                }
+                if !pieces.isEmpty {
+                    hasFacts = true
+                    factsLabel.isHidden = false
+                    factsLabel.font = TspPalette.monoFont(size: 11)
+                    factsLabel.textColor = TspPalette.dim
+                    factsLabel.stringValue = pieces.joined(separator: "  ·  ")
+                } else {
+                    hasFacts = false
+                    factsLabel.isHidden = true
+                }
             }
         } else {
+            hideAllColumnLabels()
             hasFacts = false
             factsLabel.isHidden = true
         }
         needsLayout = true
+    }
+
+    private func ensureColumnLabels(count: Int, sans: Bool) {
+        while columnLabels.count < count {
+            let lbl = NSTextField(labelWithString: "")
+            lbl.isEditable = false
+            lbl.isSelectable = false
+            lbl.drawsBackground = false
+            lbl.isBordered = false
+            lbl.lineBreakMode = .byTruncatingTail
+            lbl.maximumNumberOfLines = 1
+            lbl.usesSingleLineMode = true
+            lbl.isHidden = true
+            addSubview(lbl)
+            columnLabels.append(lbl)
+        }
+        for (i, col) in columnDefs.enumerated() {
+            let lbl = columnLabels[i]
+            lbl.alignment = col.isRightAligned ? .right : .left
+            lbl.font = (col.format == "num" || col.format == "price" || col.id == "model")
+                ? TspPalette.monoFont(size: 11)
+                : TspPalette.bodyFont(sans: sans, size: 11)
+            lbl.textColor = (col.id == "model") ? TspPalette.muted : TspPalette.dim
+            lbl.lineBreakMode = (col.id == "model") ? .byTruncatingMiddle : .byTruncatingTail
+        }
+        for i in count..<columnLabels.count {
+            columnLabels[i].isHidden = true
+        }
+    }
+
+    private func hideAllColumnLabels() {
+        for lbl in columnLabels {
+            lbl.isHidden = true
+        }
     }
 
     override func layout() {
@@ -1124,29 +2973,93 @@ private final class TspPickerRowCell: NSView {
 
         var leftX: CGFloat = insetX + 8
         let rightLimit: CGFloat = max(leftX, w - insetX - 8)
-        let topY: CGFloat = hasDetail ? 6 : floor((h - 18) / 2)
+        let twoLine = hasDetail || hasChips
+        let titleH = max(18, ceil(titleLabel.intrinsicContentSize.height))
+        let topY: CGFloat = twoLine ? 5 : floor((h - titleH) / 2)
 
         if hasIcon {
-            iconView.frame = NSRect(x: leftX, y: topY + 1, width: TspOptionMenuStyle.iconSize, height: TspOptionMenuStyle.iconSize)
+            iconView.frame = NSRect(x: leftX, y: topY + floor((titleH - TspOptionMenuStyle.iconSize) / 2), width: TspOptionMenuStyle.iconSize, height: TspOptionMenuStyle.iconSize)
             leftX += TspOptionMenuStyle.iconSlotWidth
+        } else if hasMark {
+            markView.frame = NSRect(x: leftX, y: topY + floor((titleH - 17) / 2), width: 19, height: 17)
+            leftX += 25
         }
         if hasDot {
-            dotView.frame = NSRect(x: leftX, y: topY + 6, width: 6, height: 6)
+            dotView.frame = NSRect(x: leftX, y: topY + floor((titleH - 6) / 2), width: 6, height: 6)
             leftX += 11
         }
-
-        var factsWidth: CGFloat = 0
-        if hasFacts {
-            let needed = ceil(factsLabel.attributedStringValue.size().width) + 4
-            factsWidth = min(needed, max(0, (rightLimit - leftX) * 0.45))
-            factsLabel.frame = NSRect(x: rightLimit - factsWidth, y: topY + 1, width: factsWidth, height: 17)
+        if hasCurrentDot {
+            currentDotView.frame = NSRect(x: leftX, y: topY + floor((titleH - 6) / 2), width: 6, height: 6)
+            leftX += 10
         }
 
-        let titleRight = hasFacts ? max(leftX, rightLimit - factsWidth - 10) : rightLimit
-        titleLabel.frame = NSRect(x: leftX, y: topY, width: max(0, titleRight - leftX), height: 19)
+        let contentLeftX = leftX
+        var rightEdge = rightLimit
 
-        if hasDetail {
-            detailLabel.frame = NSRect(x: insetX + 10, y: 26, width: max(0, rightLimit - (insetX + 10)), height: 16)
+        if alignedColumns && !columnDefs.isEmpty {
+            let fullRowW = max(0, rightLimit - (insetX + 8))
+            let isRoleTable = columnDefs.contains { $0.id == "model" }
+            let visible = TspPickerView.ColumnDef.resolveVisible(
+                defs: columnDefs,
+                availableRowWidth: fullRowW,
+                minLeadingTitleWidth: isRoleTable ? 116 : 165
+            )
+            let visibleIds = Set(visible.map(\.def.id))
+            var cursorRight = rightLimit
+            for entry in visible.reversed() {
+                if let idx = columnDefs.firstIndex(where: { $0.id == entry.def.id }), idx < columnLabels.count {
+                    let lbl = columnLabels[idx]
+                    if let val = columnValues[entry.def.id], !val.isEmpty {
+                        lbl.stringValue = val
+                        lbl.isHidden = false
+                        let colH = max(16, ceil(lbl.intrinsicContentSize.height))
+                        lbl.frame = NSRect(
+                            x: cursorRight - entry.width,
+                            y: topY + floor((titleH - colH) / 2),
+                            width: entry.width,
+                            height: colH
+                        )
+                    } else {
+                        lbl.isHidden = true
+                    }
+                }
+                cursorRight -= entry.width + 8
+            }
+            for (idx, col) in columnDefs.enumerated() where idx < columnLabels.count {
+                if !visibleIds.contains(col.id) {
+                    columnLabels[idx].isHidden = true
+                }
+            }
+            if !visible.isEmpty {
+                rightEdge = max(leftX, cursorRight)
+            }
+        } else if hasFacts {
+            let needed = ceil(factsLabel.attributedStringValue.size().width) + 4
+            let factsW = min(needed, max(0, (rightLimit - leftX) * 0.45))
+            let factsH = max(16, ceil(factsLabel.intrinsicContentSize.height))
+            factsLabel.frame = NSRect(x: rightLimit - factsW, y: topY + floor((titleH - factsH) / 2), width: factsW, height: factsH)
+            rightEdge = max(leftX, rightLimit - factsW - 10)
+        }
+
+        let titleW = max(0, rightEdge - leftX)
+        if let compact = compactTitleAttr, let full = fullTitleAttr {
+            let needCompact = (fullTitleWidth > titleW - 2)
+            if needCompact != showingCompactTitle {
+                showingCompactTitle = needCompact
+                titleLabel.attributedStringValue = needCompact ? compact : full
+                titleLabel.lineBreakMode = needCompact ? .byTruncatingTail : .byTruncatingMiddle
+            }
+        }
+        titleLabel.frame = NSRect(x: leftX, y: topY, width: titleW, height: titleH)
+
+        let secondLineX = hasMark ? (insetX + 8 + 25) : (insetX + 10)
+        let secondLineW = max(0, rightLimit - secondLineX)
+        if hasChips {
+            let chipY = isSnug ? 25 : 27
+            chipsView.frame = NSRect(x: secondLineX, y: CGFloat(chipY), width: secondLineW, height: 18)
+        } else if hasDetail {
+            let detH = max(16, ceil(detailLabel.intrinsicContentSize.height))
+            detailLabel.frame = NSRect(x: contentLeftX, y: 27, width: max(0, rightLimit - contentLeftX), height: detH)
         }
     }
 }

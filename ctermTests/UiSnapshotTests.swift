@@ -341,6 +341,352 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(squareBadge.bounds.width, squareBadge.bounds.height - 0.5)
     }
 
+    /// Full `/model` picker workflow: Scopes sidebar + Tabs + aligned columns + role chips + Pareto frontier
+    /// scatter chart -> Role assignment strip -> Thinking level strip -> Roles scope with wrapping footer & text strip.
+    func testSnapshotTspModelPickerFullWorkflow() throws {
+        var sentPayloads: [String] = []
+        let session = TspSession(role: .authoritative) { data in
+            sentPayloads.append(String(decoding: data, as: UTF8.self))
+        }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:models","mode":"inline","title":"omp"}"#.utf8))
+
+        let openFrame = #"""
+        f;{"sf":"s:models","s":1,"ops":[
+          ["add","main","s:models",null,{"id":"main","k":"col"}],
+          ["add","layer","s:models",null,{"id":"layer","k":"col"}],
+          ["add","layer/0","layer",null,{"id":"layer/0","k":"picker","p":{
+            "title":"Models",
+            "icon":"cpu",
+            "size":"lg",
+            "layout":"rows",
+            "preview":"side",
+            "focus":"scopes",
+            "scope":"all",
+            "tab":"all",
+            "noun":"models",
+            "total":878,
+            "query":"",
+            "cursor":0,
+            "placeholder":"Search models…",
+            "selected":"google-vertex/gemini-4-neon",
+            "current":["google-vertex/gemini-4-neon"],
+            "columns":[
+              {"id":"int","head":"Int","format":"num","priority":4},
+              {"id":"speed","head":"t/s","format":"num","priority":3},
+              {"id":"ctx","head":"Ctx","format":"num","priority":1},
+              {"id":"price","head":"$/M","format":"price","priority":2}
+            ],
+            "tabs":[
+              {"id":"all","label":"All","count":878},
+              {"id":"chat","label":"Chat","count":550},
+              {"id":"tiny","label":"Tiny","count":8},
+              {"id":"image","label":"Image","count":84},
+              {"id":"stt","label":"STT","count":20},
+              {"id":"judge","label":"Judge","count":75}
+            ],
+            "scopes":[
+              {"id":"roles","label":"Roles","icon":"sparkles","count":21},
+              {"id":"all","label":"All models","icon":"list","count":878},
+              {"id":"provider:anthropic","label":"Anthropic","group":"Providers","count":23,"dot":"success","mark":{"text":"An","seed":"anthropic"}},
+              {"id":"provider:google-vertex","label":"Google Vertex AI","group":"Providers","count":43,"dot":"success","mark":{"text":"GV","seed":"google-vertex"}},
+              {"id":"provider:openai-codex","label":"OpenAI Codex","group":"Providers","count":17,"dot":"success","mark":{"text":"OC","seed":"openai-codex"}},
+              {"id":"provider:openrouter","label":"OpenRouter","group":"Providers","count":710,"dot":"success","mark":{"text":"Op","seed":"openrouter"}},
+              {"id":"provider:cerebras","label":"Cerebras","group":"Not signed in","disabled":"Sign in with /login","dot":"muted","mark":{"text":"Ce","seed":"cerebras"}}
+            ],
+            "items":[
+              {"id":"google-vertex/gemini-4-neon","label":"Google Vertex AI/gemini-4-neon","mono":true,"mark":{"text":"GV","seed":"google-vertex"},"facts":{"int":"59","speed":"73","ctx":1048576,"price":"$3·15"},"chips":[{"text":"default","on":true,"dot":"thinkingMedium"},{"text":"advisor","on":true,"dot":"thinkingHigh"},{"text":"neon","on":true,"dot":"thinkingMedium"}]},
+              {"id":"google-vertex/gemini-helium","label":"Google Vertex AI/gemini-helium","mono":true,"mark":{"text":"GV","seed":"google-vertex"},"facts":{"int":"55","speed":"108","ctx":1048576,"price":"$1.5·7.5"},"chips":[{"text":"smol","on":true,"dot":"thinkingMedium"},{"text":"tiny","on":false,"auto":true,"dot":"thinkingMedium"},{"text":"helium","on":true,"dot":"thinkingMedium"}]},
+              {"id":"openai-codex/gpt-6.2-sol","label":"OpenAI Codex/gpt-6.2-sol","mono":true,"mark":{"text":"OC","seed":"openai-codex"},"facts":{"int":"54","speed":"62","ctx":500000,"price":"$2·10"},"chips":[{"text":"slow","on":true,"dot":"thinkingHigh"},{"text":"task","on":true,"dot":"thinkingMedium"},{"text":"sol","on":true,"dot":"thinkingMedium"}]},
+              {"id":"anthropic/claude-opus-5-5","label":"Anthropic/claude-opus-5-5","mono":true,"mark":{"text":"An","seed":"anthropic"},"facts":{"int":"55","speed":"100","ctx":1048576,"price":"$4·20"},"chips":[{"text":"opus","on":true,"dot":"thinkingMedium"}]}
+            ],
+            "actions":[
+              {"id":"assign","label":"Assign role","keys":["enter"],"primary":true},
+              {"id":"close","label":"Close","keys":["esc"],"end":true}
+            ]
+          },"c":[
+            {"id":"layer/0/frontier","k":"chart","p":{"kind":"scatter","size":"lg","xLog":true,"xUnit":"$","xLabel":"$/M","yLabel":"Int","frontier":"up-left","selected":"google-vertex/gemini-4-neon","points":[
+              {"id":"openrouter/tiny","label":"Tiny Fast","x":0.15,"y":28,"size":240},
+              {"id":"google-vertex/gemini-helium","label":"Gemini Helium","x":1.5,"y":55,"size":108},
+              {"id":"openai-codex/gpt-6.2-sol","label":"GPT-6.2 Sol","x":2.1,"y":54,"size":62},
+              {"id":"google-vertex/gemini-4-neon","label":"Gemini 4 Neon","x":3.15,"y":59,"size":73},
+              {"id":"anthropic/claude-opus-5-5","label":"Claude Opus 5.5","x":4.2,"y":55,"size":100},
+              {"id":"openai-codex/gpt-6.3-astra","label":"GPT-6.3 Astra","x":8.4,"y":61,"size":45}
+            ]}},
+            {"id":"layer/0/1","k":"text","p":{"role":"omp.picker.title","text":"Gemini 4 Neon"}},
+            {"id":"layer/0/2","k":"text","p":{"spans":[{"t":"google-vertex/gemini-4-neon","s":"mono"}]}},
+            {"id":"layer/0/3","k":"row","p":{"wrap":true,"gap":"xs"},"c":[
+              {"id":"layer/0/3/0","k":"badge","p":{"text":"current","tone":"success"}},
+              {"id":"layer/0/3/1","k":"badge","p":{"text":"reasoning"}},
+              {"id":"layer/0/3/2","k":"badge","p":{"text":"vision"}}
+            ]},
+            {"id":"layer/0/4","k":"kv","p":{"items":[
+              {"k":[{"t":"Context","s":"muted"}],"v":[{"t":"1,048,576","s":"mono"}]},
+              {"k":[{"t":"Price","s":"muted"}],"v":[{"t":"$3 in · $15 out","s":"mono"}]}
+            ]}}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(openFrame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 1200, height: 800, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_model_picker_open", view: view, window: window)
+
+        // 2. Role assignment strip (`focus: "strip"`, 18 roles wrapped in flow strip)
+        let roleStripFrame = #"""
+        f;{"sf":"s:models","s":2,"ops":[
+          ["set","layer/0",{
+            "focus":"strip",
+            "actions":[
+              {"id":"stripApply","label":"Assign / clear","keys":["enter"],"primary":true},
+              {"id":"close","label":"Cancel","keys":["esc"],"end":true}
+            ],
+            "strip":{
+              "label":[{"t":"Assign ","s":"muted"},{"t":"gemini-4-neon","s":"mono"},{"t":" to","s":"muted"}],
+              "selected":"1",
+              "items":[
+                {"id":"0","label":"default","on":true,"dot":"thinkingMedium"},
+                {"id":"1","label":"smol"},
+                {"id":"2","label":"slow"},
+                {"id":"3","label":"vision"},
+                {"id":"4","label":"plan"},
+                {"id":"5","label":"commit"},
+                {"id":"6","label":"tiny"},
+                {"id":"7","label":"memory"},
+                {"id":"8","label":"task"},
+                {"id":"9","label":"advisor","on":true,"dot":"thinkingHigh"},
+                {"id":"10","label":"widget"},
+                {"id":"11","label":"judge"},
+                {"id":"12","label":"opus"},
+                {"id":"13","label":"neon","on":true,"dot":"thinkingMedium"},
+                {"id":"14","label":"sol"},
+                {"id":"15","label":"helium"},
+                {"id":"16","label":"astra"},
+                {"id":"17","label":"fallback"}
+              ]
+            }
+          }]
+        ]}
+        """#
+        session.handleApcPayload(Data(roleStripFrame.utf8))
+        view.renderNow()
+        try renderAndAudit(name: "tsp_model_picker_role_strip", view: view, window: window)
+
+        // Verify clicking a strip chip emits `act: "strip", value: "1"`
+        func findInteractiveBox(withLabel text: String, in root: NSView) -> TspInteractiveBox? {
+            if let box = root as? TspInteractiveBox {
+                for sub in box.subviews {
+                    if let lbl = sub as? NSTextField, lbl.stringValue == text {
+                        return box
+                    }
+                }
+            }
+            for sub in root.subviews {
+                if let hit = findInteractiveBox(withLabel: text, in: sub) { return hit }
+            }
+            return nil
+        }
+        let smolChip = try XCTUnwrap(findInteractiveBox(withLabel: "smol", in: view), "Role strip chip 'smol' must be mounted")
+        let clickEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ))
+        sentPayloads.removeAll()
+        smolChip.onClick?(clickEvent)
+        XCTAssertTrue(
+            sentPayloads.contains { $0.contains(#""act":"strip""#) && $0.contains(#""value":"1""#) },
+            "Clicking role strip chip must emit action strip=1, got \(sentPayloads)"
+        )
+
+        // 3. Thinking level strip (`focus: "strip"`, thinking levels with dots)
+        let thinkingStripFrame = #"""
+        f;{"sf":"s:models","s":3,"ops":[
+          ["set","layer/0",{
+            "focus":"strip",
+            "actions":[
+              {"id":"stripApply","label":"Apply","keys":["enter"],"primary":true},
+              {"id":"close","label":"Keep","keys":["esc"],"end":true}
+            ],
+            "strip":{
+              "label":[{"t":"Thinking for ","s":"muted"},{"t":"smol","s":"strong"},{"t":" · ","s":"muted"},{"t":"gemini-4-neon","s":"mono"}],
+              "selected":"3",
+              "items":[
+                {"id":"0","label":"inherit"},
+                {"id":"1","label":"auto"},
+                {"id":"2","label":"low","dot":"thinkingLow"},
+                {"id":"3","label":"medium","on":true,"dot":"thinkingMedium"},
+                {"id":"4","label":"high","dot":"thinkingHigh"},
+                {"id":"5","label":"xhigh","dot":"thinkingXhigh"}
+              ]
+            }
+          }]
+        ]}
+        """#
+        session.handleApcPayload(Data(thinkingStripFrame.utf8))
+        view.renderNow()
+        try renderAndAudit(name: "tsp_model_picker_thinking_strip", view: view, window: window)
+
+        // 4. Roles scope with 9 wrapping footer actions + styled subtitle spans + text-input strip
+        let rolesScopeFrame = #"""
+        f;{"sf":"s:models","s":4,"ops":[
+          ["set","layer/0",{
+            "focus":"strip",
+            "scope":"roles",
+            "subtitle":[{"t":"Assigning "},{"t":"DEFAULT","s":"strong"}],
+            "columns":[
+              {"id":"model","head":"Model","format":"text","priority":2},
+              {"id":"thinking","head":"Thinking","format":"dim","priority":1}
+            ],
+            "items":[
+              {"id":"role:default","label":"DEFAULT","detail":"Default","badges":[{"text":"cycle 2","tone":"accent"}],"facts":{"model":"google-vertex/gemini-4-neon","thinking":"medium"}},
+              {"id":"role:smol","label":"SMOL","detail":"Fast","badges":[{"text":"cycle 1","tone":"accent"}],"facts":{"model":"google-vertex/gemini-helium","thinking":"medium"}},
+              {"id":"role:vision","label":"VISION","detail":"Vision","tone":"muted","facts":{"model":"—"}}
+            ],
+            "selected":"role:default",
+            "strip":{
+              "items":[],
+              "label":[{"t":"New role name ","s":"muted"},{"t":"review","s":"mono"},{"t":"▏","s":"accent"},{"t":"  letters, digits, - and _","s":"dim"}]
+            },
+            "actions":[
+              {"id":"roles:pick","label":"Pick model","keys":["enter"]},
+              {"id":"roles:fallback","label":"Add fallback","keys":["f"]},
+              {"id":"roles:clear","label":"Clear","keys":["x"]},
+              {"id":"roles:thinking","label":"Thinking","keys":["t"]},
+              {"id":"roles:compaction","label":"Compaction limit","keys":["k"]},
+              {"id":"roles:cycle","label":"Leave cycle","keys":["c"]},
+              {"id":"roles:new","label":"New role","keys":["n"]},
+              {"id":"roles:save","label":"Save preset","keys":["s"]},
+              {"id":"close","label":"Close","keys":["esc"],"end":true}
+            ]
+          }]
+        ]}
+        """#
+        session.handleApcPayload(Data(rolesScopeFrame.utf8))
+        view.renderNow()
+        try renderAndAudit(name: "tsp_model_picker_roles_scope", view: view, window: window)
+    }
+
+    /// `Alt+P` compact session model picker: `preview: "aside"` Frontier chart, `p.level` thinking
+    /// selector bar, `head: true` Task/Main action, provider scope chips with "All", and role chips.
+    func testSnapshotTspAltPModelPicker() throws {
+        var sentPayloads: [String] = []
+        let session = TspSession(role: .authoritative) { data in
+            sentPayloads.append(String(decoding: data, as: UTF8.self))
+        }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:altp","mode":"inline","title":"omp"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:altp","s":1,"ops":[
+          ["add","main","s:altp",null,{"id":"main","k":"col"}],
+          ["add","layer","s:altp",null,{"id":"layer","k":"col"}],
+          ["add","layer/0","layer",null,{"id":"layer/0","k":"picker","p":{
+            "size":"md",
+            "density":"snug",
+            "preview":"aside",
+            "scope":"all",
+            "scopeStyle":"rail",
+            "noun":"models",
+            "total":550,
+            "query":"neo",
+            "cursor":3,
+            "placeholder":"Search, @ for roles…",
+            "selected":"google-vertex/gemini-4-neon",
+            "current":["google-vertex/gemini-4-neon"],
+            "hits":{"google-vertex/gemini-4-neon":[[9,13]]},
+            "columns":[
+              {"id":"int","head":"Int","format":"num","priority":4},
+              {"id":"speed","head":"t/s","format":"num","priority":3},
+              {"id":"ctx","head":"Ctx","format":"num","priority":1},
+              {"id":"price","head":"$/M","format":"price","priority":2}
+            ],
+            "scopes":[
+              {"id":"provider:anthropic","label":"Anthropic","count":23,"mark":{"text":"An","seed":"anthropic"}},
+              {"id":"provider:google-vertex","label":"Google Vertex AI","count":43,"mark":{"text":"GV","seed":"google-vertex"}},
+              {"id":"provider:openai-codex","label":"OpenAI Codex","count":16,"mark":{"text":"OC","seed":"openai-codex"}}
+            ],
+            "items":[
+              {"id":"google-vertex/gemini-4-neon","label":"Gemini 4 Neon","mono":true,"mark":{"text":"GV","seed":"google-vertex"},"facts":{"int":"59","speed":"74","ctx":1048576,"price":"$3·15"},"chips":[{"text":"default","on":true,"dot":"thinkingMedium"},{"text":"advisor","on":true,"dot":"thinkingHigh"}]},
+              {"id":"openai-codex/gpt-6.2-sol","label":"GPT-6.2 Sol","mono":true,"mark":{"text":"OC","seed":"openai-codex"},"facts":{"int":"54","speed":"62","ctx":500000,"price":"$2·10"},"chips":[{"text":"slow","on":true,"dot":"thinkingHigh"},{"text":"task","on":true,"dot":"thinkingMedium"}]}
+            ],
+            "level":{
+              "icon":"brain",
+              "label":"Thinking",
+              "value":"medium",
+              "keys":["left","right"],
+              "steps":[
+                {"id":"auto","label":"Auto"},
+                {"id":"low","label":"Low"},
+                {"id":"medium","label":"Med"},
+                {"id":"high","label":"High"},
+                {"id":"xhigh","label":"XHigh"}
+              ]
+            },
+            "actions":[
+              {"id":"task","head":true,"icon":"users","label":"Task / Main","keys":["alt","p"],"on":false}
+            ]
+          },"c":[
+            {"id":"layer/0/frontier-head","k":"text","p":{"role":"omp.picker.title","text":"Frontier"}},
+            {"id":"layer/0/frontier","k":"chart","p":{"kind":"scatter","xLog":true,"xUnit":"$","xLabel":"$/M","yLabel":"Int","frontier":"up-left","selected":"google-vertex/gemini-4-neon","points":[
+              {"id":"google-vertex/gemini-helium","label":"Gemini Helium","x":1.5,"y":55,"size":108},
+              {"id":"google-vertex/gemini-4-neon","label":"Gemini 4 Neon","x":3.15,"y":59,"size":73},
+              {"id":"openai-codex/gpt-6.2-sol","label":"GPT-6.2 Sol","x":2.1,"y":54,"size":62}
+            ]}}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 980, height: 640, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_model_picker_alt_p", view: view, window: window)
+
+        // Verify clicking a level step emits `act: "level", value: "high"`
+        func findInteractiveBox(withLabel text: String, in root: NSView) -> TspInteractiveBox? {
+            if let box = root as? TspInteractiveBox {
+                for sub in box.subviews {
+                    if let lbl = sub as? NSTextField, lbl.stringValue == text {
+                        return box
+                    }
+                }
+            }
+            for sub in root.subviews {
+                if let hit = findInteractiveBox(withLabel: text, in: sub) { return hit }
+            }
+            return nil
+        }
+        let highStep = try XCTUnwrap(findInteractiveBox(withLabel: "High", in: view), "Level bar 'High' pill must be mounted")
+        let levelClickEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ))
+        sentPayloads.removeAll()
+        highStep.onClick?(levelClickEvent)
+        XCTAssertTrue(
+            sentPayloads.contains { $0.contains(#""act":"level""#) && $0.contains(#""value":"high""#) },
+            "Clicking level step must emit action level=high, got \(sentPayloads)"
+        )
+    }
+
     /// omp's secret-paste prompt: the masked value (head · censor · tail mono runs in a gapless row)
     /// reads as one token, not three words split by the row's default gap.
     func testSnapshotTspSecretPasteValueIsOneToken() throws {

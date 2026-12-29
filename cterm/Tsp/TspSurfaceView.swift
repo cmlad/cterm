@@ -1190,8 +1190,15 @@ final class TspSurfaceView: NSView {
                 setIfChanged(width, max(1, w))
                 setIfChanged(height, max(1, h))
             case let .modalPicker(width, height, picker):
-                var targetW = max(1, min(max(1, w - 24), w * 0.86))
-                var targetH = max(1, min(max(1, h - 24), h * 0.80))
+                var targetW: CGFloat
+                var targetH: CGFloat
+                if picker?.prefersLargeModal == true {
+                    targetW = max(1, min(max(1, w - 24), max(w * 0.90, min(1140, max(1, w - 24))), 1240))
+                    targetH = max(1, min(max(1, h - 24), max(h * 0.86, min(740, max(1, h - 24))), 860))
+                } else {
+                    targetW = max(1, min(max(1, w - 24), w * 0.86, 980))
+                    targetH = max(1, min(max(1, h - 24), h * 0.80, 680))
+                }
                 // A list-only sheet (a hook's question, a small selector) is as tall as its rows.
                 if let picker, let fit = picker.fittingHeight(forWidth: min(targetW, 680)) {
                     targetW = min(targetW, 680)

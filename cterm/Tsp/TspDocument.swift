@@ -891,10 +891,14 @@ final class TspDocument {
         // Commit validated subtree.
         let v = nextVersion()
         func insertSubtree(_ spec: ValidatedSubtreeNode, into pId: String, before: String?) {
+            var initialProps = spec.props
+            if spec.kind == "picker" {
+                Self.mergePickerItemDeltas(into: &initialProps, from: spec.props)
+            }
             let node = TspNode(
                 id: spec.id,
                 kind: spec.kind,
-                props: spec.props,
+                props: initialProps,
                 parentId: pId,
                 version: v,
                 nowMs: nowMs
@@ -938,11 +942,24 @@ final class TspDocument {
         }
 
         let oldBytes = node.estimatedBytes
-        for (k, v) in patch {
+        for (k, v) in patch where k != "itemsAdd" && k != "itemsDel" && k != "itemsRemove" {
             if v.isNull {
                 node.props.removeValue(forKey: k)
             } else {
                 node.props[k] = v
+            }
+        }
+        if node.kind == "picker" {
+            Self.mergePickerItemDeltas(into: &node.props, from: patch)
+        } else {
+            for k in ["itemsAdd", "itemsDel", "itemsRemove"] {
+                if let v = patch[k] {
+                    if v.isNull {
+                        node.props.removeValue(forKey: k)
+                    } else {
+                        node.props[k] = v
+                    }
+                }
             }
         }
         node.updateAgeStarts(from: patch, nowMs: nowMs)
@@ -950,6 +967,50 @@ final class TspDocument {
         totalEstimatedBytes += node.estimatedBytes - oldBytes
         touch(id, unsettle: true)
         return nil
+    }
+
+    /// Merges incremental picker item updates (`itemsAdd`, `itemsDel`, `itemsRemove`) into `props["items"]`
+    /// so partial updates (e.g. role assignment chip changes) update existing rows in-place and append new ones.
+    private static func mergePickerItemDeltas(into props: inout [String: TspValue], from patch: [String: TspValue]) {
+        let added = patch["itemsAdd"]?.arrayValue
+        let deleted = patch["itemsDel"]?.arrayValue ?? patch["itemsRemove"]?.arrayValue
+        props.removeValue(forKey: "itemsAdd")
+        props.removeValue(forKey: "itemsDel")
+        props.removeValue(forKey: "itemsRemove")
+        guard (added != nil && !(added!.isEmpty)) || (deleted != nil && !(deleted!.isEmpty)) else {
+            return
+        }
+
+        var items = props["items"]?.arrayValue ?? []
+        if let deleted, !deleted.isEmpty {
+            let delIds = Set(deleted.compactMap(\.stringValue))
+            if !delIds.isEmpty {
+                items.removeAll { item in
+                    guard let id = item["id"]?.stringValue else { return false }
+                    return delIds.contains(id)
+                }
+            }
+        }
+        if let added, !added.isEmpty {
+            var indexById: [String: Int] = [:]
+            indexById.reserveCapacity(items.count)
+            for (idx, item) in items.enumerated() {
+                if let id = item["id"]?.stringValue {
+                    indexById[id] = idx
+                }
+            }
+            for item in added {
+                if let id = item["id"]?.stringValue, let existingIdx = indexById[id] {
+                    items[existingIdx] = item
+                } else {
+                    if let id = item["id"]?.stringValue {
+                        indexById[id] = items.count
+                    }
+                    items.append(item)
+                }
+            }
+        }
+        props["items"] = .array(items)
     }
 
     private func applyText(args: [TspValue]) -> String? {

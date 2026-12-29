@@ -128,6 +128,20 @@ final class TspFlowView: NSView {
         items.append(Item(view: view, naturalSize: natural, widthFraction: widthFraction))
     }
 
+    func clear() {
+        for item in items {
+            item.view.removeFromSuperview()
+        }
+        items.removeAll(keepingCapacity: true)
+        lastLayoutWidth = 0
+        computedHeight = 0
+        invalidateIntrinsicContentSize()
+    }
+
+    func height(forWidth width: CGFloat) -> CGFloat {
+        layoutItems(forWidth: width, applyFrames: false)
+    }
+
     private static func measuredHeight(of view: NSView, atWidth width: CGFloat) -> CGFloat {
         let wasTranslating = view.translatesAutoresizingMaskIntoConstraints
         view.translatesAutoresizingMaskIntoConstraints = false

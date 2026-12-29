@@ -4801,5 +4801,67 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertEqual(mirrorSurface.document.node("t2")?.settled, false)
     }
 
+    func testPickerItemsAddAndItemsDelMergeIntoItems() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp"}"#.utf8))
+
+        let openFrame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","layer","s:1",null,{"id":"layer","k":"col"}],
+          ["add","p1","layer",null,{"id":"p1","k":"picker","p":{
+            "title":"Models",
+            "items":[
+              {"id":"m1","label":"Gemini 4 Neon","chips":[{"text":"default","on":true,"dot":"thinkingMedium"}]},
+              {"id":"m2","label":"Gemini Helium","chips":[]}
+            ],
+            "itemsAdd":[
+              {"id":"m3","label":"GPT-6.2 Sol","chips":[]}
+            ]
+          }}]
+        ]}
+        """#
+        session.handleApcPayload(Data(openFrame.utf8))
+        let doc = try XCTUnwrap(session.activeSurface?.document)
+        let p1 = try XCTUnwrap(doc.node("p1"))
+        XCTAssertNil(p1.props["itemsAdd"], "itemsAdd delta should be merged into items and cleared")
+        XCTAssertEqual(p1.props["items"]?.arrayValue?.compactMap { $0["id"]?.stringValue }, ["m1", "m2", "m3"])
+
+        // Consecutive set ops with itemsAdd must accumulate rather than overwrite earlier deltas.
+        let delta1 = #"""
+        f;{"sf":"s:1","s":2,"ops":[
+          ["set","p1",{"itemsAdd":[
+            {"id":"m2","label":"Gemini Helium","chips":[{"text":"smol","on":true,"dot":"thinkingMedium"}]}
+          ]}]
+        ]}
+        """#
+        let delta2 = #"""
+        f;{"sf":"s:1","s":3,"ops":[
+          ["set","p1",{"itemsAdd":[
+            {"id":"m1","label":"Gemini 4 Neon","chips":[{"text":"default","on":true,"dot":"thinkingMedium"},{"text":"advisor","on":true,"dot":"thinkingHigh"}]},
+            {"id":"m4","label":"Claude Opus 5.5","chips":[]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(delta1.utf8))
+        session.handleApcPayload(Data(delta2.utf8))
+
+        let merged = try XCTUnwrap(doc.node("p1")?.props["items"]?.arrayValue)
+        XCTAssertEqual(merged.compactMap { $0["id"]?.stringValue }, ["m1", "m2", "m3", "m4"])
+        XCTAssertEqual(merged[0]["chips"]?.arrayValue?.count, 2, "m1 updated in-place")
+        XCTAssertEqual(merged[1]["chips"]?.arrayValue?.first?["text"]?.stringValue, "smol", "m2 update from earlier delta preserved")
+
+        let delFrame = #"""
+        f;{"sf":"s:1","s":4,"ops":[
+          ["set","p1",{"itemsDel":["m3"]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(delFrame.utf8))
+        let afterDel = try XCTUnwrap(doc.node("p1")?.props["items"]?.arrayValue)
+        XCTAssertEqual(afterDel.compactMap { $0["id"]?.stringValue }, ["m1", "m2", "m4"])
+        XCTAssertNil(doc.node("p1")?.props["itemsDel"])
+    }
+
 }
 

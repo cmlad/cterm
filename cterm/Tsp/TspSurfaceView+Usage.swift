@@ -422,6 +422,426 @@ private final class TspUsageBodyScrollView: NSScrollView {
     }
 }
 
+/// Interactive scatter plot with optional log-X axis and Pareto frontier curve (`chart` with `kind: "scatter"`).
+final class TspScatterChartView: NSView {
+    struct Point {
+        let id: String
+        let x: Double
+        let y: Double
+        let size: Double?
+        let label: String
+        let title: String?
+        let group: String?
+    }
+
+    override var isFlipped: Bool { true }
+
+    private let points: [Point]
+    private let selectedId: String?
+    private let frontierMode: String?
+    private let xLog: Bool
+    private let xUnit: String
+    private let xLabel: String
+    private let yLabel: String
+    private let preferredHeight: CGFloat
+    private let tint: NSColor
+    private let onSelect: ((String) -> Void)?
+
+    private var hoveredIndex: Int?
+    private var trackingArea: NSTrackingArea?
+    private var plottedPoints: [(index: Int, pt: NSPoint, radius: CGFloat)] = []
+    private var frontierIndices: Set<Int> = []
+    private var frontierOrder: [Int] = []
+
+    init(
+        points: [Point],
+        selectedId: String?,
+        frontierMode: String?,
+        xLog: Bool,
+        xUnit: String,
+        xLabel: String,
+        yLabel: String,
+        preferredHeight: CGFloat,
+        tint: NSColor,
+        onSelect: ((String) -> Void)?
+    ) {
+        self.points = points.filter { pt in
+            pt.x.isFinite && pt.y.isFinite && (!xLog || pt.x > 0)
+        }
+        self.selectedId = selectedId
+        self.frontierMode = frontierMode
+        self.xLog = xLog
+        self.xUnit = xUnit
+        self.xLabel = xLabel
+        self.yLabel = yLabel
+        self.preferredHeight = preferredHeight
+        self.tint = tint
+        self.onSelect = onSelect
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.init(1), for: .horizontal)
+        setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        computeFrontier()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: preferredHeight)
+    }
+
+    private func computeFrontier() {
+        guard let mode = frontierMode, !points.isEmpty else { return }
+        let minimizeX = mode.contains("left")
+        let maximizeY = mode.contains("up")
+        let sorted = points.indices.sorted { lhs, rhs in
+            let a = points[lhs]
+            let b = points[rhs]
+            if a.x != b.x { return minimizeX ? (a.x < b.x) : (a.x > b.x) }
+            return maximizeY ? (a.y > b.y) : (a.y < b.y)
+        }
+        var bestY = maximizeY ? -Double.infinity : Double.infinity
+        var chain: [Int] = []
+        for idx in sorted {
+            let y = points[idx].y
+            let improves = maximizeY ? (y > bestY) : (y < bestY)
+            if improves {
+                bestY = y
+                chain.append(idx)
+            }
+        }
+        frontierOrder = chain
+        frontierIndices = Set(chain)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let hit = nearestPointIndex(to: pt, maxDistance: 12)
+        if hit != hoveredIndex {
+            hoveredIndex = hit
+            if let hit, points.indices.contains(hit) {
+                tspDynamicToolTip = points[hit].title ?? points[hit].label
+            } else {
+                tspDynamicToolTip = nil
+            }
+            needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoveredIndex != nil {
+            hoveredIndex = nil
+            tspDynamicToolTip = nil
+            needsDisplay = true
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if let hit = nearestPointIndex(to: pt, maxDistance: 14), points.indices.contains(hit) {
+            onSelect?(points[hit].id)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    private func nearestPointIndex(to cursor: NSPoint, maxDistance: CGFloat) -> Int? {
+        var bestIdx: Int?
+        var bestDistSq = maxDistance * maxDistance
+        for entry in plottedPoints {
+            let dx = entry.pt.x - cursor.x
+            let dy = entry.pt.y - cursor.y
+            let dSq = dx * dx + dy * dy
+            if dSq <= bestDistSq {
+                bestDistSq = dSq
+                bestIdx = entry.index
+            }
+        }
+        return bestIdx
+    }
+
+    private func transformX(_ x: Double) -> Double {
+        xLog ? log10(max(x, 1e-6)) : x
+    }
+
+    private func formatTickX(_ raw: Double) -> String {
+        let formatted: String
+        if raw >= 100 {
+            formatted = String(format: "%.0f", raw)
+        } else if raw >= 10 {
+            formatted = raw.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f", raw) : String(format: "%.1f", raw)
+        } else if raw >= 1 {
+            formatted = raw.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f", raw) : String(format: "%.1f", raw)
+        } else if raw >= 0.1 {
+            formatted = String(format: "%.1f", raw)
+        } else {
+            formatted = String(format: "%.2f", raw)
+        }
+        return xUnit.isEmpty ? formatted : "\(xUnit)\(formatted)"
+    }
+
+    private func formatTickY(_ raw: Double, integerMode: Bool) -> String {
+        if integerMode || abs(raw - raw.rounded()) < 0.05 {
+            return String(format: "%.0f", raw.rounded())
+        }
+        return String(format: "%.1f", raw)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds
+        guard rect.width > 40, rect.height > 40 else { return }
+
+        // Background card well
+        let well = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
+        TspPalette.editorBg.setFill()
+        well.fill()
+        TspPalette.borderMuted.setStroke()
+        well.lineWidth = 1
+        well.stroke()
+
+        guard !points.isEmpty else { return }
+
+        let leftMargin: CGFloat = 32
+        let rightMargin: CGFloat = 12
+        let topMargin: CGFloat = 22
+        let bottomMargin: CGFloat = 24
+        let plotRect = NSRect(
+            x: leftMargin,
+            y: topMargin,
+            width: max(1, rect.width - leftMargin - rightMargin),
+            height: max(1, rect.height - topMargin - bottomMargin)
+        )
+
+        let xs = points.map { transformX($0.x) }
+        let ys = points.map(\.y)
+        var minX = xs.min() ?? 0
+        var maxX = xs.max() ?? 1
+        var minY = ys.min() ?? 0
+        var maxY = ys.max() ?? 1
+        if abs(maxX - minX) < 1e-6 { minX -= 0.5; maxX += 0.5 }
+        if abs(maxY - minY) < 1e-6 { minY -= 5; maxY += 5 }
+        let padX = (maxX - minX) * 0.07
+        let padY = (maxY - minY) * 0.10
+        minX -= padX
+        maxX += padX
+        minY = max(0, minY - padY)
+        maxY += padY
+
+        func mapPoint(_ xRaw: Double, _ yRaw: Double) -> NSPoint {
+            let tx = transformX(xRaw)
+            let nx = CGFloat((tx - minX) / (maxX - minX))
+            let ny = CGFloat((yRaw - minY) / (maxY - minY))
+            return NSPoint(
+                x: plotRect.minX + nx * plotRect.width,
+                y: plotRect.maxY - ny * plotRect.height
+            )
+        }
+
+        let tickFont = TspPalette.monoFont(size: 9.5)
+        let axisFont = TspPalette.bodyFont(sans: true, size: 9.5, weight: .medium)
+        let tickAttrs: [NSAttributedString.Key: Any] = [.font: tickFont, .foregroundColor: TspPalette.dim]
+        let axisAttrs: [NSAttributedString.Key: Any] = [.font: axisFont, .foregroundColor: TspPalette.muted]
+
+        // Grid & Y ticks (3 clean ticks: min, mid, max)
+        let yIntMode = (maxY - minY) >= 4
+        let yTicks: [Double] = [minY, (minY + maxY) * 0.5, maxY]
+        NSColor(white: 1, alpha: 0.06).setStroke()
+        for yVal in yTicks {
+            let py = plotRect.maxY - CGFloat((yVal - minY) / (maxY - minY)) * plotRect.height
+            let line = NSBezierPath()
+            line.move(to: NSPoint(x: plotRect.minX, y: py))
+            line.line(to: NSPoint(x: plotRect.maxX, y: py))
+            line.lineWidth = 0.75
+            line.stroke()
+
+            let label = formatTickY(yVal, integerMode: yIntMode) as NSString
+            let sz = label.size(withAttributes: tickAttrs)
+            label.draw(at: NSPoint(x: plotRect.minX - sz.width - 5, y: py - sz.height / 2), withAttributes: tickAttrs)
+        }
+
+        // Axis labels (positioned in dedicated header/footer gutters so they never collide with ticks)
+        var xLabelReserveRight: CGFloat = 0
+        if !yLabel.isEmpty {
+            let ns = yLabel as NSString
+            ns.draw(at: NSPoint(x: 8, y: 4), withAttributes: axisAttrs)
+        }
+        if !xLabel.isEmpty {
+            let ns = xLabel as NSString
+            let sz = ns.size(withAttributes: axisAttrs)
+            let lx = rect.width - sz.width - 8
+            ns.draw(at: NSPoint(x: lx, y: plotRect.maxY + 5), withAttributes: axisAttrs)
+            xLabelReserveRight = sz.width + 14
+        }
+
+        // X ticks (powers of 10 for log scale, 3 evenly spaced for linear)
+        let xTickValues: [Double]
+        if xLog {
+            let loExp = Int(floor(minX))
+            let hiExp = Int(ceil(maxX))
+            let candidates = (loExp...hiExp).map { pow(10.0, Double($0)) }
+            let visible = candidates.filter { let t = log10($0); return t >= minX && t <= maxX }
+            xTickValues = visible.isEmpty ? [pow(10.0, minX), pow(10.0, maxX)] : visible
+        } else {
+            xTickValues = [minX, (minX + maxX) * 0.5, maxX]
+        }
+        let maxTickRight = rect.width - xLabelReserveRight
+        var lastTickRight: CGFloat = -100
+        for xVal in xTickValues {
+            let px = plotRect.minX + CGFloat((transformX(xVal) - minX) / (maxX - minX)) * plotRect.width
+            NSColor(white: 1, alpha: 0.06).setStroke()
+            let line = NSBezierPath()
+            line.move(to: NSPoint(x: px, y: plotRect.minY))
+            line.line(to: NSPoint(x: px, y: plotRect.maxY))
+            line.lineWidth = 0.75
+            line.stroke()
+
+            let label = formatTickX(xVal) as NSString
+            let sz = label.size(withAttributes: tickAttrs)
+            let drawX = max(plotRect.minX, min(plotRect.maxX - sz.width, px - sz.width / 2))
+            if drawX >= lastTickRight + 6 && drawX + sz.width <= maxTickRight {
+                label.draw(at: NSPoint(x: drawX, y: plotRect.maxY + 5), withAttributes: tickAttrs)
+                lastTickRight = drawX + sz.width
+            }
+        }
+
+        // Plot coordinate cache for hit-testing
+        plottedPoints.removeAll(keepingCapacity: true)
+        var selectedEntry: (index: Int, pt: NSPoint, radius: CGFloat)?
+        var hoveredEntry: (index: Int, pt: NSPoint, radius: CGFloat)?
+
+        for (i, p) in points.enumerated() {
+            let pos = mapPoint(p.x, p.y)
+            let r: CGFloat = if let s = p.size, s > 0 {
+                min(5.5, max(2.4, 2.2 + CGFloat(sqrt(s)) * 0.14))
+            } else {
+                3.0
+            }
+            let entry = (i, pos, r)
+            plottedPoints.append(entry)
+            if let selectedId, p.id == selectedId { selectedEntry = entry }
+            if hoveredIndex == i { hoveredEntry = entry }
+        }
+
+        // Pareto frontier curve
+        if frontierOrder.count >= 2 {
+            let path = NSBezierPath()
+            for (step, idx) in frontierOrder.enumerated() {
+                let pt = plottedPoints[idx].pt
+                if step == 0 { path.move(to: pt) } else { path.line(to: pt) }
+            }
+            tint.withAlphaComponent(0.42).setStroke()
+            path.lineWidth = 1.4
+            path.lineJoinStyle = .round
+            path.stroke()
+        }
+
+        // Base & frontier dots
+        for entry in plottedPoints {
+            if entry.index == selectedEntry?.index || entry.index == hoveredEntry?.index { continue }
+            let isFrontier = frontierIndices.contains(entry.index)
+            let r = entry.radius
+            let dotRect = NSRect(x: entry.pt.x - r, y: entry.pt.y - r, width: r * 2, height: r * 2)
+            let color = isFrontier ? tint.withAlphaComponent(0.75) : TspPalette.muted.withAlphaComponent(0.36)
+            color.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+        }
+
+        // Selected dot + subtle crosshairs + callout pill
+        if let sel = selectedEntry {
+            tint.withAlphaComponent(0.24).setStroke()
+            let ch = NSBezierPath()
+            ch.move(to: NSPoint(x: plotRect.minX, y: sel.pt.y))
+            ch.line(to: NSPoint(x: plotRect.maxX, y: sel.pt.y))
+            ch.move(to: NSPoint(x: sel.pt.x, y: plotRect.minY))
+            ch.line(to: NSPoint(x: sel.pt.x, y: plotRect.maxY))
+            ch.lineWidth = 0.75
+            let dash: [CGFloat] = [2.5, 2.5]
+            ch.setLineDash(dash, count: 2, phase: 0)
+            ch.stroke()
+
+            let haloR: CGFloat = max(8.5, sel.radius + 4)
+            tint.withAlphaComponent(0.22).setFill()
+            NSBezierPath(ovalIn: NSRect(x: sel.pt.x - haloR, y: sel.pt.y - haloR, width: haloR * 2, height: haloR * 2)).fill()
+
+            let dotR: CGFloat = max(4.2, sel.radius + 0.6)
+            let dotPath = NSBezierPath(ovalIn: NSRect(x: sel.pt.x - dotR, y: sel.pt.y - dotR, width: dotR * 2, height: dotR * 2))
+            tint.setFill()
+            dotPath.fill()
+            TspPalette.fg.setStroke()
+            dotPath.lineWidth = 1.4
+            dotPath.stroke()
+
+            drawCallout(label: points[sel.index].label, anchor: sel.pt, plotRect: plotRect, accent: true)
+        }
+
+        // Hovered dot (if distinct from selected)
+        if let hov = hoveredEntry, hov.index != selectedEntry?.index {
+            let dotR = max(4.0, hov.radius + 1.0)
+            let dotPath = NSBezierPath(ovalIn: NSRect(x: hov.pt.x - dotR, y: hov.pt.y - dotR, width: dotR * 2, height: dotR * 2))
+            TspPalette.fg.setFill()
+            dotPath.fill()
+            tint.setStroke()
+            dotPath.lineWidth = 1.2
+            dotPath.stroke()
+            drawCallout(label: points[hov.index].label, anchor: hov.pt, plotRect: plotRect, accent: false)
+        }
+    }
+
+    private func drawCallout(label: String, anchor: NSPoint, plotRect: NSRect, accent: Bool) {
+        guard !label.isEmpty else { return }
+        let font = TspPalette.bodyFont(sans: true, size: 10, weight: accent ? .medium : .regular)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: TspPalette.fg,
+        ]
+        let ns = label as NSString
+        let textSz = ns.size(withAttributes: attrs)
+        let padX: CGFloat = 5
+        let padY: CGFloat = 2
+        let pillW = min(plotRect.width - 8, ceil(textSz.width) + padX * 2)
+        let pillH = ceil(textSz.height) + padY * 2
+
+        var px = anchor.x + 8
+        if px + pillW > plotRect.maxX - 2 {
+            px = anchor.x - pillW - 8
+        }
+        px = max(plotRect.minX + 2, min(plotRect.maxX - pillW - 2, px))
+
+        var py = anchor.y - pillH - 4
+        if py < plotRect.minY + 2 {
+            py = anchor.y + 8
+        }
+        py = max(plotRect.minY + 2, min(plotRect.maxY - pillH - 2, py))
+
+        let pillRect = NSRect(x: px, y: py, width: pillW, height: pillH)
+        let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 4, yRadius: 4)
+        TspPalette.overlayBg.withAlphaComponent(0.92).setFill()
+        pillPath.fill()
+        (accent ? tint.withAlphaComponent(0.7) : TspPalette.border).setStroke()
+        pillPath.lineWidth = 1
+        pillPath.stroke()
+
+        let textRect = NSRect(x: px + padX, y: py + padY, width: max(0, pillW - padX * 2), height: textSz.height)
+        ns.draw(in: textRect, withAttributes: attrs)
+    }
+}
+
 // MARK: - Usage Overlay & Chart Builders
 
 extension TspSurfaceView {
@@ -459,6 +879,41 @@ extension TspSurfaceView {
                 colLabels: colLabels,
                 tips: tips,
                 tint: tint
+            )
+
+        case "scatter":
+            let rawPoints = node.props["points"]?.arrayValue ?? []
+            let points: [TspScatterChartView.Point] = rawPoints.compactMap { entry in
+                guard let id = entry["id"]?.stringValue,
+                      let x = entry["x"]?.numberValue,
+                      let y = entry["y"]?.numberValue else { return nil }
+                return TspScatterChartView.Point(
+                    id: id,
+                    x: x,
+                    y: y,
+                    size: entry["size"]?.numberValue,
+                    label: entry["label"]?.stringValue ?? id,
+                    title: entry["title"]?.stringValue,
+                    group: entry["group"]?.stringValue
+                )
+            }
+            let sizeStr = node.props["size"]?.stringValue
+            let preferredH: CGFloat = (sizeStr == "lg") ? 176 : 150
+            let scatterTint = node.props["token"]?.stringValue != nil ? tint : TspPalette.link
+            return TspScatterChartView(
+                points: points,
+                selectedId: node.props["selected"]?.stringValue,
+                frontierMode: node.props["frontier"]?.stringValue,
+                xLog: node.props["xLog"]?.boolValue == true,
+                xUnit: node.props["xUnit"]?.stringValue ?? "",
+                xLabel: node.props["xLabel"]?.stringValue ?? "",
+                yLabel: node.props["yLabel"]?.stringValue ?? "",
+                preferredHeight: preferredH,
+                tint: scatterTint,
+                onSelect: { [weak self] itemId in
+                    self?.onRequestTerminalFirstResponder?()
+                    self?.session.sendSelect(surfaceId: surface.id, nodeId: node.id, item: .string(itemId))
+                }
             )
 
         default:
