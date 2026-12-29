@@ -1651,6 +1651,8 @@ final class TspTests: XCTestCase {
         window.makeFirstResponder(editor)
         var forwardedKeyCodes: [UInt16] = []
         var rawWrites: [Data] = []
+        var liveOmp = true
+        editor.isLiveOmpInput = { liveOmp }
         editor.onForwardKey = { event in forwardedKeyCodes.append(event.keyCode) }
         editor.onSendRawPty = { rawWrites.append($0) }
         editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "hello world", cursorUtf16: 11, decor: [], ghost: "")
@@ -1707,6 +1709,17 @@ final class TspTests: XCTestCase {
         XCTAssertTrue(forwardedKeyCodes.isEmpty)
         XCTAssertTrue(rawWrites.isEmpty)
         XCTAssertLessThan(editor.selectedRange().location, 11)
+
+        // In a non-omp TSP session, Option+A inserts `å` natively and Ctrl+S is not forwarded.
+        liveOmp = false
+        forwardedKeyCodes.removeAll()
+        rawWrites.removeAll()
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0, decor: [], ghost: "")
+        editor.keyDown(with: altA)
+        XCTAssertTrue(rawWrites.isEmpty, "non-omp app must not intercept Option+A")
+        XCTAssertEqual(editor.string, "å", "non-omp app must keep native Option+A character entry")
+        editor.keyDown(with: ctrlS)
+        XCTAssertTrue(forwardedKeyCodes.isEmpty, "non-omp app must not forward Ctrl+S")
     }
 
     @MainActor

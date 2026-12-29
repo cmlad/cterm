@@ -34,9 +34,23 @@ struct TspTapeModel: Equatable {
     let nowMs: Double
     let lanes: [Lane]
 
+    static let maxSafeDurationMs: Double = 365.0 * 24.0 * 3600.0 * 1000.0 * 100.0
+
+    static func safeDurationText(_ rawMs: Double) -> String {
+        guard rawMs.isFinite, rawMs > 0 else {
+            return TspTextFormatter.formatDuration(0, clock: false)
+        }
+        return TspTextFormatter.formatDuration(min(rawMs, maxSafeDurationMs), clock: false)
+    }
+
+    private static func finiteNumber(_ raw: Double?, fallback: Double) -> Double {
+        guard let raw, raw.isFinite else { return fallback }
+        return raw
+    }
+
     static func parse(tapeNode: TspNode, in doc: TspDocument) -> TspTapeModel {
-        let startMs = tapeNode.props["start"]?.numberValue ?? 0
-        let rawNowMs = tapeNode.props["now"]?.numberValue ?? startMs
+        let startMs = finiteNumber(tapeNode.props["start"]?.numberValue, fallback: 0)
+        let rawNowMs = finiteNumber(tapeNode.props["now"]?.numberValue, fallback: startMs)
         let nowMs = max(startMs, rawNowMs)
 
         let laneNodes = tapeNode.children
@@ -55,8 +69,9 @@ struct TspTapeModel: Equatable {
                 .filter { !$0.isHidden && $0.role == "omp.tape.span" }
 
             let spans: [Span] = spanNodes.map { spanNode in
-                let t0 = spanNode.props["t0"]?.numberValue ?? startMs
-                let t1 = spanNode.props["t1"]?.numberValue
+                let t0 = finiteNumber(spanNode.props["t0"]?.numberValue, fallback: startMs)
+                let rawT1 = spanNode.props["t1"]?.numberValue
+                let t1 = (rawT1?.isFinite == true) ? rawT1 : nil
                 let state = spanNode.props["state"]?.stringValue ?? (t1 == nil ? "run" : "ok")
                 let label = spanNode.props["label"]?.stringValue
                     ?? spanNode.props["tool"]?.stringValue
@@ -70,8 +85,9 @@ struct TspTapeModel: Equatable {
                     .filter { !$0.isHidden && $0.role == "omp.tape.cmd" }
 
                 let cmds: [Cmd] = cmdNodes.map { cmdNode in
-                    let ct0 = cmdNode.props["t0"]?.numberValue ?? t0
-                    let ct1 = cmdNode.props["t1"]?.numberValue
+                    let ct0 = finiteNumber(cmdNode.props["t0"]?.numberValue, fallback: t0)
+                    let rawCt1 = cmdNode.props["t1"]?.numberValue
+                    let ct1 = (rawCt1?.isFinite == true) ? rawCt1 : nil
                     let cstate = cmdNode.props["state"]?.stringValue ?? (ct1 == nil ? "run" : "ok")
                     let clabel = cmdNode.props["label"]?.stringValue
                         ?? cmdNode.props["text"]?.stringValue
@@ -273,7 +289,7 @@ final class TspTapeView: NSView {
         let laneWord = parsed.lanes.count == 1 ? "lane" : "lanes"
         let activeCount = parsed.lanes.filter { $0.status == "running" || $0.status == "queued" }.count
         let activePart = activeCount > 0 ? " · \(activeCount) active" : ""
-        summaryLabel.stringValue = "\(parsed.lanes.count) \(laneWord)\(activePart) · \(TspTextFormatter.formatDuration(elapsedMs, clock: false))"
+        summaryLabel.stringValue = "\(parsed.lanes.count) \(laneWord)\(activePart) · \(TspTapeModel.safeDurationText(elapsedMs))"
         summaryLabel.font = TspPalette.bodyFont(sans: sans, size: 11.5, weight: .regular)
         summaryLabel.textColor = TspPalette.muted
 
@@ -347,6 +363,7 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
     private(set) var trackWidth: CGFloat = 200
     private(set) var playheadX: CGFloat = 173
     private var tooltipStrings: [String] = []
+    private var lastToolTipEntries: [(rect: NSRect, text: String)] = []
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -371,13 +388,20 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
     }
 
     func rebuildLayout(forWidth width: CGFloat) {
-        let w = max(200, width)
-        laneHeaderWidth = min(190, max(144, floor(w * 0.26)))
-        trackLeft = laneHeaderWidth + 12
-        trackWidth = max(40, w - trackLeft - 16)
+        let w = max(1, width)
+        let rightMargin: CGFloat = w < 260 ? 6 : 16
+        let gap: CGFloat = w < 260 ? 6 : 12
+        if w >= 320 {
+            laneHeaderWidth = min(190, max(144, floor(w * 0.26)))
+        } else {
+            let usable = max(1, w - rightMargin - gap)
+            laneHeaderWidth = min(144, max(0, floor(usable * 0.38)))
+        }
+        trackLeft = min(w, laneHeaderWidth + gap)
+        trackWidth = max(1, w - trackLeft - rightMargin)
 
         let spanMs = max(0, model.nowMs - model.startMs)
-        playheadX = spanMs > 0 ? (trackLeft + trackWidth) : (trackLeft + 1)
+        playheadX = min(w - 1, spanMs > 0 ? (trackLeft + trackWidth) : (trackLeft + 1))
 
         var builtLanes: [LaneLayout] = []
         builtLanes.reserveCapacity(model.lanes.count)
@@ -402,11 +426,11 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
                         height: cmdHeight,
                         spanMs: spanMs
                     )
-                    let dur = TspTextFormatter.formatDuration(max(0, (cmd.t1 ?? model.nowMs) - cmd.t0), clock: false)
+                    let dur = TspTapeModel.safeDurationText(max(0, (cmd.t1 ?? model.nowMs) - cmd.t0))
                     let tip = cmd.label.isEmpty ? "\(cmd.state) (\(dur))" : "\(cmd.label) · \(cmd.state) (\(dur))"
                     return CmdLayout(cmd: cmd, rect: cRect, tooltip: tip)
                 }
-                let dur = TspTextFormatter.formatDuration(max(0, (span.t1 ?? model.nowMs) - span.t0), clock: false)
+                let dur = TspTapeModel.safeDurationText(max(0, (span.t1 ?? model.nowMs) - span.t0))
                 var parts: [String] = []
                 if !span.label.isEmpty { parts.append(span.label) }
                 if let target = span.target, !target.isEmpty { parts.append(target) }
@@ -429,31 +453,45 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
 
     private func barRect(t0: Double, t1: Double?, y: CGFloat, height: CGFloat, spanMs: Double) -> NSRect {
         let trackRight = trackLeft + trackWidth
+        let minW = min(Self.minBarWidth, trackWidth)
         guard spanMs > 0 else {
-            return NSRect(x: trackLeft, y: y, width: min(Self.minBarWidth, trackWidth), height: height)
+            return NSRect(x: trackLeft, y: y, width: minW, height: height)
         }
         let x0 = xPosition(for: t0)
         let x1 = t1.map { xPosition(for: $0) } ?? trackRight
-        let rawW = max(Self.minBarWidth, x1 - x0)
-        let clampedX = min(max(trackLeft, x0), max(trackLeft, trackRight - Self.minBarWidth))
+        let rawW = max(minW, x1 - x0)
+        let clampedX = min(max(trackLeft, x0), max(trackLeft, trackRight - minW))
         let clampedW = min(rawW, trackRight - clampedX)
-        return NSRect(x: clampedX, y: y, width: max(Self.minBarWidth, clampedW), height: height)
+        return NSRect(x: clampedX, y: y, width: max(minW, clampedW), height: height)
     }
 
     private func rebuildToolTips() {
-        removeAllToolTips()
-        tooltipStrings.removeAll(keepingCapacity: true)
+        var nextEntries: [(rect: NSRect, text: String)] = []
         for lane in laneLayouts {
             for span in lane.spans {
-                let idx = tooltipStrings.count
-                tooltipStrings.append(span.tooltip)
-                addToolTip(span.rect, owner: self, userData: UnsafeMutableRawPointer(bitPattern: idx + 1))
+                nextEntries.append((span.rect, span.tooltip))
                 for cmd in span.cmds {
-                    let cIdx = tooltipStrings.count
-                    tooltipStrings.append(cmd.tooltip)
-                    addToolTip(cmd.rect, owner: self, userData: UnsafeMutableRawPointer(bitPattern: cIdx + 1))
+                    nextEntries.append((cmd.rect, cmd.tooltip))
                 }
             }
+        }
+        let unchanged = nextEntries.count == lastToolTipEntries.count && zip(nextEntries, lastToolTipEntries).allSatisfy { a, b in
+            a.text == b.text
+                && abs(a.rect.minX - b.rect.minX) < 0.5
+                && abs(a.rect.minY - b.rect.minY) < 0.5
+                && abs(a.rect.width - b.rect.width) < 0.5
+                && abs(a.rect.height - b.rect.height) < 0.5
+        }
+        guard !unchanged else { return }
+
+        lastToolTipEntries = nextEntries
+        removeAllToolTips()
+        tooltipStrings.removeAll(keepingCapacity: true)
+        tooltipStrings.reserveCapacity(nextEntries.count)
+        for entry in nextEntries {
+            let idx = tooltipStrings.count
+            tooltipStrings.append(entry.text)
+            addToolTip(entry.rect, owner: self, userData: UnsafeMutableRawPointer(bitPattern: idx + 1))
         }
     }
 
@@ -517,7 +555,7 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
             NSRect(x: floor(x), y: Self.rulerHeight - 5, width: 1, height: 5).fill()
 
             let tMs = spanMs * Double(frac)
-            let label = TspTextFormatter.formatDuration(tMs, clock: false) as NSString
+            let label = TspTapeModel.safeDurationText(tMs) as NSString
             let sz = label.size(withAttributes: tickAttrs)
             let lx: CGFloat
             if i == 0 {
@@ -563,6 +601,7 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
         ]
 
         for (idx, laneLayout) in laneLayouts.enumerated() {
+            guard laneLayout.rowRect.intersects(dirtyRect) else { continue }
             if idx % 2 == 1 {
                 TspPalette.srgb(1, 1, 1, 0.02).setFill()
                 laneLayout.rowRect.fill()
@@ -578,30 +617,34 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
             dotColor.setFill()
             NSBezierPath(ovalIn: dotRect).fill()
 
-            // Kind badge (`agent` / `job`)
-            let kindText = laneLayout.lane.kind == "job" ? "job" : "agent"
-            let kindAttrs: [NSAttributedString.Key: Any] = [
-                .font: TspPalette.monoFont(size: 9.5),
-                .foregroundColor: laneLayout.lane.kind == "job" ? TspPalette.warning : TspPalette.muted,
-            ]
-            let kindSize = (kindText as NSString).size(withAttributes: kindAttrs)
-            let kindW = kindSize.width + 8
-            let kindRect = NSRect(
-                x: laneHeaderWidth - kindW - 8,
-                y: laneLayout.headerRect.minY + 9,
-                width: kindW,
-                height: 15
-            )
-            TspPalette.pillBg.setFill()
-            NSBezierPath(roundedRect: kindRect, xRadius: 3.5, yRadius: 3.5).fill()
-            (kindText as NSString).draw(
-                at: NSPoint(x: kindRect.minX + 4, y: kindRect.minY + 1.5),
-                withAttributes: kindAttrs
-            )
-
-            // Lane name (truncated cleanly before kind badge)
             let nameX: CGFloat = 25
-            let nameW = max(20, kindRect.minX - nameX - 6)
+            var nameMaxX = laneHeaderWidth - 6
+            // Kind badge (`agent` / `job`) when lane header has room.
+            if laneHeaderWidth >= 104 {
+                let kindText = laneLayout.lane.kind == "job" ? "job" : "agent"
+                let kindAttrs: [NSAttributedString.Key: Any] = [
+                    .font: TspPalette.monoFont(size: 9.5),
+                    .foregroundColor: laneLayout.lane.kind == "job" ? TspPalette.warning : TspPalette.muted,
+                ]
+                let kindSize = (kindText as NSString).size(withAttributes: kindAttrs)
+                let kindW = kindSize.width + 8
+                let kindRect = NSRect(
+                    x: laneHeaderWidth - kindW - 8,
+                    y: laneLayout.headerRect.minY + 9,
+                    width: kindW,
+                    height: 15
+                )
+                TspPalette.pillBg.setFill()
+                NSBezierPath(roundedRect: kindRect, xRadius: 3.5, yRadius: 3.5).fill()
+                (kindText as NSString).draw(
+                    at: NSPoint(x: kindRect.minX + 4, y: kindRect.minY + 1.5),
+                    withAttributes: kindAttrs
+                )
+                nameMaxX = kindRect.minX - 6
+            }
+
+            // Lane name (truncated cleanly before kind badge or column divider)
+            let nameW = max(8, nameMaxX - nameX)
             let nameRect = NSRect(x: nameX, y: laneLayout.headerRect.minY + 8, width: nameW, height: 17)
             (laneLayout.lane.name as NSString).draw(in: nameRect, withAttributes: nameAttrs)
 

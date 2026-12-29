@@ -113,6 +113,7 @@ final class TspEditorTextView: NSTextView {
         }
     }
     var holdDurationSeconds: TimeInterval = 0.3
+    var isLiveOmpInput: (() -> Bool)?
     var onTrayKeyDown: ((NSEvent) -> Bool)?
     var onExitTrayMode: (() -> Void)?
     var onForwardKey: ((NSEvent) -> Void)?
@@ -1705,9 +1706,11 @@ final class TspEditorTextView: NSTextView {
             }
             return
         }
-        if mods == .option, event.charactersIgnoringModifiers?.lowercased() == "a" {
+        if mods == .option,
+           event.charactersIgnoringModifiers?.lowercased() == "a",
+           isLiveOmpInput?() == true {
             // Alt+A focuses omp's Agents Tray / Agent Hub. Bypass Option-key `å` composition
-            // and send the meta sequence (ESC a) straight to the PTY.
+            // and send the meta sequence (ESC a) straight to the PTY (scoped to live omp input).
             whenEditsAcknowledged { [weak self] in
                 self?.onSendRawPty?(Data([0x1B, 0x61]))
             }
@@ -1719,7 +1722,8 @@ final class TspEditorTextView: NSTextView {
                 onSendOverlayArrow?(ch == "p")
                 return
             }
-            if ch == "c" || ch == "o" || ch == "l" || ch == "r" || ch == "s" || ch == "."
+            if ch == "c" || ch == "o" || ch == "l" || ch == "r" || ch == "."
+                || (ch == "s" && isLiveOmpInput?() == true)
                 || (ch == "d" && string.isEmpty)
                 || (ch == "f" && !ghostText.isEmpty && isCaretAtEndOfLine) {
                 forwardKey(event)

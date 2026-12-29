@@ -11,7 +11,7 @@ struct TspTrayCardDescriptor {
     let muted: Bool
     let switchModel: Bool
     let look: Bool
-    let primaryAction: String?
+    let primaryAction: (nodeId: String, action: String)?
     let hasStopMenuAction: Bool
 
     var isBatchEligible: Bool {
@@ -135,7 +135,9 @@ extension TspSurfaceView {
             let switchModel = card.props["switchModel"]?.boolValue == true
             let look = card.props["look"]?.boolValue != false
             let actionsObj = card.props["actions"]?.objectValue
-            let primaryAction = actionsObj?["click"]?.stringValue ?? Self.firstTrayButtonAction(in: card, doc: doc)
+            let primaryAction: (nodeId: String, action: String)? =
+                actionsObj?["click"]?.stringValue.map { (nodeId: card.id, action: $0) }
+                ?? Self.firstTrayButtonAction(in: card, doc: doc)
             let menuItems = actionsObj?["menu"]?.arrayValue ?? actionsObj?["hold"]?.arrayValue ?? []
             let hasStop = menuItems.contains { entry in
                 let raw: String?
@@ -275,11 +277,11 @@ extension TspSurfaceView {
             }
         }
 
-        if agentUi.trayModeActive {
-            let hintText = agentUi.trayBatchEnabled ? "←→ · Space · ↵ · Esc" : "←→ · ↵ · Esc"
-            let hint = agentLabel(hintText, sans: sans, size: 10.5, weight: .regular, color: TspPalette.link, compression: 150)
-            row.addArrangedSubview(hint)
-        }
+        let hintText = agentUi.trayBatchEnabled ? "←→ · Space · ↵ · Esc" : "←→ · ↵ · Esc"
+        let hint = agentLabel(hintText, sans: sans, size: 10.5, weight: .regular, color: TspPalette.link, compression: 150)
+        hint.isHidden = !agentUi.trayModeActive
+        agentUi.trayModeHintLabel = hint
+        row.addArrangedSubview(hint)
 
         row.addArrangedSubview(agentFlexSpacer())
 
@@ -729,9 +731,11 @@ extension TspSurfaceView {
         row.addArrangedSubview(countLabel)
         row.addArrangedSubview(agentFlexSpacer())
 
-        func emitBatch(_ op: String) {
-            guard let json = Self.encodeRefArrayJSON(selectedRefs) else { return }
-            session.sendAction(surfaceId: surface.id, nodeId: trayNode.id, rawAction: "tray.batch.\(op)=\(json)")
+        let surfaceId = surface.id
+        let trayNodeId = trayNode.id
+        let emitBatch: (String) -> Void = { [weak self] op in
+            guard let self, let json = Self.encodeRefArrayJSON(selectedRefs) else { return }
+            self.session.sendAction(surfaceId: surfaceId, nodeId: trayNodeId, rawAction: "tray.batch.\(op)=\(json)")
         }
 
         row.addArrangedSubview(makeTrayRailButton(title: "Steer", tone: "accent", sans: sans, enabled: true) {
@@ -1103,6 +1107,7 @@ extension TspSurfaceView {
     }
 
     func updateTrayCardHighlights() {
+        agentUi.trayModeHintLabel?.isHidden = !agentUi.trayModeActive
         for desc in agentUi.trayCardDescriptors {
             guard let cardView = agentUi.trayCardViewsByRef[desc.ref] else { continue }
             let isFocused = agentUi.trayModeActive && agentUi.trayFocusedRef == desc.ref
@@ -1212,7 +1217,7 @@ extension TspSurfaceView {
                     let nextPeek = (agentUi.trayPeekRef == focusedRef) ? "" : focusedRef
                     session.sendAction(surfaceId: activeSurface.id, nodeId: trayNodeId, rawAction: "tray.peek=\(nextPeek)")
                 } else if let primary = desc.primaryAction {
-                    session.sendAction(surfaceId: activeSurface.id, nodeId: desc.nodeId, rawAction: primary)
+                    session.sendAction(surfaceId: activeSurface.id, nodeId: primary.nodeId, rawAction: primary.action)
                 }
             }
             return true
@@ -1341,16 +1346,18 @@ extension TspSurfaceView {
         }
     }
 
-    private static func firstTrayButtonAction(in card: TspNode, doc: TspDocument) -> String? {
+    private static func firstTrayButtonAction(in card: TspNode, doc: TspDocument) -> (nodeId: String, action: String)? {
         for cid in card.children {
             guard let child = doc.node(cid), !child.isHidden else { continue }
             if child.role == "omp.tray.acts" || child.kind == "buttons" {
                 for bid in child.children {
-                    guard let btn = doc.node(bid), !btn.isHidden else { continue }
+                    guard let btn = doc.node(bid),
+                          !btn.isHidden,
+                          btn.props["disabled"]?.boolValue != true else { continue }
                     if let act = btn.props["actions"]?["click"]?.stringValue
                         ?? btn.props["act"]?.stringValue
                         ?? btn.props["action"]?.stringValue {
-                        return act
+                        return (nodeId: btn.id, action: act)
                     }
                 }
             }

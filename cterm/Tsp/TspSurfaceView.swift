@@ -541,9 +541,9 @@ final class TspSurfaceView: NSView {
             return false
         }
         if window.firstResponder !== nativeEditorView {
-            window.makeFirstResponder(nativeEditorView)
+            _ = window.makeFirstResponder(nativeEditorView)
         }
-        return true
+        return window.firstResponder === nativeEditorView
     }
 
     func copyTextToPasteboard(_ text: String, pasteboard: NSPasteboard = .general) {
@@ -865,6 +865,9 @@ final class TspSurfaceView: NSView {
         }
         nativeEditorView.onDictationAnchorInvalidated = { [weak self] sessionID in
             self?.onDictationAnchorInvalidated?(sessionID)
+        }
+        nativeEditorView.isLiveOmpInput = { [weak self] in
+            self?.session.isLiveOmpInput ?? false
         }
         nativeEditorView.onTrayKeyDown = { [weak self] event in
             self?.handleTrayKeyDown(event) ?? false
@@ -1852,11 +1855,13 @@ final class TspSurfaceView: NSView {
 
         if agentUi.trayPendingFocusHandoff {
             agentUi.trayPendingFocusHandoff = false
-            let handoffOK = !modalOverlayActive
+            let handoffOK = paneOwnedFocus
+                && !modalOverlayActive
                 && surface.drawsInline
                 && surface === session.inputSurface
                 && nativeEditorBox.superview != nil
                 && focusNativeEditorIfEligible()
+                && window?.firstResponder === nativeEditorView
             if handoffOK, let focusedRef = agentUi.trayFocusedRef {
                 agentUi.trayModeActive = true
                 updateTrayCardHighlights()

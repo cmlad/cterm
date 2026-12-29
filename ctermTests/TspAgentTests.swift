@@ -821,6 +821,7 @@ final class TspAgentTests: XCTestCase {
         // Re-trigger focus increment now that view is mounted in a window.
         send(session, view, seq: 2, #"["set","tray",{"focus":2}]"#)
         XCTAssertTrue(view.agentUi.trayModeActive)
+        XCTAssertEqual(view.agentUi.trayModeHintLabel?.isHidden, false)
         XCTAssertEqual(view.agentUi.trayFocusedRef, "a1")
         XCTAssertTrue(window.firstResponder === view.nativeEditorView)
 
@@ -869,13 +870,24 @@ final class TspAgentTests: XCTestCase {
         try click("Stop turn", in: view)
         XCTAssertTrue(events.contains { $0.contains(#""act":"tray.batch.stop""#) && $0.contains(#"[\"a1\"]"#) }, "got \(events)")
 
-        // Also select a2 (switchModel: false) -> Switch model becomes disabled, Steer emits ["a1","a2"].
+        // Also select a2 (switchModel: false) -> Switch model becomes disabled and emits nothing; Steer emits ["a1","a2"].
         view.nativeEditorView.keyDown(with: right) // a2
         view.nativeEditorView.keyDown(with: space)
         view.renderNow()
         view.layoutSubtreeIfNeeded()
         XCTAssertEqual(view.agentUi.traySelectedRefs, ["a1", "a2"])
         XCTAssertNotNil(label("2 selected", in: view))
+
+        events.removeAll()
+        let disabledSwitchField = try XCTUnwrap(label("Switch model", in: view))
+        let disabledSwitchBox = try XCTUnwrap(disabledSwitchField.superview as? TspInteractiveBox)
+        XCTAssertNil(disabledSwitchBox.onClick, "disabled Switch model button must not have a click handler")
+        let disabledMouseDown = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        disabledSwitchBox.mouseDown(with: disabledMouseDown)
+        XCTAssertTrue(events.isEmpty, "clicking disabled Switch model must emit nothing, got \(events)")
 
         events.removeAll()
         try click("Steer", in: view)
@@ -936,9 +948,10 @@ final class TspAgentTests: XCTestCase {
         view.nativeEditorView.keyDown(with: f5)
         XCTAssertTrue(view.agentUi.trayModeActive)
 
-        // Esc 3: exits tray mode.
+        // Esc 3: exits tray mode and hides the keyboard hint in place.
         view.nativeEditorView.keyDown(with: esc)
         XCTAssertFalse(view.agentUi.trayModeActive)
+        XCTAssertEqual(view.agentUi.trayModeHintLabel?.isHidden, true)
 
         // Re-enter tray mode, then printable typing exits tray mode and enters composer.
         send(session, view, seq: 5, #"["set","tray",{"focus":3}]"#)
@@ -1057,5 +1070,158 @@ final class TspAgentTests: XCTestCase {
         """#)
         XCTAssertTrue(view.tapeViewCache.isEmpty, "stale TspTapeView must be pruned when replaced by picker")
         XCTAssertFalse(view.handleTopmostTapeEscape(), "Escape must not fire fleet.tape=off for non-Tape modal")
+    }
+
+    @MainActor
+    func testBackgroundSplitTrayFocusDoesNotStealActiveSplitOrShowRingOnFailedHandoff() throws {
+        final class RefusingResponderView: NSView {
+            override var acceptsFirstResponder: Bool { true }
+            override func resignFirstResponder() -> Bool { false }
+        }
+
+        let paneOps = #"""
+        ["add","tray","dock",null,{"id":"tray","k":"col","p":{"role":"omp.tray","focus":1},"c":[
+          {"id":"c1","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a1","status":"running"},"c":[
+            {"id":"c1.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c1.n","k":"text","p":{"role":"omp.tray.name","text":"Worker"}}]}
+          ]}
+        ]}],
+        ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+          {"id":"input","k":"editor","p":{"text":"","cursor":0}}
+        ]}],
+        ["focus","input"]
+        """#
+        let (activeView, _) = makeView(paneOps, width: 450, height: 600)
+        let (bgView, bgSession) = makeView(paneOps, width: 450, height: 600)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
+        activeView.frame = NSRect(x: 0, y: 0, width: 450, height: 600)
+        bgView.frame = NSRect(x: 450, y: 0, width: 450, height: 600)
+        root.addSubview(activeView)
+        root.addSubview(bgView)
+        window.contentView = root
+        activeView.isActivePaneProvider = { true }
+        bgView.isActivePaneProvider = { false }
+        activeView.renderNow()
+        bgView.renderNow()
+        window.makeFirstResponder(activeView.nativeEditorView)
+        XCTAssertTrue(window.firstResponder === activeView.nativeEditorView)
+
+        // Background split receives incremented `focus` -> must NOT steal focus or activate tray mode.
+        send(bgSession, bgView, seq: 2, #"["set","tray",{"focus":2}]"#)
+        XCTAssertTrue(window.firstResponder === activeView.nativeEditorView, "background split must not steal first responder")
+        XCTAssertFalse(bgView.agentUi.trayModeActive, "background split must not activate tray keyboard ring")
+
+        // When current first responder refuses resignation, `focusNativeEditorIfEligible` returns false and tray mode stays off.
+        let refusing = RefusingResponderView(frame: NSRect(x: 0, y: 0, width: 20, height: 20))
+        root.addSubview(refusing)
+        window.makeFirstResponder(refusing)
+        bgView.isActivePaneProvider = { true }
+        XCTAssertFalse(bgView.focusNativeEditorIfEligible())
+        send(bgSession, bgView, seq: 3, #"["set","tray",{"focus":3}]"#)
+        XCTAssertTrue(window.firstResponder === refusing)
+        XCTAssertFalse(bgView.agentUi.trayModeActive)
+    }
+
+    @MainActor
+    func testTrayEnterIgnoresDisabledButtonAndUsesButtonNodeIdForEnabledButton() throws {
+        let trayOps = #"""
+        ["add","tray","dock",null,{"id":"tray","k":"col","p":{"role":"omp.tray","focus":1},"c":[
+          {"id":"c1","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a1","status":"running","look":false},"c":[
+            {"id":"c1.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c1.n","k":"text","p":{"role":"omp.tray.name","text":"DisabledOnly"}}]},
+            {"id":"c1.acts","k":"row","p":{"role":"omp.tray.acts"},"c":[
+              {"id":"btn_disabled","k":"button","p":{"label":"Open","act":"tray.open=a1","disabled":true}}
+            ]}
+          ]},
+          {"id":"c2","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a2","status":"running","look":false},"c":[
+            {"id":"c2.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c2.n","k":"text","p":{"role":"omp.tray.name","text":"SecondEnabled"}}]},
+            {"id":"c2.acts","k":"row","p":{"role":"omp.tray.acts"},"c":[
+              {"id":"btn_skip","k":"button","p":{"label":"Skip","act":"tray.skip=a2","disabled":true}},
+              {"id":"btn_ok","k":"button","p":{"label":"Retry","act":"tray.retry=a2"}}
+            ]}
+          ]}
+        ]}],
+        ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+          {"id":"input","k":"editor","p":{"text":"","cursor":0}}
+        ]}],
+        ["focus","input"]
+        """#
+        let (view, session) = makeView(trayOps, width: 640, height: 500)
+        _ = makeMountedWindow(for: view, width: 640, height: 500)
+        send(session, view, seq: 2, #"["set","tray",{"focus":2}]"#)
+        XCTAssertTrue(view.agentUi.trayModeActive)
+
+        let enter = try makeKeyEvent(keyCode: 0x24, chars: "\r", ignoringMods: "\r")
+        let right = try makeKeyEvent(keyCode: 0x7C, chars: "\u{F703}", ignoringMods: "\u{F703}")
+
+        // Card 1 has only a disabled button -> Enter must emit nothing.
+        events.removeAll()
+        view.nativeEditorView.keyDown(with: enter)
+        XCTAssertTrue(events.isEmpty, "Enter must not activate disabled button, got \(events)")
+
+        // Card 2 has disabled first button and enabled second button -> Enter emits second button's action with button's nodeId.
+        view.nativeEditorView.keyDown(with: right)
+        events.removeAll()
+        view.nativeEditorView.keyDown(with: enter)
+        XCTAssertTrue(
+            events.contains { $0.contains(#""id":"btn_ok""#) && $0.contains(#""act":"tray.retry""#) && $0.contains(#""value":"a2""#) },
+            "expected btn_ok tray.retry=a2, got \(events)"
+        )
+    }
+
+    @MainActor
+    func testWorkTapeScrollPreservationClampNarrowSplitAndHugeTimestampSafety() throws {
+        let lanesJson = (1...14).map { i in
+            #"{"id":"l\#(i)","k":"row","p":{"role":"omp.tape.lane","ref":"a\#(i)","name":"Agent\#(i)","kind":"agent","status":"running","meta":"model"},"c":[{"id":"s\#(i)","k":"row","p":{"role":"omp.tape.span","t0":1000,"t1":\#(2000 + i * 500),"state":"ok","label":"step \#(i)"}}]}"#
+        }.joined(separator: ",")
+        let tapeOps = #"""
+        ["add","ov","layer",null,{"id":"ov","k":"overlay","p":{"role":"omp.overlay.tape","size":"full","modal":true},"c":[
+          {"id":"tape","k":"col","p":{"role":"omp.tape","start":1000,"now":15000,"follow":true},"c":[\#(lanesJson)]}
+        ]}]
+        """#
+        let (view, session) = makeView(tapeOps, width: 700, height: 360)
+        _ = makeMountedWindow(for: view, width: 700, height: 360)
+
+        let tapeView = try XCTUnwrap(view.tapeViewCache["ov"])
+        let scroll = tapeView.scrollView
+        XCTAssertGreaterThan(tapeView.canvasView.frame.height, scroll.contentView.bounds.height, "14 lanes must overflow 360pt viewport")
+
+        // Scroll down and verify periodic in-place refresh preserves scroll offset.
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 120))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        XCTAssertEqual(scroll.contentView.bounds.origin.y, 120, accuracy: 1)
+
+        send(session, view, seq: 2, #"["set","tape",{"now":20000}]"#)
+        XCTAssertTrue(view.tapeViewCache["ov"] === tapeView)
+        XCTAssertEqual(scroll.contentView.bounds.origin.y, 120, accuracy: 1, "in-place refresh must preserve scroll offset")
+
+        // Shrink lanes to 1 -> scroll offset must clamp back to 0.
+        let delOps = (2...14).map { #"["del","l\#($0)"]"# }.joined(separator: ",")
+        send(session, view, seq: 3, delOps)
+        XCTAssertEqual(scroll.contentView.bounds.origin.y, 0, accuracy: 1, "shrinking lanes must clamp scroll offset")
+
+        // Narrow splits (220pt and 120pt) must keep playhead and all span rects inside canvas bounds.
+        for narrowWidth in [CGFloat(220), CGFloat(120)] {
+            view.frame = NSRect(x: 0, y: 0, width: narrowWidth, height: 360)
+            view.updateLayerOverlayLayouts(forSize: view.bounds.size)
+            view.layoutSubtreeIfNeeded()
+            let canvas = tapeView.canvasView
+            XCTAssertLessThanOrEqual(canvas.playheadX, canvas.bounds.width, "playhead must stay inside \(narrowWidth)pt split")
+            for lane in canvas.laneLayouts {
+                for span in lane.spans {
+                    XCTAssertLessThanOrEqual(span.rect.maxX, canvas.bounds.width + 0.5, "span must stay inside \(narrowWidth)pt split")
+                }
+            }
+        }
+
+        // Huge finite timestamp (1e30) must not trap in formatDuration and must produce finite geometry.
+        send(session, view, seq: 4, #"["set","tape",{"start":0,"now":1e30}]"#)
+        XCTAssertFalse(tapeView.canvasView.playheadX.isNaN)
+        XCTAssertTrue(tapeView.canvasView.playheadX.isFinite)
     }
 }

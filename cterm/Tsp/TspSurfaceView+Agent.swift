@@ -55,6 +55,7 @@ final class TspAgentUiState {
     var trayPeekScrollRef: String?
     weak var trayStripScrollView: NSScrollView?
     weak var trayPeekScrollView: NSScrollView?
+    weak var trayModeHintLabel: NSTextField?
     var trayCardViewsByRef: [String: TspTrayCardView] = [:]
     var trayCardDescriptors: [TspTrayCardDescriptor] = []
     var trayNodeId: String?
@@ -76,6 +77,7 @@ final class TspAgentUiState {
         trayPeekScrollRef = nil
         trayStripScrollView = nil
         trayPeekScrollView = nil
+        trayModeHintLabel = nil
         trayCardViewsByRef.removeAll()
         trayCardDescriptors.removeAll()
         trayNodeId = nil
