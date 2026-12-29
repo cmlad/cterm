@@ -392,6 +392,35 @@ final class ControlServerTests: XCTestCase {
             "Expected Down/Up/Return on `/` autocomplete to write ESC[B, ESC[A, Tab to live PTY, got \(Array(actualBytes))"
         )
 
+        // 5b. Verify Shift+Tab in native OMP editor under Kitty keyboard protocol writes CSI 9;2u (not plain Tab).
+        let shiftTabReadyPath = "/tmp/cterm-e2e-shifttab-ready-\(runID)"
+        let shiftTabLogPath = "/tmp/cterm-e2e-shifttab-keys-\(runID).bin"
+        defer {
+            try? FileManager.default.removeItem(atPath: shiftTabReadyPath)
+            try? FileManager.default.removeItem(atPath: shiftTabLogPath)
+        }
+        let shiftTabCaptureCmd = "printf '\\033[>7u' && stty raw -echo && touch '\(shiftTabReadyPath)' && dd bs=1 count=6 of='\(shiftTabLogPath)' 2>/dev/null; stty sane; printf '\\033[<u'\n"
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "send_pty", "text": shiftTabCaptureCmd])["ok"] as? Bool, true)
+        XCTAssertTrue(Self.waitForFile(shiftTabReadyPath, timeoutSeconds: 5.0), "PTY Shift+Tab capture did not start")
+
+        XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "key",
+            "key_code": 0x30,
+            "chars": "\u{0019}",
+            "chars_ignoring_mods": "\u{0019}",
+            "modifiers": ["shift"],
+        ])["ok"] as? Bool, true)
+
+        let expectedShiftTab = Data([0x1B, 0x5B, 0x39, 0x3B, 0x32, 0x75]) // ESC [ 9 ; 2 u
+        let shiftTabCaptured = Self.waitForCondition(timeoutSeconds: 5.0) {
+            (try? Data(contentsOf: URL(fileURLWithPath: shiftTabLogPath))) == expectedShiftTab
+        }
+        let actualShiftTab = (try? Data(contentsOf: URL(fileURLWithPath: shiftTabLogPath))) ?? Data()
+        XCTAssertTrue(
+            shiftTabCaptured,
+            "Expected Shift+Tab under Kitty keyboard protocol to write ESC[9;2u, got \(Array(actualShiftTab))"
+        )
+
         // 6. Verify 2-tab x 2-pane native OMP UI tab switching stays fast (no view-hierarchy teardown).
         XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "action", "name": "split_right"])["ok"] as? Bool, true)
         XCTAssertEqual(try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "wait_idle", "timeout_ms": 4000])["ok"] as? Bool, true)

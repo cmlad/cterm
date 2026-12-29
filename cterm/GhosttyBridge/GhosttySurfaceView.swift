@@ -708,7 +708,9 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
         guard let surface else { return false }
         var input = event.ghosttyKeyEvent(action, translationMods: translationEvent?.modifierFlags)
         input.composing = composing
-        if let text, !text.isEmpty {
+        if let text, !text.isEmpty,
+           let first = text.unicodeScalars.first,
+           first.value >= 0x20, first.value != 0x7F {
             return text.withCString { pointer in
                 input.text = pointer
                 return ghostty_surface_key(surface, input)
