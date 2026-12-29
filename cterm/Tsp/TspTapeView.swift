@@ -296,23 +296,32 @@ final class TspTapeView: NSView {
         closeLabel.font = TspPalette.bodyFont(sans: sans, size: 11.5, weight: .medium)
         closeLabel.textColor = TspPalette.footerFg
 
-        canvasView.update(model: parsed, sans: sans)
-        syncCanvasSizeAndClampScroll()
+        canvasView.setModel(parsed, sans: sans)
+        syncCanvasSizeAndClampScroll(forceRebuild: true)
     }
 
     override func layout() {
         super.layout()
-        syncCanvasSizeAndClampScroll()
+        syncCanvasSizeAndClampScroll(forceRebuild: false)
     }
 
-    private func syncCanvasSizeAndClampScroll() {
+    private func syncCanvasSizeAndClampScroll(forceRebuild: Bool) {
         let clipSize = scrollView.contentSize
-        guard clipSize.width > 1 else { return }
+        guard clipSize.width > 1 else {
+            if forceRebuild {
+                canvasView.rebuildLayout(forWidth: max(1, canvasView.bounds.width))
+            }
+            return
+        }
         let savedY = scrollView.contentView.bounds.origin.y
         let targetHeight = max(clipSize.height, canvasView.requiredHeight(forLaneCount: model.lanes.count))
         let newSize = NSSize(width: clipSize.width, height: targetHeight)
-        if abs(canvasView.frame.width - newSize.width) > 0.5 || abs(canvasView.frame.height - newSize.height) > 0.5 {
+        let sizeChanged = abs(canvasView.frame.width - newSize.width) > 0.5
+            || abs(canvasView.frame.height - newSize.height) > 0.5
+        if sizeChanged {
             canvasView.frame = NSRect(origin: .zero, size: newSize)
+        }
+        if sizeChanged || forceRebuild {
             canvasView.rebuildLayout(forWidth: newSize.width)
         }
         let maxY = max(0, targetHeight - clipSize.height)
@@ -372,11 +381,9 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
         Self.rulerHeight + CGFloat(max(1, count)) * Self.rowHeight + Self.bottomPad
     }
 
-    func update(model: TspTapeModel, sans: Bool) {
+    func setModel(_ model: TspTapeModel, sans: Bool) {
         self.model = model
         self.useSans = sans
-        rebuildLayout(forWidth: bounds.width)
-        needsDisplay = true
     }
 
     func xPosition(for timeMs: Double) -> CGFloat {
@@ -449,6 +456,7 @@ final class TspTapeCanvasView: NSView, NSViewToolTipOwner {
 
         laneLayouts = builtLanes
         rebuildToolTips()
+        needsDisplay = true
     }
 
     private func barRect(t0: Double, t1: Double?, y: CGFloat, height: CGFloat, spanMs: Double) -> NSRect {

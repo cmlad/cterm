@@ -1001,6 +1001,17 @@ final class TspAgentTests: XCTestCase {
         // Tray reappears with same focus counter (2) -> must NOT spontaneously re-enter tray mode!
         send(session, view, seq: 5, #"["set","tray",{"hidden":false,"focus":2}]"#)
         XCTAssertFalse(view.agentUi.trayModeActive)
+
+        // Horizontal strip scroll offset survives a live producer frame update when cards overflow.
+        let narrowView = TspSurfaceView(session: session)
+        _ = makeMountedWindow(for: narrowView, width: 320, height: 500)
+        let stripScroll = try XCTUnwrap(narrowView.agentUi.trayStripScrollView)
+        stripScroll.contentView.scroll(to: NSPoint(x: 80, y: 0))
+        stripScroll.reflectScrolledClipView(stripScroll.contentView)
+        XCTAssertEqual(stripScroll.contentView.bounds.origin.x, 80, accuracy: 1)
+        send(session, narrowView, seq: 6, #"["set","c2",{"status":"queued"}]"#)
+        let restoredScroll = try XCTUnwrap(narrowView.agentUi.trayStripScrollView)
+        XCTAssertEqual(restoredScroll.contentView.bounds.origin.x, 80, accuracy: 1, "strip scrollX must survive live refresh")
     }
 
     @MainActor
@@ -1062,6 +1073,15 @@ final class TspAgentTests: XCTestCase {
         events.removeAll()
         try click("Close", in: view)
         XCTAssertTrue(events.contains { $0.contains(#""act":"fleet.tape""#) && $0.contains(#""value":"off""#) })
+
+        // Outside-click on the dimmed backdrop around Work Tape also emits `fleet.tape=off` (not raw ESC).
+        events.removeAll()
+        let backdropClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: NSPoint(x: 4, y: 4), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        view.layerHost.mouseDown(with: backdropClick)
+        XCTAssertTrue(events.contains { $0.contains(#""act":"fleet.tape""#) && $0.contains(#""value":"off""#) }, "backdrop click must emit fleet.tape=off, got \(events)")
 
         // Replacing Work Tape directly with a picker prunes `tapeViewCache` and disables `handleTopmostTapeEscape`.
         send(session, view, seq: 3, #"""
@@ -1223,5 +1243,65 @@ final class TspAgentTests: XCTestCase {
         send(session, view, seq: 4, #"["set","tape",{"start":0,"now":1e30}]"#)
         XCTAssertFalse(tapeView.canvasView.playheadX.isNaN)
         XCTAssertTrue(tapeView.canvasView.playheadX.isFinite)
+    }
+
+    @MainActor
+    func testTrayBatchDisabledSpaceNoOpStopTurnGatingAndDonePeekList() throws {
+        // 1. When `batch` is absent/false, Space in tray mode is a no-op (no selection, no typed space).
+        let noBatchOps = #"""
+        ["add","tray","dock",null,{"id":"tray","k":"col","p":{"role":"omp.tray","focus":1},"c":[
+          {"id":"c1","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a1","status":"running","actions":{"menu":[{"id":"tray.kill=a1","label":"Kill","danger":true}]}},"c":[
+            {"id":"c1.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c1.n","k":"text","p":{"role":"omp.tray.name","text":"NoStopAgent"}}]}
+          ]},
+          {"id":"pk","k":"col","p":{"role":"omp.tray.peek","ref":"done:rollup"},"c":[
+            {"id":"pk.h","k":"row","p":{"role":"omp.tray.peek.head","status":"done"},"c":[
+              {"id":"pk.n","k":"text","p":{"text":"Finished agents"}}
+            ]},
+            {"id":"pk.done","k":"col","p":{"role":"omp.tray.done"},"c":[
+              {"id":"d1","k":"row","p":{"role":"omp.tray.done.item","status":"done","actions":{"click":"tray.open=done1"}},"c":[
+                {"id":"d1.t","k":"text","p":{"text":"AuditPass — 12.4s"}}
+              ]},
+              {"id":"dmore","k":"text","p":{"role":"omp.tray.done.more","text":"+2 more completed"}}
+            ]}
+          ]}
+        ]}],
+        ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+          {"id":"input","k":"editor","p":{"text":"","cursor":0}}
+        ]}],
+        ["focus","input"]
+        """#
+        let (view, session) = makeView(noBatchOps, width: 640, height: 600)
+        _ = makeMountedWindow(for: view, width: 640, height: 600)
+        send(session, view, seq: 2, #"["set","tray",{"focus":2}]"#)
+        XCTAssertTrue(view.agentUi.trayModeActive)
+
+        let space = try makeKeyEvent(keyCode: 0x31, chars: " ", ignoringMods: " ")
+        view.nativeEditorView.keyDown(with: space)
+        XCTAssertTrue(view.agentUi.traySelectedRefs.isEmpty, "Space must not select when batch is absent")
+        XCTAssertEqual(view.nativeEditorView.string, "", "Space in tray mode must not type into composer")
+
+        // 2. `omp.tray.done` peek items and `+N more` render, and clicking an item emits `tray.open=<id>`.
+        XCTAssertNotNil(label("AuditPass — 12.4s", in: view))
+        XCTAssertNotNil(label("+2 more completed", in: view))
+        events.removeAll()
+        try click("AuditPass — 12.4s", in: view)
+        XCTAssertTrue(events.contains { $0.contains(#""act":"tray.open""#) && $0.contains(#""value":"done1""#) }, "got \(events)")
+
+        // 3. When `batch: true` and only an agent without `tray.stop` is selected, Stop turn is disabled and emits nothing.
+        send(session, view, seq: 3, #"["set","tray",{"batch":true}]"#)
+        view.nativeEditorView.keyDown(with: space)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(view.agentUi.traySelectedRefs, ["a1"])
+        let stopField = try XCTUnwrap(label("Stop turn", in: view))
+        let stopBox = try XCTUnwrap(stopField.superview as? TspInteractiveBox)
+        XCTAssertNil(stopBox.onClick, "Stop turn must be disabled when no selected agent has tray.stop")
+        events.removeAll()
+        let clickEv = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        stopBox.mouseDown(with: clickEv)
+        XCTAssertTrue(events.isEmpty, "clicking disabled Stop turn must emit nothing, got \(events)")
     }
 }

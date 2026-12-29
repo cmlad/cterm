@@ -96,8 +96,10 @@ final class TspTrayScrollView: NSScrollView {
 
     func applyPendingRestoreIfPossible() {
         guard let target = pendingRestoreOrigin, let docView = documentView else { return }
+        docView.layoutSubtreeIfNeeded()
         let clipBounds = contentView.bounds
-        guard docView.frame.width > 0 || docView.frame.height > 0 else { return }
+        guard clipBounds.width > 0, clipBounds.height > 0,
+              docView.frame.width > 0, docView.frame.height > 0 else { return }
         let maxX = max(0, docView.frame.width - clipBounds.width)
         let maxY = max(0, docView.frame.height - clipBounds.height)
         let clamped = NSPoint(
@@ -529,11 +531,14 @@ extension TspSurfaceView {
         }
 
         cardView.addSubview(body)
+        let bodyBottomFit = body.bottomAnchor.constraint(equalTo: cardView.bottomAnchor)
+        bodyBottomFit.priority = .defaultLow
         NSLayoutConstraint.activate([
             body.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
             body.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
             body.topAnchor.constraint(equalTo: cardView.topAnchor),
-            body.bottomAnchor.constraint(equalTo: cardView.bottomAnchor),
+            body.bottomAnchor.constraint(lessThanOrEqualTo: cardView.bottomAnchor),
+            bodyBottomFit,
         ])
 
         let isFocused = agentUi.trayModeActive && agentUi.trayFocusedRef == descriptor.ref

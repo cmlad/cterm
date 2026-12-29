@@ -2818,6 +2818,10 @@ final class TspSurfaceView: NSView {
                 layerHost.onOutsideClick = { [weak self] in
                     self?.session.sendAction(surfaceId: surface.id, nodeId: top.id, rawAction: "close")
                 }
+            } else if top.role == "omp.overlay.tape" {
+                layerHost.onOutsideClick = { [weak self] in
+                    self?.session.sendAction(surfaceId: surface.id, nodeId: top.id, rawAction: "fleet.tape=off")
+                }
             } else if TspSession.isModalOverlayNode(top) {
                 layerHost.onOutsideClick = { [weak self] in
                     self?.session.sendRawPty(Data([0x1B]))
