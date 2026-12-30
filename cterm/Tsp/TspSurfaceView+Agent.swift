@@ -55,7 +55,7 @@ final class TspAgentUiState {
     var trayPeekScrollRef: String?
     weak var trayStripScrollView: NSScrollView?
     weak var trayPeekScrollView: NSScrollView?
-    weak var trayModeHintLabel: NSTextField?
+    weak var trayModeHintLabel: NSView?
     var trayCardViewsByRef: [String: TspTrayCardView] = [:]
     var trayCardDescriptors: [TspTrayCardDescriptor] = []
     var trayNodeId: String?
@@ -733,13 +733,14 @@ extension TspSurfaceView {
             weight: .medium,
             color: tone.map { TspPalette.color(forTone: $0) } ?? TspAskStyle.secondaryText
         )
-        let pill = askPadded(label, NSEdgeInsets(top: 1.5, left: 6, bottom: 1.5, right: 6))
-        pill.wantsLayer = true
-        pill.layer?.backgroundColor = TspAskStyle.fill.cgColor
-        pill.layer?.cornerRadius = 4
-        pill.setContentHuggingPriority(.required, for: .horizontal)
-        pill.setContentCompressionResistancePriority(.init(700), for: .horizontal)
-        return pill
+        return TspLabelAlignment.makePill(
+            label: label,
+            background: TspAskStyle.fill,
+            cornerRadius: 4,
+            horizontalPadding: 6,
+            verticalPadding: 2,
+            compression: 700
+        )
     }
 
     func agentFlexSpacer(minWidth: CGFloat = 0) -> NSView {
@@ -1912,7 +1913,8 @@ extension TspSurfaceView {
         let row = agentStack(.horizontal, spacing: 6)
         for child in node.children.compactMap({ doc.node($0) }) where hasVisibleContent(child, in: doc) {
             if child.kind == "text" {
-                row.addArrangedSubview(makeLabel(agentText(child.props["spans"] ?? child.props["text"], sans: sans, size: 12, color: isPrimary ? TspPalette.fg : TspAskStyle.secondaryText, weight: .medium), selectable: false, wraps: false))
+                let lbl = makeLabel(agentText(child.props["spans"] ?? child.props["text"], sans: sans, size: 12, color: isPrimary ? TspPalette.fg : TspAskStyle.secondaryText, weight: .medium), selectable: false, wraps: false)
+                row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: lbl))
             } else {
                 row.addArrangedSubview(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs))
             }
@@ -2133,23 +2135,23 @@ extension TspSurfaceView {
             let name = action.split(separator: "=", maxSplits: 1).first.map(String.init) ?? action
             let label = p["label"]?.stringValue ?? name.prefix(1).uppercased() + name.dropFirst()
             let buttonLabel = agentLabel(label, sans: sans, size: 12.5, weight: .medium, color: TspPalette.fg)
-            let button = TspInteractiveBox()
-            button.translatesAutoresizingMaskIntoConstraints = false
-            button.wantsLayer = true
-            button.layer?.backgroundColor = TspAskStyle.fillStrong.cgColor
-            button.layer?.cornerRadius = 6
-            button.addSubview(buttonLabel)
-            NSLayoutConstraint.activate([
-                button.heightAnchor.constraint(equalToConstant: 26),
-                buttonLabel.leadingAnchor.constraint(equalTo: button.leadingAnchor, constant: 10),
-                buttonLabel.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -10),
-                buttonLabel.centerYAnchor.constraint(equalTo: button.centerYAnchor),
-            ])
-            button.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
-            button.onClick = { [weak self] _ in
-                guard let self else { return }
-                self.dismissFloatingToast()
-                self.session.sendAction(surfaceId: surface.id, nodeId: node.id, rawAction: action)
+            let button = TspLabelAlignment.makePill(
+                label: buttonLabel,
+                background: TspAskStyle.fillStrong,
+                cornerRadius: 6,
+                horizontalPadding: 10,
+                verticalPadding: 0,
+                fixedHeight: 26,
+                interactive: true,
+                accessibilityLabel: label
+            )
+            if let interactive = button as? TspInteractiveBox {
+                interactive.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+                interactive.onClick = { [weak self] _ in
+                    guard let self else { return }
+                    self.dismissFloatingToast()
+                    self.session.sendAction(surfaceId: surface.id, nodeId: node.id, rawAction: action)
+                }
             }
             row.addArrangedSubview(button)
         }

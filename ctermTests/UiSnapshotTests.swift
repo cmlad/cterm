@@ -3068,6 +3068,175 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tsp-agents-tray-peek-batch-short", view: view, window: window)
     }
 
+    func testSnapshotTspAgentsTrayActionButtonsAndFailedCards() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","tray"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:tray-acts","mode":"inline","title":"omp"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:tray-acts","s":1,"ops":[
+          ["add","main","s:tray-acts",null,{"id":"main","k":"col"}],
+          ["add","a1","main",null,{"id":"a1","k":"card","p":{"title":"Assistant"},"c":[
+            {"id":"a1/md","k":"md","p":{"text":"Auditing completed and failed subagent task cards with action buttons."}}
+          ]}],
+          ["add","dock","s:tray-acts",null,{"id":"dock","k":"col"}],
+          ["add","tray","dock",null,{"id":"tray","k":"col","p":{"role":"omp.tray","hub":true,"batch":true,"main":"idle"},"c":[
+            {"id":"c1","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a1","status":"done"},"c":[
+              {"id":"c1.h","k":"row","p":{"role":"omp.tray.head"},"c":[
+                {"id":"c1.n","k":"text","p":{"role":"omp.tray.name","text":"AuditNewerCommits"}},
+                {"id":"c1.t","k":"elapsed","p":{"role":"omp.tray.time","stopped":421000}}
+              ]},
+              {"id":"c1.d","k":"text","p":{"role":"omp.tray.doing","text":"Complete assignment thoroughly: Inspect recent commits"}},
+              {"id":"c1.m","k":"text","p":{"role":"omp.tray.meta","text":"kimi-k3.1-pro"}},
+              {"id":"c1.acts","k":"row","p":{"role":"omp.tray.acts"},"c":[
+                {"id":"c1.res","k":"button","p":{"label":"Result","act":"tray.result=a1"}}
+              ]}
+            ]},
+            {"id":"c2","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a2","status":"failed","tone":"error","actions":{"menu":[{"id":"tray.retry=a2","label":"Retry"},{"id":"tray.dismiss=a2","label":"Dismiss"}]}},"c":[
+              {"id":"c2.h","k":"row","p":{"role":"omp.tray.head"},"c":[
+                {"id":"c2.n","k":"text","p":{"role":"omp.tray.name","text":"AuditOlderCommits"}},
+                {"id":"c2.t","k":"elapsed","p":{"role":"omp.tray.time","stopped":1400}}
+              ]},
+              {"id":"c2.d","k":"text","p":{"role":"omp.tray.doing","text":"Failed"}},
+              {"id":"c2.m","k":"text","p":{"role":"omp.tray.meta","text":"kimi-k3.1-pro · low"}},
+              {"id":"c2.acts","k":"row","p":{"role":"omp.tray.acts"},"c":[
+                {"id":"c2.retry","k":"button","p":{"label":"Retry","act":"tray.retry=a2"}},
+                {"id":"c2.log","k":"button","p":{"label":"Log","act":"tray.log=a2"}}
+              ]}
+            ]},
+            {"id":"c3","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a3","status":"failed","tone":"error","actions":{"menu":[{"id":"tray.retry=a3","label":"Retry"},{"id":"tray.dismiss=a3","label":"Dismiss"}]}},"c":[
+              {"id":"c3.h","k":"row","p":{"role":"omp.tray.head"},"c":[
+                {"id":"c3.n","k":"text","p":{"role":"omp.tray.name","text":"AuditOlderCommits2"}},
+                {"id":"c3.t","k":"elapsed","p":{"role":"omp.tray.time","stopped":1800}}
+              ]},
+              {"id":"c3.d","k":"text","p":{"role":"omp.tray.doing","text":"Failed"}},
+              {"id":"c3.m","k":"text","p":{"role":"omp.tray.meta","text":"gemini-4-neon · medium"}},
+              {"id":"c3.acts","k":"row","p":{"role":"omp.tray.acts"},"c":[
+                {"id":"c3.retry","k":"button","p":{"label":"Retry","act":"tray.retry=a3"}},
+                {"id":"c3.log","k":"button","p":{"label":"Log","act":"tray.log=a3"}}
+              ]}
+            ]}
+          ]}],
+          ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+            {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+              {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+            ]}
+          ]}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        for (label, width) in [("wide", CGFloat(960)), ("narrow", CGFloat(560))] {
+            let view = TspSurfaceView(session: session)
+            view.isActivePaneProvider = { true }
+            let window = makeOffscreenWindow(width: width, height: 520, contentView: view)
+            view.renderNow()
+            try renderAndAudit(name: "tsp-agents-tray-actions-\(label)", view: view, window: window)
+        }
+    }
+
+    func testPillLabelBoxCenteringAuditStandardization() throws {
+        // 1. Verify every standardized `TspLabelAlignment.makePill` variant passes pixel-level centering.
+        let root = FlippedView(frame: NSRect(x: 0, y: 0, width: 640, height: 80))
+        root.wantsLayer = true
+        root.layer?.backgroundColor = NSColor.black.cgColor
+        let row = NSStackView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        root.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            row.centerYAnchor.constraint(equalTo: root.centerYAnchor),
+        ])
+
+        let samples: [(String, CGFloat, Bool, String?)] = [
+            ("Result", 11, true, nil),
+            ("Retry", 11, true, nil),
+            ("Log", 11, true, nil),
+            ("Clear done", 11, true, nil),
+            ("Hub", 11, true, nil),
+            ("Work Tape", 11, true, nil),
+            ("main: idle", 11, false, nil),
+            ("⋯", 11, true, "⋯"),
+            ("esc", 11, false, nil),
+            ("2", 10, false, nil),
+        ]
+        for (text, size, interactive, sample) in samples {
+            let font = text == "esc"
+                ? TspPalette.monoFont(size: size, weight: .medium)
+                : TspPalette.bodyFont(sans: true, size: size, weight: .medium)
+            let lbl = NSTextField(labelWithAttributedString: NSAttributedString(string: text, attributes: [
+                .font: font,
+                .foregroundColor: TspPalette.fg,
+            ]))
+            lbl.font = font
+            lbl.translatesAutoresizingMaskIntoConstraints = false
+            lbl.drawsBackground = false
+            lbl.isBordered = false
+            lbl.usesSingleLineMode = true
+            lbl.cell?.wraps = false
+            let pill = TspLabelAlignment.makePill(
+                label: lbl,
+                background: TspPalette.pillBg,
+                border: TspPalette.border,
+                cornerRadius: 5,
+                horizontalPadding: 7,
+                verticalPadding: 2.5,
+                interactive: interactive,
+                sample: sample
+            )
+            row.addArrangedSubview(pill)
+        }
+
+        let window = makeOffscreenWindow(width: 640, height: 80, contentView: root)
+        _ = window
+        root.layoutSubtreeIfNeeded()
+        VisualInvariantAudit.audit(root, name: "standardized-pills")
+
+        // 2. Negative test: prove the audit catches an intentionally un-centered pill.
+        let badRoot = FlippedView(frame: NSRect(x: 0, y: 0, width: 200, height: 60))
+        badRoot.wantsLayer = true
+        badRoot.layer?.backgroundColor = NSColor.black.cgColor
+        let badBox = FlippedView()
+        badBox.translatesAutoresizingMaskIntoConstraints = false
+        badBox.wantsLayer = true
+        badBox.layer?.cornerRadius = 5
+        badBox.layer?.backgroundColor = TspPalette.pillBg.cgColor
+        badBox.layer?.borderColor = TspPalette.border.cgColor
+        badBox.layer?.borderWidth = 1
+        let badLbl = NSTextField(labelWithAttributedString: NSAttributedString(string: "Result", attributes: [
+            .font: TspPalette.bodyFont(sans: true, size: 11, weight: .medium),
+            .foregroundColor: TspPalette.fg,
+        ]))
+        badLbl.font = TspPalette.bodyFont(sans: true, size: 11, weight: .medium)
+        badLbl.translatesAutoresizingMaskIntoConstraints = false
+        badLbl.drawsBackground = false
+        badLbl.isBordered = false
+        badLbl.usesSingleLineMode = true
+        badLbl.cell?.wraps = false
+        badBox.addSubview(badLbl)
+        badRoot.addSubview(badBox)
+        NSLayoutConstraint.activate([
+            badBox.leadingAnchor.constraint(equalTo: badRoot.leadingAnchor, constant: 12),
+            badBox.centerYAnchor.constraint(equalTo: badRoot.centerYAnchor),
+            badLbl.leadingAnchor.constraint(equalTo: badBox.leadingAnchor, constant: 7),
+            badLbl.trailingAnchor.constraint(equalTo: badBox.trailingAnchor, constant: -7),
+            badLbl.topAnchor.constraint(equalTo: badBox.topAnchor, constant: 6),
+            badLbl.bottomAnchor.constraint(equalTo: badBox.bottomAnchor, constant: -1),
+        ])
+        let badWindow = makeOffscreenWindow(width: 200, height: 60, contentView: badRoot)
+        _ = badWindow
+        badRoot.layoutSubtreeIfNeeded()
+        let badReport = VisualInvariantAudit.run(badRoot, scales: [2.0])
+        XCTAssertFalse(
+            badReport.pillLabelBoxMisalignments.isEmpty,
+            "VisualInvariantAudit must catch a pill whose label sits low inside its box"
+        )
+    }
+
     func testSnapshotTspWorkTapeOverlayWideAndNarrow() throws {
         let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","tray"]}"#.utf8))

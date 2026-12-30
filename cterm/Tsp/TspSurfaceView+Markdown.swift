@@ -473,6 +473,7 @@ extension TspSurfaceView {
         let content = buildMarkdownContent(step.text, sans: sans)
         row.addSubview(badge)
         row.addSubview(content)
+        let glyphDelta = TspLabelAlignment.inkCenterDelta(for: glyphLabel)
         NSLayoutConstraint.activate([
             badge.leadingAnchor.constraint(equalTo: row.leadingAnchor),
             badge.topAnchor.constraint(equalTo: row.topAnchor, constant: 1),
@@ -480,7 +481,7 @@ extension TspSurfaceView {
             badge.heightAnchor.constraint(equalToConstant: 18),
             badge.bottomAnchor.constraint(lessThanOrEqualTo: row.bottomAnchor),
             glyphLabel.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
-            glyphLabel.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+            glyphLabel.centerYAnchor.constraint(equalTo: badge.centerYAnchor, constant: -glyphDelta),
             content.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 8),
             content.trailingAnchor.constraint(equalTo: row.trailingAnchor),
             content.topAnchor.constraint(equalTo: row.topAnchor),
@@ -982,7 +983,7 @@ final class TspMarkdownTabsView: NSView {
             NSLayoutConstraint.activate([
                 label.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 8),
                 label.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8),
-                label.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
+                label.centerYAnchor.constraint(equalTo: pill.centerYAnchor, constant: -TspLabelAlignment.inkCenterDelta(for: label)),
             ])
         }
         panelHost.subviews.forEach { $0.removeFromSuperview() }

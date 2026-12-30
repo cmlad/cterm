@@ -17,6 +17,7 @@ enum VisualInvariantAudit {
         var rowInkMisalignments: [String] = []
         var attachmentInkMisalignments: [String] = []
         var pillInternalMisalignments: [String] = []
+        var pillLabelBoxMisalignments: [String] = []
         var chromeFontViolations: [String] = []
         var duplicateIconViolations: [String] = []
 
@@ -24,6 +25,7 @@ enum VisualInvariantAudit {
             rowInkMisalignments
                 + attachmentInkMisalignments
                 + pillInternalMisalignments
+                + pillLabelBoxMisalignments
                 + chromeFontViolations
                 + duplicateIconViolations
         }
@@ -54,6 +56,12 @@ enum VisualInvariantAudit {
         XCTAssertTrue(
             report.pillInternalMisalignments.isEmpty,
             "[\(name)] pill-internal icon/text ink misalignments (\(report.pillInternalMisalignments.count)): \(report.pillInternalMisalignments.prefix(8).joined(separator: "; "))",
+            file: file,
+            line: line
+        )
+        XCTAssertTrue(
+            report.pillLabelBoxMisalignments.isEmpty,
+            "[\(name)] pill/button label-to-box vertical ink misalignments (\(report.pillLabelBoxMisalignments.count)): \(report.pillLabelBoxMisalignments.prefix(8).joined(separator: "; "))",
             file: file,
             line: line
         )
@@ -89,9 +97,11 @@ enum VisualInvariantAudit {
         for scale in scales {
             guard let rep = renderBitmap(of: root, scale: scale) else { continue }
             let tolerance: CGFloat = scale >= 2.0 ? 1.5 : 1.75
+            let pillBoxTolerance: CGFloat = scale >= 2.0 ? 1.25 : 1.5
             auditHorizontalRowInkAlignment(in: root, rep: rep, scale: scale, tolerance: tolerance, report: &report)
             auditTabBarRemoteIconsInkAlignment(in: root, rep: rep, scale: scale, tolerance: tolerance, report: &report)
             auditInlineAttachmentLineAlignment(in: root, rep: rep, scale: scale, tolerance: tolerance, report: &report)
+            auditPillLabelBoxCentering(in: root, rep: rep, scale: scale, tolerance: pillBoxTolerance, report: &report)
         }
 
         return report
@@ -622,6 +632,118 @@ enum VisualInvariantAudit {
                         }
                     } else {
                         expectedFontName = font.fontName
+                    }
+                }
+            }
+            for sub in v.subviews { walk(sub) }
+        }
+        walk(root)
+    }
+
+    // MARK: - Pass 3: Pill / Button / Badge / Chip Label-to-Box Vertical Ink Centering
+
+    private static func hasVisiblePillChrome(_ view: NSView) -> Bool {
+        guard view.wantsLayer, let layer = view.layer else { return false }
+        let hasBorder = layer.borderWidth >= 0.5 && (layer.borderColor?.alpha ?? 0) >= 0.05
+        let hasRoundedFill = layer.cornerRadius >= 3 && (layer.backgroundColor?.alpha ?? 0) >= 0.04
+        return hasBorder || hasRoundedFill
+    }
+
+    private static func auditPillLabelBoxCentering(
+        in root: NSView,
+        rep: NSBitmapImageRep,
+        scale: CGFloat,
+        tolerance: CGFloat,
+        report: inout Report
+    ) {
+        let ascenderChars = CharacterSet(charactersIn: "bdfhklt")
+        let descenderChars = CharacterSet(charactersIn: "gjpqy")
+
+        func collectVisibleTextFields(in view: NSView) -> (labels: [NSTextField], hasEditable: Bool, hasNestedPill: Bool) {
+            var labels: [NSTextField] = []
+            var hasEditable = false
+            var hasNestedPill = false
+            func scan(_ v: NSView) {
+                guard isEffectivelyVisible(v, in: root) else { return }
+                if v !== view && hasVisiblePillChrome(v) && v.bounds.height >= 12 && v.bounds.height <= 36 {
+                    hasNestedPill = true
+                }
+                if v is NSTextView {
+                    hasEditable = true
+                    return
+                }
+                if let tf = v as? NSTextField {
+                    if tf.isEditable {
+                        hasEditable = true
+                    } else if !tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        labels.append(tf)
+                    }
+                    return
+                }
+                for sub in v.subviews { scan(sub) }
+            }
+            for sub in view.subviews { scan(sub) }
+            return (labels, hasEditable, hasNestedPill)
+        }
+
+        func walk(_ v: NSView) {
+            guard isEffectivelyVisible(v, in: root) else { return }
+            let h = v.bounds.height
+            let w = v.bounds.width
+            if !(v is NSControl),
+               !(v is NSScrollView),
+               !(v is NSTextView),
+               !(v is TabBarView),
+               h >= 12 && h <= 36,
+               w >= 10 && w <= 340,
+               hasVisiblePillChrome(v) {
+                let info = collectVisibleTextFields(in: v)
+                if !info.hasEditable && !info.hasNestedPill && info.labels.count == 1 {
+                    let tf = info.labels[0]
+                    let isSingleLine = tf.maximumNumberOfLines == 1 || tf.usesSingleLineMode || tf.cell?.wraps == false
+                    let trimmed = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if isSingleLine && !trimmed.isEmpty && tf.bounds.height <= 28 {
+                        let boxRectInRoot = v.convert(v.bounds, to: root)
+                        let boxTop = root.isFlipped ? boxRectInRoot.minY : (root.bounds.height - boxRectInRoot.maxY)
+                        let boxMidY = boxTop + boxRectInRoot.height * 0.5
+
+                        let isPureSymbol = trimmed.unicodeScalars.allSatisfy { !CharacterSet.alphanumerics.contains($0) }
+                        let isXHeightOnly = !isPureSymbol
+                            && !trimmed.unicodeScalars.contains { CharacterSet.uppercaseLetters.contains($0) }
+                            && !trimmed.unicodeScalars.contains { CharacterSet.decimalDigits.contains($0) }
+                            && !trimmed.unicodeScalars.contains { ascenderChars.contains($0) }
+                            && !trimmed.unicodeScalars.contains { descenderChars.contains($0) }
+
+                        let rawMidY = isolatedIconInkMidY(for: tf, in: root, scale: scale)
+                        let labelMidY: CGFloat?
+                        if isPureSymbol || isXHeightOnly {
+                            labelMidY = rawMidY
+                        } else if let rawMidY {
+                            let font = (tf.attributedStringValue.length > 0
+                                ? tf.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+                                : nil) ?? tf.font
+                            if let font {
+                                let textLine = CTLineCreateWithAttributedString(tf.attributedStringValue)
+                                let capLine = CTLineCreateWithAttributedString(NSAttributedString(string: "H", attributes: [.font: font]))
+                                let textInk = CTLineGetBoundsWithOptions(textLine, .useGlyphPathBounds)
+                                let capInk = CTLineGetBoundsWithOptions(capLine, .useGlyphPathBounds)
+                                labelMidY = (!textInk.isEmpty && !capInk.isEmpty) ? (rawMidY + (textInk.midY - capInk.midY)) : rawMidY
+                            } else {
+                                labelMidY = rawMidY
+                            }
+                        } else {
+                            labelMidY = nil
+                        }
+
+                        if let labelMidY {
+                            let delta = labelMidY - boxMidY
+                            if abs(delta) > tolerance {
+                                let dir = delta > 0 ? "low" : "high"
+                                report.pillLabelBoxMisalignments.append(
+                                    "pill '\(String(trimmed.prefix(24)))' ink is \(String(format: "%.2f", abs(delta)))pt \(dir) inside \(String(format: "%.1f", h))pt box at \(Int(scale))x (inkMidY=\(String(format: "%.1f", labelMidY)) boxMidY=\(String(format: "%.1f", boxMidY)))"
+                                )
+                            }
+                        }
                     }
                 }
             }

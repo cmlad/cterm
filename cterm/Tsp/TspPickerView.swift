@@ -212,6 +212,8 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let confirmLabel = NSTextField(labelWithString: "")
     private let confirmBtn = TspInteractiveBox()
     private let confirmBtnLabel = NSTextField(labelWithString: "")
+    private var confirmBtnLabelCenterY: NSLayoutConstraint?
+    private var confirmBtnHeight: NSLayoutConstraint?
     private var confirmAction: String = "confirm"
     private let topDivider = NSView()
 
@@ -378,12 +380,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         closeLbl.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         closeLbl.setContentHuggingPriority(.required, for: .horizontal)
         closeBtn.addSubview(closeLbl)
-        NSLayoutConstraint.activate([
-            closeLbl.leadingAnchor.constraint(equalTo: closeBtn.leadingAnchor, constant: 6),
-            closeLbl.trailingAnchor.constraint(equalTo: closeBtn.trailingAnchor, constant: -6),
-            closeLbl.topAnchor.constraint(equalTo: closeBtn.topAnchor, constant: 2),
-            closeLbl.bottomAnchor.constraint(equalTo: closeBtn.bottomAnchor, constant: -2),
-        ])
+        TspLabelAlignment.pinInkCentered(closeLbl, in: closeBtn, leading: 6, trailing: 6, verticalPadding: 2)
 
         titleRow.addArrangedSubview(titleIconView)
         titleRow.addArrangedSubview(titleLabel)
@@ -489,11 +486,16 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         confirmBtn.addSubview(confirmBtnLabel)
         confirmBox.addSubview(confirmLabel)
         confirmBox.addSubview(confirmBtn)
+        let confirmPinned = TspLabelAlignment.pinInkCentered(
+            confirmBtnLabel,
+            in: confirmBtn,
+            leading: 8,
+            trailing: 8,
+            verticalPadding: 3
+        )
+        confirmBtnLabelCenterY = confirmPinned.centerY
+        confirmBtnHeight = confirmPinned.height
         NSLayoutConstraint.activate([
-            confirmBtnLabel.leadingAnchor.constraint(equalTo: confirmBtn.leadingAnchor, constant: 8),
-            confirmBtnLabel.trailingAnchor.constraint(equalTo: confirmBtn.trailingAnchor, constant: -8),
-            confirmBtnLabel.topAnchor.constraint(equalTo: confirmBtn.topAnchor, constant: 3),
-            confirmBtnLabel.bottomAnchor.constraint(equalTo: confirmBtn.bottomAnchor, constant: -3),
             confirmLabel.leadingAnchor.constraint(equalTo: confirmBox.leadingAnchor, constant: 10),
             confirmLabel.topAnchor.constraint(equalTo: confirmBox.topAnchor, constant: 6),
             confirmLabel.bottomAnchor.constraint(equalTo: confirmBox.bottomAnchor, constant: -6),
@@ -1286,6 +1288,9 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 confirmBtnLabel.font = TspPalette.bodyFont(sans: sans, size: 12)
                 confirmBtnLabel.textColor = TspPalette.fg
                 confirmBtnLabel.stringValue = confirmObj["label"]?.stringValue ?? "Confirm"
+                if let cy = confirmBtnLabelCenterY, let h = confirmBtnHeight {
+                    TspLabelAlignment.updateInkCenteredConstraints(for: confirmBtnLabel, centerY: cy, height: h, verticalPadding: 3)
+                }
             } else {
                 confirmBox.isHidden = true
             }
@@ -1625,6 +1630,8 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         chipLbl.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         chipLbl.setContentHuggingPriority(.required, for: .horizontal)
 
+        let chipDelta = TspLabelAlignment.inkCenterDelta(for: chipLbl)
+        let chipVPad = max(CGFloat(3), ceil(abs(chipDelta)))
         if let seed = markSeed, !seed.isEmpty {
             let dot = NSView()
             dot.translatesAutoresizingMaskIntoConstraints = false
@@ -1640,17 +1647,12 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 dot.heightAnchor.constraint(equalToConstant: 6),
                 chipLbl.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 5),
                 chipLbl.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -7),
-                chipLbl.topAnchor.constraint(equalTo: chip.topAnchor, constant: 3),
-                chipLbl.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -3),
+                chipLbl.centerYAnchor.constraint(equalTo: chip.centerYAnchor, constant: -chipDelta),
+                chip.heightAnchor.constraint(equalTo: chipLbl.heightAnchor, constant: 2 * chipVPad),
             ])
         } else {
             chip.addSubview(chipLbl)
-            NSLayoutConstraint.activate([
-                chipLbl.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 7),
-                chipLbl.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -7),
-                chipLbl.topAnchor.constraint(equalTo: chip.topAnchor, constant: 3),
-                chipLbl.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -3),
-            ])
+            TspLabelAlignment.pinInkCentered(chipLbl, in: chip, leading: 7, trailing: 7, verticalPadding: 3)
         }
         return chip
     }
@@ -1702,6 +1704,8 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
             iv.image = img.withSymbolConfiguration(cfg) ?? img
             iv.contentTintColor = emphasized ? TspPalette.accent : TspPalette.muted
+            let lblDelta = TspLabelAlignment.inkCenterDelta(for: lbl)
+            let lblVPad = max(CGFloat(3), ceil(abs(lblDelta)))
             pill.addSubview(iv)
             pill.addSubview(lbl)
             NSLayoutConstraint.activate([
@@ -1711,17 +1715,12 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 iv.heightAnchor.constraint(equalToConstant: 12),
                 lbl.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 5),
                 lbl.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8),
-                lbl.topAnchor.constraint(equalTo: pill.topAnchor, constant: 3),
-                lbl.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -3),
+                lbl.centerYAnchor.constraint(equalTo: pill.centerYAnchor, constant: -lblDelta),
+                pill.heightAnchor.constraint(equalTo: lbl.heightAnchor, constant: 2 * lblVPad),
             ])
         } else {
             pill.addSubview(lbl)
-            NSLayoutConstraint.activate([
-                lbl.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 8),
-                lbl.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8),
-                lbl.topAnchor.constraint(equalTo: pill.topAnchor, constant: 3),
-                lbl.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -3),
-            ])
+            TspLabelAlignment.pinInkCentered(lbl, in: pill, leading: 8, trailing: 8, verticalPadding: 3)
         }
         return pill
     }

@@ -979,6 +979,7 @@ extension TspSurfaceView {
         if let icon, !isPill, let symbol = TspPalette.symbolName(forIcon: icon),
            let image = NSImage(systemSymbolName: symbol, accessibilityDescription: icon) {
             let view = TspAlignedIconView(image: image.withSymbolConfiguration(.init(pointSize: fontSize - 1, weight: .medium)) ?? image)
+            view.verticalNudge = 0
             view.translatesAutoresizingMaskIntoConstraints = false
             view.contentTintColor = ink
             view.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -991,7 +992,7 @@ extension TspSurfaceView {
             field.setContentCompressionResistancePriority(isPill ? .init(200) : .required, for: .horizontal)
             // A deck answer reads on the left of its row, its key hint on the right.
             if isDeckChoice { field.setContentHuggingPriority(.defaultLow, for: .horizontal) }
-            row.addArrangedSubview(field)
+            row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: field))
         }
         trailing.forEach { row.addArrangedSubview($0) }
 

@@ -294,7 +294,7 @@ extension TspSurfaceView {
         let activeCount = descriptors.filter { $0.item == "agent" && ($0.status == "running" || $0.status == "queued") }.count
         let titleText = activeCount > 0 ? "Agents · \(activeCount) active" : "Agents"
         let title = agentLabel(titleText, sans: sans, size: 11.5, weight: .medium, color: TspPalette.footerFg, compression: 600)
-        row.addArrangedSubview(title)
+        row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: title))
 
         // Show `main` state pill only when no visible `omp.hud.status` exists in the dock.
         if let mainState = node.props["main"]?.stringValue, !mainState.isEmpty {
@@ -311,9 +311,10 @@ extension TspSurfaceView {
 
         let hintText = agentUi.trayBatchEnabled ? "←→ · Space · ↵ · Esc" : "←→ · ↵ · Esc"
         let hint = agentLabel(hintText, sans: sans, size: 10.5, weight: .regular, color: TspPalette.link, compression: 150)
-        hint.isHidden = !agentUi.trayModeActive
-        agentUi.trayModeHintLabel = hint
-        row.addArrangedSubview(hint)
+        let hintView = TspLabelAlignment.inkCenteredWrapper(for: hint)
+        hintView.isHidden = !agentUi.trayModeActive
+        agentUi.trayModeHintLabel = hintView
+        row.addArrangedSubview(hintView)
 
         row.addArrangedSubview(agentFlexSpacer())
 
@@ -561,7 +562,7 @@ extension TspSurfaceView {
             let name = card.props["title"]?.stringValue ?? descriptor.ref
             let nameLabel = agentLabel(name, sans: sans, size: 12, weight: .medium, color: TspPalette.fg, compression: 200)
             nameLabel.lineBreakMode = .byTruncatingTail
-            fallbackRow.addArrangedSubview(nameLabel)
+            fallbackRow.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: nameLabel))
             body.addArrangedSubview(fallbackRow)
             fallbackRow.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -18).isActive = true
         }
@@ -630,7 +631,7 @@ extension TspSurfaceView {
                 )
                 nameLabel.lineBreakMode = .byTruncatingTail
                 nameLabel.setContentHuggingPriority(.init(1), for: .horizontal)
-                row.addArrangedSubview(nameLabel)
+                row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: nameLabel))
 
             case "omp.tray.unread":
                 let text = plainText(of: child)
@@ -642,12 +643,13 @@ extension TspSurfaceView {
             case "omp.tray.time":
                 if child.kind == "elapsed" {
                     let elapsed = buildElapsed(child, nowMs: nowMs)
-                    row.addArrangedSubview(elapsed)
+                    let arranged = (elapsed as? NSTextField).map { TspLabelAlignment.inkCenteredWrapper(for: $0, kind: "elapsed") } ?? elapsed
+                    row.addArrangedSubview(arranged)
                 } else {
                     let text = plainText(of: child)
                     if !text.isEmpty {
                         let lbl = agentLabel(text, sans: sans, size: 11, weight: .regular, color: TspPalette.dim, compression: 650)
-                        row.addArrangedSubview(lbl)
+                        row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: lbl))
                     }
                 }
 
@@ -655,18 +657,20 @@ extension TspSurfaceView {
                 let text = plainText(of: child)
                 if !text.isEmpty {
                     let lbl = agentLabel(text, sans: sans, size: 10.5, weight: .regular, color: TspPalette.dim, compression: 550)
-                    row.addArrangedSubview(lbl)
+                    row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: lbl))
                 }
 
             default:
                 if child.kind == "elapsed" {
-                    row.addArrangedSubview(buildElapsed(child, nowMs: nowMs))
+                    let elapsed = buildElapsed(child, nowMs: nowMs)
+                    let arranged = (elapsed as? NSTextField).map { TspLabelAlignment.inkCenteredWrapper(for: $0, kind: "elapsed") } ?? elapsed
+                    row.addArrangedSubview(arranged)
                 } else if hasVisibleContent(child, in: doc) {
                     let text = plainText(of: child)
                     if !text.isEmpty {
                         let lbl = agentLabel(text, sans: sans, size: 11, weight: .regular, color: TspPalette.muted, compression: 300)
                         lbl.lineBreakMode = .byTruncatingTail
-                        row.addArrangedSubview(lbl)
+                        row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: lbl))
                     }
                 }
             }
@@ -676,29 +680,28 @@ extension TspSurfaceView {
             let lbl = agentLabel(descriptor.ref, sans: sans, size: 12, weight: .medium, color: TspPalette.fg, compression: 200)
             lbl.lineBreakMode = .byTruncatingTail
             lbl.setContentHuggingPriority(.init(1), for: .horizontal)
-            row.addArrangedSubview(lbl)
+            row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: lbl))
         }
 
         if let actionBox, !actionBox.contextMenuItems.isEmpty {
-            let overflow = TspInteractiveBox()
-            overflow.translatesAutoresizingMaskIntoConstraints = false
-            overflow.wantsLayer = true
-            overflow.layer?.cornerRadius = 4
-            overflow.layer?.backgroundColor = TspPalette.pillBg.cgColor
             let dots = agentLabel("⋯", sans: true, size: 11, weight: .medium, color: TspPalette.muted, compression: 900)
             dots.alignment = .center
-            overflow.addSubview(dots)
-            NSLayoutConstraint.activate([
-                dots.leadingAnchor.constraint(equalTo: overflow.leadingAnchor, constant: 4),
-                dots.trailingAnchor.constraint(equalTo: overflow.trailingAnchor, constant: -4),
-                dots.topAnchor.constraint(equalTo: overflow.topAnchor, constant: 1),
-                dots.bottomAnchor.constraint(equalTo: overflow.bottomAnchor, constant: -1),
-            ])
-            overflow.setAccessibilityRole(.button)
-            overflow.setAccessibilityLabel("More actions")
-            overflow.onClick = { [weak actionBox, weak overflow] _ in
-                guard let actionBox, let overflow else { return }
-                actionBox.popUpContextMenu(anchoredTo: overflow)
+            let overflow = TspLabelAlignment.makePill(
+                label: dots,
+                background: TspPalette.pillBg,
+                cornerRadius: 4,
+                horizontalPadding: 4,
+                verticalPadding: 1.5,
+                interactive: true,
+                accessibilityLabel: "More actions",
+                compression: 900,
+                sample: "⋯"
+            )
+            if let interactiveOverflow = overflow as? TspInteractiveBox {
+                interactiveOverflow.onClick = { [weak actionBox, weak interactiveOverflow] _ in
+                    guard let actionBox, let interactiveOverflow else { return }
+                    actionBox.popUpContextMenu(anchoredTo: interactiveOverflow)
+                }
             }
             row.addArrangedSubview(overflow)
         }
@@ -761,7 +764,7 @@ extension TspSurfaceView {
             color: TspPalette.link,
             compression: 500
         )
-        row.addArrangedSubview(countLabel)
+        row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: countLabel))
         row.addArrangedSubview(agentFlexSpacer())
 
         let surfaceId = surface.id
@@ -940,20 +943,23 @@ extension TspSurfaceView {
                 if !text.isEmpty {
                     let lbl = agentLabel(text, sans: sans, size: 11, weight: .regular, color: TspPalette.dim, compression: 150)
                     lbl.lineBreakMode = .byTruncatingTail
-                    leftViews.append(lbl)
+                    leftViews.append(TspLabelAlignment.inkCenteredWrapper(for: lbl))
                 }
             case "omp.tray.time":
                 if child.kind == "elapsed" {
-                    leftViews.append(buildElapsed(child, nowMs: nowMs))
+                    let elapsed = buildElapsed(child, nowMs: nowMs)
+                    leftViews.append((elapsed as? NSTextField).map { TspLabelAlignment.inkCenteredWrapper(for: $0, kind: "elapsed") } ?? elapsed)
                 } else {
                     let text = plainText(of: child)
                     if !text.isEmpty {
-                        leftViews.append(agentLabel(text, sans: sans, size: 11, weight: .regular, color: TspPalette.dim, compression: 600))
+                        let lbl = agentLabel(text, sans: sans, size: 11, weight: .regular, color: TspPalette.dim, compression: 600)
+                        leftViews.append(TspLabelAlignment.inkCenteredWrapper(for: lbl))
                     }
                 }
             default:
                 if child.kind == "elapsed" {
-                    leftViews.append(buildElapsed(child, nowMs: nowMs))
+                    let elapsed = buildElapsed(child, nowMs: nowMs)
+                    leftViews.append((elapsed as? NSTextField).map { TspLabelAlignment.inkCenteredWrapper(for: $0, kind: "elapsed") } ?? elapsed)
                 } else {
                     let text = plainText(of: child)
                     if !text.isEmpty {
@@ -967,7 +973,7 @@ extension TspSurfaceView {
                             compression: isFirstText ? 350 : 150
                         )
                         lbl.lineBreakMode = .byTruncatingTail
-                        leftViews.append(lbl)
+                        leftViews.append(TspLabelAlignment.inkCenteredWrapper(for: lbl))
                     }
                 }
             }
@@ -1071,7 +1077,7 @@ extension TspSurfaceView {
         row.addArrangedSubview(Self.trayStatusGlyph(status: status, tone: "accent"))
 
         let prefix = agentLabel("To", sans: sans, size: 11.5, weight: .regular, color: TspPalette.muted, compression: 800)
-        row.addArrangedSubview(prefix)
+        row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: prefix))
 
         let children = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
         var addedName = false
@@ -1081,21 +1087,21 @@ extension TspSurfaceView {
                 addedName = true
                 let lbl = agentLabel(plainText(of: child), sans: sans, size: 11.5, weight: .medium, color: TspPalette.fg, compression: 450)
                 lbl.lineBreakMode = .byTruncatingTail
-                row.addArrangedSubview(lbl)
+                row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: lbl))
             case "omp.composer.to.doing":
                 let text = plainText(of: child)
                 if !text.isEmpty {
                     let lbl = agentLabel(text, sans: sans, size: 11, weight: .regular, color: TspPalette.muted, compression: 100)
                     lbl.lineBreakMode = .byTruncatingTail
                     lbl.setContentHuggingPriority(.init(1), for: .horizontal)
-                    row.addArrangedSubview(lbl)
+                    row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: lbl))
                 }
             default:
                 let text = plainText(of: child)
                 if !text.isEmpty {
                     let lbl = agentLabel(text, sans: sans, size: 11, weight: .regular, color: TspPalette.muted, compression: 150)
                     lbl.lineBreakMode = .byTruncatingTail
-                    row.addArrangedSubview(lbl)
+                    row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: lbl))
                 }
             }
         }
@@ -1103,12 +1109,12 @@ extension TspSurfaceView {
         if !addedName, let title = node.props["title"]?.stringValue, !title.isEmpty {
             let lbl = agentLabel(title, sans: sans, size: 11.5, weight: .medium, color: TspPalette.fg, compression: 450)
             lbl.lineBreakMode = .byTruncatingTail
-            row.addArrangedSubview(lbl)
+            row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: lbl))
         }
 
         row.addArrangedSubview(agentFlexSpacer())
         let escHint = agentLabel("Esc", sans: true, size: 10, weight: .medium, color: TspPalette.dim, compression: 700)
-        row.addArrangedSubview(escHint)
+        row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: escHint))
 
         container.addSubview(row)
         NSLayoutConstraint.activate([
@@ -1311,49 +1317,35 @@ extension TspSurfaceView {
             border = TspPalette.border
         }
 
-        let box = TspInteractiveBox()
-        box.translatesAutoresizingMaskIntoConstraints = false
-        box.wantsLayer = true
-        box.layer?.cornerRadius = 5
-        box.layer?.backgroundColor = bg.cgColor
-        box.layer?.borderColor = border.cgColor
-        box.layer?.borderWidth = 1
-        box.setAccessibilityRole(.button)
-        box.setAccessibilityLabel(title)
-        if enabled {
-            box.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
-            box.onClick = { _ in onClick() }
-        }
-
         let lbl = agentLabel(title, sans: sans, size: 11, weight: .medium, color: fg, compression: 750)
-        box.addSubview(lbl)
-        NSLayoutConstraint.activate([
-            lbl.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 7),
-            lbl.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -7),
-            lbl.topAnchor.constraint(equalTo: box.topAnchor, constant: 2.5),
-            lbl.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -2.5),
-        ])
-        box.setContentHuggingPriority(.required, for: .horizontal)
-        box.setContentCompressionResistancePriority(.init(750), for: .horizontal)
+        let box = TspLabelAlignment.makePill(
+            label: lbl,
+            background: bg,
+            border: border,
+            cornerRadius: 5,
+            horizontalPadding: 7,
+            verticalPadding: 2.5,
+            interactive: true,
+            accessibilityLabel: title,
+            compression: 750
+        )
+        if enabled, let interactive = box as? TspInteractiveBox {
+            interactive.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+            interactive.onClick = { _ in onClick() }
+        }
         return box
     }
 
     private func makeTrayUnreadBadge(_ text: String, sans: Bool) -> NSView {
-        let pill = FlippedView()
-        pill.translatesAutoresizingMaskIntoConstraints = false
-        pill.wantsLayer = true
-        pill.layer?.cornerRadius = 6
-        pill.layer?.backgroundColor = TspPalette.link.withAlphaComponent(0.22).cgColor
         let lbl = agentLabel(text, sans: sans, size: 10, weight: .semibold, color: TspPalette.link, compression: 850)
-        pill.addSubview(lbl)
-        NSLayoutConstraint.activate([
-            lbl.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 5),
-            lbl.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -5),
-            lbl.topAnchor.constraint(equalTo: pill.topAnchor, constant: 1),
-            lbl.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -1),
-        ])
-        pill.setContentHuggingPriority(.required, for: .horizontal)
-        return pill
+        return TspLabelAlignment.makePill(
+            label: lbl,
+            background: TspPalette.link.withAlphaComponent(0.22),
+            cornerRadius: 6,
+            horizontalPadding: 5,
+            verticalPadding: 1.5,
+            compression: 850
+        )
     }
 
     private static func trayStatusGlyph(status: String, tone: String?) -> TspGlyphView {

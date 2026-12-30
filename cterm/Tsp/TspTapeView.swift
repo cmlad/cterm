@@ -137,6 +137,8 @@ final class TspTapeView: NSView {
     private let summaryLabel = NSTextField(labelWithString: "")
     private let closeButton = TspInteractiveBox()
     private let closeLabel = NSTextField(labelWithString: "Close")
+    private var closeLabelCenterY: NSLayoutConstraint?
+    private var closeButtonHeight: NSLayoutConstraint?
     private let divider = NSView()
     let scrollView = NSScrollView()
     let canvasView = TspTapeCanvasView()
@@ -204,12 +206,15 @@ final class TspTapeView: NSView {
         closeLabel.setContentHuggingPriority(.required, for: .horizontal)
         closeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         closeButton.addSubview(closeLabel)
-        NSLayoutConstraint.activate([
-            closeLabel.leadingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: 9),
-            closeLabel.trailingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: -9),
-            closeLabel.topAnchor.constraint(equalTo: closeButton.topAnchor, constant: 3),
-            closeLabel.bottomAnchor.constraint(equalTo: closeButton.bottomAnchor, constant: -3),
-        ])
+        let closePinned = TspLabelAlignment.pinInkCentered(
+            closeLabel,
+            in: closeButton,
+            leading: 9,
+            trailing: 9,
+            verticalPadding: 3
+        )
+        closeLabelCenterY = closePinned.centerY
+        closeButtonHeight = closePinned.height
 
         closeButton.setContentHuggingPriority(.required, for: .horizontal)
         closeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -306,6 +311,9 @@ final class TspTapeView: NSView {
 
         closeLabel.font = TspPalette.bodyFont(sans: sans, size: 11.5, weight: .medium)
         closeLabel.textColor = TspPalette.footerFg
+        if let cy = closeLabelCenterY, let h = closeButtonHeight {
+            TspLabelAlignment.updateInkCenteredConstraints(for: closeLabel, centerY: cy, height: h, verticalPadding: 3)
+        }
 
         canvasView.setModel(parsed, sans: sans)
         syncCanvasSizeAndClampScroll(forceRebuild: true)

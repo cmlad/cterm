@@ -6,6 +6,265 @@ final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// Single source of truth for optical vertical ink centering of single-line `NSTextField` labels
+/// inside bordered/filled pills, buttons, badges, chips, keycaps, and `.centerY` rows.
+///
+/// Bundled `Geist` fonts have `hhea.ascent` vs `OS/2.sTypoAscender` discrepancies (>1pt), causing
+/// borderless `NSTextFieldCell` to draw single-line glyph ink below `bounds.midY`. Measuring the
+/// actual drawn ink band once per `(fontName, pointSize, height, sample)` guarantees identical
+/// optical centering across every TSP surface, tray, picker, and tape view.
+@MainActor
+enum TspLabelAlignment {
+    private struct InkDeltaKey: Hashable {
+        let fontName: String
+        let pointSize: CGFloat
+        let height: CGFloat
+        let sample: String
+    }
+
+    private static var inkDeltaCache: [InkDeltaKey: CGFloat] = [:]
+    private static let ascenderChars = CharacterSet(charactersIn: "bdfhklt")
+    private static let descenderChars = CharacterSet(charactersIn: "gjpqy")
+
+    /// Chooses the canonical optical sample glyph(s) for a single-line label so neighboring buttons
+    /// (e.g. `Retry`, `Log`, `Result`) share an identical cap-height baseline while pure symbols
+    /// (`⋯`, `·`) and x-height-only keycaps (`esc`) center on their own visible ink band.
+    static func sampleString(for label: NSTextField, kind: String? = nil) -> String {
+        switch kind {
+        case "spinner":
+            return "⠿"
+        case "elapsed":
+            return "0"
+        default:
+            break
+        }
+        let text = (label.attributedStringValue.length > 0 ? label.attributedStringValue.string : label.stringValue)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "H" }
+        if text.unicodeScalars.allSatisfy({ !CharacterSet.alphanumerics.contains($0) }) {
+            return text
+        }
+        if text.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) })
+            && !text.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) }) {
+            return "0"
+        }
+        let hasUpper = text.unicodeScalars.contains { CharacterSet.uppercaseLetters.contains($0) }
+        let hasDigit = text.unicodeScalars.contains { CharacterSet.decimalDigits.contains($0) }
+        let hasAscender = text.unicodeScalars.contains { ascenderChars.contains($0) }
+        let hasDescender = text.unicodeScalars.contains { descenderChars.contains($0) }
+        if !hasUpper && !hasDigit && !hasAscender && !hasDescender {
+            return "x"
+        }
+        return "H"
+    }
+
+    /// Returns how far the drawn ink center of `sample` sits below `height / 2` (in points, top-down)
+    /// inside a single-line borderless `NSTextFieldCell`.
+    static func measuredInkCenterDelta(font: NSFont, height: CGFloat, sample: String) -> CGFloat {
+        let key = InkDeltaKey(fontName: font.fontName, pointSize: font.pointSize, height: height, sample: sample)
+        if let cached = inkDeltaCache[key] { return cached }
+
+        let attr = NSAttributedString(string: sample, attributes: [
+            .font: font,
+            .foregroundColor: NSColor.white,
+        ])
+        let probe = NSTextField(labelWithAttributedString: attr)
+        probe.font = font
+        probe.attributedStringValue = attr
+        probe.drawsBackground = false
+        probe.isBordered = false
+        probe.usesSingleLineMode = true
+        probe.cell?.wraps = false
+        probe.cell?.isScrollable = false
+
+        let probeFit = probe.fittingSize
+        let drawSize = NSSize(width: max(ceil(probeFit.width), 4), height: max(ceil(height), 4))
+        let scale: CGFloat = 2
+        let pw = Int(drawSize.width * scale)
+        let ph = Int(drawSize.height * scale)
+
+        var delta: CGFloat = 0
+        if pw > 0, ph > 0,
+           let ctx = CGContext(
+               data: nil,
+               width: pw,
+               height: ph,
+               bitsPerComponent: 8,
+               bytesPerRow: pw,
+               space: CGColorSpaceCreateDeviceGray(),
+               bitmapInfo: CGImageAlphaInfo.none.rawValue
+           ) {
+            ctx.setFillColor(gray: 0, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: pw, height: ph))
+            ctx.translateBy(x: 0, y: CGFloat(ph))
+            ctx.scaleBy(x: scale, y: -scale)
+
+            let host = FlippedView(frame: NSRect(origin: .zero, size: drawSize))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+            probe.cell?.drawInterior(withFrame: NSRect(origin: .zero, size: drawSize), in: host)
+            NSGraphicsContext.restoreGraphicsState()
+
+            if let data = ctx.data {
+                let bytes = data.assumingMemoryBound(to: UInt8.self)
+                var minY = ph
+                var maxY = -1
+                for py in 0..<ph {
+                    let row = py * pw
+                    for px in 0..<pw where bytes[row + px] > 38 {
+                        if py < minY { minY = py }
+                        if py > maxY { maxY = py }
+                        break
+                    }
+                }
+                if maxY >= minY {
+                    let inkCenterFromTop = CGFloat(minY + maxY + 1) / (2 * scale)
+                    delta = inkCenterFromTop - height / 2
+                }
+            }
+        }
+        inkDeltaCache[key] = delta
+        return delta
+    }
+
+    static func inkCenterDelta(for label: NSTextField, sample: String? = nil, kind: String? = nil) -> CGFloat {
+        let attr = label.attributedStringValue
+        guard let font = (attr.length > 0 ? attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil)
+            ?? label.font
+        else { return 0 }
+        let fit = label.fittingSize
+        guard fit.height > 0 else { return 0 }
+        let resolvedSample = sample ?? sampleString(for: label, kind: kind)
+        return measuredInkCenterDelta(font: font, height: fit.height, sample: resolvedSample)
+    }
+
+    /// Wraps a single-line label so its optical ink band sits at the wrapper's `centerY`
+    /// while preserving horizontal hugging/compression priorities.
+    static func inkCenteredWrapper(for label: NSTextField, sample: String? = nil, kind: String? = nil) -> NSView {
+        let delta = inkCenterDelta(for: label, sample: sample, kind: kind)
+        guard abs(delta) >= 0.25 else { return label }
+        let wrapper = FlippedView()
+        wrapper.translatesAutoresizingMaskIntoConstraints = false
+        wrapper.setContentHuggingPriority(label.contentHuggingPriority(for: .horizontal), for: .horizontal)
+        wrapper.setContentCompressionResistancePriority(label.contentCompressionResistancePriority(for: .horizontal), for: .horizontal)
+        wrapper.setContentHuggingPriority(.required, for: .vertical)
+        wrapper.setContentCompressionResistancePriority(.required, for: .vertical)
+        wrapper.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
+            label.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
+            label.centerYAnchor.constraint(equalTo: wrapper.centerYAnchor, constant: -delta),
+            wrapper.heightAnchor.constraint(equalTo: label.heightAnchor, constant: 2 * abs(delta)),
+        ])
+        return wrapper
+    }
+
+    /// Pins a single-line label inside `container` with its optical ink band centered at `container.centerY`,
+    /// guaranteeing `container` is tall enough that `label`'s frame never clips or overflows.
+    @discardableResult
+    static func pinInkCentered(
+        _ label: NSTextField,
+        in container: NSView,
+        leading: CGFloat,
+        trailing: CGFloat,
+        verticalPadding: CGFloat,
+        fixedHeight: CGFloat? = nil,
+        minSquare: Bool = false,
+        sample: String? = nil
+    ) -> (centerY: NSLayoutConstraint, height: NSLayoutConstraint) {
+        let delta = inkCenterDelta(for: label, sample: sample)
+        let centerY = label.centerYAnchor.constraint(equalTo: container.centerYAnchor, constant: -delta)
+        let height: NSLayoutConstraint
+        if let fixedHeight {
+            height = container.heightAnchor.constraint(equalToConstant: fixedHeight)
+        } else {
+            let effectiveVPad = max(verticalPadding, ceil(abs(delta)))
+            height = container.heightAnchor.constraint(equalTo: label.heightAnchor, constant: 2 * effectiveVPad)
+        }
+        var constraints: [NSLayoutConstraint] = [centerY, height]
+        if minSquare {
+            let hugWidth = container.widthAnchor.constraint(equalToConstant: 0)
+            hugWidth.priority = .init(500)
+            constraints += [
+                label.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: leading),
+                label.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -trailing),
+                label.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+                container.widthAnchor.constraint(greaterThanOrEqualTo: container.heightAnchor),
+                hugWidth,
+            ]
+        } else {
+            constraints += [
+                label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: leading),
+                label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -trailing),
+            ]
+        }
+        NSLayoutConstraint.activate(constraints)
+        return (centerY, height)
+    }
+
+    /// Updates a previously pinned label's optical centering constraints after its font or text changes.
+    static func updateInkCenteredConstraints(
+        for label: NSTextField,
+        centerY: NSLayoutConstraint,
+        height: NSLayoutConstraint,
+        verticalPadding: CGFloat,
+        sample: String? = nil
+    ) {
+        let delta = inkCenterDelta(for: label, sample: sample)
+        centerY.constant = -delta
+        height.constant = 2 * max(verticalPadding, ceil(abs(delta)))
+    }
+
+    /// Standardized factory for single-label pills, badges, keycaps, and rail/card action buttons.
+    static func makePill(
+        label: NSTextField,
+        background: NSColor,
+        border: NSColor? = nil,
+        borderWidth: CGFloat = 1,
+        cornerRadius: CGFloat = 5,
+        horizontalPadding: CGFloat = 7,
+        verticalPadding: CGFloat = 2.5,
+        fixedHeight: CGFloat? = nil,
+        minSquare: Bool = false,
+        interactive: Bool = false,
+        accessibilityLabel: String? = nil,
+        compression: Float = 750,
+        sample: String? = nil
+    ) -> NSView {
+        let box: NSView = interactive ? TspInteractiveBox() : FlippedView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.wantsLayer = true
+        box.layer?.cornerRadius = cornerRadius
+        box.layer?.backgroundColor = background.cgColor
+        if let border {
+            box.layer?.borderColor = border.cgColor
+            box.layer?.borderWidth = borderWidth
+        }
+        if interactive {
+            box.setAccessibilityRole(.button)
+        }
+        if let accessibilityLabel {
+            box.setAccessibilityLabel(accessibilityLabel)
+        }
+        box.addSubview(label)
+        pinInkCentered(
+            label,
+            in: box,
+            leading: horizontalPadding,
+            trailing: horizontalPadding,
+            verticalPadding: verticalPadding,
+            fixedHeight: fixedHeight,
+            minSquare: minSquare,
+            sample: sample
+        )
+        box.setContentHuggingPriority(.required, for: .horizontal)
+        box.setContentCompressionResistancePriority(.init(compression), for: .horizontal)
+        box.setContentHuggingPriority(.required, for: .vertical)
+        box.setContentCompressionResistancePriority(.required, for: .vertical)
+        return box
+    }
+}
+
 /// `NSImageView` for SF Symbols sitting beside labels in a `.centerY`-aligned row.
 /// Defaults to `verticalNudge = 0.5` so SF Symbols center optically on single-line Geist cap-height
 /// without pushing full-height boxed symbols (like `terminal`) visibly high.

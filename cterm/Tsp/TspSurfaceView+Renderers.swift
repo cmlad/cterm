@@ -928,7 +928,7 @@ extension TspSurfaceView {
                 .foregroundColor: TspPalette.muted,
             ]), selectable: false, wraps: false)
             label.setContentHuggingPriority(.required, for: .horizontal)
-            row.addArrangedSubview(label)
+            row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: label))
         }
         pill.addSubview(row)
         NSLayoutConstraint.activate([
@@ -2885,33 +2885,22 @@ extension TspSurfaceView {
     func buildBadge(_ node: TspNode, sans: Bool) -> NSView {
         let tone = node.props["tone"]?.stringValue
         let text = node.props["text"]?.stringValue ?? node.props["label"]?.stringValue ?? ""
-        let pill = FlippedView()
-        pill.translatesAutoresizingMaskIntoConstraints = false
-        pill.wantsLayer = true
         let accentColor = TspPalette.color(forTone: tone)
-        pill.layer?.backgroundColor = accentColor.withAlphaComponent(0.16).cgColor
-        pill.layer?.cornerRadius = 4
         let label = makeLabel(NSAttributedString(string: text, attributes: [
             .font: TspPalette.bodyFont(sans: sans, size: 11, weight: .medium),
             .foregroundColor: accentColor,
         ]), selectable: false, wraps: false)
         label.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        pill.addSubview(label)
-        let hugWidth = pill.widthAnchor.constraint(equalToConstant: 0)
-        hugWidth.priority = .init(500)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(greaterThanOrEqualTo: pill.leadingAnchor, constant: 5),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: pill.trailingAnchor, constant: -5),
-            label.centerXAnchor.constraint(equalTo: pill.centerXAnchor),
-            label.topAnchor.constraint(equalTo: pill.topAnchor, constant: 1.5),
-            label.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -1.5),
-            pill.widthAnchor.constraint(greaterThanOrEqualTo: pill.heightAnchor),
-            hugWidth,
-        ])
-        pill.setContentHuggingPriority(.required, for: .horizontal)
-        pill.setContentCompressionResistancePriority(.required, for: .horizontal)
-        return pill
+        return TspLabelAlignment.makePill(
+            label: label,
+            background: accentColor.withAlphaComponent(0.16),
+            cornerRadius: 4,
+            horizontalPadding: 5,
+            verticalPadding: 1.5,
+            minSquare: true,
+            compression: NSLayoutConstraint.Priority.required.rawValue
+        )
     }
 
     func buildKbd(_ node: TspNode) -> NSView {
@@ -2933,32 +2922,21 @@ extension TspSurfaceView {
             }
         }.joined(separator: " ")
 
-        let pill = FlippedView()
-        pill.translatesAutoresizingMaskIntoConstraints = false
-        pill.wantsLayer = true
-        pill.layer?.backgroundColor = TspPalette.pillBg.cgColor
-        pill.layer?.cornerRadius = 4
-        pill.layer?.borderWidth = 1
-        pill.layer?.borderColor = TspPalette.border.cgColor
         let font = TspPalette.monoFont(size: 11, weight: .medium)
         let attributed = NSAttributedString(string: labelText, attributes: [
             .font: font,
             .foregroundColor: TspPalette.muted,
         ])
         let label = makeLabel(attributed, selectable: false, wraps: false)
-        pill.addSubview(label)
-        // Center the visible glyph ink, not the line box: x-height-only labels
-        // like "esc" otherwise sit low because the line box reserves ascender room.
-        let ink = CTLineGetBoundsWithOptions(CTLineCreateWithAttributedString(attributed), .useGlyphPathBounds)
-        let lineCenter = (font.ascender + font.descender) / 2
-        let inkOffset = ink.isEmpty ? 0 : (lineCenter - ink.midY).rounded()
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 6),
-            label.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -6),
-            label.centerYAnchor.constraint(equalTo: pill.centerYAnchor, constant: -inkOffset),
-            pill.heightAnchor.constraint(equalTo: label.heightAnchor, constant: 4),
-        ])
-        return pill
+        return TspLabelAlignment.makePill(
+            label: label,
+            background: TspPalette.pillBg,
+            border: TspPalette.border,
+            cornerRadius: 4,
+            horizontalPadding: 6,
+            verticalPadding: 2,
+            compression: NSLayoutConstraint.Priority.required.rawValue
+        )
     }
 
     func buildIcon(
@@ -3677,118 +3655,8 @@ extension TspSurfaceView {
         return stack
     }
 
-    private struct InkDeltaKey: Hashable {
-        let fontName: String
-        let pointSize: CGFloat
-        let height: CGFloat
-        let sample: String
-    }
-
-    private static var inkDeltaCache: [InkDeltaKey: CGFloat] = [:]
-
-    /// Measures how far the drawn ink center of `sample` sits below `height / 2` inside a single-line
-    /// borderless `NSTextFieldCell`. Measuring the actual cell draw avoids font-table discrepancies
-    /// (e.g. `Geist-Light` `hhea.ascent` vs `OS/2.sTypoAscender` differing by >1pt).
-    private static func measuredInkCenterDelta(font: NSFont, height: CGFloat, sample: String) -> CGFloat {
-        let key = InkDeltaKey(fontName: font.fontName, pointSize: font.pointSize, height: height, sample: sample)
-        if let cached = inkDeltaCache[key] { return cached }
-
-        let attr = NSAttributedString(string: sample, attributes: [
-            .font: font,
-            .foregroundColor: NSColor.white,
-        ])
-        let probe = NSTextField(labelWithAttributedString: attr)
-        probe.font = font
-        probe.attributedStringValue = attr
-        probe.drawsBackground = false
-        probe.isBordered = false
-        probe.usesSingleLineMode = true
-        probe.cell?.wraps = false
-        probe.cell?.isScrollable = false
-
-        let probeFit = probe.fittingSize
-        let drawSize = NSSize(width: max(ceil(probeFit.width), 4), height: max(ceil(height), 4))
-        let scale: CGFloat = 2
-        let pw = Int(drawSize.width * scale)
-        let ph = Int(drawSize.height * scale)
-
-        var delta: CGFloat = 0
-        if pw > 0, ph > 0,
-           let ctx = CGContext(
-               data: nil,
-               width: pw,
-               height: ph,
-               bitsPerComponent: 8,
-               bytesPerRow: pw,
-               space: CGColorSpaceCreateDeviceGray(),
-               bitmapInfo: CGImageAlphaInfo.none.rawValue
-           ) {
-            ctx.setFillColor(gray: 0, alpha: 1)
-            ctx.fill(CGRect(x: 0, y: 0, width: pw, height: ph))
-            // Flip to match AppKit's top-down `NSTextFieldCell` drawing coordinates.
-            ctx.translateBy(x: 0, y: CGFloat(ph))
-            ctx.scaleBy(x: scale, y: -scale)
-
-            let host = FlippedView(frame: NSRect(origin: .zero, size: drawSize))
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
-            probe.cell?.drawInterior(withFrame: NSRect(origin: .zero, size: drawSize), in: host)
-            NSGraphicsContext.restoreGraphicsState()
-
-            if let data = ctx.data {
-                let bytes = data.assumingMemoryBound(to: UInt8.self)
-                var minY = ph
-                var maxY = -1
-                for py in 0..<ph {
-                    let row = py * pw
-                    for px in 0..<pw where bytes[row + px] > 38 {
-                        if py < minY { minY = py }
-                        if py > maxY { maxY = py }
-                        break
-                    }
-                }
-                if maxY >= minY {
-                    let inkCenterFromTop = CGFloat(minY + maxY + 1) / (2 * scale)
-                    delta = inkCenterFromTop - height / 2
-                }
-            }
-        }
-        inkDeltaCache[key] = delta
-        return delta
-    }
-
-    /// Wraps a single-line label so its glyph ink band, not its line box, sits at the wrapper's
-    /// vertical center: the six-dot braille band every spinner frame draws in (frames change ink;
-    /// the full eight-dot cell would center on the empty bottom row and sit the dots high), the digit
-    /// band for elapsed timers, actual glyph ink for symbol-only separators like `·`, otherwise the
-    /// cap-height band.
     static func inkCenteredWrapper(for label: NSTextField, kind: String) -> NSView {
-        let text = label.attributedStringValue
-        guard let font = (text.length > 0 ? text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil)
-            ?? label.font
-        else { return label }
-        let sample: String = switch kind {
-        case "spinner": "⠿"
-        case "elapsed": "0"
-        case "text":
-            !text.string.isEmpty && text.string.unicodeScalars.allSatisfy { !CharacterSet.alphanumerics.contains($0) }
-                ? text.string
-                : "H"
-        default: "H"
-        }
-        let fit = label.fittingSize
-        let delta = measuredInkCenterDelta(font: font, height: fit.height, sample: sample)
-        guard abs(delta) >= 0.25 else { return label }
-        let wrapper = FlippedView()
-        wrapper.translatesAutoresizingMaskIntoConstraints = false
-        wrapper.addSubview(label)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
-            label.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
-            label.centerYAnchor.constraint(equalTo: wrapper.centerYAnchor, constant: -delta),
-            wrapper.heightAnchor.constraint(equalTo: label.heightAnchor, constant: 2 * abs(delta)),
-        ])
-        return wrapper
+        TspLabelAlignment.inkCenteredWrapper(for: label, kind: kind)
     }
 
     static func escapeAction(for node: TspNode) -> String? {
