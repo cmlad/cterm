@@ -3827,6 +3827,109 @@ final class UiSnapshotTests: XCTestCase {
         view.renderNow()
         try renderAndAudit(name: "tsp-fleet-receipts", view: view, window: window)
     }
+
+    func testSnapshotTspDocMenuAndTree() throws {
+        var sentPayloads: [Data] = []
+        let session = TspSession(role: .authoritative) { sentPayloads.append($0) }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","tray"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:plan","mode":"screen","title":"Plan review","role":"omp.planReview","listen":true}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:plan","s":1,"ops":[
+          ["add","main","s:plan",null,{"id":"main","k":"col","p":{"gap":"md"}}],
+          ["add","dock","s:plan",null,{"id":"dock","k":"col"}],
+          ["add","layer","s:plan",null,{"id":"layer","k":"col"}],
+          ["add","doc1","main",null,{"id":"doc1","k":"doc","p":{
+            "role":"omp.plan.doc",
+            "text":"# Native TSP Kinds Plan\n\nImplement `doc`, `menu`, and `tree` across macOS and iOS.\n\n## Steps\n- Render `doc` markdown with inline comments and edit mode\n- Render `menu` trigger + native option popover\n- Render `tree` collapsible hierarchy",
+            "edit":true,
+            "comment":true,
+            "comments":[
+              {"id":"c1","quote":"Render doc markdown with inline comments","at":82,"note":"Keep quote bars subtle and align action pills."},
+              {"id":"c2","quote":"Render menu trigger + native option popover","at":130,"note":"Support radio items and disabled states."}
+            ]
+          }}],
+          ["add","tree1","main",null,{"id":"tree1","k":"tree","p":{
+            "nodes":[
+              {"id":"p0","label":[{"t":"Phase 1 · Wire","s":"strong"}],"open":true,"children":[
+                {"id":"p0.0","label":"Advertise doc, menu, tree in hello"},
+                {"id":"p0.1","label":"Emit comment, uncomment, editing, toggle.open"}
+              ]},
+              {"id":"p1","label":"Phase 2 · Renderers","open":false,"children":[
+                {"id":"p1.0","label":"Hidden until expanded"}
+              ]}
+            ]
+          }}],
+          ["add","foot","dock",null,{"id":"foot","k":"row","p":{"gap":"sm","align":"center"},"c":[
+            {"id":"approve","k":"row","p":{"role":"omp.plan.approve","gap":"xs","align":"center"},"c":[
+              {"id":"approve.btn","k":"button","p":{"text":"Approve","variant":"primary","actions":{"click":"approve"}}},
+              {"id":"approve.more","k":"menu","p":{
+                "trigger":"primary",
+                "icon":"chev",
+                "title":"Approve options",
+                "align":"start",
+                "items":[
+                  {"id":"approve","label":"Approve and execute","detail":"Start implementation right away"},
+                  {"id":"compact","label":"Compact then execute","detail":"Summarize context before running"},
+                  "-",
+                  {"id":"reject","label":"Reject plan","danger":true}
+                ]
+              }}
+            ]},
+            {"id":"model.menu","k":"menu","p":{
+              "role":"omp.plan.model",
+              "text":"Claude Opus · High",
+              "caret":true,
+              "title":"Model that executes the plan",
+              "items":[
+                {"header":"Execution tier"},
+                {"id":"tier:0","label":"Fast","detail":"Quick edits","radio":"tier","checked":false},
+                {"id":"tier:1","label":"Claude Opus · High","detail":"Deep reasoning","radio":"tier","checked":true},
+                {"id":"tier:2","label":"Unavailable","disabled":true}
+              ]
+            }},
+            {"id":"sp","k":"spacer","p":{"grow":1}},
+            {"id":"cancel","k":"button","p":{"text":"Cancel","actions":{"click":"cancel"}}}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 780, height: 640, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp-doc-menu-tree", view: view, window: window)
+
+        // Verify clicking the model menu opens the popover and confirming emits `action` with `checked: true`.
+        sentPayloads.removeAll()
+        func findIdentified(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews {
+                if let hit = findIdentified(id, in: sub) { return hit }
+            }
+            return nil
+        }
+        let menuView = try XCTUnwrap(findIdentified("tsp:model.menu", in: view) as? TspInteractiveBox)
+        menuView.onClick?(NSEvent())
+        XCTAssertNotNil(view.activeOptionMenu, "Clicking a `menu` node must open TspOptionMenuPopover")
+        view.layoutSubtreeIfNeeded()
+        try renderAndAudit(name: "tsp-doc-menu-tree-popover", view: view, window: window)
+
+        view.activeOptionMenu?.moveSelection(delta: -1)
+        view.activeOptionMenu?.confirmSelection()
+        XCTAssertNil(view.activeOptionMenu, "Selecting a menu item must dismiss the popover")
+
+        let actionEvent = try sentPayloads.compactMap { raw -> [String: TspValue]? in
+            let inner = Data(raw.dropFirst(6).dropLast(2))
+            guard let msg = TspWire.split(inner), msg.verb == "e" else { return nil }
+            return try TspValue.parseJSON(msg.body).objectValue
+        }.first(where: { $0["ev"]?.stringValue == "action" })
+        let ev = try XCTUnwrap(actionEvent, "Confirming a menu radio item must emit ev=action")
+        XCTAssertEqual(ev["id"]?.stringValue, "model.menu")
+        XCTAssertEqual(ev["act"]?.stringValue, "tier:0")
+        XCTAssertEqual(ev["checked"]?.boolValue, true)
+    }
 }
 
 /// Clicks selectable labels the way a user does and measures whether any text moves.

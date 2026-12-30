@@ -5728,5 +5728,66 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertNotNil(mirror.screenSurface?.document.node("p0"), "Non-paged screen surface must be restored in full")
     }
 
+    func testCapabilitiesAdvertiseDocMenuAndTree() {
+        XCTAssertTrue(TspCapabilities.supportedKinds.contains("doc"))
+        XCTAssertTrue(TspCapabilities.supportedKinds.contains("menu"))
+        XCTAssertTrue(TspCapabilities.supportedKinds.contains("tree"))
+    }
+
+    func testDocMenuTreeEventEncoding() throws {
+        var sent: [Data] = []
+        let session = TspSession(role: .authoritative) { sent.append($0) }
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"screen","listen":true}"#.utf8))
+        session.handleApcPayload(Data(##"f;{"sf":"s:1","s":1,"ops":[["add","main","s:1",null,{"id":"main","k":"col"}],["add","d1","main",null,{"id":"d1","k":"doc","p":{"text":"# Plan","edit":true,"comment":true}}],["add","m1","main",null,{"id":"m1","k":"menu","p":{"text":"Model","items":[{"id":"tier:0","label":"Fast","radio":"tier","checked":true}]}}],["add","t1","main",null,{"id":"t1","k":"tree","p":{"nodes":[{"id":"p0","label":"Phase 1","open":true,"children":[{"id":"p0.0","label":"Step A"}]}]}}]]}"##.utf8))
+        // Verify incoming `text` op updates `doc` node without rejection (`doc` in `TspDocument.textKinds`).
+        session.handleApcPayload(Data(##"f;{"sf":"s:1","s":2,"ops":[["text","d1","append","\n## Next"]]}"##.utf8))
+        XCTAssertEqual(session.screenSurface?.document.node("d1")?.props["text"]?.stringValue, "# Plan\n## Next")
+        sent.removeAll()
+
+        session.sendDocChange(surfaceId: "s:1", nodeId: "d1", text: "# Updated")
+        session.sendComment(surfaceId: "s:1", nodeId: "d1", quote: "Plan", at: 2, note: "Tighten scope")
+        session.sendCommentNote(surfaceId: "s:1", nodeId: "d1", commentId: "c1", note: "Updated note")
+        session.sendUncomment(surfaceId: "s:1", nodeId: "d1", commentId: "c1")
+        session.sendEditing(surfaceId: "s:1", nodeId: "d1", on: true)
+        session.sendAction(surfaceId: "s:1", nodeId: "m1", rawAction: "tier=1", checked: true, splitRawAction: false)
+        session.sendToggleOpen(surfaceId: "s:1", nodeId: "t1", open: false, item: "p0")
+
+        let payloads: [[String: TspValue]] = try sent.map { raw in
+            let inner = Data(raw.dropFirst(6).dropLast(2))
+            let msg = try XCTUnwrap(TspWire.split(inner))
+            XCTAssertEqual(msg.verb, "e")
+            return try XCTUnwrap(try TspValue.parseJSON(msg.body).objectValue)
+        }
+        XCTAssertEqual(payloads.count, 7)
+
+        XCTAssertEqual(payloads[0]["ev"]?.stringValue, "change")
+        XCTAssertEqual(payloads[0]["text"]?.stringValue, "# Updated")
+        XCTAssertNil(payloads[0]["value"])
+
+        XCTAssertEqual(payloads[1]["ev"]?.stringValue, "comment")
+        XCTAssertEqual(payloads[1]["quote"]?.stringValue, "Plan")
+        XCTAssertEqual(payloads[1]["at"]?.intValue, 2)
+        XCTAssertEqual(payloads[1]["note"]?.stringValue, "Tighten scope")
+
+        XCTAssertEqual(payloads[2]["ev"]?.stringValue, "comment")
+        XCTAssertEqual(payloads[2]["comment"]?.stringValue, "c1")
+        XCTAssertEqual(payloads[2]["note"]?.stringValue, "Updated note")
+
+        XCTAssertEqual(payloads[3]["ev"]?.stringValue, "uncomment")
+        XCTAssertEqual(payloads[3]["comment"]?.stringValue, "c1")
+
+        XCTAssertEqual(payloads[4]["ev"]?.stringValue, "editing")
+        XCTAssertEqual(payloads[4]["on"]?.boolValue, true)
+
+        XCTAssertEqual(payloads[5]["ev"]?.stringValue, "action")
+        XCTAssertEqual(payloads[5]["act"]?.stringValue, "tier=1")
+        XCTAssertNil(payloads[5]["value"])
+        XCTAssertEqual(payloads[5]["checked"]?.boolValue, true)
+
+        XCTAssertEqual(payloads[6]["ev"]?.stringValue, "toggle")
+        XCTAssertEqual(payloads[6]["open"]?.boolValue, false)
+        XCTAssertEqual(payloads[6]["item"]?.stringValue, "p0")
+    }
+
 }
 

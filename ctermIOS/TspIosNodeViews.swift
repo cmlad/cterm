@@ -471,6 +471,14 @@ struct TspIosNodeView: View {
                 widgetState: widgetState
             )
 
+        case "doc":
+            TspIosDocView(
+                node: node,
+                surfaceID: surfaceID,
+                session: session,
+                widgetState: widgetState
+            )
+
         case "code", "shell":
             TspIosCodeBlockView(node: node, session: session)
 
@@ -561,6 +569,9 @@ struct TspIosNodeView: View {
         case "table":
             TspIosTableView(node: node)
 
+        case "tree":
+            TspIosTreeView(node: node, surfaceID: surfaceID, session: session)
+
         case "json":
             TspIosJsonTreeView(node: node, widgetState: widgetState)
 
@@ -594,6 +605,9 @@ struct TspIosNodeView: View {
 
         case "button":
             TspIosButtonView(node: node, surfaceID: surfaceID, session: session)
+
+        case "menu":
+            TspIosMenuView(node: node, surfaceID: surfaceID, session: session)
 
         case "buttons":
             HStack(spacing: 8) {
@@ -2980,6 +2994,384 @@ private struct TspIosFallbackNodeView: View {
                         session: session,
                         isBusy: isBusy
                     )
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Document (`doc`), Menu (`menu`), and Tree (`tree`)
+
+private struct TspIosDocView: View {
+    let node: TspNode
+    let surfaceID: String
+    let session: TspSession
+    let widgetState: TspIosWidgetState
+
+    @State private var isEditing = false
+    @State private var draftText = ""
+    @State private var editingCommentID: String?
+    @State private var isAddingComment = false
+    @State private var commentQuote = ""
+    @State private var commentNote = ""
+
+    private static func utf16Offset(of quote: String, in source: String) -> Int {
+        guard !quote.isEmpty, let range = source.range(of: quote) else { return 0 }
+        return source.utf16.distance(from: source.utf16.startIndex, to: range.lowerBound)
+    }
+
+    var body: some View {
+        let text = node.props["text"]?.stringValue ?? ""
+        let comments = node.props["comments"]?.arrayValue ?? []
+        let canEdit = node.props["edit"]?.boolValue == true
+        let canComment = node.props["comment"]?.boolValue == true
+
+        VStack(alignment: .leading, spacing: 10) {
+            if (canEdit || canComment) && !isEditing && !isAddingComment && editingCommentID == nil {
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    if canComment {
+                        Button {
+                            let firstLine = text.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
+                            commentQuote = String(firstLine.prefix(80))
+                            commentNote = ""
+                            editingCommentID = nil
+                            isAddingComment = true
+                            session.sendEditing(surfaceId: surfaceID, nodeId: node.id, on: true)
+                        } label: {
+                            Label("Add note", systemImage: "text.bubble")
+                                .font(TspIosPalette.bodyFont(size: 12, weight: .medium))
+                                .foregroundStyle(TspIosPalette.muted)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(TspIosPalette.pillBg)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if canEdit {
+                        Button {
+                            draftText = text
+                            isEditing = true
+                            session.sendEditing(surfaceId: surfaceID, nodeId: node.id, on: true)
+                        } label: {
+                            Label("Edit", systemImage: "pencil")
+                                .font(TspIosPalette.bodyFont(size: 12, weight: .medium))
+                                .foregroundStyle(TspIosPalette.muted)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(TspIosPalette.pillBg)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if isEditing {
+                TextEditor(text: $draftText)
+                    .font(TspIosPalette.monoFont(size: 13))
+                    .foregroundStyle(TspIosPalette.fg)
+                    .frame(minHeight: 140)
+                    .padding(8)
+                    .background(TspIosPalette.editorBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(TspIosPalette.accent.opacity(0.6), lineWidth: 1)
+                    )
+                HStack(spacing: 8) {
+                    Button("Save") {
+                        isEditing = false
+                        session.sendDocChange(surfaceId: surfaceID, nodeId: node.id, text: draftText)
+                        session.sendEditing(surfaceId: surfaceID, nodeId: node.id, on: false)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button("Cancel") {
+                        isEditing = false
+                        session.sendEditing(surfaceId: surfaceID, nodeId: node.id, on: false)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            } else {
+                TspIosMarkdownView(
+                    text: text,
+                    marks: [],
+                    links: [],
+                    cwd: node.props["cwd"]?.stringValue,
+                    nodeID: node.id,
+                    surfaceID: surfaceID,
+                    session: session,
+                    widgetState: widgetState
+                )
+            }
+
+            if isAddingComment || editingCommentID != nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    if editingCommentID == nil {
+                        TextField("Quoted excerpt", text: $commentQuote)
+                            .font(TspIosPalette.bodyFont(size: 12))
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    TextField("Write a note…", text: $commentNote)
+                        .font(TspIosPalette.bodyFont(size: 13))
+                        .textFieldStyle(.roundedBorder)
+                    HStack(spacing: 8) {
+                        Button("Save note") {
+                            let trimmedNote = commentNote.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let trimmedQuote = commentQuote.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let existingID = editingCommentID {
+                                if trimmedNote.isEmpty {
+                                    session.sendUncomment(surfaceId: surfaceID, nodeId: node.id, commentId: existingID)
+                                } else {
+                                    session.sendCommentNote(surfaceId: surfaceID, nodeId: node.id, commentId: existingID, note: trimmedNote)
+                                }
+                            } else if !trimmedNote.isEmpty {
+                                let at = Self.utf16Offset(of: trimmedQuote, in: text)
+                                session.sendComment(surfaceId: surfaceID, nodeId: node.id, quote: trimmedQuote, at: at, note: trimmedNote)
+                            }
+                            isAddingComment = false
+                            editingCommentID = nil
+                            session.sendEditing(surfaceId: surfaceID, nodeId: node.id, on: false)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("Cancel") {
+                            isAddingComment = false
+                            editingCommentID = nil
+                            session.sendEditing(surfaceId: surfaceID, nodeId: node.id, on: false)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(10)
+                .background(TspIosPalette.cardBg)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(TspIosPalette.accent.opacity(0.5), lineWidth: 1)
+                )
+            }
+
+            if !comments.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(comments.enumerated()), id: \.offset) { idx, item in
+                        if let obj = item.objectValue {
+                            let commentID = obj["id"]?.stringValue ?? "c\(idx)"
+                            let quote = (obj["quote"]?.stringValue ?? "")
+                                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            let note = obj["note"]?.stringValue ?? ""
+                            HStack(alignment: .top, spacing: 8) {
+                                RoundedRectangle(cornerRadius: 1)
+                                    .fill(TspIosPalette.accent.opacity(0.7))
+                                    .frame(width: 2)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    if !quote.isEmpty {
+                                        Text(quote)
+                                            .font(TspIosPalette.bodyFont(size: 12))
+                                            .foregroundStyle(TspIosPalette.muted)
+                                    }
+                                    HStack(alignment: .center, spacing: 6) {
+                                        Image(systemName: "pencil")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(TspIosPalette.accent)
+                                        Text(note)
+                                            .font(TspIosPalette.bodyFont(size: 13))
+                                            .foregroundStyle(TspIosPalette.fg)
+                                        Spacer(minLength: 4)
+                                        if canComment {
+                                            Button {
+                                                commentQuote = quote
+                                                commentNote = note
+                                                editingCommentID = commentID
+                                                isAddingComment = false
+                                                isEditing = false
+                                                session.sendEditing(surfaceId: surfaceID, nodeId: node.id, on: true)
+                                            } label: {
+                                                Image(systemName: "pencil")
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundStyle(TspIosPalette.muted)
+                                            }
+                                            .buttonStyle(.plain)
+                                            Button {
+                                                session.sendUncomment(surfaceId: surfaceID, nodeId: node.id, commentId: commentID)
+                                            } label: {
+                                                Image(systemName: "trash")
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundStyle(TspIosPalette.muted)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(TspIosPalette.cardBg)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(TspIosPalette.border, lineWidth: 1)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct TspIosMenuView: View {
+    let node: TspNode
+    let surfaceID: String
+    let session: TspSession
+
+    var body: some View {
+        let text = node.props["text"]?.textValue ?? node.props["label"]?.textValue
+        let icon = node.props["icon"]?.stringValue
+        let resolvedSymbol = icon.flatMap { TspPalette.symbolName(forIcon: $0) }
+        let showCaret = node.props["caret"]?.boolValue == true
+        let isPrimary = node.props["trigger"]?.stringValue == "primary" || node.props["variant"]?.stringValue == "primary"
+        let disabled = node.props["disabled"]?.boolValue == true
+            || (node.props["disabled"]?.stringValue?.isEmpty == false)
+        let rawItems = node.props["items"]?.arrayValue ?? []
+
+        Menu {
+            ForEach(Array(rawItems.enumerated()), id: \.offset) { _, item in
+                if let str = item.stringValue {
+                    if str == "-" {
+                        Divider()
+                    } else {
+                        Text(str)
+                    }
+                } else if let obj = item.objectValue {
+                    if let header = obj["header"]?.stringValue {
+                        Text(header)
+                    } else if let id = obj["id"]?.stringValue, !id.isEmpty {
+                        let hasSubmenu = obj["items"]?.arrayValue != nil
+                        let label = obj["label"]?.textValue ?? obj["label"]?.stringValue ?? id
+                        let itemDisabled = hasSubmenu
+                            || obj["disabled"]?.boolValue == true
+                            || (obj["disabled"]?.stringValue?.isEmpty == false)
+                        let danger = obj["danger"]?.boolValue == true
+                        let hasRadio = (obj["radio"]?.stringValue?.isEmpty == false) || (obj["radio"]?.boolValue == true)
+                        let checkedProp = obj["checked"]?.boolValue
+                        let isCurrent = checkedProp == true
+                        let nextChecked: Bool? = hasRadio ? true : checkedProp.map { !$0 }
+                        Button(role: danger ? .destructive : nil) {
+                            session.sendAction(
+                                surfaceId: surfaceID,
+                                nodeId: node.id,
+                                rawAction: id,
+                                checked: nextChecked,
+                                splitRawAction: false
+                            )
+                        } label: {
+                            if isCurrent {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(hasSubmenu ? "\(label) ▸" : label)
+                            }
+                        }
+                        .disabled(itemDisabled)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if let resolvedSymbol {
+                    Image(systemName: resolvedSymbol)
+                        .font(.system(size: 12, weight: .medium))
+                }
+                if let text, !text.isEmpty {
+                    Text(text)
+                        .font(TspIosPalette.bodyFont(size: 14, weight: .medium))
+                } else if resolvedSymbol == nil {
+                    Text("⋯")
+                        .font(TspIosPalette.bodyFont(size: 14, weight: .medium))
+                }
+                if showCaret {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+            }
+            .foregroundStyle(isPrimary ? Color.black : TspIosPalette.fg)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(isPrimary ? TspIosPalette.accent : TspIosPalette.pillBg)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(isPrimary ? Color.clear : TspIosPalette.border, lineWidth: 1)
+            )
+        }
+        .disabled(disabled)
+    }
+}
+
+private struct TspIosTreeView: View {
+    let node: TspNode
+    let surfaceID: String
+    let session: TspSession
+    @State private var openOverrides: [String: (base: Bool, value: Bool)] = [:]
+
+    private struct FlatTreeRow: Identifiable {
+        let id: String
+        let itemID: String
+        let depth: Int
+        let label: String
+        let hasChildren: Bool
+        let propOpen: Bool
+        let isOpen: Bool
+    }
+
+    private func flatten(_ items: [TspValue], depth: Int) -> [FlatTreeRow] {
+        var out: [FlatTreeRow] = []
+        for (idx, raw) in items.enumerated() {
+            guard let obj = raw.objectValue else { continue }
+            let itemID = obj["id"]?.stringValue ?? "\(depth):\(idx)"
+            let children = obj["children"]?.arrayValue ?? []
+            let hasChildren = !children.isEmpty
+            let propOpen = obj["open"]?.boolValue ?? false
+            let override = openOverrides[itemID]
+            let isOpen = (override?.base == propOpen) ? (override?.value ?? propOpen) : propOpen
+            let label = obj["label"]?.textValue ?? obj["label"]?.stringValue ?? itemID
+            out.append(FlatTreeRow(
+                id: "\(depth)-\(idx)-\(itemID)",
+                itemID: itemID,
+                depth: depth,
+                label: label,
+                hasChildren: hasChildren,
+                propOpen: propOpen,
+                isOpen: isOpen
+            ))
+            if hasChildren && isOpen {
+                out.append(contentsOf: flatten(children, depth: depth + 1))
+            }
+        }
+        return out
+    }
+
+    var body: some View {
+        let rows = flatten(node.props["nodes"]?.arrayValue ?? [], depth: 0)
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(rows) { row in
+                HStack(spacing: 6) {
+                    Image(systemName: row.hasChildren ? (row.isOpen ? "chevron.down" : "chevron.right") : "circle.fill")
+                        .font(.system(size: row.hasChildren ? 10 : 4, weight: .semibold))
+                        .foregroundStyle(row.hasChildren ? TspIosPalette.muted : TspIosPalette.dim)
+                    Text(row.label)
+                        .font(TspIosPalette.bodyFont(size: 13))
+                        .foregroundStyle(TspIosPalette.fg)
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, CGFloat(row.depth) * 16)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard row.hasChildren else { return }
+                    let next = !row.isOpen
+                    openOverrides[row.itemID] = (base: row.propOpen, value: next)
+                    session.sendToggleOpen(surfaceId: surfaceID, nodeId: node.id, open: next, item: row.itemID)
                 }
             }
         }

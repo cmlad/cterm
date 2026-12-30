@@ -173,7 +173,7 @@ final class TspDocument {
     static let maxNodes = 200_000
     static let maxDepth = 64
     static let textKinds: Set<String> = [
-        "text", "md", "code", "ansi", "math", "editor", "input", "shimmer", "el",
+        "text", "md", "doc", "code", "ansi", "math", "editor", "input", "shimmer", "el",
     ]
 
     let surfaceId: String

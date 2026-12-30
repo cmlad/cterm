@@ -80,6 +80,8 @@ extension TspSurfaceView {
             content = buildText(node, in: doc, sans: sans)
         case "md":
             content = buildMarkdown(node, sans: sans)
+        case "doc":
+            content = buildDoc(node, doc: doc, surface: surface, sans: sans)
         case "code":
             content = buildCode(node, doc: doc, surface: surface)
         case "shell":
@@ -96,6 +98,8 @@ extension TspSurfaceView {
             content = buildStats(node, sans: sans)
         case "table":
             content = buildTable(node, sans: sans)
+        case "tree":
+            content = buildTree(node, surface: surface, sans: sans)
         case "chart":
             content = buildChart(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "json":
@@ -133,6 +137,8 @@ extension TspSurfaceView {
             content = buildEditor(node, doc: doc, surface: surface, sans: sans)
         case "button":
             content = buildButton(node, doc: doc, surface: surface, sans: sans)
+        case "menu":
+            content = buildMenu(node, doc: doc, surface: surface, sans: sans)
         case "buttons":
             content = buildStack(node, orientation: .horizontal, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "status":
@@ -162,7 +168,8 @@ extension TspSurfaceView {
 
         // A tab click selects its tab (the strip's `actions.click` names that event); a disabled
         // control takes no clicks. The git seg's own chip copies the branch; its counts stay inert.
-        if node.role == "omp.composer.context" || node.kind == "tabs" || node.props["disabled"]?.boolValue == true
+        if node.role == "omp.composer.context" || node.kind == "tabs" || node.kind == "menu"
+            || node.props["disabled"]?.boolValue == true
             || (node.kind == "seg" && Self.isGitBranchSeg(node)) {
             if content.identifier == nil {
                 content.identifier = NSUserInterfaceItemIdentifier("tsp:\(node.id)")
@@ -4388,6 +4395,877 @@ extension TspSurfaceView {
         return box
     }
 
+    // MARK: - Menu (`menu`), Document (`doc`), and Tree (`tree`)
+
+    private struct TspParsedMenuItem {
+        let option: TspOptionMenuPopover.Option
+        let checkedOnSelect: Bool?
+        let isActive: Bool
+    }
+
+    private func parseMenuItems(from node: TspNode) -> [TspParsedMenuItem] {
+        let rawItems = node.props["items"]?.arrayValue ?? []
+        let activeId = node.props["active"]?.stringValue
+        var out: [TspParsedMenuItem] = []
+        out.reserveCapacity(rawItems.count)
+        for (idx, item) in rawItems.enumerated() {
+            if let str = item.stringValue {
+                if str == "-" {
+                    out.append(TspParsedMenuItem(
+                        option: TspOptionMenuPopover.Option(id: "__div_\(idx)", label: "", isDivider: true),
+                        checkedOnSelect: nil,
+                        isActive: false
+                    ))
+                } else {
+                    out.append(TspParsedMenuItem(
+                        option: TspOptionMenuPopover.Option(id: "__hdr_\(idx)", label: str, isHeader: true),
+                        checkedOnSelect: nil,
+                        isActive: false
+                    ))
+                }
+                continue
+            }
+            guard let obj = item.objectValue else { continue }
+            if let header = obj["header"]?.stringValue {
+                out.append(TspParsedMenuItem(
+                    option: TspOptionMenuPopover.Option(id: "__hdr_\(idx)", label: header, isHeader: true),
+                    checkedOnSelect: nil,
+                    isActive: false
+                ))
+                continue
+            }
+            guard let id = obj["id"]?.stringValue, !id.isEmpty else { continue }
+            let hasSubmenu = obj["items"]?.arrayValue != nil
+            let rawLabel = obj["label"]?.textValue ?? obj["label"]?.stringValue ?? id
+            let label = hasSubmenu ? "\(rawLabel) ▸" : rawLabel
+            let detail = obj["detail"]?.textValue ?? obj["detail"]?.stringValue
+            let disabled = hasSubmenu
+                || obj["disabled"]?.boolValue == true
+                || (obj["disabled"]?.stringValue?.isEmpty == false)
+            let danger = obj["danger"]?.boolValue == true
+            let hasRadio = (obj["radio"]?.stringValue?.isEmpty == false) || (obj["radio"]?.boolValue == true)
+            let checkedProp = obj["checked"]?.boolValue
+            let isCurrent = checkedProp == true
+            let isActive = activeId != nil && activeId == id
+            let checkedOnSelect: Bool?
+            if hasRadio {
+                checkedOnSelect = true
+            } else if let checkedProp {
+                checkedOnSelect = !checkedProp
+            } else {
+                checkedOnSelect = nil
+            }
+            out.append(TspParsedMenuItem(
+                option: TspOptionMenuPopover.Option(
+                    id: id,
+                    label: label,
+                    detail: detail,
+                    isCurrent: isCurrent,
+                    isDisabled: disabled,
+                    isDanger: danger
+                ),
+                checkedOnSelect: checkedOnSelect,
+                isActive: isActive
+            ))
+        }
+        return out
+    }
+
+    func buildMenu(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool) -> NSView {
+        let text = node.props["text"]?.textValue ?? node.props["label"]?.textValue
+        let icon = node.props["icon"]?.stringValue
+        let showCaret = node.props["caret"]?.boolValue == true
+        let disabled = node.props["disabled"]?.boolValue == true
+            || (node.props["disabled"]?.stringValue?.isEmpty == false)
+        let labelText = (text?.isEmpty == false || icon == nil) ? (text ?? "⋯") : nil
+
+        var trailing: [NSView] = []
+        if showCaret,
+           let chev = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil) {
+            let isPrimary = node.props["trigger"]?.stringValue == "primary" || node.props["variant"]?.stringValue == "primary"
+            let iv = TspAlignedIconView(image: chev.withSymbolConfiguration(.init(pointSize: 10, weight: .semibold)) ?? chev)
+            iv.verticalNudge = 0
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            iv.contentTintColor = isPrimary ? TspAskStyle.primaryInk : TspPalette.muted
+            iv.setContentHuggingPriority(.required, for: .horizontal)
+            iv.setContentCompressionResistancePriority(.required, for: .horizontal)
+            trailing.append(iv)
+        }
+
+        let plate = buildOmpButtonPlate(
+            label: labelText.map { NSAttributedString(string: $0, attributes: [.font: TspPalette.bodyFont(sans: sans, size: 13)]) },
+            icon: icon,
+            trailing: trailing,
+            node: node,
+            doc: doc,
+            sans: sans
+        )
+        if disabled {
+            plate.alphaValue = 0.5
+            return plate
+        }
+
+        let parsedItems = parseMenuItems(from: node)
+        let box = TspInteractiveBox()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+        box.onClick = { [weak self, weak box] _ in
+            guard let self, let box else { return }
+            self.presentTspMenuPopover(for: node, items: parsedItems, surface: surface, anchor: box, sans: sans)
+        }
+        box.addSubview(plate)
+        NSLayoutConstraint.activate([
+            plate.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            plate.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+            plate.topAnchor.constraint(equalTo: box.topAnchor),
+            plate.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+        ])
+        return box
+    }
+
+    private func presentTspMenuPopover(
+        for node: TspNode,
+        items: [TspParsedMenuItem],
+        surface: TspSurface,
+        anchor: NSView,
+        sans: Bool
+    ) {
+        if activeOptionMenu != nil {
+            dismissActiveOptionMenu()
+            return
+        }
+        let options = items.map(\.option)
+        guard options.contains(where: \.isInteractive) else { return }
+        let initialHighlight = items.firstIndex(where: { $0.isActive && $0.option.isInteractive })
+
+        let popover = TspOptionMenuPopover(options: options, sans: sans, initialHighlightIndex: initialHighlight)
+        popover.onSelectIndex = { [weak self] row in
+            guard let self, items.indices.contains(row) else { return }
+            let picked = items[row]
+            self.dismissActiveOptionMenu()
+            self.session.sendAction(
+                surfaceId: surface.id,
+                nodeId: node.id,
+                rawAction: picked.option.id,
+                checked: picked.checkedOnSelect,
+                splitRawAction: false
+            )
+            self.restoreAppropriateFirstResponder()
+        }
+
+        let backdrop = TspInteractiveBox()
+        backdrop.translatesAutoresizingMaskIntoConstraints = false
+        backdrop.onClick = { [weak self] _ in
+            self?.dismissActiveOptionMenu()
+            self?.restoreAppropriateFirstResponder()
+        }
+        addSubview(backdrop)
+        addSubview(popover)
+
+        let anchorRect = convert(anchor.bounds, from: anchor)
+        let rawMenuW = TspOptionMenuPopover.preferredWidth(for: options, sans: sans)
+        let menuW = min(rawMenuW, max(1, bounds.width - 16))
+        let menuH = popover.intrinsicContentSize.height
+        let alignEnd = node.props["align"]?.stringValue == "end"
+        let rawX = alignEnd ? (anchorRect.maxX - menuW) : anchorRect.minX
+        let clampedX = max(8, min(rawX, max(8, bounds.width - menuW - 8)))
+
+        let spaceBelow: CGFloat
+        let spaceAbove: CGFloat
+        if isFlipped {
+            spaceBelow = bounds.height - anchorRect.maxY - 8
+            spaceAbove = anchorRect.minY - 8
+        } else {
+            spaceBelow = anchorRect.minY - 8
+            spaceAbove = bounds.height - anchorRect.maxY - 8
+        }
+        let openBelow = spaceBelow >= menuH || spaceBelow >= spaceAbove
+        let availableH = max(44, (openBelow ? spaceBelow : spaceAbove) - 4)
+
+        var constraints: [NSLayoutConstraint] = [
+            backdrop.leadingAnchor.constraint(equalTo: leadingAnchor),
+            backdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
+            backdrop.topAnchor.constraint(equalTo: topAnchor),
+            backdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
+            popover.leadingAnchor.constraint(equalTo: leadingAnchor, constant: clampedX),
+            popover.widthAnchor.constraint(equalToConstant: menuW),
+            popover.heightAnchor.constraint(lessThanOrEqualToConstant: availableH),
+        ]
+        if openBelow {
+            let topOffset = isFlipped ? (anchorRect.maxY + 4) : (bounds.height - anchorRect.minY + 4)
+            constraints.append(popover.topAnchor.constraint(equalTo: topAnchor, constant: max(8, topOffset)))
+        } else {
+            let bottomOffset = isFlipped ? (bounds.height - anchorRect.minY + 4) : (anchorRect.maxY + 4)
+            constraints.append(popover.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -max(8, bottomOffset)))
+        }
+        NSLayoutConstraint.activate(constraints)
+
+        optionMenuBackdrop = backdrop
+        activeOptionMenu = popover
+        activeOptionMenuDismissCallback = { [weak self] in
+            self?.session.sendToggleOpen(surfaceId: surface.id, nodeId: node.id, open: false)
+        }
+        session.sendToggleOpen(surfaceId: surface.id, nodeId: node.id, open: true)
+        optionMenuKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak popover] event in
+            guard let self, let popover, self.activeOptionMenu === popover else { return event }
+            guard event.window === self.window, self.isActivePaneProvider?() != false else { return event }
+            switch event.keyCode {
+            case 0x35: // Esc
+                self.dismissActiveOptionMenu()
+                self.restoreAppropriateFirstResponder()
+                return nil
+            case 0x7E: // Up
+                popover.moveSelection(delta: -1)
+                return nil
+            case 0x7D: // Down
+                popover.moveSelection(delta: 1)
+                return nil
+            case 0x24, 0x4C: // Return / Enter
+                popover.confirmSelection()
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    private func docMaxHeightPoints(for node: TspNode) -> CGFloat? {
+        guard let maxProp = node.props["max"] else { return nil }
+        if let lines = maxProp["lines"]?.intValue, lines > 0 {
+            return CGFloat(lines) * 19
+        }
+        if let hStr = maxProp["h"]?.stringValue {
+            if hStr.hasSuffix("lines"), let n = Double(hStr.dropLast(5)), n > 0 {
+                return CGFloat(n) * 19
+            }
+            if hStr.hasSuffix("px"), let n = Double(hStr.dropLast(2)), n > 0 {
+                return CGFloat(n)
+            }
+        }
+        if let hNum = maxProp["h"]?.numberValue, hNum > 0 {
+            if hNum <= 1.0 {
+                let refH = bounds.height > 80 ? bounds.height : 520
+                return max(120, floor(refH * CGFloat(hNum)))
+            }
+            return CGFloat(hNum)
+        }
+        return nil
+    }
+
+    func buildDoc(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool) -> NSView {
+        let rawText = (node.props["text"]?.stringValue ?? "")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let canEdit = node.props["edit"]?.boolValue == true
+        let canComment = node.props["comment"]?.boolValue == true
+        let comments = node.props["comments"]?.arrayValue ?? []
+        let isEditing = canEdit && docEditingNodeIds.contains(node.id)
+        let activeCommentDraft = canComment ? docCommentingByNodeId[node.id] : nil
+
+        let root = NSStackView()
+        root.translatesAutoresizingMaskIntoConstraints = false
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 10
+        root.setClippingResistancePriority(.init(1), for: .horizontal)
+        root.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+        if canEdit || canComment {
+            let toolbar = NSStackView()
+            toolbar.translatesAutoresizingMaskIntoConstraints = false
+            toolbar.orientation = .horizontal
+            toolbar.alignment = .centerY
+            toolbar.spacing = 8
+
+            let spacer = NSView()
+            spacer.translatesAutoresizingMaskIntoConstraints = false
+            spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+            toolbar.addArrangedSubview(spacer)
+
+            if canComment && !isEditing && activeCommentDraft == nil {
+                let addBtn = makeDocToolbarPill(title: "Add note", symbol: "text.bubble", accent: false, sans: sans) { [weak self] in
+                    guard let self else { return }
+                    let firstLine = rawText.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
+                    let quote = String(firstLine.prefix(80))
+                    let atOffset = Self.utf16Offset(of: quote, in: rawText)
+                    self.docEditingNodeIds.remove(node.id)
+                    self.docDraftTextByNodeId.removeValue(forKey: node.id)
+                    self.docCommentingByNodeId[node.id] = TspDocCommentDraft(commentId: nil, quote: quote, at: atOffset, note: "")
+                    self.session.sendEditing(surfaceId: surface.id, nodeId: node.id, on: true)
+                    self.invalidateLocalTspUiState()
+                }
+                toolbar.addArrangedSubview(addBtn)
+            }
+
+            if canEdit && !isEditing && activeCommentDraft == nil {
+                let editBtn = makeDocToolbarPill(title: "Edit", symbol: "pencil", accent: false, sans: sans) { [weak self] in
+                    guard let self else { return }
+                    self.docCommentingByNodeId.removeValue(forKey: node.id)
+                    self.docEditingNodeIds.insert(node.id)
+                    self.docDraftTextByNodeId[node.id] = rawText
+                    self.session.sendEditing(surfaceId: surface.id, nodeId: node.id, on: true)
+                    self.invalidateLocalTspUiState()
+                }
+                toolbar.addArrangedSubview(editBtn)
+            }
+
+            if toolbar.arrangedSubviews.count > 1 {
+                root.addArrangedSubview(toolbar)
+                toolbar.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+            }
+        }
+
+        if isEditing {
+            let draft = docDraftTextByNodeId[node.id] ?? rawText
+            let editorScroll = NSScrollView()
+            editorScroll.translatesAutoresizingMaskIntoConstraints = false
+            editorScroll.hasVerticalScroller = true
+            editorScroll.autohidesScrollers = true
+            editorScroll.borderType = .noBorder
+            editorScroll.drawsBackground = true
+            editorScroll.backgroundColor = TspPalette.editorBg
+            editorScroll.wantsLayer = true
+            editorScroll.layer?.cornerRadius = 8
+            editorScroll.layer?.borderWidth = 1
+            editorScroll.layer?.borderColor = TspPalette.accent.withAlphaComponent(0.55).cgColor
+
+            let tv = NSTextView()
+            tv.isEditable = true
+            tv.isSelectable = true
+            tv.isRichText = false
+            tv.allowsUndo = true
+            tv.isAutomaticQuoteSubstitutionEnabled = false
+            tv.isAutomaticDashSubstitutionEnabled = false
+            tv.isAutomaticTextReplacementEnabled = false
+            tv.drawsBackground = false
+            tv.textColor = TspPalette.fg
+            tv.insertionPointColor = TspPalette.accent
+            tv.font = TspPalette.monoFont(size: 12.5)
+            tv.textContainerInset = NSSize(width: 10, height: 10)
+            tv.isVerticallyResizable = true
+            tv.isHorizontallyResizable = false
+            tv.autoresizingMask = [.width]
+            tv.textContainer?.widthTracksTextView = true
+            tv.string = draft
+            editorScroll.documentView = tv
+
+            docLiveDraftSyncByNodeId[node.id] = { [weak self, weak tv] in
+                guard let self, let tv, self.docEditingNodeIds.contains(node.id) else { return }
+                self.docDraftTextByNodeId[node.id] = tv.string
+            }
+
+            let lineCount = max(6, min(18, draft.split(separator: "\n", omittingEmptySubsequences: false).count + 1))
+            editorScroll.heightAnchor.constraint(equalToConstant: CGFloat(lineCount) * 18 + 20).isActive = true
+            root.addArrangedSubview(editorScroll)
+            editorScroll.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+
+            let actions = NSStackView()
+            actions.translatesAutoresizingMaskIntoConstraints = false
+            actions.orientation = .horizontal
+            actions.alignment = .centerY
+            actions.spacing = 8
+
+            let saveBtn = makeDocToolbarPill(title: "Save", symbol: "checkmark", accent: true, sans: sans) { [weak self, weak tv] in
+                guard let self else { return }
+                let updated = tv?.string ?? self.docDraftTextByNodeId[node.id] ?? rawText
+                self.docEditingNodeIds.remove(node.id)
+                self.docDraftTextByNodeId.removeValue(forKey: node.id)
+                self.docLiveDraftSyncByNodeId.removeValue(forKey: node.id)
+                self.session.sendDocChange(surfaceId: surface.id, nodeId: node.id, text: updated)
+                self.session.sendEditing(surfaceId: surface.id, nodeId: node.id, on: false)
+                self.invalidateLocalTspUiState()
+                self.restoreAppropriateFirstResponder()
+            }
+            let cancelBtn = makeDocToolbarPill(title: "Cancel", symbol: "xmark", accent: false, sans: sans) { [weak self] in
+                guard let self else { return }
+                self.docEditingNodeIds.remove(node.id)
+                self.docDraftTextByNodeId.removeValue(forKey: node.id)
+                self.docLiveDraftSyncByNodeId.removeValue(forKey: node.id)
+                self.session.sendEditing(surfaceId: surface.id, nodeId: node.id, on: false)
+                self.invalidateLocalTspUiState()
+                self.restoreAppropriateFirstResponder()
+            }
+            actions.addArrangedSubview(saveBtn)
+            actions.addArrangedSubview(cancelBtn)
+            root.addArrangedSubview(actions)
+
+            DispatchQueue.main.async { [weak tv] in
+                guard let tv, let win = tv.window else { return }
+                win.makeFirstResponder(tv)
+            }
+        } else {
+            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            var headingViews: [NSView] = []
+            let marks = node.props["marks"]?.arrayValue ?? []
+            let bodyView: NSView = TspTextFormatter.withMarkdownContext(markdownContext(for: node, marks: marks)) {
+                if trimmed.isEmpty {
+                    return makeLabel(NSAttributedString(string: " ", attributes: [
+                        .font: TspPalette.bodyFont(sans: sans, size: 13),
+                        .foregroundColor: TspPalette.muted,
+                    ]))
+                }
+                let blocks = TspTextFormatter.parseMarkdownBlocks(trimmed)
+                let mdStack = makeMarkdownStack()
+                var previous: MarkdownBlockItem?
+                for block in blocks {
+                    let item = buildMarkdownBlock(block, sans: sans)
+                    if item.headingLevel != nil {
+                        headingViews.append(item.view)
+                    }
+                    appendMarkdownBlock(item, to: mdStack, after: previous)
+                    previous = item
+                }
+                return mdStack
+            }
+            root.addArrangedSubview(bodyView)
+            bodyView.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+
+            if let jump = node.props["jump"]?.objectValue,
+               let headingIdx = jump["heading"]?.intValue,
+               let jumpN = jump["n"]?.intValue,
+               docLastJumpNByNodeId[node.id] != jumpN {
+                docLastJumpNByNodeId[node.id] = jumpN
+                if headingViews.indices.contains(headingIdx) {
+                    let targetHeading = headingViews[headingIdx]
+                    DispatchQueue.main.async { [weak targetHeading] in
+                        guard let targetHeading, let scroll = targetHeading.enclosingScrollView,
+                              let docView = scroll.documentView else { return }
+                        let rect = docView.convert(targetHeading.bounds, from: targetHeading)
+                        docView.scroll(NSPoint(x: 0, y: max(0, rect.minY - 8)))
+                    }
+                }
+            }
+        }
+
+        if let draft = activeCommentDraft {
+            let form = buildDocCommentEditor(draft: draft, rawText: rawText, node: node, surface: surface, sans: sans)
+            root.addArrangedSubview(form)
+            form.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+        }
+
+        if !comments.isEmpty {
+            let commentStack = NSStackView()
+            commentStack.translatesAutoresizingMaskIntoConstraints = false
+            commentStack.orientation = .vertical
+            commentStack.alignment = .leading
+            commentStack.spacing = 6
+            for (idx, item) in comments.enumerated() {
+                guard let obj = item.objectValue else { continue }
+                let commentId = obj["id"]?.stringValue ?? "c\(idx)"
+                let quote = (obj["quote"]?.stringValue ?? "")
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let note = obj["note"]?.stringValue ?? ""
+                let at = obj["at"]?.intValue ?? 0
+                let card = buildDocCommentCard(
+                    commentId: commentId,
+                    quote: quote,
+                    at: at,
+                    note: note,
+                    editable: canComment,
+                    node: node,
+                    surface: surface,
+                    sans: sans
+                )
+                commentStack.addArrangedSubview(card)
+                card.widthAnchor.constraint(equalTo: commentStack.widthAnchor).isActive = true
+            }
+            if !commentStack.arrangedSubviews.isEmpty {
+                root.addArrangedSubview(commentStack)
+                commentStack.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+            }
+        }
+
+        if let maxH = docMaxHeightPoints(for: node) {
+            let scroll = NSScrollView()
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+            scroll.hasVerticalScroller = true
+            scroll.hasHorizontalScroller = false
+            scroll.autohidesScrollers = true
+            scroll.drawsBackground = false
+            scroll.borderType = .noBorder
+            let clipDoc = FlippedView()
+            clipDoc.translatesAutoresizingMaskIntoConstraints = false
+            clipDoc.addSubview(root)
+            scroll.documentView = clipDoc
+            NSLayoutConstraint.activate([
+                root.leadingAnchor.constraint(equalTo: clipDoc.leadingAnchor),
+                root.trailingAnchor.constraint(equalTo: clipDoc.trailingAnchor),
+                root.topAnchor.constraint(equalTo: clipDoc.topAnchor),
+                root.bottomAnchor.constraint(equalTo: clipDoc.bottomAnchor),
+                clipDoc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+                clipDoc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+                clipDoc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+                scroll.heightAnchor.constraint(lessThanOrEqualToConstant: maxH),
+            ])
+            let prefH = scroll.heightAnchor.constraint(equalTo: clipDoc.heightAnchor)
+            prefH.priority = .init(500)
+            prefH.isActive = true
+            return scroll
+        }
+        return root
+    }
+
+    private func makeDocToolbarPill(
+        title: String,
+        symbol: String,
+        accent: Bool,
+        sans: Bool,
+        action: @escaping () -> Void
+    ) -> NSView {
+        let box = TspInteractiveBox()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 6
+        box.layer?.backgroundColor = (accent ? TspAskStyle.primaryFill : TspAskStyle.fill).cgColor
+        box.onClick = { _ in action() }
+
+        let ink = accent ? TspAskStyle.primaryInk : TspPalette.muted
+        let row = NSStackView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 4
+        row.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+            let iv = TspAlignedIconView(image: img.withSymbolConfiguration(.init(pointSize: 11, weight: .medium)) ?? img)
+            iv.verticalNudge = 0
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            iv.contentTintColor = ink
+            row.addArrangedSubview(iv)
+        }
+        let lbl = makeLabel(NSAttributedString(string: title, attributes: [
+            .font: TspPalette.bodyFont(sans: sans, size: 11.5, weight: accent ? .semibold : .medium),
+            .foregroundColor: ink,
+        ]), selectable: false, wraps: false)
+        row.addArrangedSubview(lbl)
+        box.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+            row.topAnchor.constraint(equalTo: box.topAnchor),
+            row.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+        ])
+        return box
+    }
+
+    private func buildDocCommentCard(
+        commentId: String,
+        quote: String,
+        at: Int,
+        note: String,
+        editable: Bool,
+        node: TspNode,
+        surface: TspSurface,
+        sans: Bool
+    ) -> NSView {
+        let card = NSView()
+        card.translatesAutoresizingMaskIntoConstraints = false
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 7
+        card.layer?.backgroundColor = TspPalette.cardBg.cgColor
+        card.layer?.borderWidth = 1
+        card.layer?.borderColor = TspPalette.border.cgColor
+
+        let accentBar = NSView()
+        accentBar.translatesAutoresizingMaskIntoConstraints = false
+        accentBar.wantsLayer = true
+        accentBar.layer?.backgroundColor = TspPalette.accent.withAlphaComponent(0.7).cgColor
+        accentBar.layer?.cornerRadius = 1
+
+        let col = NSStackView()
+        col.translatesAutoresizingMaskIntoConstraints = false
+        col.orientation = .vertical
+        col.alignment = .leading
+        col.spacing = 4
+
+        if !quote.isEmpty {
+            let quoteLbl = makeLabel(NSAttributedString(string: quote, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 11.5),
+                .foregroundColor: TspPalette.muted,
+            ]))
+            col.addArrangedSubview(quoteLbl)
+            quoteLbl.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+        }
+
+        let noteRow = NSStackView()
+        noteRow.translatesAutoresizingMaskIntoConstraints = false
+        noteRow.orientation = .horizontal
+        noteRow.alignment = .centerY
+        noteRow.spacing = 6
+
+        if let img = NSImage(systemSymbolName: "pencil", accessibilityDescription: "Note") {
+            let iv = TspAlignedIconView(image: img.withSymbolConfiguration(.init(pointSize: 11, weight: .medium)) ?? img)
+            iv.verticalNudge = 0
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            iv.contentTintColor = TspPalette.accent
+            noteRow.addArrangedSubview(iv)
+        }
+        let noteLbl = makeLabel(NSAttributedString(string: note.isEmpty ? " " : note, attributes: [
+            .font: TspPalette.bodyFont(sans: sans, size: 12.5),
+            .foregroundColor: TspPalette.fg,
+        ]))
+        noteLbl.setContentHuggingPriority(.init(1), for: .horizontal)
+        noteRow.addArrangedSubview(noteLbl)
+
+        if editable {
+            let editBtn = makeDocToolbarPill(title: "Edit", symbol: "pencil", accent: false, sans: sans) { [weak self] in
+                guard let self else { return }
+                self.docEditingNodeIds.remove(node.id)
+                self.docDraftTextByNodeId.removeValue(forKey: node.id)
+                self.docCommentingByNodeId[node.id] = TspDocCommentDraft(
+                    commentId: commentId,
+                    quote: quote,
+                    at: at,
+                    note: note
+                )
+                self.session.sendEditing(surfaceId: surface.id, nodeId: node.id, on: true)
+                self.invalidateLocalTspUiState()
+            }
+            let delBtn = makeDocToolbarPill(title: "Delete", symbol: "trash", accent: false, sans: sans) { [weak self] in
+                self?.session.sendUncomment(surfaceId: surface.id, nodeId: node.id, commentId: commentId)
+            }
+            noteRow.addArrangedSubview(editBtn)
+            noteRow.addArrangedSubview(delBtn)
+        }
+
+        col.addArrangedSubview(noteRow)
+        noteRow.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+
+        card.addSubview(accentBar)
+        card.addSubview(col)
+        NSLayoutConstraint.activate([
+            accentBar.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 8),
+            accentBar.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+            accentBar.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8),
+            accentBar.widthAnchor.constraint(equalToConstant: 2),
+            col.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 8),
+            col.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
+            col.topAnchor.constraint(equalTo: card.topAnchor, constant: 7),
+            col.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -7),
+        ])
+        return card
+    }
+
+    private static func utf16Offset(of quote: String, in source: String) -> Int {
+        guard !quote.isEmpty, let range = source.range(of: quote) else { return 0 }
+        return source.utf16.distance(from: source.utf16.startIndex, to: range.lowerBound)
+    }
+
+    private func buildDocCommentEditor(
+        draft: TspDocCommentDraft,
+        rawText: String,
+        node: TspNode,
+        surface: TspSurface,
+        sans: Bool
+    ) -> NSView {
+        let card = NSView()
+        card.translatesAutoresizingMaskIntoConstraints = false
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 8
+        card.layer?.backgroundColor = TspPalette.cardBg.cgColor
+        card.layer?.borderWidth = 1
+        card.layer?.borderColor = TspPalette.accent.withAlphaComponent(0.5).cgColor
+
+        let col = NSStackView()
+        col.translatesAutoresizingMaskIntoConstraints = false
+        col.orientation = .vertical
+        col.alignment = .leading
+        col.spacing = 6
+
+        let quoteField = NSTextField(string: draft.quote)
+        quoteField.translatesAutoresizingMaskIntoConstraints = false
+        quoteField.placeholderString = "Quoted excerpt"
+        quoteField.font = TspPalette.bodyFont(sans: sans, size: 12)
+        quoteField.textColor = TspPalette.muted
+        quoteField.backgroundColor = TspPalette.editorBg
+        quoteField.isBezeled = true
+        quoteField.bezelStyle = .roundedBezel
+        quoteField.isEditable = draft.commentId == nil
+
+        let noteField = NSTextField(string: draft.note)
+        noteField.translatesAutoresizingMaskIntoConstraints = false
+        noteField.placeholderString = "Write a note…"
+        noteField.font = TspPalette.bodyFont(sans: sans, size: 12.5)
+        noteField.textColor = TspPalette.fg
+        noteField.backgroundColor = TspPalette.editorBg
+        noteField.isBezeled = true
+        noteField.bezelStyle = .roundedBezel
+
+        let actions = NSStackView()
+        actions.translatesAutoresizingMaskIntoConstraints = false
+        actions.orientation = .horizontal
+        actions.alignment = .centerY
+        actions.spacing = 8
+
+        docLiveDraftSyncByNodeId["comment:\(node.id)"] = { [weak self, weak quoteField, weak noteField] in
+            guard let self, let current = self.docCommentingByNodeId[node.id] else { return }
+            let q = quoteField?.stringValue ?? current.quote
+            let n = noteField?.stringValue ?? current.note
+            self.docCommentingByNodeId[node.id] = TspDocCommentDraft(
+                commentId: current.commentId,
+                quote: q,
+                at: Self.utf16Offset(of: q, in: rawText),
+                note: n
+            )
+        }
+
+        let saveBtn = makeDocToolbarPill(title: "Save note", symbol: "checkmark", accent: true, sans: sans) { [weak self, weak quoteField, weak noteField] in
+            guard let self else { return }
+            let noteText = (noteField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let quoteText = (quoteField?.stringValue ?? draft.quote).trimmingCharacters(in: .whitespacesAndNewlines)
+            self.docCommentingByNodeId.removeValue(forKey: node.id)
+            self.docLiveDraftSyncByNodeId.removeValue(forKey: "comment:\(node.id)")
+            if let existingId = draft.commentId {
+                if noteText.isEmpty {
+                    self.session.sendUncomment(surfaceId: surface.id, nodeId: node.id, commentId: existingId)
+                } else {
+                    self.session.sendCommentNote(surfaceId: surface.id, nodeId: node.id, commentId: existingId, note: noteText)
+                }
+            } else if !noteText.isEmpty {
+                let atOffset = Self.utf16Offset(of: quoteText, in: rawText)
+                self.session.sendComment(surfaceId: surface.id, nodeId: node.id, quote: quoteText, at: atOffset, note: noteText)
+            }
+            self.session.sendEditing(surfaceId: surface.id, nodeId: node.id, on: false)
+            self.invalidateLocalTspUiState()
+            self.restoreAppropriateFirstResponder()
+        }
+        let cancelBtn = makeDocToolbarPill(title: "Cancel", symbol: "xmark", accent: false, sans: sans) { [weak self] in
+            guard let self else { return }
+            self.docCommentingByNodeId.removeValue(forKey: node.id)
+            self.docLiveDraftSyncByNodeId.removeValue(forKey: "comment:\(node.id)")
+            self.session.sendEditing(surfaceId: surface.id, nodeId: node.id, on: false)
+            self.invalidateLocalTspUiState()
+            self.restoreAppropriateFirstResponder()
+        }
+        actions.addArrangedSubview(saveBtn)
+        actions.addArrangedSubview(cancelBtn)
+
+        col.addArrangedSubview(quoteField)
+        col.addArrangedSubview(noteField)
+        col.addArrangedSubview(actions)
+        quoteField.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+        noteField.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+
+        card.addSubview(col)
+        NSLayoutConstraint.activate([
+            col.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
+            col.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
+            col.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+            col.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8),
+        ])
+        DispatchQueue.main.async { [weak noteField] in
+            guard let noteField, let win = noteField.window else { return }
+            win.makeFirstResponder(noteField)
+        }
+        return card
+    }
+
+    func buildTree(_ node: TspNode, surface: TspSurface, sans: Bool) -> NSView {
+        let items = node.props["nodes"]?.arrayValue ?? []
+        let stack = NSStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 3
+        stack.setClippingResistancePriority(.init(1), for: .horizontal)
+        stack.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+        func appendTreeItems(_ list: [TspValue], depth: Int) {
+            for (idx, raw) in list.enumerated() {
+                guard let obj = raw.objectValue else { continue }
+                let itemId = obj["id"]?.stringValue ?? "\(depth):\(idx)"
+                let children = obj["children"]?.arrayValue ?? []
+                let hasChildren = !children.isEmpty
+                let overrideKey = "\(node.id)#\(itemId)"
+                let propOpen = obj["open"]?.boolValue ?? false
+                if let seen = treeLastPropOpen[overrideKey], seen != propOpen {
+                    treeOpenOverrides.removeValue(forKey: overrideKey)
+                }
+                treeLastPropOpen[overrideKey] = propOpen
+                let isOpen = treeOpenOverrides[overrideKey] ?? propOpen
+
+                let row = NSStackView()
+                row.translatesAutoresizingMaskIntoConstraints = false
+                row.orientation = .horizontal
+                row.alignment = .centerY
+                row.spacing = 5
+                row.edgeInsets = NSEdgeInsets(top: 1, left: CGFloat(depth) * 16, bottom: 1, right: 0)
+
+                let glyphSymbol = hasChildren
+                    ? (isOpen ? "chevron.down" : "chevron.right")
+                    : "circle.fill"
+                let glyphSize: CGFloat = hasChildren ? 9 : 4
+                if let img = NSImage(systemSymbolName: glyphSymbol, accessibilityDescription: nil) {
+                    let iv = TspAlignedIconView(image: img.withSymbolConfiguration(.init(pointSize: glyphSize, weight: .semibold)) ?? img)
+                    iv.verticalNudge = 0
+                    iv.translatesAutoresizingMaskIntoConstraints = false
+                    iv.contentTintColor = hasChildren ? TspPalette.muted : TspPalette.dim
+                    iv.setContentHuggingPriority(.required, for: .horizontal)
+                    iv.setContentCompressionResistancePriority(.required, for: .horizontal)
+                    row.addArrangedSubview(iv)
+                }
+
+                if let iconName = obj["icon"]?.stringValue,
+                   let sym = TspPalette.symbolName(forIcon: iconName),
+                   let img = NSImage(systemSymbolName: sym, accessibilityDescription: iconName) {
+                    let iv = TspAlignedIconView(image: img.withSymbolConfiguration(.init(pointSize: 12, weight: .medium)) ?? img)
+                    iv.verticalNudge = 0
+                    iv.translatesAutoresizingMaskIntoConstraints = false
+                    iv.contentTintColor = TspPalette.muted
+                    iv.setContentHuggingPriority(.required, for: .horizontal)
+                    iv.setContentCompressionResistancePriority(.required, for: .horizontal)
+                    row.addArrangedSubview(iv)
+                }
+
+                let labelAttr: NSAttributedString
+                if let spans = obj["label"]?.arrayValue {
+                    labelAttr = TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: 12.5)
+                } else {
+                    let text = obj["label"]?.stringValue ?? itemId
+                    labelAttr = NSAttributedString(string: text, attributes: [
+                        .font: TspPalette.bodyFont(sans: sans, size: 12.5),
+                        .foregroundColor: TspPalette.fg,
+                    ])
+                }
+                let lbl = makeLabel(labelAttr)
+                row.addArrangedSubview(lbl)
+
+                let rowView: NSView
+                if hasChildren {
+                    let box = TspInteractiveBox()
+                    box.translatesAutoresizingMaskIntoConstraints = false
+                    box.onClick = { [weak self] _ in
+                        guard let self else { return }
+                        let nextOpen = !isOpen
+                        self.treeOpenOverrides[overrideKey] = nextOpen
+                        self.session.sendToggleOpen(surfaceId: surface.id, nodeId: node.id, open: nextOpen, item: itemId)
+                        self.invalidateLocalTspUiState()
+                    }
+                    box.addSubview(row)
+                    NSLayoutConstraint.activate([
+                        row.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+                        row.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+                        row.topAnchor.constraint(equalTo: box.topAnchor),
+                        row.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+                    ])
+                    rowView = box
+                } else {
+                    rowView = row
+                }
+                stack.addArrangedSubview(rowView)
+                rowView.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+                if hasChildren && isOpen {
+                    appendTreeItems(children, depth: depth + 1)
+                }
+            }
+        }
+
+        appendTreeItems(items, depth: 0)
+        return stack
+    }
+
     /// An `omp.btn` row (older omp builds): its text children as the label, its keys after it except
     /// in sheets, where the key stays in the tooltip. A bare keycap button keeps its key.
     func buildOmpButtonRow(_ node: TspNode, doc: TspDocument, sans: Bool) -> NSView {
@@ -4618,6 +5496,9 @@ extension TspSurfaceView {
         activeOptionMenu = nil
         optionMenuBackdrop?.removeFromSuperview()
         optionMenuBackdrop = nil
+        let cb = activeOptionMenuDismissCallback
+        activeOptionMenuDismissCallback = nil
+        cb?()
     }
 
     func showEffortDropdown(for node: TspNode, surface: TspSurface, anchor: NSView) {

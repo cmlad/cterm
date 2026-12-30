@@ -16,16 +16,16 @@ nonisolated enum TspCapabilities {
         // Layout
         "col", "row", "card", "section", "rule", "spacer", "scroll", "empty",
         // Text & Code
-        "text", "md", "code", "shell", "diff", "ansi", "rows",
+        "text", "md", "doc", "code", "shell", "diff", "ansi", "rows",
         // Data & Media
-        "kv", "stats", "table", "chart", "json", "badge", "kbd", "icon", "image",
+        "kv", "stats", "table", "tree", "chart", "json", "badge", "kbd", "icon", "image",
         // Lists & Nav
         "list", "item", "tabs", "picker",
         // Progress & Motion
         "spinner", "shimmer", "elapsed", "rate", "progress", "meter", "effort",
 
         // Inputs & Controls
-        "editor", "input", "button", "buttons",
+        "editor", "input", "button", "buttons", "menu",
         // Chrome & Overlays
         "status", "seg", "toast", "overlay",
         // Agent & Chat
@@ -1199,6 +1199,11 @@ final class TspSession {
         onUpdate?()
     }
 
+    /// Invalidates cached main/dock subtrees after view-local interactive state changes (`doc`, `tree`).
+    func bumpLocalUiVersion() {
+        localFoldVersion &+= 1
+    }
+
     func sendFocus(surfaceId: String, nodeId: String) {
         guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
         emitEvent(sf: surfaceId, ev: "focus", fields: ["id": .string(nodeId)])
@@ -1227,13 +1232,15 @@ final class TspSession {
         nodeId: String,
         rawAction: String,
         item: TspValue? = nil,
-        mods: [String] = []
+        mods: [String] = [],
+        checked: Bool? = nil,
+        splitRawAction: Bool = true
     ) {
         guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
         onUserInteraction?()
         let act: String
         let val: String?
-        if let eq = rawAction.firstIndex(of: "=") {
+        if splitRawAction, let eq = rawAction.firstIndex(of: "=") {
             act = String(rawAction[..<eq])
             val = String(rawAction[rawAction.index(after: eq)...])
         } else {
@@ -1247,7 +1254,19 @@ final class TspSession {
         if let val { fields["value"] = .string(val) }
         if let item { fields["item"] = item }
         if !mods.isEmpty { fields["mods"] = .array(mods.map { .string($0) }) }
+        if let checked { fields["checked"] = .bool(checked) }
         emitEvent(sf: surfaceId, ev: "action", fields: fields)
+    }
+
+    func sendToggleOpen(surfaceId: String, nodeId: String, open: Bool, item: String? = nil) {
+        guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        onUserInteraction?()
+        var fields: [String: TspValue] = [
+            "id": .string(nodeId),
+            "open": .bool(open),
+        ]
+        if let item { fields["item"] = .string(item) }
+        emitEvent(sf: surfaceId, ev: "toggle", fields: fields)
     }
 
     func sendEdit(
@@ -1306,6 +1325,54 @@ final class TspSession {
         ]
         if let item { fields["item"] = .string(item) }
         emitEvent(sf: surfaceId, ev: "change", fields: fields)
+    }
+
+    func sendDocChange(surfaceId: String, nodeId: String, text: String) {
+        guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        onUserInteraction?()
+        emitEvent(sf: surfaceId, ev: "change", fields: [
+            "id": .string(nodeId),
+            "text": .string(text),
+        ])
+    }
+
+    func sendComment(surfaceId: String, nodeId: String, quote: String, at: Int, note: String) {
+        guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        onUserInteraction?()
+        emitEvent(sf: surfaceId, ev: "comment", fields: [
+            "id": .string(nodeId),
+            "quote": .string(quote),
+            "at": .number(Double(at)),
+            "note": .string(note),
+        ])
+    }
+
+    func sendCommentNote(surfaceId: String, nodeId: String, commentId: String, note: String) {
+        guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        onUserInteraction?()
+        emitEvent(sf: surfaceId, ev: "comment", fields: [
+            "id": .string(nodeId),
+            "comment": .string(commentId),
+            "note": .string(note),
+        ])
+    }
+
+    func sendUncomment(surfaceId: String, nodeId: String, commentId: String) {
+        guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        onUserInteraction?()
+        emitEvent(sf: surfaceId, ev: "uncomment", fields: [
+            "id": .string(nodeId),
+            "comment": .string(commentId),
+        ])
+    }
+
+    func sendEditing(surfaceId: String, nodeId: String, on: Bool) {
+        guard let surface = openSurface(id: surfaceId), surface.listen, canSendDirectReply else { return }
+        onUserInteraction?()
+        emitEvent(sf: surfaceId, ev: "editing", fields: [
+            "id": .string(nodeId),
+            "on": .bool(on),
+        ])
     }
     func forwardClientInteraction(
         surfaceID: String,
@@ -1684,7 +1751,7 @@ final class TspSession {
             writePty(encoded)
             return
         }
-        let interactions: Set<String> = ["toggle", "focus", "select", "activate", "action", "edit", "undo", "hold"]
+        let interactions: Set<String> = ["toggle", "focus", "select", "activate", "action", "edit", "undo", "hold", "range", "change", "comment", "uncomment", "editing"]
         guard role == .mirror, interactions.contains(ev), let sf,
               let surface = openSurface(id: sf) else { return }
         onMirrorInteraction?(sf, surface.incarnation, encoded)

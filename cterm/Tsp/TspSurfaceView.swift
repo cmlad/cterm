@@ -158,6 +158,38 @@ final class TspSurfaceView: NSView {
     var tapeViewCache: [String: TspTapeView] = [:]
     var cachedGitRemoteByCwd: [String: String] = [:]
     var listViewCache: [String: TspListView] = [:]
+    struct TspDocCommentDraft: Equatable {
+        let commentId: String?
+        let quote: String
+        let at: Int
+        let note: String
+    }
+
+    var docEditingNodeIds: Set<String> = []
+    var docDraftTextByNodeId: [String: String] = [:]
+    var docCommentingByNodeId: [String: TspDocCommentDraft] = [:]
+    var docLastJumpNByNodeId: [String: Int] = [:]
+    var docLiveDraftSyncByNodeId: [String: () -> Void] = [:]
+    var treeOpenOverrides: [String: Bool] = [:]
+    var treeLastPropOpen: [String: Bool] = [:]
+    var activeOptionMenuDismissCallback: (() -> Void)?
+
+    func resetDocAndTreeState() {
+        docEditingNodeIds.removeAll()
+        docDraftTextByNodeId.removeAll()
+        docCommentingByNodeId.removeAll()
+        docLastJumpNByNodeId.removeAll()
+        docLiveDraftSyncByNodeId.removeAll()
+        treeOpenOverrides.removeAll()
+        treeLastPropOpen.removeAll()
+    }
+
+    func invalidateLocalTspUiState() {
+        for sync in docLiveDraftSyncByNodeId.values { sync() }
+        session.bumpLocalUiVersion()
+        lastDockSubtreeVersion = 0
+        scheduleRender()
+    }
     let nativeEditorBox = FlippedView()
     let nativeEditorScroll = NSScrollView()
     let nativeEditorView: TspEditorTextView = {
@@ -1949,6 +1981,8 @@ final class TspSurfaceView: NSView {
             findDidRender(mainChanged: true)
             lastRenderedComposerCwd = nil
             lastRenderedComposerSessionName = nil
+            dismissActiveOptionMenu()
+            resetDocAndTreeState()
             pickerViewCache.removeAll()
             tapeViewCache.removeAll()
             listViewCache.removeAll()
@@ -1971,12 +2005,15 @@ final class TspSurfaceView: NSView {
         if wasHidden {
             onVisibilityChanged?(true)
         }
+        for sync in docLiveDraftSyncByNodeId.values { sync() }
         let doc = surface.document
         let sans = surface.font == "sans"
         let surfaceChanged = lastRenderedSurface !== surface
 
         if surfaceChanged {
             lastRenderedSurface = surface
+            dismissActiveOptionMenu()
+            resetDocAndTreeState()
             mainItemOrder.removeAll()
             mainItemCache.removeAll()
             pickerViewCache.removeAll()
@@ -2220,8 +2257,13 @@ final class TspSurfaceView: NSView {
         if userActivelyEditingInline && !isUsingNativeEditor {
             isUsingNativeEditor = true
         }
+        let keepingDocEditorFocus = (!docEditingNodeIds.isEmpty || !docCommentingByNodeId.isEmpty)
+            && !surfaceChanged
+            && containsFirstResponder(in: window)
         // Until an in-place screen surface's first node lands, input already goes to it, not the drawn inline surface.
-        if modalOverlayActive || !surface.drawsInline || !isUsingNativeEditor || surface !== session.inputSurface {
+        if keepingDocEditorFocus {
+            // Preserve keyboard focus inside active inline `doc` / comment editors across rebuilds.
+        } else if modalOverlayActive || !surface.drawsInline || !isUsingNativeEditor || surface !== session.inputSurface {
             if paneOwnedFocus || window?.firstResponder === nativeEditorView {
                 onRequestTerminalFirstResponder?()
             }
@@ -2715,7 +2757,7 @@ final class TspSurfaceView: NSView {
 
     static func isIntrinsicWidthLeaf(_ node: TspNode) -> Bool {
         switch node.kind {
-        case "image", "icon", "badge", "kbd", "button", "spinner", "elapsed", "rate", "shimmer", "spacer":
+        case "image", "icon", "badge", "kbd", "button", "menu", "spinner", "elapsed", "rate", "shimmer", "spacer":
             return true
         case "chart":
             let kind = node.props["kind"]?.stringValue

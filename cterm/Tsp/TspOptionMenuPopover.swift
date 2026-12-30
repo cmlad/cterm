@@ -56,9 +56,38 @@ final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDele
         let label: String
         let detail: String?
         let isCurrent: Bool
+        let isDisabled: Bool
+        let isDanger: Bool
+        let isHeader: Bool
+        let isDivider: Bool
+
+        init(
+            id: String,
+            label: String,
+            detail: String? = nil,
+            isCurrent: Bool = false,
+            isDisabled: Bool = false,
+            isDanger: Bool = false,
+            isHeader: Bool = false,
+            isDivider: Bool = false
+        ) {
+            self.id = id
+            self.label = label
+            self.detail = detail
+            self.isCurrent = isCurrent
+            self.isDisabled = isDisabled
+            self.isDanger = isDanger
+            self.isHeader = isHeader
+            self.isDivider = isDivider
+        }
+
+        var isInteractive: Bool {
+            !isDisabled && !isHeader && !isDivider
+        }
     }
 
     var onSelect: ((String) -> Void)?
+    var onSelectIndex: ((Int) -> Void)?
     let options: [Option]
     let tableView = NSTableView()
     private let tableScroll = NSScrollView()
@@ -70,15 +99,44 @@ final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDele
 
     override var isFlipped: Bool { true }
 
-    override var intrinsicContentSize: NSSize {
-        let h = CGFloat(max(1, options.count)) * TspOptionMenuStyle.rowHeight + TspOptionMenuStyle.containerPad * 2 + 2
-        return NSSize(width: NSView.noIntrinsicMetric, height: h)
+    static func rowHeight(for option: Option) -> CGFloat {
+        if option.isDivider { return 9 }
+        if option.isHeader { return 22 }
+        if let detail = option.detail, !detail.isEmpty { return 42 }
+        return TspOptionMenuStyle.rowHeight
     }
 
-    init(options: [Option], sans: Bool) {
+    static func preferredWidth(for options: [Option], sans: Bool) -> CGFloat {
+        let labelFont = TspPalette.unscaledBodyFont(size: 13, weight: .medium)
+        let detailFont = TspPalette.unscaledBodyFont(size: 11, weight: .regular)
+        var widest: CGFloat = 148
+        for opt in options where !opt.isDivider {
+            let labelW = (opt.label as NSString).size(withAttributes: [.font: labelFont]).width
+            let detailW = (opt.detail ?? "").isEmpty
+                ? 0
+                : ((opt.detail ?? "") as NSString).size(withAttributes: [.font: detailFont]).width
+            let pad = TspOptionMenuStyle.contentLeftPadding + TspOptionMenuStyle.contentRightPadding + 28
+            widest = max(widest, max(labelW, detailW) + pad)
+        }
+        return min(320, max(160, ceil(widest)))
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let contentH = options.reduce(CGFloat(0)) { $0 + Self.rowHeight(for: $1) }
+        let h = max(TspOptionMenuStyle.rowHeight, contentH) + TspOptionMenuStyle.containerPad * 2 + 2
+        return NSSize(width: NSView.noIntrinsicMetric, height: min(360, h))
+    }
+
+    init(options: [Option], sans: Bool, initialHighlightIndex: Int? = nil) {
         self.options = options
         self.sans = sans
-        self.highlightedIndex = options.firstIndex(where: \.isCurrent) ?? 0
+        if let idx = initialHighlightIndex, options.indices.contains(idx), options[idx].isInteractive {
+            self.highlightedIndex = idx
+        } else {
+            self.highlightedIndex = options.firstIndex(where: { $0.isCurrent && $0.isInteractive })
+                ?? options.firstIndex(where: \.isInteractive)
+                ?? -1
+        }
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         TspOptionMenuStyle.applyContainerChrome(to: self)
@@ -97,7 +155,8 @@ final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDele
 
         tableScroll.translatesAutoresizingMaskIntoConstraints = false
         tableScroll.drawsBackground = false
-        tableScroll.hasVerticalScroller = false
+        tableScroll.hasVerticalScroller = true
+        tableScroll.autohidesScrollers = true
         tableScroll.hasHorizontalScroller = false
         tableScroll.borderType = .noBorder
         tableScroll.documentView = tableView
@@ -111,6 +170,9 @@ final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDele
             tableScroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -pad),
         ])
         tableView.reloadData()
+        if options.indices.contains(highlightedIndex) {
+            tableView.scrollRowToVisible(highlightedIndex)
+        }
     }
 
     override func updateTrackingAreas() {
@@ -129,7 +191,7 @@ final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDele
     override func mouseMoved(with event: NSEvent) {
         let pt = tableView.convert(event.locationInWindow, from: nil)
         let row = tableView.row(at: pt)
-        if options.indices.contains(row), row != highlightedIndex {
+        if options.indices.contains(row), options[row].isInteractive, row != highlightedIndex {
             setHighlightedIndex(row)
         }
     }
@@ -143,14 +205,25 @@ final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDele
     }
 
     func moveSelection(delta: Int) {
-        guard !options.isEmpty else { return }
-        let next = (highlightedIndex + delta + options.count) % options.count
-        setHighlightedIndex(next)
+        guard options.contains(where: \.isInteractive) else { return }
+        let step = delta >= 0 ? 1 : -1
+        var idx = highlightedIndex
+        for _ in 0..<options.count {
+            idx = (idx + step + options.count) % options.count
+            if options[idx].isInteractive {
+                setHighlightedIndex(idx)
+                return
+            }
+        }
     }
 
     func confirmSelection() {
-        guard options.indices.contains(highlightedIndex) else { return }
-        onSelect?(options[highlightedIndex].id)
+        guard options.indices.contains(highlightedIndex), options[highlightedIndex].isInteractive else { return }
+        if let onSelectIndex {
+            onSelectIndex(highlightedIndex)
+        } else {
+            onSelect?(options[highlightedIndex].id)
+        }
     }
 
     private func setHighlightedIndex(_ idx: Int) {
@@ -160,6 +233,9 @@ final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDele
         if options.indices.contains(old) { rows.insert(old) }
         if options.indices.contains(idx) { rows.insert(idx) }
         tableView.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: 0))
+        if options.indices.contains(idx) {
+            tableView.scrollRowToVisible(idx)
+        }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int {
@@ -167,7 +243,8 @@ final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDele
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        TspOptionMenuStyle.rowHeight
+        guard options.indices.contains(row) else { return TspOptionMenuStyle.rowHeight }
+        return Self.rowHeight(for: options[row])
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -184,8 +261,12 @@ final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDele
 
     @objc private func handleClick() {
         let row = tableView.clickedRow
-        guard options.indices.contains(row) else { return }
-        onSelect?(options[row].id)
+        guard options.indices.contains(row), options[row].isInteractive else { return }
+        if let onSelectIndex {
+            onSelectIndex(row)
+        } else {
+            onSelect?(options[row].id)
+        }
     }
 }
 
@@ -193,9 +274,14 @@ final class TspOptionMenuPopover: NSView, NSTableViewDataSource, NSTableViewDele
 private final class TspOptionMenuRowCell: NSView {
     private let highlightBox = NSView()
     private let selectionBar = NSView()
+    private let dividerLine = NSView()
     private let labelField = NSTextField(labelWithString: "")
+    private let detailField = NSTextField(labelWithString: "")
     private let currentDot = NSView()
     private var isCurrent = false
+    private var hasDetail = false
+    private var isDivider = false
+    private var isHeader = false
 
     override var isFlipped: Bool { true }
 
@@ -213,6 +299,11 @@ private final class TspOptionMenuRowCell: NSView {
         selectionBar.isHidden = true
         addSubview(selectionBar)
 
+        dividerLine.wantsLayer = true
+        dividerLine.layer?.backgroundColor = TspPalette.border.cgColor
+        dividerLine.isHidden = true
+        addSubview(dividerLine)
+
         labelField.isEditable = false
         labelField.isSelectable = false
         labelField.drawsBackground = false
@@ -220,6 +311,15 @@ private final class TspOptionMenuRowCell: NSView {
         labelField.lineBreakMode = .byTruncatingTail
         labelField.maximumNumberOfLines = 1
         addSubview(labelField)
+
+        detailField.isEditable = false
+        detailField.isSelectable = false
+        detailField.drawsBackground = false
+        detailField.isBordered = false
+        detailField.lineBreakMode = .byTruncatingTail
+        detailField.maximumNumberOfLines = 1
+        detailField.isHidden = true
+        addSubview(detailField)
 
         currentDot.wantsLayer = true
         currentDot.layer?.cornerRadius = 3
@@ -234,13 +334,40 @@ private final class TspOptionMenuRowCell: NSView {
     }
 
     func configure(option: TspOptionMenuPopover.Option, sans: Bool, isHighlighted: Bool) {
-        isCurrent = option.isCurrent
-        highlightBox.layer?.backgroundColor = (isHighlighted ? TspPalette.selectedBg : .clear).cgColor
-        selectionBar.isHidden = !isHighlighted
-        currentDot.isHidden = !option.isCurrent
-        labelField.font = TspPalette.unscaledBodyFont(size: 13, weight: (isHighlighted || option.isCurrent) ? .medium : .regular)
-        labelField.textColor = (isHighlighted || option.isCurrent) ? TspPalette.fg : TspPalette.muted
-        labelField.stringValue = option.label
+        isDivider = option.isDivider
+        isHeader = option.isHeader
+        isCurrent = option.isCurrent && !isDivider && !isHeader
+        let detail = option.detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        hasDetail = !detail.isEmpty && !isDivider && !isHeader
+
+        dividerLine.isHidden = !isDivider
+        labelField.isHidden = isDivider
+        detailField.isHidden = !hasDetail
+        let showHighlight = isHighlighted && option.isInteractive
+        highlightBox.layer?.backgroundColor = (showHighlight ? TspPalette.selectedBg : .clear).cgColor
+        selectionBar.isHidden = !showHighlight
+        currentDot.isHidden = !isCurrent
+
+        if isHeader {
+            labelField.font = TspPalette.unscaledBodyFont(size: 11, weight: .semibold)
+            labelField.textColor = TspPalette.dim
+            labelField.stringValue = option.label
+        } else if !isDivider {
+            labelField.font = TspPalette.unscaledBodyFont(size: 13, weight: (showHighlight || isCurrent) ? .medium : .regular)
+            if option.isDisabled {
+                labelField.textColor = TspPalette.dim
+            } else if option.isDanger {
+                labelField.textColor = TspPalette.error
+            } else {
+                labelField.textColor = (showHighlight || isCurrent) ? TspPalette.fg : TspPalette.muted
+            }
+            labelField.stringValue = option.label
+            if hasDetail {
+                detailField.font = TspPalette.unscaledBodyFont(size: 11, weight: .regular)
+                detailField.textColor = option.isDisabled ? TspPalette.dim : TspPalette.muted
+                detailField.stringValue = detail
+            }
+        }
         needsLayout = true
     }
 
@@ -249,12 +376,24 @@ private final class TspOptionMenuRowCell: NSView {
         let w = bounds.width
         let h = bounds.height
         let insetX = TspOptionMenuStyle.rowInsetX
+        if isDivider {
+            dividerLine.frame = NSRect(x: insetX + 6, y: floor(h / 2), width: max(0, w - (insetX + 6) * 2), height: 1)
+            return
+        }
         highlightBox.frame = NSRect(x: insetX, y: 1, width: max(0, w - insetX * 2), height: max(0, h - 2))
         selectionBar.frame = NSRect(x: insetX, y: 6, width: TspOptionMenuStyle.selectionBarWidth, height: max(0, h - 12))
         let leftX = TspOptionMenuStyle.contentLeftPadding
         let rightLimit = max(leftX, w - TspOptionMenuStyle.contentRightPadding)
         let dotSpace: CGFloat = isCurrent ? 14 : 0
-        labelField.frame = NSRect(x: leftX, y: floor((h - 18) / 2), width: max(0, rightLimit - leftX - dotSpace), height: 19)
+        let textW = max(0, rightLimit - leftX - dotSpace)
+        if isHeader {
+            labelField.frame = NSRect(x: leftX, y: floor((h - 15) / 2), width: textW, height: 16)
+        } else if hasDetail {
+            labelField.frame = NSRect(x: leftX, y: 4, width: textW, height: 18)
+            detailField.frame = NSRect(x: leftX, y: 22, width: textW, height: 16)
+        } else {
+            labelField.frame = NSRect(x: leftX, y: floor((h - 18) / 2), width: textW, height: 19)
+        }
         if isCurrent {
             currentDot.frame = NSRect(x: rightLimit - 6, y: floor((h - 6) / 2), width: 6, height: 6)
         }

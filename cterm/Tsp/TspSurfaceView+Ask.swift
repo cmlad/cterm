@@ -1168,7 +1168,7 @@ extension TspSurfaceView {
         let role = node.role ?? ""
         let parentRole = node.parentId.flatMap { doc.node($0) }?.role
         let tone = node.props["tone"]?.stringValue
-        let variant = node.props["variant"]?.stringValue
+        let variant = node.props["variant"]?.stringValue ?? node.props["trigger"]?.stringValue
         let isPill = role == "omp.ask.pill" || role == "omp.ask.pill.more"
         let isDeckChoice = parentRole == "omp.swipe.buttons"
         let deckKind = isDeckChoice ? SwipeActionKind(node: node) : nil
