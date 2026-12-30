@@ -1206,7 +1206,6 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
         view.isActivePaneProvider = { true }
         let window = makeOffscreenWindow(width: 760, height: 640, contentView: view)
         view.renderNow()
-        revealAllHoverPanels(in: view)
         view.layoutSubtreeIfNeeded()
 
         // 1. Prompt & response hover panels: BOTH left-aligned, BOTH dim gray, BOTH vertically ink-aligned.

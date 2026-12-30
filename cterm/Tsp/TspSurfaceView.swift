@@ -2531,10 +2531,10 @@ final class TspSurfaceView: NSView {
                     }
                 }
                 if role == "omp.user" {
-                    // User prompts already carry a compact hover-tools strip below their rounded card.
+                    // User prompts already carry a tools/metadata strip with bottom margin below their card.
                     setSpacingIfChanged(0, after: view)
                 } else if role == "omp.assistant" {
-                    // A turn cut short by a follow-up prompt has no hover usage row; pad by that row's
+                    // A turn cut short by a follow-up prompt has no usage row; pad by that row's
                     // height so the gap below the reply matches the user tools strip above it.
                     // Intermediate thinking/assistant turns followed by tool calls keep normal stack spacing.
                     let hasUsage = entry.node.children.contains { doc.node($0).map { $0.role == "omp.turn.usage" && !$0.isHidden } ?? false }
@@ -2542,7 +2542,7 @@ final class TspSurfaceView: NSView {
                     if hasUsage {
                         setSpacingIfChanged(2, after: view)
                     } else if nextRole == "omp.user" {
-                        setSpacingIfChanged(18, after: view)
+                        setSpacingIfChanged(23, after: view)
                     } else {
                         setSpacingIfChanged(mainStack.spacing, after: view)
                     }

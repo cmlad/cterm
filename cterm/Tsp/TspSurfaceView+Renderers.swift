@@ -299,7 +299,6 @@ extension TspSurfaceView {
             stack.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
         }
 
-        var hoverUsageView: NSView?
         var detachedUsageRow: NSView?
         var lastBodyView: NSView?
         for (idx, child) in visibleChildren.enumerated() {
@@ -308,7 +307,6 @@ extension TspSurfaceView {
             if isAssistantTurn && child.role == "omp.turn.usage" {
                 let usageRow = FlippedView()
                 usageRow.translatesAutoresizingMaskIntoConstraints = false
-                usageRow.alphaValue = 0
                 usageRow.addSubview(cv)
                 let isTrailing = idx == visibleChildren.count - 1
                 let leadingInset: CGFloat = isTrailing ? max(0, assistantHPad - Self.turnMetaIconPadInset) : 0
@@ -317,9 +315,8 @@ extension TspSurfaceView {
                     cv.leadingAnchor.constraint(equalTo: usageRow.leadingAnchor, constant: leadingInset),
                     cv.trailingAnchor.constraint(lessThanOrEqualTo: usageRow.trailingAnchor, constant: -assistantHPad),
                     cv.topAnchor.constraint(equalTo: usageRow.topAnchor, constant: topInset),
-                    cv.bottomAnchor.constraint(equalTo: usageRow.bottomAnchor),
+                    cv.bottomAnchor.constraint(equalTo: usageRow.bottomAnchor, constant: -Self.turnMetaBottomMargin),
                 ])
-                hoverUsageView = usageRow
                 if isTrailing {
                     detachedUsageRow = usageRow
                     continue
@@ -397,33 +394,17 @@ extension TspSurfaceView {
             stack.addArrangedSubview(trailingSpacer)
 
         }
-        if let hoverUsageView {
-            let wrapper = TspHoverRevealContainer()
-            wrapper.translatesAutoresizingMaskIntoConstraints = false
-            wrapper.revealedView = hoverUsageView
-            let content: NSView
-            if let detachedUsageRow {
-                let outerStack = NSStackView()
-                outerStack.translatesAutoresizingMaskIntoConstraints = false
-                outerStack.orientation = .vertical
-                outerStack.alignment = .leading
-                outerStack.spacing = 0
-                outerStack.addArrangedSubview(stack)
-                outerStack.addArrangedSubview(detachedUsageRow)
-                stack.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
-                detachedUsageRow.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
-                content = outerStack
-            } else {
-                content = stack
-            }
-            wrapper.addSubview(content)
-            NSLayoutConstraint.activate([
-                content.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
-                content.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
-                content.topAnchor.constraint(equalTo: wrapper.topAnchor),
-                content.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor),
-            ])
-            return wrapper
+        if let detachedUsageRow {
+            let outerStack = NSStackView()
+            outerStack.translatesAutoresizingMaskIntoConstraints = false
+            outerStack.orientation = .vertical
+            outerStack.alignment = .leading
+            outerStack.spacing = 0
+            outerStack.addArrangedSubview(stack)
+            outerStack.addArrangedSubview(detachedUsageRow)
+            stack.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
+            detachedUsageRow.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
+            return outerStack
         }
         return stack
     }
@@ -1978,11 +1959,13 @@ extension TspSurfaceView {
         ]), selectable: false, wraps: false)
     }
 
-    /// Horizontal padding inside a `16×16` action-icon hitbox around its `14pt` icon box
-    /// (`(16 - 14) / 2`), used to pull the hover footer flush with the prompt/response text above.
-    private static let turnMetaIconPadInset: CGFloat = 1
+    /// Horizontal padding inside a `16×16` action-icon hitbox around its `13pt` icon box
+    /// (`(16 - 13) / 2`), used to pull the footer flush with the prompt/response text above.
+    private static let turnMetaIconPadInset: CGFloat = 1.5
+    /// Bottom breathing room below the always-visible prompt/response metadata strip.
+    private static let turnMetaBottomMargin: CGFloat = 6
 
-    /// Shared hover-revealed metadata/action footer for both user prompts (`omp.user.tools`)
+    /// Shared always-visible metadata/action footer for both user prompts (`omp.user.tools`)
     /// and assistant turns (`omp.turn.usage`).
     func buildTurnMetaRow(
         _ node: TspNode,
@@ -1999,7 +1982,7 @@ extension TspSurfaceView {
         row.setHuggingPriority(.required, for: .horizontal)
         row.setHuggingPriority(.required, for: .vertical)
         let metaColor = TspPalette.dim
-        let metaFont = TspPalette.bodyFont(sans: sans, size: 12)
+        let metaFont = TspPalette.bodyFont(sans: sans, size: 11)
         let iconVerticalOffset: CGFloat = 0
 
         for cid in node.children {
@@ -2016,10 +1999,10 @@ extension TspSurfaceView {
                 ]), selectable: !isSeparator, wraps: false)
                 itemView = attachActionsIfNeeded(lbl, node: child, surface: surface)
             } else if child.kind == "icon" {
-                let iconView = buildIcon(child, overrideColor: metaColor, pointSize: 11.5)
+                let iconView = buildIcon(child, overrideColor: metaColor, pointSize: 10.5)
                 let hasActions = !(child.props["actions"]?.objectValue?.isEmpty ?? true)
                 if hasActions {
-                    // Align the icon inside the 16×18 hitbox directly via constraints so it matches
+                    // Align the icon inside the 16×16 hitbox directly via constraints so it matches
                     // text ink without overhanging the hitbox frame.
                     (iconView as? TspAlignedIconView)?.verticalNudge = 0
                     let pad = FlippedView()
@@ -2027,11 +2010,11 @@ extension TspSurfaceView {
                     pad.addSubview(iconView)
                     let idealW = pad.widthAnchor.constraint(equalToConstant: 16)
                     idealW.priority = .defaultHigh
-                    let idealH = pad.heightAnchor.constraint(equalToConstant: 18)
+                    let idealH = pad.heightAnchor.constraint(equalToConstant: 16)
                     idealH.priority = .defaultHigh
                     NSLayoutConstraint.activate([
                         pad.widthAnchor.constraint(greaterThanOrEqualToConstant: 16),
-                        pad.heightAnchor.constraint(greaterThanOrEqualToConstant: 18),
+                        pad.heightAnchor.constraint(greaterThanOrEqualToConstant: 16),
                         idealW,
                         idealH,
                         iconView.centerXAnchor.constraint(equalTo: pad.centerXAnchor),
@@ -2146,17 +2129,16 @@ extension TspSurfaceView {
         ])
 
         if let toolsChild {
-            // Place hover-revealed tools strip OUTSIDE and below the prompt background so it acts as margin when unhovered.
+            // Place always-visible tools/metadata strip OUTSIDE and below the prompt background.
             let toolsView = buildView(for: toolsChild, in: doc, surface: surface, sans: sans, nowMs: nowMs)
             let toolsRow = FlippedView()
             toolsRow.translatesAutoresizingMaskIntoConstraints = false
-            toolsRow.alphaValue = 0
             toolsRow.addSubview(toolsView)
             NSLayoutConstraint.activate([
                 toolsView.leadingAnchor.constraint(equalTo: toolsRow.leadingAnchor, constant: max(0, hPad - Self.turnMetaIconPadInset)),
                 toolsView.trailingAnchor.constraint(lessThanOrEqualTo: toolsRow.trailingAnchor, constant: -hPad),
                 toolsView.topAnchor.constraint(equalTo: toolsRow.topAnchor, constant: 1),
-                toolsView.bottomAnchor.constraint(equalTo: toolsRow.bottomAnchor, constant: 0),
+                toolsView.bottomAnchor.constraint(equalTo: toolsRow.bottomAnchor, constant: -Self.turnMetaBottomMargin),
             ])
 
             let outerStack = NSStackView()
@@ -2168,18 +2150,7 @@ extension TspSurfaceView {
             outerStack.addArrangedSubview(toolsRow)
             container.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
             toolsRow.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
-
-            let wrapper = TspHoverRevealContainer()
-            wrapper.translatesAutoresizingMaskIntoConstraints = false
-            wrapper.revealedView = toolsRow
-            wrapper.addSubview(outerStack)
-            NSLayoutConstraint.activate([
-                outerStack.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
-                outerStack.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
-                outerStack.topAnchor.constraint(equalTo: wrapper.topAnchor),
-                outerStack.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor),
-            ])
-            return wrapper
+            return outerStack
         }
         return container
     }

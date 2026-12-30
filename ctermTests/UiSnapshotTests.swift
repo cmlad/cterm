@@ -1577,16 +1577,6 @@ final class UiSnapshotTests: XCTestCase {
         view.renderNow()
         view.layoutSubtreeIfNeeded()
 
-        // Reveal both hover panels simultaneously for visual & geometric verification.
-        func revealAll(_ root: NSView) {
-            if let container = root as? TspHoverRevealContainer {
-                container.revealedView?.alphaValue = 1
-            }
-            for sub in root.subviews { revealAll(sub) }
-        }
-        revealAll(view)
-        view.layoutSubtreeIfNeeded()
-
         try renderAndAudit(name: "tsp_turn_meta_hover_panels", view: view, window: window)
 
         func find(_ id: String, in root: NSView) -> NSView? {
@@ -1594,6 +1584,12 @@ final class UiSnapshotTests: XCTestCase {
             for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
             return nil
         }
+
+        // Both prompt and response metadata panels are always visible without hover.
+        let toolsPanel = try XCTUnwrap(find("u1/tools", in: view))
+        let usagePanel = try XCTUnwrap(find("a1/usage", in: view))
+        XCTAssertEqual(toolsPanel.superview?.alphaValue, 1, "Prompt meta panel must be always visible")
+        XCTAssertEqual(usagePanel.superview?.alphaValue, 1, "Response meta panel must be always visible")
         func iconImage(in box: NSView) -> NSImageView? {
             if let iv = box as? NSImageView { return iv }
             for sub in box.subviews { if let iv = iconImage(in: sub) { return iv } }
@@ -1701,9 +1697,9 @@ final class UiSnapshotTests: XCTestCase {
         let docHeight = try XCTUnwrap(state["document_height"] as? Double)
         let viewport = try XCTUnwrap(state["viewport_height"] as? Double)
         XCTAssertGreaterThan(docHeight, viewport, "fixture must scroll so the prompt sits flush above the dock")
-        // Hover-tools strip (18) + dock top inset (4); no extra main bottom inset.
+        // Tools strip (1 top + 16 row + 6 bottom margin = 23) + dock top inset (4); no extra main bottom inset.
         let gap = rect(card).minY - rect(working).maxY
-        XCTAssertEqual(gap, 22, accuracy: 1, "card→working gap \(gap)")
+        XCTAssertEqual(gap, 27, accuracy: 1, "card→working gap \(gap)")
     }
 
     // MARK: - Fixture 7: Autocomplete Dropdown (`TspListView`) + Option Menu Popover
