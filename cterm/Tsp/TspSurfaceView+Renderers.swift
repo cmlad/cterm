@@ -4135,7 +4135,47 @@ extension TspSurfaceView {
         let ghost = node.props["ghost"]?.textValue ?? ""
         let holdKeys = node.props["hold"]?.arrayValue?.compactMap(\.stringValue) ?? []
 
-        let isDockComposer = doc.isDescendant(node.id, of: "dock")
+        if isDockComposerDisabledForAsk(node, in: doc) {
+            let box = TspInteractiveBox()
+            box.translatesAutoresizingMaskIntoConstraints = false
+            box.wantsLayer = true
+            box.layer?.backgroundColor = TspPalette.editorBg.withAlphaComponent(0.55).cgColor
+            box.layer?.cornerRadius = 10
+            box.layer?.borderWidth = 0
+            box.isTextEntry = false
+            box.onFocusTerminal = { [weak self] in self?.onRequestTerminalFirstResponder?() }
+
+            let font = TspPalette.bodyFont(sans: sans, size: 13)
+            let displayText = text.isEmpty ? "Answer the question above" : text
+            let label = makeLabel(NSAttributedString(string: displayText, attributes: [
+                .font: font,
+                .foregroundColor: TspPalette.dim,
+            ]), selectable: false, wraps: false)
+            label.lineBreakMode = .byTruncatingTail
+            label.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+            label.setContentHuggingPriority(.init(1), for: .horizontal)
+
+            let escHint = makeAskEscCancelHint(surface: surface, doc: doc, sans: sans)
+
+            let row = NSStackView()
+            row.translatesAutoresizingMaskIntoConstraints = false
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 8
+            row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: label))
+            row.addArrangedSubview(escHint)
+            box.addSubview(row)
+            NSLayoutConstraint.activate([
+                box.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
+                row.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
+                row.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
+                row.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
+                row.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8),
+            ])
+            return box
+        }
+
+        let isDockComposer = doc.isDescendant(node.id, of: "dock") && !isInsideAsk(node, in: doc)
         let modalOverlayActive = session.hasModalLayerOverlay
         let keepNativeWhileModal = modalOverlayActive && nativeEditorView.activeNodeId == node.id
         // One native editor exists: a focused editor elsewhere (an ask's text field) owns it, and the

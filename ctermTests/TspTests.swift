@@ -4243,16 +4243,99 @@ f;{"sf":"s:1","s":1,"ops":[
         view.renderNow()
         XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.mainScrollView), "focused inline field shows the native editor")
 
-        // Focus back on the composer: the native editor moves to the dock and the inline field is rebuilt.
+        // While the inline ask card is active, the dock composer stays disabled even if focus leaves the field.
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["focus","k.input"]]}"#.utf8))
         view.renderNow()
-        XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.dockContainer), "composer takes the native editor back")
+        XCTAssertFalse(view.nativeEditorBox.isDescendant(of: view.dockContainer), "dock composer stays disabled while ask card is active")
         func find(_ id: String, in root: NSView) -> NSView? {
             if root.identifier?.rawValue == "tsp:\(id)" { return root }
             for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
             return nil
         }
         XCTAssertNotNil(find("u.input", in: view.mainScrollView), "the unfocused inline field keeps its static face")
+
+        // Once the ask card is dismissed, the dock composer re-enables and takes the native editor back.
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":3,"ops":[["del","t"],["focus","k.input"]]}"#.utf8))
+        view.renderNow()
+        XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.dockContainer), "composer takes the native editor back after ask ends")
+    }
+
+    /// When a normal inline ask card (`omp.ask.card` with options) appears in `main` alongside the
+    /// dock composer, the composer is disabled, keyboard focus shifts to the terminal/ask card (so
+    /// Up/Down/Enter reach omp's question), `esc Cancel` aborts, and dismissing re-enables composer.
+    @MainActor
+    func testInlineAskCardDisablesComposerShiftsFocusAndEscCancelWorks() throws {
+        _ = NSApplication.shared
+        var writes: [Data] = []
+        let session = TspSession(role: .authoritative) { writes.append($0) }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"k.input","k":"editor","p":{"text":"","cursor":0}}
+          ]}],
+          ["focus","k.input"]
+        ]}
+        """#.utf8))
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: true)
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        window.contentView = view
+        view.isActivePaneProvider = { true }
+        var terminalFocusRequests = 0
+        view.onRequestTerminalFirstResponder = { terminalFocusRequests += 1 }
+        view.renderNow()
+        XCTAssertTrue(view.isUsingNativeEditor, "composer owns native editor before ask appears")
+        XCTAssertTrue(window.firstResponder === view.nativeEditorView)
+
+        // Now an inline ask card with radio options appears in `main`.
+        writes.removeAll()
+        terminalFocusRequests = 0
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":2,"ops":[
+          ["add","t","main",null,{"id":"t","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
+            {"id":"t.head","k":"row","p":{"role":"omp.ask.card.head","gap":"sm"},"c":[
+              {"id":"t.head/0","k":"text","p":{"role":"omp.ask.card.tag","spans":[{"t":"ask","s":"accent"}]}}
+            ]},
+            {"id":"t.opts","k":"list","p":{"role":"omp.ask.options","selected":"t.opts/0"},"c":[
+              {"id":"t.opts/0","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Option A"}]}},
+              {"id":"t.opts/1","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Option B"}]}}
+            ]}
+          ]}]
+        ]}
+        """#.utf8))
+        view.renderNow()
+
+        XCTAssertFalse(view.isUsingNativeEditor, "dock composer must be disabled while ask card is open")
+        XCTAssertNil(view.nativeEditorBox.superview, "native editor must not stay mounted in disabled composer")
+        XCTAssertGreaterThan(terminalFocusRequests, 0, "focus must shift away from composer to terminal/question")
+        let focusWrites = writes.map { String(decoding: $0, as: UTF8.self) }
+        XCTAssertTrue(focusWrites.contains { $0.contains(#""ev":"focus""#) && $0.contains(#""id":"t""#) },
+                      "cterm must shift omp focus to the ask card: \(focusWrites)")
+
+        // Clicking `esc Cancel` sends Escape (0x1B) when no explicit cancel button exists.
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        let escHint = try XCTUnwrap(find("tsp:ask.esc.cancel", in: view) as? TspInteractiveBox)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        writes.removeAll()
+        escHint.onClick?(click)
+        XCTAssertTrue(writes.contains(Data([0x1B])), "clicking esc Cancel sends Escape to PTY")
+
+        // Removing the ask card re-enables the dock composer and restores native editor focus.
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":3,"ops":[["del","t"],["focus","k.input"]]}"#.utf8))
+        view.renderNow()
+        XCTAssertTrue(view.isUsingNativeEditor, "dock composer re-enables once ask card is gone")
+        XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.dockContainer))
     }
 
     /// omp focuses the dock ask card (it owns the keys) rather than its open text field: the field

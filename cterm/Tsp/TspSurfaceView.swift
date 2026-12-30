@@ -84,6 +84,8 @@ final class TspSurfaceView: NSView {
     weak var askHighlightView: NSView?
     var askHighlightId: String?
     var askLastRevealedHighlightId: String?
+    var lastActiveAskNodeId: String?
+    var lastAutoFocusedAskNodeId: String?
     var lastRenderedComposerCwd: String?
     var lastRenderedComposerSessionName: String?
     var renderScheduled = false
@@ -1251,6 +1253,13 @@ final class TspSurfaceView: NSView {
         }
         nativeEditorView.onDidBecomeFirstResponder = { [weak self] in
             guard let self else { return }
+            if let doc = self.session.activeSurface?.document,
+               let nodeId = self.nativeEditorView.activeNodeId,
+               let node = doc.node(nodeId),
+               self.isDockComposerDisabledForAsk(node, in: doc) {
+                self.onRequestTerminalFirstResponder?()
+                return
+            }
             if self.session.activeSurface?.drawsInline == true,
                !self.session.hasModalLayerOverlay,
                self.nativeEditorBox.superview != nil {
@@ -2005,19 +2014,27 @@ final class TspSurfaceView: NSView {
         mainHasLiveClockNodes = false
         let dockVer = doc.dockNode?.subtreeVersion ?? 0
         let focusChanged = lastFocusedId != doc.focusedId || lastPreeditText != preeditText
+        let currentActiveAsk = activeAskNode(in: doc)
+        let currentActiveAskId = currentActiveAsk?.id
+        let activeAskChanged = (currentActiveAskId != lastActiveAskNodeId)
+        lastActiveAskNodeId = currentActiveAskId
+        if currentActiveAsk == nil {
+            lastAutoFocusedAskNodeId = nil
+        }
         let currentNativeDictationEditorId = eligibleNativeDictationEditor(in: doc, surface: surface)?.id
         let nativeDictationOwnershipChanged = (currentNativeDictationEditorId != lastDockNativeDictationEditorId)
         let dockDirty = surfaceChanged
             || dockVer != lastDockSubtreeVersion
             || session.blobVersion != lastDockBlobVersion
             || focusChanged
+            || activeAskChanged
             || nativeDictationOwnershipChanged
             || dockContainer.subviews.isEmpty
             || nativeEditorView.needsProgramResync
         var willRebuildDock = dockDirty
         var dockChanged = false
 
-        if dockDirty && !surfaceChanged && !focusChanged && !nativeDictationOwnershipChanged && session.blobVersion == lastDockBlobVersion {
+        if dockDirty && !surfaceChanged && !focusChanged && !activeAskChanged && !nativeDictationOwnershipChanged && session.blobVersion == lastDockBlobVersion {
             let inPlace = tryUpdateMountedDockEditorInPlace(surface: surface, doc: doc)
             if inPlace.handled {
                 willRebuildDock = false
@@ -2181,8 +2198,22 @@ final class TspSurfaceView: NSView {
         }
 
         // 5. Preserve / route keyboard focus reliably across startup, dock rebuilds, pickers, and modals.
+        if let askNode = currentActiveAsk {
+            let focusInsideAsk = doc.focusedId == askNode.id
+                || doc.focusedId.map { doc.isDescendant($0, of: askNode.id) } == true
+            if focusInsideAsk {
+                lastAutoFocusedAskNodeId = askNode.id
+            } else if lastAutoFocusedAskNodeId != askNode.id {
+                lastAutoFocusedAskNodeId = askNode.id
+                session.sendFocus(surfaceId: surface.id, nodeId: askNode.id)
+            }
+        }
         let modalOverlayActive = session.hasModalLayerOverlay
+        let nativeEditorDisabledForAsk = nativeEditorView.activeNodeId
+            .flatMap { doc.node($0) }
+            .map { isDockComposerDisabledForAsk($0, in: doc) } ?? false
         let userActivelyEditingInline = !modalOverlayActive
+            && !nativeEditorDisabledForAsk
             && surface.drawsInline
             && nativeEditorBox.superview != nil
             && (preFirstResponder === nativeEditorView || window?.firstResponder === nativeEditorView)
@@ -2482,6 +2513,7 @@ final class TspSurfaceView: NSView {
               surface.drawsInline,
               surface === session.inputSurface,
               !session.hasModalLayerOverlay,
+              activeAskNode(in: doc) == nil,
               let dock = doc.dockNode else {
             return nil
         }
@@ -2999,6 +3031,9 @@ final class TspSurfaceView: NSView {
         lastRenderedComposerSessionName = sessionNameProvider?() ?? ""
         dockLiveClockUpdaters.removeAll()
         dockTextUpdaters.removeAll()
+        if nativeEditorBox.isDescendant(of: dockContainer) {
+            nativeEditorBox.removeFromSuperview()
+        }
         dockContainer.subviews.forEach { $0.removeFromSuperview() }
         guard let dock = doc.dockNode else {
             dockSeparator.isHidden = true

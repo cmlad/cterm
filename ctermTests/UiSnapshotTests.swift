@@ -888,14 +888,16 @@ final class UiSnapshotTests: XCTestCase {
         let noFrame = noBtn.convert(noBtn.bounds, to: view)
         let yesFrame = yesBtn.convert(yesBtn.bounds, to: view)
         let undoFrame = undoBtn.convert(undoBtn.bounds, to: view)
-        XCTAssertEqual(noFrame.midY, yesFrame.midY, accuracy: 2, "primary answers sit side-by-side")
-        XCTAssertLessThan(noFrame.maxX, yesFrame.minX, "no (←) sits left of yes (→)")
-        XCTAssertEqual(noFrame.width, yesFrame.width, accuracy: 2, "primary answers split the card width equally")
+        XCTAssertEqual(noFrame.minX, yesFrame.minX, accuracy: 2, "primary answers align left on separate lines")
+        XCTAssertEqual(noFrame.width, yesFrame.width, accuracy: 2, "primary answers share full option width")
         if view.isFlipped {
-            XCTAssertGreaterThan(undoFrame.minY, yesFrame.maxY, "secondary controls sit below primary answers")
+            XCTAssertGreaterThan(noFrame.minY, yesFrame.maxY, "no sits on its own line below yes")
+            XCTAssertGreaterThan(undoFrame.minY, noFrame.maxY, "secondary controls sit below primary answers")
         } else {
-            XCTAssertLessThan(undoFrame.maxY, yesFrame.minY, "secondary controls sit below primary answers")
+            XCTAssertLessThan(noFrame.maxY, yesFrame.minY, "no sits on its own line below yes")
+            XCTAssertLessThan(undoFrame.maxY, noFrame.minY, "secondary controls sit below primary answers")
         }
+        XCTAssertNotNil(find("tsp:ask.esc.cancel", in: view), "ask card header shows esc Cancel hint")
     }
 
     /// Reproduces `<booldeck yes="Do" no="Skip">` with a row of clickable progress pips:
@@ -953,8 +955,8 @@ final class UiSnapshotTests: XCTestCase {
         let pipFrames = pips.map { $0.convert($0.bounds, to: view) }
         let spread = (pipFrames.map(\.maxX).max() ?? 0) - (pipFrames.map(\.minX).min() ?? 0)
         XCTAssertLessThan(spread, 80, "progress pips stay grouped tightly together: \(pipFrames)")
-        let pipsCenter = ((pipFrames.map(\.minX).min() ?? 0) + (pipFrames.map(\.maxX).max() ?? 0)) / 2
-        XCTAssertEqual(pipsCenter, view.bounds.midX, accuracy: 20, "progress pips are centered")
+        let firstPipMinX = pipFrames.map(\.minX).min() ?? 0
+        XCTAssertLessThan(firstPipMinX, view.bounds.midX - 100, "progress pips align left")
 
         let noBtn = try XCTUnwrap(find("tsp:t.buttons/no", in: view))
         let yesBtn = try XCTUnwrap(find("tsp:t.buttons/yes", in: view))
@@ -1017,6 +1019,45 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertNil(find("tsp:t.buttons/no", in: view), "disabled card actions are hidden on done screen")
         XCTAssertNil(find("tsp:t.buttons/skip", in: view), "disabled card actions are hidden on done screen")
         XCTAssertNil(find("tsp:t.buttons/note", in: view), "disabled card actions are hidden on done screen")
+    }
+
+    /// Inline normal question (`omp.ask.card` in `main`) disables the dock composer and shows `esc Cancel`.
+    func testSnapshotTspInlineAskCardDisablesComposer() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:askcard","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:askcard","s":1,"ops":[
+          ["add","main","s:askcard",null,{"id":"main","k":"col","c":[
+            {"id":"t","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
+              {"id":"t.head","k":"row","p":{"role":"omp.ask.card.head","gap":"sm"},"c":[
+                {"id":"t.head/0","k":"text","p":{"role":"omp.ask.card.tag","spans":[{"t":"ask","s":"accent"}]}},
+                {"id":"t.head/1","k":"text","p":{"role":"omp.ask.card.progress","spans":[{"t":"1 of 2","s":"muted"}]}}
+              ]},
+              {"id":"t.open","k":"col","p":{"role":"omp.ask.open"},"c":[
+                {"id":"t.q","k":"md","p":{"role":"omp.ask.question","text":"Which storage backend should we use?"}},
+                {"id":"t.opts","k":"list","p":{"role":"omp.ask.options","selected":"t.opts/0"},"c":[
+                  {"id":"t.opts/0","k":"item","p":{"role":"omp.ask.option","label":[{"t":"SQLite"}],"value":[{"t":"Recommended"}],"detail":[{"t":"Embedded, zero external dependencies."}]}},
+                  {"id":"t.opts/1","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Postgres"}],"detail":[{"t":"Shared across multiple hosts."}]}}
+                ]}
+              ]}
+            ]}
+          ]}],
+          ["add","dock","s:askcard",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"editor","p":{"text":"","cursor":0,"placeholder":"Message omp..."}}
+          ]}],
+          ["focus","t"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 680, height: 420, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_inline_ask_disables_composer", view: view, window: window)
+        XCTAssertFalse(view.isUsingNativeEditor, "dock composer must be disabled while ask card is active")
+        XCTAssertNil(view.nativeEditorBox.superview, "native editor must not be mounted in disabled dock composer")
     }
 
     /// Clicking a path chip opens the file and leaves the chip in its own colors: the stock
