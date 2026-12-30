@@ -3193,6 +3193,28 @@ final class ControlServerTests: XCTestCase {
         XCTAssertEqual(audit["ok"] as? Bool, true)
         XCTAssertEqual(audit["clean"] as? Bool, true, "Connect panel layout audit failed: \(audit)")
 
+        // Chrome invariant: Connect to Server list card must remain at least 10 rows tall (300pt).
+        let treeRes = try Self.sendControl(socketPath: ctrlSock, command: [
+            "cmd": "view_tree",
+            "target": "connect_panel",
+            "max_depth": 8,
+        ])
+        XCTAssertEqual(treeRes["ok"] as? Bool, true)
+        func findScrollHeight(_ node: [String: Any]) -> Double? {
+            if (node["class"] as? String) == "NSScrollView",
+               let frame = node["frame"] as? [String: Any],
+               let h = frame["h"] as? Double {
+                return h
+            }
+            for child in (node["children"] as? [[String: Any]]) ?? [] {
+                if let h = findScrollHeight(child) { return h }
+            }
+            return nil
+        }
+        let treeRoot = try XCTUnwrap(treeRes["tree"] as? [String: Any])
+        let listHeight = try XCTUnwrap(findScrollHeight(treeRoot), "NSScrollView missing from connect_panel view tree")
+        XCTAssertGreaterThanOrEqual(listHeight, 300.0, "Connect panel list should show at least 10 rows (>=300pt), got \(listHeight)")
+
         let shotDir: URL
         if let envDir = ProcessInfo.processInfo.environment["CTERM_E2E_SHOTS_DIR"], !envDir.isEmpty {
             shotDir = URL(fileURLWithPath: envDir, isDirectory: true)

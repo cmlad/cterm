@@ -40,7 +40,7 @@ enum VisualInvariantAudit {
         file: StaticString = #filePath,
         line: UInt = #line
     ) {
-        let report = run(root)
+        let report = run(root, scales: scales)
         XCTAssertTrue(
             report.rowInkMisalignments.isEmpty,
             "[\(name)] row vertical ink misalignments (\(report.rowInkMisalignments.count)): \(report.rowInkMisalignments.prefix(8).joined(separator: "; "))",
@@ -218,7 +218,9 @@ enum VisualInvariantAudit {
         for y in 0..<ph {
             var rowHasInk = false
             for x in 0..<pw {
-                if let c = rep.colorAt(x: x, y: y), c.alphaComponent >= 0.12 {
+                // Isolated icon bitmaps have alpha == 0 background, so subtle tracks (e.g. 0.11 alpha ring track)
+                // still contribute to the icon's true geometric center.
+                if let c = rep.colorAt(x: x, y: y), c.alphaComponent >= 0.05 {
                     rowHasInk = true
                     break
                 }

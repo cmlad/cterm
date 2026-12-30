@@ -965,6 +965,17 @@ final class UiSnapshotTests: XCTestCase {
             let window = makeOffscreenWindow(width: 600, height: 28, contentView: tabBar)
             tabBar.update(items: items, availableWidth: 600)
 
+            // Chrome invariant: remote server name stays crisp full-white while badge icons stay subtler.
+            let serverLabel = tabBar.subviews
+                .compactMap { $0 as? NSTextField }
+                .first { $0.stringValue == "gpu-node-04" }
+            let unwrappedLabel = try XCTUnwrap(serverLabel, "Remote server label missing in tab bar")
+            let labelRgb = try XCTUnwrap(unwrappedLabel.textColor?.usingColorSpace(.sRGB))
+            XCTAssertGreaterThanOrEqual(labelRgb.redComponent, 0.95, "Remote server name must stay white")
+            XCTAssertGreaterThanOrEqual(labelRgb.greenComponent, 0.95, "Remote server name must stay white")
+            XCTAssertGreaterThanOrEqual(labelRgb.blueComponent, 0.95, "Remote server name must stay white")
+            XCTAssertGreaterThanOrEqual(labelRgb.alphaComponent, 0.95, "Remote server name must stay opaque")
+
             try renderAndAudit(name: "tabbar_remote_tint\(tint)", view: tabBar, window: window)
         }
     }
@@ -1770,6 +1781,212 @@ final class UiSnapshotTests: XCTestCase {
         ])
         let popWin = makeOffscreenWindow(width: 320, height: 220, contentView: host)
         try renderAndAudit(name: "tsp_option_menu_popover", view: host, window: popWin)
+    }
+
+    /// Audits the tasks HUD popover content (`checklistPopoverContent`) in both compact and
+    /// scrolling states through `ViewLayoutAudit` + `VisualInvariantAudit` (2x & 1x).
+    func testSnapshotTspTasksHudPopoverAudit() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:tasks-pop","mode":"inline","title":"Tasks Popover"}"#.utf8))
+
+        let compactFrame = #"""
+        f;{"sf":"s:tasks-pop","s":1,"ops":[
+          ["add","main","s:tasks-pop",null,{"id":"main","k":"col"}],
+          ["add","dock","s:tasks-pop",null,{"id":"dock","k":"col","c":[
+            {"id":"todo","k":"checklist","p":{"mode":"hud","role":"omp.hud.todo","phases":[
+              {"id":"p1","title":"Phase 1 · Setup","collapsed":true,"items":[
+                {"id":"1","text":"Create isolated worktree","status":"done"},
+                {"id":"2","text":"Inspect snapshot invariants","status":"done"}
+              ]},
+              {"id":"p2","title":"Phase 2 · Visual & Behavioral Gates","collapsed":false,"items":[
+                {"id":"3","text":"Audit tasks popover labels and icons at 2x and 1x","status":"done"},
+                {"id":"4","text":"Verify click-to-clipboard copy buttons on prompt, answer, and code blocks","status":"active"},
+                {"id":"5","text":"Wait for remote mesh relay host","status":"blocked","note":"Needs peer online"},
+                {"id":"6","text":"Drop obsolete alignment shim","status":"dropped"},
+                {"id":"7","text":"Run Scripts/verify-ui.sh before shipping","status":"pending"}
+              ]}
+            ]}}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(compactFrame.utf8))
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        _ = makeOffscreenWindow(width: 780, height: 520, contentView: view)
+        view.renderNow()
+
+        let doc = try XCTUnwrap(session.activeSurface?.document)
+        let todoNode = try XCTUnwrap(doc.node("todo"))
+        let popoverVC = view.checklistPopoverContent(todoNode, doc: doc, sans: true)
+        let sz = popoverVC.preferredContentSize
+        XCTAssertEqual(sz.width, 360, accuracy: 0.5)
+        XCTAssertGreaterThan(sz.height, 80)
+
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: sz.width, height: sz.height))
+        host.wantsLayer = true
+        host.layer?.backgroundColor = TspPalette.cardBg.cgColor
+        popoverVC.view.frame = host.bounds
+        host.addSubview(popoverVC.view)
+        let popWin = makeOffscreenWindow(width: sz.width, height: sz.height, contentView: host)
+        try renderAndAudit(name: "tsp_tasks_hud_popover", view: host, window: popWin)
+
+        // Long checklist exceeding the 420pt popover cap must embed in a vertical NSScrollView cleanly.
+        let manyItems = (1...22).map { i in
+            let st = i <= 6 ? "done" : (i == 7 ? "active" : "pending")
+            return #"{"id":"i\#(i)","text":"Task item \#(i) with a longer description that wraps cleanly","status":"\#(st)"}"#
+        }.joined(separator: ",")
+        let scrollFrame = #"""
+        f;{"sf":"s:tasks-pop","s":2,"ops":[
+          ["set","todo",{"mode":"hud","role":"omp.hud.todo","phases":[
+            {"id":"p_long","title":"Long Phase · Scrolling Popover","collapsed":false,"items":[\#(manyItems)]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(scrollFrame.utf8))
+        let longTodo = try XCTUnwrap(doc.node("todo"))
+        let scrollVC = view.checklistPopoverContent(longTodo, doc: doc, sans: true)
+        XCTAssertEqual(scrollVC.preferredContentSize.height, 420, accuracy: 0.5)
+        XCTAssertTrue(scrollVC.view is NSScrollView, "Tall tasks popover must wrap in NSScrollView")
+
+        let scrollHost = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 420))
+        scrollHost.wantsLayer = true
+        scrollHost.layer?.backgroundColor = TspPalette.cardBg.cgColor
+        scrollVC.view.frame = scrollHost.bounds
+        scrollHost.addSubview(scrollVC.view)
+        let scrollWin = makeOffscreenWindow(width: 360, height: 420, contentView: scrollHost)
+        try renderAndAudit(name: "tsp_tasks_hud_popover_scroll", view: scrollHost, window: scrollWin)
+
+        view.closeChecklistPopover()
+        XCTAssertNil(view.agentUi.hudPopoverNodeId)
+    }
+
+    /// Behavioral UI test: clicking rendered copy buttons on user prompts, assistant responses
+    /// (prose + table + code, excluding thinking/tool/usage), and standalone code blocks populates
+    /// `NSPasteboard.general` immediately.
+    func testCopyButtonsClickPopulatesPasteboardForUserAssistantAndCodeBlock() throws {
+        var sentPayloads: [String] = []
+        let session = TspSession(role: .authoritative) { data in
+            sentPayloads.append(String(decoding: data, as: UTF8.self))
+        }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:copy-ui","mode":"inline","chat":true,"role":"omp.session"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:copy-ui","s":1,"ops":[
+          ["add","main","s:copy-ui",null,{"id":"main","k":"col","c":[
+            {"id":"u1","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"u1/m","k":"md","p":{"text":"Verify every copy button puts the right text on the clipboard."}},
+              {"id":"u1/tools","k":"row","p":{"role":"omp.user.tools"},"c":[
+                {"id":"u1/tools/copy","k":"icon","p":{"name":"copy","actions":{"click":"copy-message"}}},
+                {"id":"u1/tools/edit","k":"icon","p":{"name":"edit","actions":{"click":"edit-message"}}}
+              ]}
+            ]},
+            {"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"a1/th","k":"section","p":{"role":"omp.thinking","head":[{"t":"Thought for 0.8s","s":"muted"}]},"c":[
+                {"id":"a1/th/m","k":"md","p":{"text":"PRIVATE_THINKING_MUST_NOT_COPY"}}
+              ]},
+              {"id":"a1/tool","k":"tool","p":{"title":"read Scripts/ship.sh","status":"done"}},
+              {"id":"a1/m1","k":"md","p":{"text":"### Gate Summary\n\nPre-ship checks now block regressions."}},
+              {"id":"a1/tbl","k":"table","p":{"headers":["Check","Scope"],"rows":[["UiSnapshotTests","2x & 1x ink"],["MuxTests","daemon wire"]]}},
+              {"id":"a1/code","k":"code","p":{"lang":"bash","text":"Scripts/verify-ui.sh\necho OK"}},
+              {"id":"a1/m2","k":"md","p":{"text":"All checks passed."}},
+              {"id":"a1/usage","k":"row","p":{"role":"omp.turn.usage"},"c":[
+                {"id":"a1/usage/copy","k":"icon","p":{"name":"copy","actions":{"click":"copy-answer"}}},
+                {"id":"a1/usage/text","k":"text","p":{"text":"1.1s · $0.01"}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 820, height: 680, contentView: view)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func findById(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews {
+                if let hit = findById(id, in: sub) { return hit }
+            }
+            return nil
+        }
+        func findByAccessibilityId(_ id: String, in root: NSView) -> NSView? {
+            if root.accessibilityIdentifier() == id { return root }
+            for sub in root.subviews {
+                if let hit = findByAccessibilityId(id, in: sub) { return hit }
+            }
+            return nil
+        }
+        func click(_ target: NSView) {
+            let centerInWindow = target.convert(NSPoint(x: target.bounds.midX, y: target.bounds.midY), to: nil)
+            let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: centerInWindow,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1
+            )!
+            let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: centerInWindow,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 2,
+                clickCount: 1,
+                pressure: 0
+            )!
+            target.mouseDown(with: down)
+            target.mouseUp(with: up)
+        }
+
+        let pb = NSPasteboard.general
+        let saved = pb.string(forType: .string)
+        defer {
+            pb.clearContents()
+            if let saved { pb.setString(saved, forType: .string) }
+        }
+
+        // 1. User prompt copy button
+        let userCopy = try XCTUnwrap(findById("tsp:u1/tools/copy", in: view) as? TspInteractiveBox)
+        pb.clearContents()
+        pb.setString("SENTINEL", forType: .string)
+        click(userCopy)
+        XCTAssertEqual(
+            pb.string(forType: .string),
+            "Verify every copy button puts the right text on the clipboard."
+        )
+
+        // 2. Assistant turn copy button (full markdown: heading, table, fenced code, trailing para; no thinking/usage)
+        let answerCopy = try XCTUnwrap(findById("tsp:a1/usage/copy", in: view) as? TspInteractiveBox)
+        pb.clearContents()
+        pb.setString("SENTINEL", forType: .string)
+        click(answerCopy)
+        let copiedAnswer = try XCTUnwrap(pb.string(forType: .string))
+        XCTAssertTrue(copiedAnswer.contains("### Gate Summary"), "Missing heading in copied answer: \(copiedAnswer)")
+        XCTAssertTrue(copiedAnswer.contains("| Check | Scope |"), "Missing table in copied answer: \(copiedAnswer)")
+        XCTAssertTrue(copiedAnswer.contains("```bash\nScripts/verify-ui.sh\necho OK\n```"), "Missing code block: \(copiedAnswer)")
+        XCTAssertTrue(copiedAnswer.contains("All checks passed."), "Missing trailing paragraph: \(copiedAnswer)")
+        XCTAssertFalse(copiedAnswer.contains("PRIVATE_THINKING_MUST_NOT_COPY"), "Leaked thinking section!")
+        XCTAssertFalse(copiedAnswer.contains("$0.01"), "Leaked usage metadata!")
+
+        // 3. Standalone code block copy button
+        let codeCopy = try XCTUnwrap(findByAccessibilityId("tsp.code.copy", in: view))
+        pb.clearContents()
+        pb.setString("SENTINEL", forType: .string)
+        click(codeCopy)
+        XCTAssertEqual(pb.string(forType: .string), "Scripts/verify-ui.sh\necho OK")
+
+        XCTAssertFalse(sentPayloads.isEmpty, "Copy clicks should also emit TSP activation events")
     }
 
     // MARK: - Fixture 8: Welcome, Compaction, Recap, Request Marker, Responsive Composer Bar

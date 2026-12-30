@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Commit, rebase, push, Release build, and install into /Applications.
-# Usage: Scripts/ship.sh [--fast] [--wmo] [--universal] [-m <commit message>]
+# Commit, rebase, test-gate, push, Release build, and install into /Applications.
+# Usage: Scripts/ship.sh [--fast] [--wmo] [--universal] [--skip-tests] [-m <commit message>]
 #   -m           stage every change (`git add -A`) and commit it with this message first.
 #                Without -m the working tree must already be clean.
 #   --fast       local-only install: skip Linux cterm-mux and Linux cterm-net rebuilds.
 #   --wmo        build Swift with whole-module optimization (slower; default is incremental -O).
 #   --universal  build universal macOS cterm-net and allow non-active archs in Xcode.
+#   --skip-tests bypass the path-aware pre-ship test gate (non-code or emergency ships only).
 # Rebases onto origin/<branch> when it exists; on a feature branch also onto origin/main
 # (feature branches are then force-pushed with lease). Never quits or relaunches the running cTerm.
 # Rebuilds GhosttyKit/GhosttyVt (Scripts/build-ghostty.sh) when that script or
@@ -49,12 +50,14 @@ message=""
 fast=0
 wmo=0
 universal=0
+skip_tests=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -m) message="${2:?commit message required}"; shift 2 ;;
     --fast) fast=1; shift ;;
     --wmo) wmo=1; shift ;;
     --universal) universal=1; shift ;;
+    --skip-tests) skip_tests=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -78,6 +81,84 @@ if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null; then
 fi
 if [ "$branch" != main ]; then
   git rebase origin/main
+fi
+
+run_pre_ship_tests() {
+  local base=""
+  if git rev-parse --verify --quiet "refs/remotes/origin/main" >/dev/null; then
+    base="origin/main"
+  elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
+    base="HEAD~1"
+  fi
+  [ -n "$base" ] || return 0
+
+  local changed
+  changed="$(git diff --name-only "$base..HEAD" 2>/dev/null || true)"
+  if [ -z "$changed" ]; then
+    echo "==> No new commits ahead of $base; skipping pre-ship tests"
+    return 0
+  fi
+
+  local test_targets=()
+  add_target() {
+    local t="$1"
+    local existing
+    for existing in ${test_targets[@]+"${test_targets[@]}"}; do
+      [ "$existing" = "$t" ] && return 0
+    done
+    test_targets+=("$t")
+  }
+
+  if printf '%s\n' "$changed" | grep -Eq '^(cterm/Tsp/|cterm/.*(View|WindowController|Panel|Palette|TabBar|ControlServer).*\.swift|ctermTests/(UiSnapshotTests|VisualInvariantAudit|RequestResponseVerificationSuiteTests)\.swift)'; then
+    add_target "-only-testing:ctermTests/UiSnapshotTests"
+    add_target "-only-testing:ctermTests/RequestResponseVerificationSuiteTests"
+  fi
+  if printf '%s\n' "$changed" | grep -Eq '^(cterm/Tsp/|ctermTests/Tsp.*\.swift)'; then
+    add_target "-only-testing:ctermTests/TspTests"
+    add_target "-only-testing:ctermTests/TspMarkdownTests"
+    add_target "-only-testing:ctermTests/TspCodeTests"
+    add_target "-only-testing:ctermTests/TspAgentTests"
+    add_target "-only-testing:ctermTests/TspToolsTests"
+    add_target "-only-testing:ctermTests/TspFindTests"
+    add_target "-only-testing:ctermTests/TspInlineCoverTests"
+  fi
+  if printf '%s\n' "$changed" | grep -Eq '^(ctermMux/|cterm/Mux/|ctermTests/MuxTests\.swift)'; then
+    add_target "-only-testing:ctermTests/MuxTests"
+  fi
+  if printf '%s\n' "$changed" | grep -Eq '^(cterm/PaneTree|cterm/AgentAttention|cterm/OmpFork|cterm/TerminalWindowController|cterm/AppDelegate|ctermTests/(PaneTreeTests|AgentAttentionTests|OmpForkServerTests)\.swift)'; then
+    add_target "-only-testing:ctermTests/PaneTreeTests"
+    add_target "-only-testing:ctermTests/AgentAttentionTests"
+    add_target "-only-testing:ctermTests/OmpForkServerTests"
+  fi
+
+  if [ "${#test_targets[@]}" -eq 0 ]; then
+    echo "==> No gated macOS app/mux source changes; skipping pre-ship tests"
+    return 0
+  fi
+
+  local test_start=$SECONDS
+  local test_log="$ROOT/.build/ship-test.log"
+  local test_derived="$ROOT/.build/DerivedData-ship-test"
+  local test_snaps="$ROOT/.build/snapshots-ship-test"
+  mkdir -p "$test_snaps"
+  echo "==> Running pre-ship test gate (${#test_targets[@]} suite(s))"
+  env -u CTERM_MUX_SOCKET -u CTERM_CONTROL_SOCKET -u TERN_PANE_SOCKET -u TERN_BLOCK_ID \
+    "TEST_RUNNER_CTERM_SNAPSHOT_DIR=$test_snaps" \
+    xcodebuild -project cterm.xcodeproj -scheme ctermTests -configuration Debug \
+      -derivedDataPath "$test_derived" \
+      "${test_targets[@]}" \
+      test >"$test_log" 2>&1 || {
+        grep -E "error:|failed \(|XCTAssert|Assertion Failure|VisualInvariantAudit|ViewLayoutAudit" "$test_log" | tail -40 >&2 || true
+        echo "Pre-ship test gate FAILED; refusing to push or install. Full log: $test_log" >&2
+        exit 1
+      }
+  echo "==> Pre-ship test gate PASSED in $((SECONDS - test_start))s"
+}
+
+if [ "$skip_tests" = 0 ]; then
+  run_pre_ship_tests
+else
+  echo "==> --skip-tests set; bypassing pre-ship test gate"
 fi
 
 ghostty_source="$ROOT/Vendor/ghostty/macos/ghostty.source"

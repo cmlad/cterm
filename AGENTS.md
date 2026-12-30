@@ -4,13 +4,27 @@
 - Agents often run **inside** a live `cterm` session. NEVER run `pkill`/`killall` on `cterm` or `cterm-mux`, and NEVER touch the default mux socket (`~/Library/Application Support/cterm/mux-v1.sock`).
 - Always isolate test runs with explicit `--socket /tmp/...` (for `cterm-mux`) and `--mux-socket /tmp/... --control-socket /tmp/... --no-activate` (for `cterm.app`), scrubbing inherited `CTERM_MUX_SOCKET`, `CTERM_CONTROL_SOCKET`, `TERN_PANE_SOCKET`, and `TERN_BLOCK_ID` env vars, and terminate only child PIDs you spawned.
 
-## Parallel Agents
-- Work in your own git worktree (`git worktree add ../cterm-wt/<task> -b <branch>`, then `ln -s ~/src/cterm/Vendor ../cterm-wt/<task>/Vendor` for the gitignored GhosttyKit build): edits, `.build/` DerivedData, snapshots, and e2e shots are then per-agent. Builds in a shared checkout compile other agents' half-finished edits.
-- NEVER share a `-derivedDataPath`, `CTERM_SNAPSHOT_DIR`, or `CTERM_E2E_SHOTS_DIR` with another agent (lock fights on `build.db`; binaries and PNGs overwritten mid-run). In a shared checkout, suffix each with a unique agent/task name (`.build/DerivedData-<task>`).
+## Mandatory Worktrees (Always, Not Only "Parallel")
+- For ANY code edit (unless read-only investigation or explicitly told "in main checkout"), create and work in a fresh worktree (`git worktree add ../cterm-wt/<task> -b <branch>`, then `ln -s ~/src/cterm/Vendor ../cterm-wt/<task>/Vendor` for the gitignored GhosttyKit build): edits, `.build/` DerivedData, snapshots, and e2e shots stay isolated from other agents and the shared checkout.
+- NEVER share a `-derivedDataPath`, `CTERM_SNAPSHOT_DIR`, or `CTERM_E2E_SHOTS_DIR` with another agent (lock fights on `build.db`; binaries and PNGs overwritten mid-run). Always suffix each with a unique task name (`.build/DerivedData-<task>`).
 - Pass env overrides to `xcodebuild test` with the `TEST_RUNNER_` prefix (`TEST_RUNNER_CTERM_SNAPSHOT_DIR=…`); bare variables do not reach the test process.
+- After landing a worktree branch onto `origin/main`, remove the worktree (`git worktree remove`) and delete the feature branch; fast-forward the main checkout if it is clean.
+
+## UI Change Gate (Required Before Reporting Done or Shipping)
+Whenever editing any file under `cterm/Tsp/`, `cterm/*View*.swift`, `cterm/*WindowController*.swift`, `cterm/TabBar*.swift`, or `ctermIOS/`:
+1. **Run the full visual audit:** `Scripts/verify-ui.sh` (runs `UiSnapshotTests` + `RequestResponseVerificationSuiteTests`, both invoking `ViewLayoutAudit` and `VisualInvariantAudit` at 2x and 1x). If touching interactive behavior (hover, popups, copy, shortcuts, focus, lazy TSP, `connect_panel`, `remote_access`), also run the relevant `ControlServerTests`.
+2. **Inspect rendered pixels:** `read` the generated `.png` snapshot(s) for both the changed surface and adjacent chrome to catch color, contrast, font, or padding collateral damage.
+3. **Preview before shipping aesthetics:** For layout, styling, redesign, or alignment changes, embed the rendered `<img src="…">` screenshot directly in your reply and wait for approval before running `Scripts/ship.sh` — UNLESS the user explicitly asked to ship (`"ship it"`, `"auto-ship when green"`).
+4. **No global magic nudges:** Never tune `TspAlignedIconView.verticalNudge` or add ad-hoc per-view baseline hacks to fix one icon. Use shared CoreText ink-alignment helpers and verify every fixture stays green at both 2x and 1x.
+
+## Bug Fix & Regression Protocol
+1. **Reproduce in a test first:** Before fixing any reported bug, add a failing test in `UiSnapshotTests`, `RequestResponseVerificationSuiteTests`, `TspTests`, or `ControlServerTests` that asserts the actual observable behavior (e.g. `NSPasteboard` contents after clicking copy, outside-click dismissal on popovers, 1x/2x ink metrics for alignment).
+2. **Fix the class, not the instance:** Before finishing, grep sibling views/popups/rows for the same pattern and apply consistently.
+3. **Mandatory paired review for high-risk code:** Before shipping changes to `ctermMux/`, `cterm/Mux/`, `cterm/Tsp/TspSession.swift`, `ctermNet/`, or >3 UI files, run a `review-neon` + `review-sol` pass and address real findings.
+4. **iOS parity note:** When changing macOS native OMP UI (`cterm/Tsp/`), state in one line whether `ctermIOS/` needs the same change (port small fixes in the same pass).
 
 ## "Ship" / "Push to prod" / "I want to see it" / "Show me" / "Commit"
-Any of these phrases (including a bare "commit") means: run `Scripts/ship.sh -m "<commit message>"` (commits all changes, rebases onto `origin/<branch>` and, on a feature branch, `origin/main`, pushes, rebuilds GhosttyKit when `Patches/ghostty-tsp.patch` or `Scripts/build-ghostty.sh` changed (needs Zig and the Metal Toolchain), rebuilds the Linux `cterm-mux` and bumps `daemonBuildTag` when mux sources changed (needs Docker and Zig), builds Release, installs into `/Applications/cTerm.app`). In a shared checkout, commit only your own changes first and run it without `-m`. On a rebase conflict, resolve it, `git rebase --continue`, and rerun. It never quits or relaunches the running cTerm; tell the user to relaunch it.
+Any of these phrases (including a bare "commit") means: run `Scripts/ship.sh -m "<commit message>"` (commits all changes, rebases onto `origin/<branch>` and, on a feature branch, `origin/main`, runs a path-aware fast test gate before pushing/building unless `--skip-tests` is passed for non-code/emergency ships, pushes, rebuilds GhosttyKit when `Patches/ghostty-tsp.patch` or `Scripts/build-ghostty.sh` changed (needs Zig and the Metal Toolchain), rebuilds the Linux `cterm-mux` and bumps `daemonBuildTag` when mux sources changed (needs Docker and Zig), builds Release, installs into `/Applications/cTerm.app`). In a shared checkout, commit only your own changes first and run it without `-m`. On a rebase conflict, resolve it, `git rebase --continue`, and rerun. It never quits or relaunches the running cTerm; tell the user to relaunch it.
 
 Feature branches (in worktrees) are fine, but NEVER open a pull request: land finished work by rebasing onto `origin/main` and pushing straight to `main` (`git push origin HEAD:main`), then delete the feature branch.
 
@@ -31,16 +45,17 @@ Relaunching cTerm never restarts a running `cterm-mux`: the local daemon (`cterm
 
 Run tests via `xcodebuild` (allowlisted in `saferun`) with an `-derivedDataPath` of your own (see Parallel Agents); `.build/DerivedData-test` below stands for that path.
 
-### 1. Fast UI & Layout Iteration (Offscreen Snapshots — ~1-2s, no app rebuild)
-Use the lightweight `ctermTests` scheme (skips rebuilding `cterm.app` and `cterm-mux`) after editing TSP views, `TabBarView`, `PaneTree` chrome, or AppKit layout/styling:
+### 1. Fast UI & Visual Invariant Audit (Offscreen Snapshots — ~2-4s, no app rebuild)
+Run `Scripts/verify-ui.sh` (uses the lightweight `ctermTests` scheme — skips rebuilding `cterm.app` and `cterm-mux`) after editing TSP views, `TabBarView`, `PaneTree` chrome, popovers, or AppKit layout/styling:
 ```sh
-xcodebuild -project cterm.xcodeproj -scheme ctermTests -configuration Debug \
-  -derivedDataPath .build/DerivedData-test \
-  -only-testing:ctermTests/UiSnapshotTests test
+Scripts/verify-ui.sh
+# Or narrow while iterating (run the full command before declaring done):
+Scripts/verify-ui.sh --filter ctermTests/UiSnapshotTests/testSnapshotTabBarRemoteServer
 ```
-- Renders offscreen 2x Retina PNGs into `.build/snapshots/` (override dir with `TEST_RUNNER_CTERM_SNAPSHOT_DIR`) and asserts `ViewLayoutAudit` invariants (no `NaN`/negative frames, zero-sized text/controls, vertical text clipping, or horizontal overflow—including inside vertical-only scroll views).
-- Inspect the generated PNGs directly with the `read` tool to catch typography, spacing, clipping, contrast, or layout bugs visually, or diff before/after captures with `magick compare -metric AE before.png after.png diff.png`.
-- Add new fixtures in `ctermTests/UiSnapshotTests.swift` whenever fixing a visual regression so it stays covered.
+- Runs both `ctermTests/UiSnapshotTests` and `ctermTests/RequestResponseVerificationSuiteTests` (26 full request/response scenarios), rendering 2x Retina PNGs into `.build/snapshots-verify-ui/` (override with `--snapshots-dir`).
+- Automatically enforces both `ViewLayoutAudit` (no `NaN`/negative frames, zero-sized text/controls, vertical text clipping, horizontal overflow, sibling overlap, single-line newline voids) AND `VisualInvariantAudit` (`ctermTests/VisualInvariantAudit.swift`: 2x and 1x vertical ink alignment for horizontal `.centerY` rows, tab bar remote icons, inline attachments/pills, composer footer font uniformity, and duplicate paste-chip icons).
+- Inspect the generated PNGs directly with `read` to catch typography, spacing, clipping, contrast, or layout bugs visually, or diff before/after captures with `magick compare -metric AE before.png after.png diff.png`.
+- Add new fixtures in `ctermTests/UiSnapshotTests.swift` or `ctermTests/RequestResponseVerificationSuiteTests.swift` whenever fixing a visual or behavioral regression so it stays covered.
 - Real omp documents: capture a live pane with the `dump_tsp` control command (e.g. resume a session with `omp --resume <copy-of-session.jsonl>` inside an isolated `cterm.app`), then render every page offscreen with `TEST_RUNNER_CTERM_TSP_DUMPS=/path/a.json:/path/b.json` (optional `TEST_RUNNER_CTERM_TSP_DUMP_WIDTH`) and `-only-testing:ctermTests/UiSnapshotTests/testRenderRecordedTspDumps` → `<snapshots>/dump-<name>/NNN.png`.
 
 ### 2. Live Isolated E2E (`cterm-mux` + `cterm.app` — ~2s, no focus steal)
