@@ -817,6 +817,10 @@ final class TspTests: XCTestCase {
         XCTAssertEqual(modified.superview?.toolTip, "2 modified, 12 untracked")
         for count in [modified, untracked] {
             XCTAssertGreaterThan(view.convert(count.bounds, from: count).minX, view.convert(branch.bounds, from: branch).maxX)
+            let color = (count.attributedStringValue.length > 0
+                ? count.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+                : nil) ?? count.textColor
+            XCTAssertEqual(color, TspPalette.footerFg, "Git count '\(count.stringValue)' must use footerFg")
             let countHit = try XCTUnwrap(hit(count))
             XCTAssertNil(enclosingBox(countHit), "Git counts must not be clickable (no copy, no status.git action)")
         }

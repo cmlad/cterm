@@ -4461,8 +4461,8 @@ extension TspSurfaceView {
             || (node.props["spans"]?.arrayValue?.contains(where: { ($0["s"]?.stringValue ?? "").contains("Git") }) == true)
     }
 
-    /// omp's git counts (`*N` unstaged, `+N` staged, `?N` untracked) as plain muted tokens; tooltip spells them out.
-    /// Unrecognized text stays plain. Not clickable: clicks fall through to the footer.
+    /// omp's git counts (`*N` unstaged, `+N` staged, `?N` untracked) in the footer's standard foreground color;
+    /// tooltip spells them out. Unrecognized text stays plain. Not clickable: clicks fall through to the footer.
     func buildGitStatus(_ text: String, sans: Bool) -> NSView? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -4488,7 +4488,7 @@ extension TspSurfaceView {
                 continue
             }
             let tokenLabel = makeLabel(
-                NSAttributedString(string: String(token), attributes: [.font: font, .foregroundColor: TspPalette.muted]),
+                NSAttributedString(string: String(token), attributes: [.font: font, .foregroundColor: TspPalette.footerFg]),
                 selectable: false,
                 wraps: false
             )
@@ -4500,7 +4500,7 @@ extension TspSurfaceView {
             let label = makeLabel(
                 NSAttributedString(string: unknown.joined(separator: " "), attributes: [
                     .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
-                    .foregroundColor: TspPalette.dim,
+                    .foregroundColor: TspPalette.footerFg,
                 ]),
                 selectable: false,
                 wraps: false

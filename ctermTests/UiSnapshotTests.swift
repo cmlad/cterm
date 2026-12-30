@@ -1501,9 +1501,13 @@ final class UiSnapshotTests: XCTestCase {
             )
         }
 
-        XCTAssertNotNil(footerLabels.first { $0.stringValue == "*1" }, "expected *1 modified token")
-        XCTAssertNotNil(footerLabels.first { $0.stringValue == "+2" }, "expected +2 staged token")
-        XCTAssertNotNil(footerLabels.first { $0.stringValue == "?12" }, "expected ?12 untracked token")
+        for token in ["*1", "+2", "?12"] {
+            let lbl = try XCTUnwrap(footerLabels.first { $0.stringValue == token }, "expected \(token) git status token")
+            let color = (lbl.attributedStringValue.length > 0
+                ? lbl.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+                : nil) ?? lbl.textColor
+            XCTAssertEqual(color, TspPalette.footerFg, "git status token '\(token)' must match footerFg")
+        }
 
         // Measure rendered vertical ink centers at both 2x (Retina) and 1x (non-Retina).
         for scale in [CGFloat(2.0), CGFloat(1.0)] {
