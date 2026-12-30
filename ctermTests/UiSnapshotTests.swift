@@ -875,13 +875,148 @@ final class UiSnapshotTests: XCTestCase {
         func texts(in root: NSView) -> [String] {
             ((root as? NSTextField).map { [$0.stringValue] } ?? []) + root.subviews.flatMap { texts(in: $0) }
         }
-        let ids = ["yes", "no", "skip", "note", "undo"].map { "tsp:t.buttons/\($0)" }
-        let rows = try ids.map { try XCTUnwrap(find($0, in: view), $0) }
-        XCTAssertEqual(rows.map(texts(in:)), [["Remove", "→"], ["Keep", "←"], ["Skip", "s"], ["Note", "↑"], ["Back", "↓"]])
-        let tops = rows.map { $0.convert($0.bounds, to: view).minY }
-        let flipped = view.isFlipped
-        XCTAssertEqual(tops, flipped ? tops.sorted() : tops.sorted(by: >), "answers first, Back last, one per row")
-        XCTAssertGreaterThan(rows[0].frame.width, 300, "each answer fills its row")
+        let noBtn = try XCTUnwrap(find("tsp:t.buttons/no", in: view))
+        let yesBtn = try XCTUnwrap(find("tsp:t.buttons/yes", in: view))
+        let undoBtn = try XCTUnwrap(find("tsp:t.buttons/undo", in: view))
+        let noteBtn = try XCTUnwrap(find("tsp:t.buttons/note", in: view))
+        let skipBtn = try XCTUnwrap(find("tsp:t.buttons/skip", in: view))
+        XCTAssertEqual(texts(in: noBtn), ["Keep", "←"])
+        XCTAssertEqual(texts(in: yesBtn), ["Remove", "→"])
+        XCTAssertEqual(texts(in: undoBtn), ["Back", "↓"])
+        XCTAssertEqual(texts(in: noteBtn), ["Note", "↑"])
+        XCTAssertEqual(texts(in: skipBtn), ["Skip", "s"])
+        let noFrame = noBtn.convert(noBtn.bounds, to: view)
+        let yesFrame = yesBtn.convert(yesBtn.bounds, to: view)
+        let undoFrame = undoBtn.convert(undoBtn.bounds, to: view)
+        XCTAssertEqual(noFrame.midY, yesFrame.midY, accuracy: 2, "primary answers sit side-by-side")
+        XCTAssertLessThan(noFrame.maxX, yesFrame.minX, "no (←) sits left of yes (→)")
+        XCTAssertEqual(noFrame.width, yesFrame.width, accuracy: 2, "primary answers split the card width equally")
+        if view.isFlipped {
+            XCTAssertGreaterThan(undoFrame.minY, yesFrame.maxY, "secondary controls sit below primary answers")
+        } else {
+            XCTAssertLessThan(undoFrame.maxY, yesFrame.minY, "secondary controls sit below primary answers")
+        }
+    }
+
+    /// Reproduces `<booldeck yes="Do" no="Skip">` with a row of clickable progress pips:
+    /// pips stay grouped and centered (never stretched to the right edge), and the omit button
+    /// disambiguates to "Pass" so there are never two identical "Skip" buttons.
+    func testSnapshotTspSwipeDeckSkipDisambiguationAndCenteredPips() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:deck2","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:deck2","s":1,"ops":[
+          ["add","main","s:deck2",null,{"id":"main","k":"col"}],
+          ["add","t","main",null,{"id":"t","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
+            {"id":"t.body","k":"col","p":{"role":"omp.ask.card.body","gap":"md"},"c":[
+              {"id":"t.deck","k":"col","p":{"role":"omp.swipe.deck"},"c":[
+                {"id":"t.deck/0","k":"col","p":{"role":"omp.swipe.card"},"c":[
+                  {"id":"t.deck/0/c","k":"col","p":{"role":"omp.swipe.copy","gap":"xs"},"c":[
+                    {"id":"t.deck/0/t","k":"text","p":{"role":"omp.swipe.title","wrap":"word","text":"Update AGENTS.md with the proposed gates?"}}
+                  ]}
+                ]}
+              ]},
+              {"id":"t.pips","k":"row","p":{"role":"omp.swipe.pips","gap":"xs"},"c":[
+                {"id":"t.pips/0","k":"text","p":{"spans":[{"t":"●","s":"fg"}],"actions":{"click":"jump:0"}}},
+                {"id":"t.pips/1","k":"text","p":{"spans":[{"t":"●","s":"muted"}],"actions":{"click":"jump:1"}}},
+                {"id":"t.pips/2","k":"text","p":{"spans":[{"t":"●","s":"muted"}],"actions":{"click":"jump:2"}}}
+              ]},
+              {"id":"t.buttons","k":"row","p":{"role":"omp.swipe.buttons","align":"center","gap":"md"},"c":[
+                {"id":"t.buttons/undo","k":"button","p":{"label":"↺","tone":"warning","title":"Back  ↓","disabled":"This is the first card","actions":{"click":"undo"}}},
+                {"id":"t.buttons/no","k":"button","p":{"label":"✕","tone":"error","title":"Skip  ←","actions":{"click":"no"}}},
+                {"id":"t.buttons/note","k":"button","p":{"label":"✎","tone":"accent","title":"Note  ↑","actions":{"click":"note"}}},
+                {"id":"t.buttons/yes","k":"button","p":{"label":"♥","tone":"success","title":"Do  →","actions":{"click":"yes"}}},
+                {"id":"t.buttons/skip","k":"button","p":{"label":"","icon":"frame-next","tone":"info","title":"Skip  s","actions":{"click":"skip"}}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 760, height: 420, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_swipe_deck_skip_disambig", view: view, window: window)
+
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        func texts(in root: NSView) -> [String] {
+            ((root as? NSTextField).map { [$0.stringValue] } ?? []) + root.subviews.flatMap { texts(in: $0) }
+        }
+        let pips = try (0..<3).map { try XCTUnwrap(find("tsp:t.pips/\($0)", in: view)) }
+        let pipFrames = pips.map { $0.convert($0.bounds, to: view) }
+        let spread = (pipFrames.map(\.maxX).max() ?? 0) - (pipFrames.map(\.minX).min() ?? 0)
+        XCTAssertLessThan(spread, 80, "progress pips stay grouped tightly together: \(pipFrames)")
+        let pipsCenter = ((pipFrames.map(\.minX).min() ?? 0) + (pipFrames.map(\.maxX).max() ?? 0)) / 2
+        XCTAssertEqual(pipsCenter, view.bounds.midX, accuracy: 20, "progress pips are centered")
+
+        let noBtn = try XCTUnwrap(find("tsp:t.buttons/no", in: view))
+        let yesBtn = try XCTUnwrap(find("tsp:t.buttons/yes", in: view))
+        let skipBtn = try XCTUnwrap(find("tsp:t.buttons/skip", in: view))
+        XCTAssertEqual(texts(in: noBtn), ["Skip", "←"])
+        XCTAssertEqual(texts(in: yesBtn), ["Do", "→"])
+        XCTAssertEqual(texts(in: skipBtn), ["Pass", "s"], "omit button disambiguates when no is labeled Skip")
+    }
+
+    /// Done screen (`omp.swipe.done`): hides dead card-action buttons and shows only enabled Back,
+    /// with centered progress pips and a card-styled summary.
+    func testSnapshotTspSwipeDeckDoneScreen() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:deck3","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:deck3","s":1,"ops":[
+          ["add","main","s:deck3",null,{"id":"main","k":"col"}],
+          ["add","t","main",null,{"id":"t","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
+            {"id":"t.body","k":"col","p":{"role":"omp.ask.card.body","gap":"md"},"c":[
+              {"id":"t.deck","k":"col","p":{"role":"omp.swipe.deck"},"c":[
+                {"id":"t.deck/done","k":"col","p":{"role":"omp.swipe.done","gap":"xs"},"c":[
+                  {"id":"t.deck/done/0","k":"text","p":{"role":"omp.swipe.title","text":"That's every card"}},
+                  {"id":"t.deck/done/1","k":"text","p":{"spans":[{"t":"3 Do","s":"success"}]}},
+                  {"id":"t.deck/done/2","k":"text","p":{"role":"omp.ask.text","text":"↵ sends your answers"}},
+                  {"id":"t.deck/done/3","k":"text","p":{"role":"omp.ask.text","text":"↺ or a dot goes back to a card"}}
+                ]}
+              ]},
+              {"id":"t.pips","k":"row","p":{"role":"omp.swipe.pips","gap":"xs"},"c":[
+                {"id":"t.pips/0","k":"text","p":{"spans":[{"t":"●","s":"success"}],"actions":{"click":"jump:0"}}},
+                {"id":"t.pips/1","k":"text","p":{"spans":[{"t":"●","s":"success"}],"actions":{"click":"jump:1"}}},
+                {"id":"t.pips/2","k":"text","p":{"spans":[{"t":"●","s":"success"}],"actions":{"click":"jump:2"}}}
+              ]},
+              {"id":"t.buttons","k":"row","p":{"role":"omp.swipe.buttons","align":"center","gap":"md"},"c":[
+                {"id":"t.buttons/undo","k":"button","p":{"label":"↺","tone":"warning","title":"Back  ↓","actions":{"click":"undo"}}},
+                {"id":"t.buttons/no","k":"button","p":{"label":"✕","tone":"error","title":"No  ←","disabled":"No cards left","actions":{"click":"no"}}},
+                {"id":"t.buttons/note","k":"button","p":{"label":"✎","tone":"accent","title":"Note  ↑","disabled":"No cards left","actions":{"click":"note"}}},
+                {"id":"t.buttons/yes","k":"button","p":{"label":"♥","tone":"success","title":"Yes  →","disabled":"No cards left","actions":{"click":"yes"}}},
+                {"id":"t.buttons/skip","k":"button","p":{"label":"","icon":"frame-next","tone":"info","title":"Skip  s","disabled":"No cards left","actions":{"click":"skip"}}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 760, height: 420, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_swipe_deck_done", view: view, window: window)
+
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        XCTAssertNotNil(find("tsp:t.buttons/undo", in: view), "Back stays available on done screen")
+        XCTAssertNil(find("tsp:t.buttons/yes", in: view), "disabled card actions are hidden on done screen")
+        XCTAssertNil(find("tsp:t.buttons/no", in: view), "disabled card actions are hidden on done screen")
+        XCTAssertNil(find("tsp:t.buttons/skip", in: view), "disabled card actions are hidden on done screen")
+        XCTAssertNil(find("tsp:t.buttons/note", in: view), "disabled card actions are hidden on done screen")
     }
 
     /// Clicking a path chip opens the file and leaves the chip in its own colors: the stock

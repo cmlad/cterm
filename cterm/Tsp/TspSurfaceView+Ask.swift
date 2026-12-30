@@ -148,9 +148,8 @@ extension TspSurfaceView {
             return well
         case "omp.swipe.deck":
             return buildSwipeDeck(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
-        case "omp.swipe.pips" where node.kind == "text":
-            let label = askLabel(node, doc: doc, sans: sans, size: 10, weight: .regular, color: TspPalette.dim, wraps: false)
-            return askCentered(label)
+        case "omp.swipe.pips":
+            return buildSwipePips(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "omp.swipe.buttons":
             return buildSwipeChoices(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "omp.swipe.stamp":
@@ -822,6 +821,39 @@ extension TspSurfaceView {
 
     // MARK: Swipe deck
 
+    enum SwipeActionKind {
+        case yes, no, skip, note, undo
+
+        init?(node: TspNode) {
+            for (suffix, kind): (String, SwipeActionKind) in [
+                ("yes", .yes), ("no", .no), ("skip", .skip), ("note", .note), ("undo", .undo),
+            ] {
+                if node.id.hasSuffix("/\(suffix)") || node.id.hasSuffix(".\(suffix)") {
+                    self = kind
+                    return
+                }
+            }
+            return nil
+        }
+
+        var isPrimary: Bool { self == .yes || self == .no }
+
+        var symbolName: String {
+            switch self {
+            case .yes: return "checkmark"
+            case .no: return "xmark"
+            case .skip: return "forward.end"
+            case .note: return "pencil"
+            case .undo: return "arrow.uturn.backward"
+            }
+        }
+    }
+
+    private func isSwipeNodeDisabled(_ node: TspNode) -> Bool {
+        let disabled = node.props["disabled"]
+        return disabled?.boolValue == true || disabled?.stringValue != nil
+    }
+
     /// The `<booldeck>` stack: the top card (`omp.swipe.card`) centered with its media edge to edge
     /// over its copy; the card under it, leaving cards and the stamps only matter mid-drag, which
     /// cterm leaves to the buttons and keys.
@@ -834,12 +866,48 @@ extension TspSurfaceView {
         for card in shown {
             let face = card.role == "omp.swipe.card"
                 ? buildSwipeCard(card, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
-                : buildStack(card, orientation: .vertical, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+                : buildSwipeDone(card, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
             let centered = askCentered(face, maxWidth: 420)
             stack.addArrangedSubview(centered)
             centered.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         return askPadded(stack, NSEdgeInsets(top: 4, left: 0, bottom: 8, right: 0))
+    }
+
+    private func buildSwipeDone(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        let content = askChildStack(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 6)
+        let card = askPadded(content, NSEdgeInsets(top: 16, left: 18, bottom: 16, right: 18))
+        card.wantsLayer = true
+        card.layer?.masksToBounds = true
+        card.layer?.cornerRadius = 18
+        card.layer?.backgroundColor = NSColor(white: 0.11, alpha: 1).cgColor
+        card.layer?.borderWidth = 1
+        card.layer?.borderColor = TspAskStyle.hairline.cgColor
+        return card
+    }
+
+    /// The progress dots under a `<booldeck>`: either a single text run or a row of clickable pips,
+    /// kept compact and centered so Auto Layout never stretches the first dot across the row.
+    private func buildSwipePips(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        if node.kind == "text" {
+            let label = askLabel(node, doc: doc, sans: sans, size: 10, weight: .regular, color: TspPalette.dim, wraps: false)
+            return askCentered(label)
+        }
+        let children = askVisibleChildren(node, doc: doc)
+        guard !children.isEmpty else { return askEmpty() }
+        let row = NSStackView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = max(gapPoints(node.props["gap"]?.stringValue), 6)
+        row.setHuggingPriority(.required, for: .horizontal)
+        for child in children {
+            let view = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            view.setContentHuggingPriority(.required, for: .horizontal)
+            view.setContentCompressionResistancePriority(.required, for: .horizontal)
+            row.addArrangedSubview(view)
+        }
+        return askCentered(row)
     }
 
     private func buildSwipeCard(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
@@ -875,35 +943,91 @@ extension TspSurfaceView {
         return card
     }
 
-    /// The deck's buttons as a list of worded answers (answers first, Back last) in place of omp's
-    /// round ↺ ✕ ✎ ♥ glyphs: cterm cannot drag a card, so each choice has to say what it does.
+    /// The deck's controls in two tiers: primary verdict buttons side-by-side (`no ←` on the left,
+    /// `yes →` on the right) above a compact strip of secondary controls (`Back ↓`, `Note ↑`, `Skip s`).
+    /// On the done screen (where both primary buttons are disabled), only enabled secondary buttons show.
     private func buildSwipeChoices(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
-        let order = ["yes", "no", "skip", "note", "undo"]
-        func rank(_ button: TspNode) -> Int {
-            order.firstIndex { button.id.hasSuffix("/\($0)") || button.id.hasSuffix(".\($0)") } ?? order.count
+        let children = askVisibleChildren(node, doc: doc)
+        let primaryOrder: [SwipeActionKind] = [.no, .yes]
+        let secondaryOrder: [SwipeActionKind] = [.undo, .note, .skip]
+
+        let primary = primaryOrder.compactMap { kind in
+            children.first { SwipeActionKind(node: $0) == kind }
         }
-        let buttons = askVisibleChildren(node, doc: doc).enumerated()
-            .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
-            .map(\.element)
-        let stack = askVerticalStack(spacing: 6)
-        for button in buttons {
-            let view = buildView(for: button, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-            stack.addArrangedSubview(view)
-            view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        let knownIds = Set(primary.map(\.id))
+        let secondary = secondaryOrder.compactMap { kind in
+            children.first { SwipeActionKind(node: $0) == kind }
+        } + children.filter { !knownIds.contains($0.id) && SwipeActionKind(node: $0) == nil }
+
+        let allPrimaryDisabled = !primary.isEmpty && primary.allSatisfy(isSwipeNodeDisabled)
+        let stack = askVerticalStack(spacing: 8)
+
+        if !primary.isEmpty && !allPrimaryDisabled {
+            let row = NSStackView()
+            row.translatesAutoresizingMaskIntoConstraints = false
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.distribution = .fillEqually
+            row.spacing = 10
+            for button in primary {
+                let view = buildView(for: button, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+                row.addArrangedSubview(view)
+            }
+            let centered = askCentered(row, maxWidth: 420)
+            stack.addArrangedSubview(centered)
+            centered.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
-        return askCentered(stack, maxWidth: 420)
+
+        let shownSecondary = allPrimaryDisabled
+            ? secondary.filter { !isSwipeNodeDisabled($0) }
+            : secondary
+        if !shownSecondary.isEmpty {
+            let row = NSStackView()
+            row.translatesAutoresizingMaskIntoConstraints = false
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 8
+            row.setHuggingPriority(.required, for: .horizontal)
+            for button in shownSecondary {
+                let view = buildView(for: button, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+                view.setContentHuggingPriority(.required, for: .horizontal)
+                view.setContentCompressionResistancePriority(.required, for: .horizontal)
+                row.addArrangedSubview(view)
+            }
+            let centered = askCentered(row)
+            stack.addArrangedSubview(centered)
+            centered.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+
+        return stack
     }
 
-    /// A deck button's words: omp titles each `<answer>  <key>` with the deck's own yes/no labels
-    /// ("Remove  →"); nil off the deck.
-    func swipeChoice(_ node: TspNode, doc: TspDocument) -> (label: String, key: String?)? {
-        guard node.parentId.flatMap({ doc.node($0) })?.role == "omp.swipe.buttons",
-              let title = node.props["title"]?.stringValue else { return nil }
+    private func rawSwipeTitleParts(_ node: TspNode) -> (label: String, key: String?)? {
+        guard let title = node.props["title"]?.stringValue else { return nil }
         let parts = title.components(separatedBy: "  ")
         let label = parts[0].trimmingCharacters(in: .whitespaces)
         guard !label.isEmpty else { return nil }
         let key = parts.dropFirst().joined(separator: "  ").trimmingCharacters(in: .whitespaces)
         return (label, key.isEmpty ? nil : key)
+    }
+
+    /// A deck button's words: omp titles each `<answer>  <key>` with the deck's own yes/no labels
+    /// ("Remove  →"); nil off the deck. When `no` is relabeled "Skip", disambiguate the omit button
+    /// to "Pass" so the two actions never share an identical label.
+    func swipeChoice(_ node: TspNode, doc: TspDocument) -> (label: String, key: String?)? {
+        guard let parent = node.parentId.flatMap({ doc.node($0) }),
+              parent.role == "omp.swipe.buttons",
+              let parsed = rawSwipeTitleParts(node) else { return nil }
+        if SwipeActionKind(node: node) == .skip {
+            let primaryLabels = parent.children
+                .compactMap { doc.node($0) }
+                .filter { SwipeActionKind(node: $0)?.isPrimary == true }
+                .compactMap { rawSwipeTitleParts($0)?.label.lowercased() }
+            if primaryLabels.contains(parsed.label.lowercased()) {
+                return ("Pass", parsed.key)
+            }
+        }
+        return parsed
     }
 
     // MARK: Buttons
@@ -939,21 +1063,37 @@ extension TspSurfaceView {
         let variant = node.props["variant"]?.stringValue
         let isPill = role == "omp.ask.pill" || role == "omp.ask.pill.more"
         let isDeckChoice = parentRole == "omp.swipe.buttons"
+        let deckKind = isDeckChoice ? SwipeActionKind(node: node) : nil
+        let isDeckPrimary = deckKind?.isPrimary == true
+        let isDeckSecondary = isDeckChoice && !isDeckPrimary
         let isPrimary = !isPill && (variant == "primary" || (tone == "accent" && !isDeckChoice))
         let isDanger = variant == "danger" || (tone == "error" && !isDeckChoice)
         // The ask's Hide steps back from the answer actions.
         let isQuiet = variant == "quiet" || variant == "bare"
             || (node.id.hasSuffix("/hide") && isInOmpSheet(node, doc: doc))
         let isOn = node.props["on"]?.boolValue == true
-        let isSmall = node.props["size"]?.stringValue == "sm" || isPill
+        let isSmall = node.props["size"]?.stringValue == "sm" || isPill || isDeckSecondary
 
         let ink: NSColor
+        var iconTint: NSColor?
         let fill: NSColor
+        var borderColor: NSColor?
         if isPill {
             ink = isOn ? TspPalette.fg : (role == "omp.ask.pill.more" ? TspPalette.muted : TspAskStyle.secondaryText)
             fill = isOn ? TspAskStyle.fillStrong : .clear
-        } else if isDeckChoice {
+        } else if deckKind == .yes {
             ink = TspPalette.fg
+            iconTint = TspPalette.success
+            fill = TspPalette.success.withAlphaComponent(0.14)
+            borderColor = TspPalette.success.withAlphaComponent(0.32)
+        } else if deckKind == .no {
+            ink = TspPalette.fg
+            iconTint = TspPalette.error
+            fill = TspPalette.error.withAlphaComponent(0.12)
+            borderColor = TspPalette.error.withAlphaComponent(0.28)
+        } else if isDeckSecondary {
+            ink = TspAskStyle.secondaryText
+            iconTint = TspPalette.muted
             fill = TspAskStyle.fill
         } else if isPrimary {
             ink = TspAskStyle.primaryInk
@@ -974,14 +1114,18 @@ extension TspSurfaceView {
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 6
-        row.setHuggingPriority(isDeckChoice ? .defaultLow : .required, for: .horizontal)
-        let fontSize: CGFloat = isSmall ? 12.5 : 13
-        if let icon, !isPill, let symbol = TspPalette.symbolName(forIcon: icon),
-           let image = NSImage(systemSymbolName: symbol, accessibilityDescription: icon) {
-            let view = TspAlignedIconView(image: image.withSymbolConfiguration(.init(pointSize: fontSize - 1, weight: .medium)) ?? image)
+        row.setHuggingPriority(isDeckPrimary ? .defaultLow : .required, for: .horizontal)
+        let fontSize: CGFloat = isDeckPrimary ? 13.5 : (isSmall ? 12.5 : 13)
+        let resolvedSymbol: String? = deckKind?.symbolName
+            ?? (!isPill ? icon.flatMap { TspPalette.symbolName(forIcon: $0) } : nil)
+        if let symbol = resolvedSymbol,
+           let image = NSImage(systemSymbolName: symbol, accessibilityDescription: icon ?? symbol) {
+            let weight: NSFont.Weight = isDeckPrimary ? .semibold : .medium
+            let view = TspAlignedIconView(image: image.withSymbolConfiguration(.init(pointSize: fontSize - 1, weight: weight)) ?? image)
             view.verticalNudge = 0
             view.translatesAutoresizingMaskIntoConstraints = false
-            view.contentTintColor = ink
+            view.contentTintColor = iconTint ?? ink
+            view.setContentHuggingPriority(.required, for: .horizontal)
             view.setContentCompressionResistancePriority(.required, for: .horizontal)
             row.addArrangedSubview(view)
         }
@@ -990,24 +1134,36 @@ extension TspSurfaceView {
             restyled.addAttribute(.foregroundColor, value: ink, range: NSRange(location: 0, length: restyled.length))
             let field = makeLabel(restyled, selectable: false, wraps: false)
             field.setContentCompressionResistancePriority(isPill ? .init(200) : .required, for: .horizontal)
-            // A deck answer reads on the left of its row, its key hint on the right.
-            if isDeckChoice { field.setContentHuggingPriority(.defaultLow, for: .horizontal) }
-            row.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: field))
+            // A primary deck answer reads on the left of its plate, its arrow key hint on the right.
+            let labelView = TspLabelAlignment.inkCenteredWrapper(for: field)
+            if isDeckPrimary {
+                field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                labelView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            }
+            row.addArrangedSubview(labelView)
         }
-        trailing.forEach { row.addArrangedSubview($0) }
+        for item in trailing {
+            item.setContentHuggingPriority(.required, for: .horizontal)
+            item.setContentCompressionResistancePriority(.required, for: .horizontal)
+            row.addArrangedSubview(item)
+        }
 
         let plate = FlippedView()
         plate.translatesAutoresizingMaskIntoConstraints = false
         plate.wantsLayer = true
         plate.layer?.backgroundColor = fill.cgColor
+        if let borderColor {
+            plate.layer?.borderWidth = 1
+            plate.layer?.borderColor = borderColor.cgColor
+        }
         plate.addSubview(row)
         // omp sends `disabled` as a reason string ("This is the first card") as well as a bool.
         let disabled = node.props["disabled"]
         plate.alphaValue = disabled?.boolValue == true || disabled?.stringValue != nil ? 0.4 : 1
-        plate.setContentHuggingPriority(isDeckChoice ? .defaultLow : .required, for: .horizontal)
-        let height: CGFloat = isDeckChoice ? 32 : (isSmall ? 24 : 28)
-        let hPad: CGFloat = isDeckChoice ? 12 : (isSmall ? 9 : 10)
-        plate.layer?.cornerRadius = isPill ? 6 : 8
+        plate.setContentHuggingPriority(isDeckPrimary ? .defaultLow : .required, for: .horizontal)
+        let height: CGFloat = isDeckPrimary ? 36 : (isDeckSecondary ? 28 : (isSmall ? 24 : 28))
+        let hPad: CGFloat = isDeckPrimary ? 14 : (isDeckSecondary ? 10 : (isSmall ? 9 : 10))
+        plate.layer?.cornerRadius = isPill ? 6 : (isDeckPrimary ? 10 : 8)
         NSLayoutConstraint.activate([
             plate.heightAnchor.constraint(equalToConstant: height),
             row.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: hPad),
