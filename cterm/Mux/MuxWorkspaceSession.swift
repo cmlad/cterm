@@ -106,9 +106,9 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         muxClient.reattach()
     }
 
-    func formattedWindowTitle(_ title: String) -> String {
-        guard let remoteHost else { return title }
-        return "[\(remoteHost)] \(title)"
+    func formattedWindowTitle(_ title: String, isQuickOmp: Bool = false) -> String {
+        let hostLabel = isQuickOmp ? "quick" : (remoteHost ?? "local")
+        return "\(hostLabel) — \(title)"
     }
 
     var hasPendingStructuralCommit: Bool { pendingStructuralCommit != nil || pendingCommitRetry != nil }

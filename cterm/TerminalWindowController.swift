@@ -250,6 +250,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     private let tabBarAccessory: TabBarAccessoryViewController
     private let topSeparator: NSView
 
+    private func formattedWindowTitle(_ title: String) -> String {
+        session.formattedWindowTitle(title, isQuickOmp: isQuickOmp)
+    }
+
     func refreshServerLabel() {
         let serverLabel = session.serverLabel
         tabBarView.serverName = serverLabel?.text
@@ -396,7 +400,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             window = terminalWindow
         }
         window.appearance = NSAppearance(named: .darkAqua)
-        window.title = initialTab.title
+        window.title = session.formattedWindowTitle(initialTab.title, isQuickOmp: isQuickOmp)
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.backgroundColor = .black
@@ -996,7 +1000,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 let trimmed = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 tab.customTitle = trimmed.isEmpty ? nil : trimmed
                 if !self.tabs.isEmpty, self.selectedTab === tab {
-                    self.window?.title = self.session.formattedWindowTitle(tab.title)
+                    self.window?.title = self.formattedWindowTitle(tab.title)
                 }
                 self.refreshTabBar()
                 self.publishLayout()
@@ -1061,7 +1065,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                     self.window?.makeFirstResponder(surface)
                     self.synchronizeSurfaceState()
                     tab.paneTree.updateDimming(activeLeaf: surface, enabled: true)
-                    self.window?.title = self.session.formattedWindowTitle(tab.title)
+                    self.window?.title = self.formattedWindowTitle(tab.title)
                     self.refreshTabBar()
                     self.publishLayout()
                 }
@@ -1187,7 +1191,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                     self.window?.makeFirstResponder(newSurface)
                     self.synchronizeSurfaceState()
                     tab.paneTree.updateDimming(activeLeaf: newSurface, enabled: true)
-                    self.window?.title = self.session.formattedWindowTitle(tab.title)
+                    self.window?.title = self.formattedWindowTitle(tab.title)
                     self.refreshTabBar()
                     self.publishLayout()
                     self.orderWindowRespectingNoActivate(activateApp: true)
@@ -1279,7 +1283,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         let tab = selectedTab
         let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         tab.customTitle = trimmed.isEmpty ? nil : trimmed
-        window?.title = session.formattedWindowTitle(tab.title)
+        window?.title = formattedWindowTitle(tab.title)
         refreshTabBar()
         publishLayout()
     }
@@ -1339,7 +1343,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         lastActiveTab = nil
 
         refreshTabBar()
-        window?.title = session.formattedWindowTitle("Disconnected")
+        window?.title = formattedWindowTitle("Disconnected")
 
         displacedView?.removeFromSuperview()
         let view = DisplacedSessionView(message: message, onReattach: onReattach)
@@ -1583,7 +1587,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 }
                 synchronizeSurfaceState()
             }
-            window?.title = session.formattedWindowTitle(nextSelectedTab.title)
+            window?.title = formattedWindowTitle(nextSelectedTab.title)
             refreshTabBar()
             refreshPaneAttentionDots()
         }
@@ -1678,7 +1682,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
                 window?.makeFirstResponder(nextFocus)
                 synchronizeSurfaceState()
                 tab.paneTree.updateDimming(activeLeaf: nextFocus, enabled: true)
-                window?.title = session.formattedWindowTitle(tab.title)
+                window?.title = formattedWindowTitle(tab.title)
             }
         }
         refreshTabBar()
@@ -1694,7 +1698,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         if isMountingTab { return }
         tab.paneTree.updateDimming(activeLeaf: surface, enabled: true)
         if tabIdx == selectedTabIndex {
-            window?.title = session.formattedWindowTitle(tab.title)
+            window?.title = formattedWindowTitle(tab.title)
         }
         refreshTabBar()
         scheduleFocusDwellIfNeeded(for: surface)
@@ -1709,7 +1713,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         guard tab.focusedSurface === surface else { return }
         tab.autoTitle = surface.displayTitle
         if tabIdx == selectedTabIndex {
-            window?.title = session.formattedWindowTitle(tab.title)
+            window?.title = formattedWindowTitle(tab.title)
         }
         refreshTabBar()
     }
@@ -2309,7 +2313,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             invalidateCursorRects(for: previousTab, in: window)
             invalidateCursorRects(for: tab, in: window)
         }
-        window?.title = session.formattedWindowTitle(tab.title)
+        window?.title = formattedWindowTitle(tab.title)
         refreshTabBar()
         refreshPaneAttentionDots()
         if !tabs.isEmpty, let focused = selectedTab.focusedSurface {

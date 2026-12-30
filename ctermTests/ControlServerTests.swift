@@ -351,6 +351,7 @@ final class ControlServerTests: XCTestCase {
         let afterState = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "state"])
         let afterWin = try XCTUnwrap((afterState["windows"] as? [[String: Any]])?.first)
         XCTAssertEqual(afterWin["is_key"] as? Bool, false, "--no-activate window must not steal desktop focus")
+        XCTAssertEqual(afterWin["title"] as? String, "local — E2E Custom")
 
         let winPng = shotsDir.appendingPathComponent("e2e-window.png").path
         let tspPng = shotsDir.appendingPathComponent("e2e-tsp.png").path
@@ -629,6 +630,7 @@ final class ControlServerTests: XCTestCase {
         try act(first, ["cmd": "action", "name": "toggle_quick_omp"])
         let created = try XCTUnwrap(try quickWindow(first), "toggle_quick_omp created no quick window")
         XCTAssertEqual(created.window["is_visible"] as? Bool, true)
+        XCTAssertTrue((created.window["title"] as? String)?.hasPrefix("quick — ") == true, "quick window title: \(created.window["title"] ?? "nil")")
         let originalPanes = paneIDs(created.window)
         XCTAssertEqual(originalPanes.count, 1)
 
@@ -743,11 +745,11 @@ final class ControlServerTests: XCTestCase {
                   let windows = state["windows"] as? [[String: Any]] else { return nil }
             return windows.first { window in
                 let panes = ((window["tabs"] as? [[String: Any]]) ?? []).flatMap { ($0["panes"] as? [[String: Any]]) ?? [] }
-                return (window["title"] as? String)?.hasPrefix("[peerbox]") == true
+                return (window["title"] as? String)?.hasPrefix("peerbox — ") == true
                     && !panes.isEmpty && panes.allSatisfy { $0["is_mux_ready"] as? Bool == true }
             }?["index"] as? Int
         }
-        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 10.0) { peerWindow() != nil }, "no ready [peerbox] window")
+        XCTAssertTrue(Self.waitForCondition(timeoutSeconds: 10.0) { peerWindow() != nil }, "no ready peerbox window")
         let args = try String(contentsOfFile: argsPath, encoding: .utf8).split(separator: "\n").map(String.init)
         XCTAssertEqual(Array(args.prefix(1)), ["--state-dir"])
         XCTAssertEqual(Array(args.dropFirst(2)), ["dial", "--addr", "192.0.2.7:4242", peerID])
