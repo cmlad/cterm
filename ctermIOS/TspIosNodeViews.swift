@@ -312,7 +312,7 @@ struct TspIosNodeView: View {
 
         case "row":
             let spacing = Self.gapPoints(node.props["gap"]?.stringValue)
-            let isJustifyEnd = node.props["justify"]?.stringValue == "end"
+            let isJustifyEnd = node.role != "omp.user.badges" && node.props["justify"]?.stringValue == "end"
             let isWrap = node.props["wrap"]?.boolValue == true
             let alignment: VerticalAlignment = switch node.props["align"]?.stringValue {
             case "start": .top

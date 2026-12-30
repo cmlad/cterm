@@ -358,7 +358,8 @@ extension TspSurfaceView {
                 }
             }
         }
-        if orientation == .horizontal && node.props["justify"]?.stringValue == "end" {
+        let isUserBadges = orientation == .horizontal && node.role == "omp.user.badges"
+        if orientation == .horizontal && !isUserBadges && node.props["justify"]?.stringValue == "end" {
             // `justify: end` (e.g. the background agents/jobs HUD) right-aligns the row's content.
             let leadingSpacer = NSView()
             leadingSpacer.translatesAutoresizingMaskIntoConstraints = false
@@ -369,8 +370,8 @@ extension TspSurfaceView {
             zeroH.isActive = true
             stack.insertArrangedSubview(leadingSpacer, at: 0)
         }
-        if orientation == .horizontal && node.role == "omp.composer.chips" {
-            // Keep fixed-size attachment chips cleanly left-aligned instead of stretching the first chip.
+        if orientation == .horizontal && (node.role == "omp.composer.chips" || isUserBadges) {
+            // Keep fixed-size attachment chips and user reaction/status badges left-aligned instead of stretching.
             let trailingSpacer = NSView()
             trailingSpacer.translatesAutoresizingMaskIntoConstraints = false
             trailingSpacer.setContentHuggingPriority(.init(1), for: .horizontal)

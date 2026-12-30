@@ -1832,6 +1832,73 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertEqual(rPillRect.maxY, rBodyRect.maxY + 1, accuracy: 2.0, "Response hover pill must sit at top-right of response")
     }
 
+    /// Agent reactions and badges (`omp.user.badges`) inside user prompt cards must left-align
+    /// with the prompt text (never pushed to the far right or stretched across the card), even
+    /// when `omp` sends `justify: "end"`.
+    func testUserReactionBadgesLeftAligned() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:react","mode":"inline","title":"Reactions","font":"sans"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:react","s":1,"ops":[
+          ["add","main","s:react",null,{"id":"main","k":"col","c":[
+            {"id":"u1","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"u1/m","k":"md","p":{"text":"ok makes sense"}},
+              {"id":"u1/badges","k":"row","p":{"gap":"xs","justify":"end","role":"omp.user.badges"},"c":[
+                {"id":"u1/badges/0","k":"badge","p":{"text":"👍","role":"omp.reaction"}}
+              ]}
+            ]},
+            {"id":"u2","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"u2/m","k":"md","p":{"text":"also ship the iOS fix"}},
+              {"id":"u2/badges","k":"row","p":{"gap":"xs","justify":"end","role":"omp.user.badges"},"c":[
+                {"id":"u2/badges/0","k":"badge","p":{"text":"steered","tone":"accent","title":"Delivered into the response that was streaming"}},
+                {"id":"u2/badges/1","k":"badge","p":{"text":"👍","role":"omp.reaction"}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 640, height: 220, contentView: view)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        try renderAndAudit(name: "tsp_user_reaction_badges", view: view, window: window)
+
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == "tsp:\(id)" { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        func winRect(_ v: NSView) -> NSRect { v.convert(v.bounds, to: nil) }
+
+        let u1Body = try XCTUnwrap(find("u1/m", in: view))
+        let u1Badges = try XCTUnwrap(find("u1/badges", in: view))
+        let u1Thumb = try XCTUnwrap(find("u1/badges/0", in: view))
+        let u1BodyRect = winRect(u1Body)
+        let u1BadgesRect = winRect(u1Badges)
+        let u1ThumbRect = winRect(u1Thumb)
+        XCTAssertEqual(u1ThumbRect.minX, u1BadgesRect.minX, accuracy: 0.5, "Single reaction badge must sit at the leading edge of omp.user.badges")
+        XCTAssertEqual(u1ThumbRect.minX, u1BodyRect.minX + 2, accuracy: 1.0, "Single reaction badge must left-align with prompt text ink")
+        XCTAssertLessThan(u1ThumbRect.width, 60, "Reaction badge must keep intrinsic pill width and not stretch")
+
+        let u2Body = try XCTUnwrap(find("u2/m", in: view))
+        let u2Badges = try XCTUnwrap(find("u2/badges", in: view))
+        let u2Steered = try XCTUnwrap(find("u2/badges/0", in: view))
+        let u2Thumb = try XCTUnwrap(find("u2/badges/1", in: view))
+        let u2BodyRect = winRect(u2Body)
+        let u2BadgesRect = winRect(u2Badges)
+        let u2SteeredRect = winRect(u2Steered)
+        let u2ThumbRect = winRect(u2Thumb)
+        XCTAssertEqual(u2SteeredRect.minX, u2BadgesRect.minX, accuracy: 0.5, "First badge must sit at the leading edge of omp.user.badges")
+        XCTAssertEqual(u2SteeredRect.minX, u2BodyRect.minX + 2, accuracy: 1.0, "First badge must left-align with prompt text ink")
+        XCTAssertEqual(u2ThumbRect.minX - u2SteeredRect.maxX, 4, accuracy: 2.0, "Second badge must sit right after first badge")
+        XCTAssertLessThan(u2ThumbRect.maxX, u2BodyRect.midX, "Multiple badges must stay on the left half of the card")
+    }
+
     /// A freshly submitted prompt sits at the bottom of `main` right above the dock's working row.
     func testSubmittedPromptToWorkingRowGap() throws {
         let session = TspSession(role: .authoritative) { _ in }
