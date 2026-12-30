@@ -12,8 +12,17 @@ final class TspIosWidgetState {
     var jsonFolds: [String: [String: Bool]] = [:]
     var phaseFolds: [String: Bool] = [:]
     var thinkingStepOpen: [String: Bool] = [:]
+    struct PasteEditorRequest: Identifiable, Equatable {
+        let id: String
+        let nodeID: String
+        let surfaceID: String
+        let title: String
+        let text: String
+    }
+
     var expandedMarkText: String?
     var selectableTextSheet: String?
+    var pasteEditorRequest: PasteEditorRequest?
     var copiedFeedbackText: String?
 
     private var copiedTask: Task<Void, Never>?
@@ -36,6 +45,7 @@ final class TspIosWidgetState {
 struct TspIosMarkdownView: View {
     let text: String
     var marks: [TspValue] = []
+    var links: [TspValue] = []
     var cwd: String? = nil
     var nodeID: String = ""
     var surfaceID: String = ""
@@ -48,11 +58,15 @@ struct TspIosMarkdownView: View {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let linkSchemes = Set(
+            links.compactMap { $0.stringValue?.lowercased() }.filter { !$0.isEmpty }
+        )
         let context = TspTextFormatter.MarkdownContext(
             marks: marks,
             cwd: cwd,
             nodeId: nodeID,
-            surfaceId: surfaceID.isEmpty ? nil : surfaceID
+            surfaceId: surfaceID.isEmpty ? nil : surfaceID,
+            linkSchemes: linkSchemes
         )
         TspIosMarkdownContentView(
             text: prepared,
@@ -683,6 +697,12 @@ struct TspIosMarkdownContentView: View {
                    let expansion = context.marks[markIdx]["expansion"]?.stringValue {
                     widgetState?.expandedMarkText = expansion
                 }
+            case "link":
+                if let href = query["href"], !href.isEmpty,
+                   let nodeId = query["node"], !nodeId.isEmpty,
+                   let surfaceId, let session {
+                    session.sendAction(surfaceId: surfaceId, nodeId: nodeId, rawAction: "link=\(href)")
+                }
             default:
                 break
             }
@@ -903,8 +923,8 @@ enum TspIosMarkdownCache {
         for text: String,
         context: TspTextFormatter.MarkdownContext
     ) -> [TspTextFormatter.MarkdownBlock] {
-        // Skip caching when marks are attached (marks carry per-node references); cache all standard markdown.
-        let cacheable = context.marks.isEmpty && text.utf8.count <= 65_536
+        // Skip caching when marks or custom link schemes are attached (they carry per-node references).
+        let cacheable = context.marks.isEmpty && context.linkSchemes.isEmpty && text.utf8.count <= 65_536
         let key: NSString? = cacheable ? "\(context.cwd ?? "")\u{1}\(text)" as NSString : nil
         if let key, let hit = blocksCache.object(forKey: key) {
             return hit.blocks
@@ -925,7 +945,7 @@ enum TspIosMarkdownCache {
         context: TspTextFormatter.MarkdownContext,
         restyleForThinking: (NSAttributedString) -> NSAttributedString
     ) -> NSAttributedString {
-        let cacheable = context.marks.isEmpty && prose.utf8.count <= 65_536
+        let cacheable = context.marks.isEmpty && context.linkSchemes.isEmpty && prose.utf8.count <= 65_536
         let key: NSString? = cacheable
             ? "\(list.hashValue)\u{1}\(thinking ? 1 : 0)\u{1}\(context.cwd ?? "")\u{1}\(prose)" as NSString
             : nil

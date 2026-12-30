@@ -192,6 +192,7 @@ enum TspIosPalette {
             var isItalic = false
             var isMono = false
             var isIcon = false
+            var isStrike = false
             for tok in tokens {
                 if tok.hasSuffix("Bg") { continue }
                 if let c = tokenColor(tok) { fgColor = c }
@@ -200,6 +201,7 @@ enum TspIosPalette {
                 case "em": isItalic = true
                 case "code", "mono", "key", "path": isMono = true
                 case "icon": isIcon = true; isMono = true
+                case "strike": isStrike = true
                 default: break
                 }
             }
@@ -216,7 +218,11 @@ enum TspIosPalette {
             if isIcon && hasContent && !rendered.hasPrefix(" ") {
                 rendered = " " + rendered
             }
-            result = result + richText(rendered, font: font, color: fgColor)
+            var piece = richText(rendered, font: font, color: fgColor)
+            if isStrike {
+                piece = piece.strikethrough(true, color: fgColor)
+            }
+            result = result + piece
             hasContent = true
         }
         return result

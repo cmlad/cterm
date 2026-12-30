@@ -573,15 +573,17 @@ struct TspIosHudActivityView: View {
         let hasStatus = children.contains { $0.role == "omp.hud.status" }
 
         if !children.isEmpty {
-            HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
                 if !hasStatus {
                     Spacer(minLength: 0)
                 }
                 ForEach(children, id: \.id) { child in
                     if child.kind == "checklist" || child.role == "omp.hud.todo" {
                         TspIosHudTodoPillView(node: child, document: document, surfaceID: surfaceID, session: session, widgetState: widgetState)
+                            .layoutPriority(1)
                     } else if child.role == "omp.hud.seg" {
                         TspIosHudSegView(node: child, document: document, surfaceID: surfaceID, session: session)
+                            .layoutPriority(1)
                     } else {
                         TspIosNodeView(
                             nodeID: child.id,
@@ -592,6 +594,7 @@ struct TspIosHudActivityView: View {
                             isBusy: isBusy,
                             widgetState: widgetState
                         )
+                        .layoutPriority(child.role == "omp.hud.status" || child.role == "omp.working" ? -1 : 0)
                     }
                 }
             }
@@ -1069,43 +1072,143 @@ struct TspIosToolView: View {
     }
 }
 
-// MARK: - Charts (`chart`: `spark` and `heatmap`) & Usage Overlay (`omp.usage.*`)
+// MARK: - Charts (`chart`: `spark`, `bars`, `heatmap`, `scatter`) & Usage Overlay (`omp.usage.*`)
+
+struct TspIosChartMarkItem: Identifiable {
+    let id: Int
+    let value: Double
+    let color: Color
+    let title: String?
+}
 
 struct TspIosChartView: View {
     let node: TspNode
+    var surfaceID: String = ""
+    var session: TspSession? = nil
 
     var body: some View {
         let kind = node.props["kind"]?.stringValue ?? ""
         let token = node.props["token"]?.stringValue ?? "accent"
         let tint = TspIosPalette.color(forTone: token)
+        let marks: [TspIosChartMarkItem] = (node.props["marks"]?.arrayValue ?? []).enumerated().compactMap { idx, entry in
+            guard let value = entry["value"]?.numberValue else { return nil }
+            let tone = entry["tone"]?.stringValue ?? "muted"
+            return TspIosChartMarkItem(
+                id: idx,
+                value: value,
+                color: TspIosPalette.color(forTone: tone),
+                title: entry["title"]?.stringValue
+            )
+        }
+        let minVal = node.props["min"]?.numberValue
+        let maxVal = node.props["max"]?.numberValue
 
-        switch kind {
-        case "spark":
-            let series = node.props["series"]?.arrayValue ?? []
-            let values = series.map { $0["value"]?.numberValue ?? 0 }
-            let titles = series.map { $0["title"]?.stringValue }
-            TspIosSparkChartView(values: values, titles: titles, tint: tint)
+        VStack(alignment: .leading, spacing: 4) {
+            switch kind {
+            case "spark":
+                let series = node.props["series"]?.arrayValue ?? []
+                let values = series.map { $0["value"]?.numberValue ?? 0 }
+                let titles = series.map { $0["title"]?.stringValue }
+                let tones: [Color?] = series.map { entry in
+                    entry["tone"]?.stringValue.map { TspIosPalette.color(forTone: $0) }
+                }
+                TspIosSparkChartView(
+                    values: values,
+                    titles: titles,
+                    tones: tones,
+                    marks: marks,
+                    minValue: minVal,
+                    maxValue: maxVal,
+                    tint: tint
+                )
 
-        case "heatmap":
-            let rawCells = node.props["cells"]?.arrayValue ?? []
-            let cells: [[Double?]] = rawCells.map { row in
-                (row.arrayValue ?? []).map { cell in
-                    if case .null = cell { return nil }
-                    return cell.numberValue
+            case "bars":
+                let series = node.props["series"]?.arrayValue ?? []
+                let bars: [TspIosBarsChartView.Bar] = series.enumerated().map { idx, entry in
+                    TspIosBarsChartView.Bar(
+                        id: idx,
+                        label: entry["label"]?.stringValue,
+                        value: entry["value"]?.numberValue ?? 0,
+                        title: entry["title"]?.stringValue,
+                        color: entry["tone"]?.stringValue.map { TspIosPalette.color(forTone: $0) }
+                    )
+                }
+                let sizeStr = node.props["size"]?.stringValue ?? "md"
+                let plotH: CGFloat = sizeStr == "sm" ? 56 : (sizeStr == "lg" ? 128 : 88)
+                TspIosBarsChartView(
+                    bars: bars,
+                    marks: marks,
+                    minValue: minVal,
+                    maxValue: maxVal,
+                    tint: tint,
+                    plotHeight: plotH
+                )
+
+            case "heatmap":
+                let rawCells = node.props["cells"]?.arrayValue ?? []
+                let cells: [[Double?]] = rawCells.map { row in
+                    (row.arrayValue ?? []).map { cell in
+                        if case .null = cell { return nil }
+                        return cell.numberValue
+                    }
+                }
+                let rowLabels = (node.props["rows"]?.arrayValue ?? []).map { $0.stringValue ?? "" }
+                let colLabels: [(at: Int, label: String)] = (node.props["cols"]?.arrayValue ?? []).compactMap { col in
+                    guard let at = col["at"]?.intValue, let label = col["label"]?.stringValue else { return nil }
+                    return (at, label)
+                }
+                let tips: [[String?]] = (node.props["tips"]?.arrayValue ?? []).map { row in
+                    (row.arrayValue ?? []).map { $0.stringValue }
+                }
+                TspIosHeatmapChartView(cells: cells, rowLabels: rowLabels, colLabels: colLabels, tips: tips, tint: tint)
+
+            case "scatter":
+                let rawPoints = node.props["points"]?.arrayValue ?? []
+                let points: [TspIosScatterChartView.Point] = rawPoints.compactMap { entry in
+                    guard let id = entry["id"]?.stringValue,
+                          let x = entry["x"]?.numberValue,
+                          let y = entry["y"]?.numberValue else { return nil }
+                    return TspIosScatterChartView.Point(
+                        id: id,
+                        x: x,
+                        y: y,
+                        size: entry["size"]?.numberValue,
+                        label: entry["label"]?.stringValue ?? id,
+                        title: entry["title"]?.stringValue,
+                        group: entry["group"]?.stringValue
+                    )
+                }
+                let sizeStr = node.props["size"]?.stringValue
+                let preferredH: CGFloat = (sizeStr == "lg") ? 176 : 150
+                let scatterTint = node.props["token"]?.stringValue != nil ? tint : TspIosPalette.link
+                TspIosScatterChartView(
+                    points: points,
+                    selectedID: node.props["selected"]?.stringValue,
+                    xLog: node.props["xLog"]?.boolValue == true,
+                    xLabel: node.props["xLabel"]?.stringValue ?? "",
+                    yLabel: node.props["yLabel"]?.stringValue ?? "",
+                    preferredHeight: preferredH,
+                    tint: scatterTint,
+                    onSelect: { itemID in
+                        if !surfaceID.isEmpty, let session {
+                            session.sendSelect(surfaceId: surfaceID, nodeId: node.id, item: .string(itemID))
+                        }
+                    }
+                )
+
+            default:
+                EmptyView()
+            }
+
+            if let summary = node.props["summary"] {
+                if let spans = summary.arrayValue, !spans.isEmpty {
+                    TspIosPalette.styledSpansText(spans, baseSize: 11.5, baseColor: TspIosPalette.muted)
+                } else if let str = summary.stringValue, !str.isEmpty {
+                    Text(str)
+                        .font(TspIosPalette.bodyFont(size: 11.5))
+                        .foregroundStyle(TspIosPalette.muted)
                 }
             }
-            let rowLabels = (node.props["rows"]?.arrayValue ?? []).map { $0.stringValue ?? "" }
-            let colLabels: [(at: Int, label: String)] = (node.props["cols"]?.arrayValue ?? []).compactMap { col in
-                guard let at = col["at"]?.intValue, let label = col["label"]?.stringValue else { return nil }
-                return (at, label)
-            }
-            let tips: [[String?]] = (node.props["tips"]?.arrayValue ?? []).map { row in
-                (row.arrayValue ?? []).map { $0.stringValue }
-            }
-            TspIosHeatmapChartView(cells: cells, rowLabels: rowLabels, colLabels: colLabels, tips: tips, tint: tint)
-
-        default:
-            EmptyView()
         }
     }
 }
@@ -1113,11 +1216,20 @@ struct TspIosChartView: View {
 struct TspIosSparkChartView: View {
     let values: [Double]
     let titles: [String?]
+    var tones: [Color?] = []
+    var marks: [TspIosChartMarkItem] = []
+    var minValue: Double? = nil
+    var maxValue: Double? = nil
     let tint: Color
 
     @State private var selectedIdx: Int?
 
     var body: some View {
+        let lo = minValue ?? 0
+        let dataHi = max(values.max() ?? lo, marks.map(\.value).max() ?? lo)
+        let hi = max(maxValue ?? dataHi, lo + 1e-9)
+        let span = hi - lo
+
         VStack(alignment: .leading, spacing: 4) {
             if let idx = selectedIdx, idx < titles.count, let tip = titles[idx], !tip.isEmpty {
                 Text(tip)
@@ -1125,25 +1237,229 @@ struct TspIosSparkChartView: View {
                     .foregroundStyle(TspIosPalette.muted)
             }
             GeometryReader { geo in
-                let maxVal = max(values.max() ?? 1, 0.0001)
                 let count = max(1, values.count)
-                let spacing: CGFloat = 2
-                let barW = max(2, (geo.size.width - CGFloat(count - 1) * spacing) / CGFloat(count))
-                HStack(alignment: .bottom, spacing: spacing) {
-                    ForEach(Array(values.enumerated()), id: \.offset) { idx, val in
-                        let frac = max(0, min(1, val / maxVal))
-                        let isSel = selectedIdx == idx
-                        RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(isSel ? TspIosPalette.fg : tint.opacity(0.35 + 0.65 * frac))
-                            .frame(width: barW, height: max(2, geo.size.height * frac))
+                let spacing: CGFloat = geo.size.width / CGFloat(count) >= 4 ? 2 : 1
+                let barW = max(1.5, (geo.size.width - CGFloat(count - 1) * spacing) / CGFloat(count))
+                ZStack(alignment: .bottomLeading) {
+                    HStack(alignment: .bottom, spacing: spacing) {
+                        ForEach(Array(values.enumerated()), id: \.offset) { idx, val in
+                            let frac = max(0, min(1, (val - lo) / span))
+                            let isSel = selectedIdx == idx
+                            let baseColor = (idx < tones.count ? tones[idx] : nil) ?? tint
+                            RoundedRectangle(cornerRadius: min(2, barW * 0.4), style: .continuous)
+                                .fill(isSel ? TspIosPalette.fg : (frac <= 0 ? Color.white.opacity(0.08) : baseColor.opacity(0.4 + 0.6 * frac)))
+                                .frame(width: barW, height: frac > 0 ? max(2, geo.size.height * frac) : 1.5)
+                                .onTapGesture {
+                                    selectedIdx = (selectedIdx == idx) ? nil : idx
+                                }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+
+                    ForEach(marks) { mark in
+                        let frac = (mark.value - lo) / span
+                        if frac >= 0 && frac <= 1 {
+                            let y = geo.size.height * CGFloat(1 - frac)
+                            Path { p in
+                                p.move(to: CGPoint(x: 0, y: y))
+                                p.addLine(to: CGPoint(x: geo.size.width, y: y))
+                            }
+                            .stroke(mark.color.opacity(0.75), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                            .allowsHitTesting(false)
+                        }
+                    }
+                }
+            }
+            .frame(height: 54)
+        }
+    }
+}
+
+struct TspIosBarsChartView: View {
+    struct Bar: Identifiable {
+        let id: Int
+        let label: String?
+        let value: Double
+        let title: String?
+        let color: Color?
+    }
+
+    let bars: [Bar]
+    let marks: [TspIosChartMarkItem]
+    let minValue: Double?
+    let maxValue: Double?
+    let tint: Color
+    let plotHeight: CGFloat
+
+    @State private var selectedIdx: Int?
+
+    private static func formatValue(_ v: Double) -> String {
+        if v.isFinite, v.rounded() == v { return String(Int(v)) }
+        return String(format: "%.2f", v)
+    }
+
+    var body: some View {
+        let lo = minValue ?? 0
+        let dataHi = max(bars.map(\.value).max() ?? lo, marks.map(\.value).max() ?? lo)
+        let hi = max(maxValue ?? dataHi, lo + 1e-9)
+        let span = hi - lo
+        let hasLabels = bars.contains { !($0.label ?? "").isEmpty }
+
+        VStack(alignment: .leading, spacing: 4) {
+            if let idx = selectedIdx, idx < bars.count {
+                let b = bars[idx]
+                let tip = (b.title?.isEmpty == false ? b.title! : nil)
+                    ?? (b.label?.isEmpty == false ? "\(b.label!): \(Self.formatValue(b.value))" : Self.formatValue(b.value))
+                Text(tip)
+                    .font(TspIosPalette.digitFont(size: 11.5))
+                    .foregroundStyle(TspIosPalette.muted)
+            }
+
+            GeometryReader { geo in
+                let count = max(1, bars.count)
+                let gap: CGFloat = geo.size.width / CGFloat(count) >= 12 ? 4 : (geo.size.width / CGFloat(count) >= 5 ? 2 : 1)
+                let barW = max(2, (geo.size.width - CGFloat(count - 1) * gap) / CGFloat(count))
+                VStack(alignment: .leading, spacing: 0) {
+                    ZStack(alignment: .bottomLeading) {
+                        HStack(alignment: .bottom, spacing: gap) {
+                            ForEach(bars) { bar in
+                                let frac = max(0, min(1, (bar.value - lo) / span))
+                                let isSel = selectedIdx == bar.id
+                                let baseColor = bar.color ?? tint
+                                RoundedRectangle(cornerRadius: min(2.5, barW * 0.35), style: .continuous)
+                                    .fill(isSel ? TspIosPalette.fg : (frac <= 0 ? Color.white.opacity(0.08) : baseColor.opacity(0.8)))
+                                    .frame(width: barW, height: frac > 0 ? max(2, plotHeight * frac) : 1.5)
+                                    .onTapGesture {
+                                        selectedIdx = (selectedIdx == bar.id) ? nil : bar.id
+                                    }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+
+                        ForEach(marks) { mark in
+                            let frac = (mark.value - lo) / span
+                            if frac >= 0 && frac <= 1 {
+                                let y = plotHeight * CGFloat(1 - frac)
+                                Path { p in
+                                    p.move(to: CGPoint(x: 0, y: y))
+                                    p.addLine(to: CGPoint(x: geo.size.width, y: y))
+                                }
+                                .stroke(mark.color.opacity(0.78), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                                .allowsHitTesting(false)
+                            }
+                        }
+                    }
+                    .frame(height: plotHeight)
+
+                    Rectangle()
+                        .fill(TspIosPalette.borderMuted.opacity(0.6))
+                        .frame(height: 1)
+
+                    if hasLabels {
+                        HStack(spacing: gap) {
+                            ForEach(bars) { bar in
+                                Text(bar.label ?? "")
+                                    .font(TspIosPalette.monoFont(size: 9.5))
+                                    .foregroundStyle(TspIosPalette.dim)
+                                    .lineLimit(1)
+                                    .frame(width: barW, alignment: .center)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+            }
+            .frame(height: plotHeight + (hasLabels ? 18 : 2))
+        }
+    }
+}
+
+struct TspIosScatterChartView: View {
+    struct Point: Identifiable {
+        let id: String
+        let x: Double
+        let y: Double
+        let size: Double?
+        let label: String
+        let title: String?
+        let group: String?
+    }
+
+    let points: [Point]
+    let selectedID: String?
+    let xLog: Bool
+    let xLabel: String
+    let yLabel: String
+    let preferredHeight: CGFloat
+    let tint: Color
+    let onSelect: (String) -> Void
+
+    @State private var tappedTip: String?
+
+    private func tx(_ x: Double) -> Double {
+        xLog ? log10(max(x, 1e-6)) : x
+    }
+
+    var body: some View {
+        let xs = points.map { tx($0.x) }
+        let ys = points.map(\.y)
+        let xLo = xs.min() ?? 0
+        let xHi = max(xs.max() ?? 1, xLo + 1e-9)
+        let yLo = ys.min() ?? 0
+        let yHi = max(ys.max() ?? 1, yLo + 1e-9)
+
+        VStack(alignment: .leading, spacing: 4) {
+            if let tappedTip, !tappedTip.isEmpty {
+                Text(tappedTip)
+                    .font(TspIosPalette.digitFont(size: 11.5))
+                    .foregroundStyle(TspIosPalette.muted)
+            }
+            GeometryReader { geo in
+                let pad: CGFloat = 12
+                let w = max(1, geo.size.width - pad * 2)
+                let h = max(1, geo.size.height - pad * 2)
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white.opacity(0.02))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(TspIosPalette.borderMuted, lineWidth: 1)
+                        )
+                    ForEach(points) { pt in
+                        let fx = CGFloat((tx(pt.x) - xLo) / (xHi - xLo))
+                        let fy = CGFloat((pt.y - yLo) / (yHi - yLo))
+                        let px = pad + fx * w
+                        let py = pad + (1 - fy) * h
+                        let isSel = pt.id == selectedID
+                        let r: CGFloat = isSel ? 9 : 6.5
+                        Circle()
+                            .fill(isSel ? TspIosPalette.fg : tint.opacity(0.8))
+                            .frame(width: r, height: r)
+                            .position(x: px, y: py)
                             .onTapGesture {
-                                selectedIdx = (selectedIdx == idx) ? nil : idx
+                                tappedTip = pt.title ?? pt.label
+                                onSelect(pt.id)
                             }
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
             }
-            .frame(height: 54)
+            .frame(height: preferredHeight)
+
+            if !xLabel.isEmpty || !yLabel.isEmpty {
+                HStack {
+                    if !yLabel.isEmpty {
+                        Text(yLabel)
+                            .font(TspIosPalette.bodyFont(size: 10.5))
+                            .foregroundStyle(TspIosPalette.dim)
+                    }
+                    Spacer()
+                    if !xLabel.isEmpty {
+                        Text(xLabel)
+                            .font(TspIosPalette.bodyFont(size: 10.5))
+                            .foregroundStyle(TspIosPalette.dim)
+                    }
+                }
+            }
         }
     }
 }
@@ -2015,6 +2331,258 @@ struct TspIosMeterBarView: View {
                         .font(TspIosPalette.digitFont(size: 12))
                         .foregroundStyle(fill)
                         .lineLimit(1)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Composer Attachment & Editable Paste Chips (`omp.composer.chip`)
+
+struct TspIosComposerChipView: View {
+    let node: TspNode
+    let subtreeVersion: UInt64
+    let blobVersion: UInt64
+    let document: TspDocument
+    let surfaceID: String
+    let session: TspSession
+    let isBusy: Bool
+    let widgetState: TspIosWidgetState?
+
+    @State private var showLightbox = false
+
+    private var visibleChildren: [TspNode] {
+        node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
+    }
+
+    private var isPasteChip: Bool {
+        node.props["kind"]?.stringValue == "paste" || node.props["expansion"]?.stringValue != nil
+    }
+
+    var body: some View {
+        let _ = (subtreeVersion, blobVersion)
+        if isPasteChip {
+            pasteChipView
+        } else if let imageNode = visibleChildren.first(where: { $0.kind == "image" }) {
+            imageChipView(imageNode: imageNode)
+        } else {
+            TspIosNodeView(
+                nodeID: node.id,
+                subtreeVersion: node.subtreeVersion,
+                document: document,
+                surfaceID: surfaceID,
+                session: session,
+                isBusy: isBusy,
+                widgetState: widgetState
+            )
+        }
+    }
+
+    private var pasteChipView: some View {
+        let tone = node.props["tone"]?.stringValue
+        let headTitle: String = {
+            if let spans = node.props["head"]?.arrayValue, !spans.isEmpty {
+                return spans.compactMap { $0["t"]?.stringValue }.joined()
+            }
+            let s = node.props["head"]?.stringValue ?? "Paste"
+            return s.isEmpty ? "Paste" : s
+        }()
+        let bodyChildren = visibleChildren.filter {
+            TspIosNodeView.hasVisibleContent($0, in: document, inDock: true)
+        }
+        let metaText = node.props["meta"]?.textValue
+
+        let card = VStack(alignment: .leading, spacing: 4) {
+            if let headSpans = node.props["head"]?.arrayValue, !headSpans.isEmpty {
+                TspIosPalette.styledSpansText(headSpans, baseSize: 12, baseColor: TspIosPalette.fg, defaultWeight: .semibold)
+                    .lineLimit(1)
+            } else {
+                Text(headTitle)
+                    .font(TspIosPalette.bodyFont(size: 12, weight: .semibold))
+                    .foregroundStyle(TspIosPalette.fg)
+                    .lineLimit(1)
+            }
+
+            ForEach(bodyChildren, id: \.id) { child in
+                TspIosNodeView(
+                    nodeID: child.id,
+                    subtreeVersion: child.subtreeVersion,
+                    document: document,
+                    surfaceID: surfaceID,
+                    session: session,
+                    isBusy: isBusy,
+                    widgetState: widgetState
+                )
+            }
+
+            if bodyChildren.isEmpty, let metaText, !metaText.isEmpty {
+                Text(metaText)
+                    .font(TspIosPalette.bodyFont(size: 11))
+                    .foregroundStyle(TspIosPalette.muted)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(TspIosPalette.cardBackground(forTone: tone))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(TspIosPalette.cardBorder(forTone: tone), lineWidth: 1)
+        )
+
+        return Group {
+            if let expansion = node.props["expansion"]?.stringValue {
+                Button {
+                    widgetState?.pasteEditorRequest = TspIosWidgetState.PasteEditorRequest(
+                        id: "\(surfaceID):\(node.id):\(node.version)",
+                        nodeID: node.id,
+                        surfaceID: surfaceID,
+                        title: headTitle,
+                        text: expansion
+                    )
+                } label: {
+                    card.contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else if let clickAction = node.props["actions"]?["click"]?.stringValue, !clickAction.isEmpty {
+                Button {
+                    session.sendAction(surfaceId: surfaceID, nodeId: node.id, rawAction: clickAction)
+                } label: {
+                    card.contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                card
+            }
+        }
+    }
+
+    private func resolvedImage(for imageNode: TspNode) -> UIImage? {
+        if let blobID = imageNode.props["blob"]?.stringValue ?? imageNode.props["src"]?.stringValue,
+           !blobID.isEmpty,
+           let data = session.blobData(for: blobID.lowercased()) ?? session.blobData(for: blobID),
+           let image = UIImage(data: data) {
+            return image
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func imageChipView(imageNode: TspNode) -> some View {
+        let uiImage = resolvedImage(for: imageNode)
+        let textChildren = visibleChildren.filter { $0.kind != "image" }
+
+        HStack(spacing: 10) {
+            Group {
+                if let uiImage {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .onTapGesture { showLightbox = true }
+                        .fullScreenCover(isPresented: $showLightbox) {
+                            TspIosImageLightbox(image: uiImage)
+                        }
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(TspIosPalette.pillBg)
+                        Image(systemName: "photo")
+                            .font(.system(size: 16))
+                            .foregroundStyle(TspIosPalette.dim)
+                    }
+                    .frame(width: 56, height: 56)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                if let headSpans = node.props["head"]?.arrayValue, !headSpans.isEmpty {
+                    TspIosPalette.styledSpansText(headSpans, baseSize: 12.5, baseColor: TspIosPalette.accent)
+                        .lineLimit(1)
+                } else if let head = node.props["head"]?.stringValue, !head.isEmpty {
+                    Text(head)
+                        .font(TspIosPalette.bodyFont(size: 12.5, weight: .medium))
+                        .foregroundStyle(TspIosPalette.accent)
+                        .lineLimit(1)
+                }
+                ForEach(textChildren, id: \.id) { tc in
+                    let dims = TspIosNodeView.plainText(of: tc)
+                    if !dims.isEmpty {
+                        Text(dims)
+                            .font(TspIosPalette.bodyFont(size: 11.5))
+                            .foregroundStyle(TspIosPalette.muted)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(6)
+        .frame(maxWidth: 200)
+        .background(TspIosPalette.cardBg)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(TspIosPalette.border, lineWidth: 1)
+        )
+    }
+}
+
+/// Editable monospace text sheet for `omp.composer.chip` (`kind: "paste"` / `expansion`).
+struct TspIosPasteEditorSheetView: View {
+    let request: TspIosWidgetState.PasteEditorRequest
+    let onSave: (String) -> Void
+    let onCancel: () -> Void
+
+    @State private var draft: String
+
+    init(
+        request: TspIosWidgetState.PasteEditorRequest,
+        onSave: @escaping (String) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.request = request
+        self.onSave = onSave
+        self.onCancel = onCancel
+        self._draft = State(initialValue: request.text)
+    }
+
+    var body: some View {
+        let lineCount = draft.isEmpty ? 0 : draft.split(separator: "\n", omittingEmptySubsequences: false).count
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("\(lineCount) \(lineCount == 1 ? "line" : "lines") · \(draft.count) chars")
+                        .font(TspIosPalette.monoFont(size: 11.5))
+                        .foregroundStyle(TspIosPalette.muted)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(TspIosPalette.cardBg)
+                Divider().overlay(TspIosPalette.borderMuted)
+                TextEditor(text: $draft)
+                    .font(TspIosPalette.monoFont(size: 13))
+                    .foregroundStyle(TspIosPalette.fg)
+                    .scrollContentBackground(.hidden)
+                    .background(TspIosPalette.canvasBg)
+                    .padding(8)
+            }
+            .background(TspIosPalette.canvasBg)
+            .navigationTitle(request.title.isEmpty ? "Pasted Text" : request.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { onCancel() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Save") {
+                        onSave(draft)
+                    }
+                    .fontWeight(.semibold)
                 }
             }
         }

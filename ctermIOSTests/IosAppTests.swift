@@ -950,7 +950,7 @@ final class IosAppTests: XCTestCase {
         coordinator.submit()
 
         // Exhaust the retry budget without a producer echo.
-        for _ in 0..<4 {
+        for _ in 0..<7 {
             coordinator.retryPendingEdit()
         }
         let preRetryEvents = emittedEvents.count
@@ -3088,5 +3088,248 @@ extension IosAppTests {
         XCTAssertEqual(event["ev"], .string("activate"))
         XCTAssertEqual(event["id"], .string("pick"))
         XCTAssertEqual(event["item"], .string("anthropic/claude-opus-5-5"))
+    }
+
+    @MainActor
+    func testModalOverlayOutsideClickDismissalPrecedence() throws {
+        var rawPty: [Data] = []
+        let session = TspSession(role: .mirror) { rawPty.append($0) }
+        var actions: [(nodeID: String, raw: String)] = []
+        session.onMirrorInteraction = { _, _, payload in
+            if let msg = TspWire.split(Data(payload.dropFirst(6).dropLast(2))),
+               let ev = try? TspValue.parseJSON(msg.body),
+               ev["ev"]?.stringValue == "action",
+               let id = ev["id"]?.stringValue,
+               let act = ev["act"]?.stringValue {
+                let raw = ev["value"]?.stringValue.map { "\(act)=\($0)" } ?? act
+                actions.append((id, raw))
+            }
+        }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s1","mode":"inline","listen":true,"title":"omp"}"#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"s1","s":1,"ops":[
+              ["add","layer","s1",null,{"id":"layer","k":"col","c":[
+                {"id":"ov_out","k":"overlay","p":{"layer":"modal","actions":{"outside":"custom-close"}}},
+                {"id":"ov_optout","k":"overlay","p":{"layer":"modal","actions":{"outside":null}}},
+                {"id":"ov_esc","k":"overlay","p":{"layer":"modal","actions":[{"id":"dismiss","keys":["Esc"]}]}},
+                {"id":"ov_pick","k":"picker","p":{"layer":"modal","items":[]}},
+                {"id":"ov_tape","k":"overlay","p":{"role":"omp.overlay.tape","layer":"modal"}},
+                {"id":"ov_generic","k":"overlay","p":{"layer":"modal"}}
+              ]}]
+            ]}
+            """#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, transient: false
+        ))
+        let doc = try XCTUnwrap(session.activeSurface?.document)
+
+        TspIosInteractions.dismissModalOverlay(top: try XCTUnwrap(doc.node("ov_out")), surfaceID: "s1", session: session)
+        XCTAssertEqual(actions.last?.nodeID, "ov_out")
+        XCTAssertEqual(actions.last?.raw, "custom-close")
+
+        let countBeforeOptOut = actions.count
+        let rawBeforeOptOut = rawPty.count
+        TspIosInteractions.dismissModalOverlay(top: try XCTUnwrap(doc.node("ov_optout")), surfaceID: "s1", session: session)
+        XCTAssertEqual(actions.count, countBeforeOptOut)
+        XCTAssertEqual(rawPty.count, rawBeforeOptOut)
+
+        TspIosInteractions.dismissModalOverlay(top: try XCTUnwrap(doc.node("ov_esc")), surfaceID: "s1", session: session)
+        XCTAssertEqual(actions.last?.nodeID, "ov_esc")
+        XCTAssertEqual(actions.last?.raw, "dismiss")
+
+        TspIosInteractions.dismissModalOverlay(top: try XCTUnwrap(doc.node("ov_pick")), surfaceID: "s1", session: session)
+        XCTAssertEqual(actions.last?.nodeID, "ov_pick")
+        XCTAssertEqual(actions.last?.raw, "close")
+
+        TspIosInteractions.dismissModalOverlay(top: try XCTUnwrap(doc.node("ov_tape")), surfaceID: "s1", session: session)
+        XCTAssertEqual(actions.last?.nodeID, "ov_tape")
+        XCTAssertEqual(actions.last?.raw, "fleet.tape=off")
+
+        TspIosInteractions.dismissModalOverlay(top: try XCTUnwrap(doc.node("ov_generic")), surfaceID: "s1", session: session)
+        XCTAssertEqual(rawPty.last, Data([0x1B]))
+    }
+
+    @MainActor
+    func testTurnActionOverlayFiltersCopyAndEditIcons() throws {
+        let session = TspSession(role: .mirror) { _ in }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s1","mode":"inline","listen":true,"title":"omp"}"#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"s1","s":1,"ops":[
+              ["add","main","s1",null,{"id":"main","k":"col","c":[
+                {"id":"u_tools","k":"row","p":{"role":"omp.user.tools"},"c":[
+                  {"id":"u/copy","k":"icon","p":{"name":"copy","actions":{"click":"copy-message"}}},
+                  {"id":"u/edit","k":"icon","p":{"name":"pen","actions":{"click":"edit-message"}}},
+                  {"id":"u/ts","k":"text","p":{"text":"12:01"}}
+                ]},
+                {"id":"a_usage","k":"row","p":{"role":"omp.turn.usage"},"c":[
+                  {"id":"a/copy","k":"icon","p":{"name":"copy","actions":{"click":"copy-answer"}}},
+                  {"id":"a/other","k":"icon","p":{"name":"sparkle"}},
+                  {"id":"a/tok","k":"text","p":{"text":"1.2k tok"}}
+                ]}
+              ]}]
+            ]}
+            """#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, transient: false
+        ))
+        let doc = try XCTUnwrap(session.activeSurface?.document)
+        let uTools = try XCTUnwrap(doc.node("u_tools"))
+        let aUsage = try XCTUnwrap(doc.node("a_usage"))
+
+        XCTAssertEqual(
+            TspIosTurnActionOverlayView.actionChildren(for: uTools, copyOnly: false, in: doc).map(\.id),
+            ["u/copy", "u/edit"]
+        )
+        XCTAssertEqual(
+            TspIosTurnActionOverlayView.actionChildren(for: aUsage, copyOnly: true, in: doc).map(\.id),
+            ["a/copy"]
+        )
+    }
+
+    @MainActor
+    func testPickerWindowedAndGroupedEntries() throws {
+        let session = TspSession(role: .mirror) { _ in }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s1","mode":"inline","listen":true,"title":"omp"}"#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"s1","s":1,"ops":[
+              ["add","layer","s1",null,{"id":"layer","k":"col","c":[
+                {"id":"win_pick","k":"picker","p":{
+                  "layer":"modal",
+                  "window":{"at":2,"size":5},
+                  "order":["m2","m3"],
+                  "items":[{"id":"m2","label":"Model 2"},{"id":"m3","label":"Model 3"}]
+                }},
+                {"id":"grp_pick","k":"picker","p":{
+                  "layer":"modal",
+                  "order":[{"group":"Favorites","count":1},"fav1",{"group":"All","count":1},"other1"],
+                  "items":[{"id":"fav1","label":"Claude"},{"id":"other1","label":"Gemini"}]
+                }}
+              ]}]
+            ]}
+            """#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, transient: false
+        ))
+        let doc = try XCTUnwrap(session.activeSurface?.document)
+
+        let winEntries = TspIosPickerView.buildEntries(
+            for: try XCTUnwrap(doc.node("win_pick")),
+            filterQuery: "",
+            isInlineAutocomplete: false
+        )
+        XCTAssertEqual(winEntries.count, 5)
+        if case .placeholder(0) = winEntries[0], case .placeholder(1) = winEntries[1],
+           case .item(2, .string("m2"), _) = winEntries[2],
+           case .item(3, .string("m3"), _) = winEntries[3],
+           case .placeholder(4) = winEntries[4] {
+            // expected
+        } else {
+            XCTFail("Unexpected windowed entries: \(winEntries)")
+        }
+
+        let grpNode = try XCTUnwrap(doc.node("grp_pick"))
+        let grpEntries = TspIosPickerView.buildEntries(for: grpNode, filterQuery: "", isInlineAutocomplete: false)
+        XCTAssertEqual(grpEntries.count, 4)
+        if case .group(_, "Favorites", 1) = grpEntries[0] {} else { XCTFail("Expected Favorites group") }
+
+        let filtered = TspIosPickerView.buildEntries(for: grpNode, filterQuery: "gem", isInlineAutocomplete: false)
+        XCTAssertEqual(filtered.count, 1)
+        if case .item(_, .string("other1"), _) = filtered[0] {} else { XCTFail("Expected filtered Gemini item") }
+    }
+
+    @MainActor
+    func testWorkTapeModelParsingAndGeometry() throws {
+        let session = TspSession(role: .mirror) { _ in }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s1","mode":"inline","listen":true,"title":"omp"}"#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"s1","s":1,"ops":[
+              ["add","layer","s1",null,{"id":"layer","k":"col","c":[
+                {"id":"ov","k":"overlay","p":{"role":"omp.overlay.tape","layer":"modal"},"c":[
+                  {"id":"tape","k":"col","p":{"role":"omp.tape","start":1000,"now":5000},"c":[
+                    {"id":"l1","k":"row","p":{"role":"omp.tape.lane","ref":"a1","name":"Worker","kind":"agent","status":"running","meta":"2 tools"},"c":[
+                      {"id":"sp1","k":"row","p":{"role":"omp.tape.span","t0":1000,"t1":3000,"state":"ok","label":"bash","target":"xcodebuild"},"c":[
+                        {"id":"c1","k":"row","p":{"role":"omp.tape.cmd","t0":1500,"t1":2500,"state":"ok","label":"test"}}
+                      ]}
+                    ]}
+                  ]}
+                ]}
+              ]}]
+            ]}
+            """#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, transient: false
+        ))
+        let doc = try XCTUnwrap(session.activeSurface?.document)
+        let tapeNode = try XCTUnwrap(doc.node("tape"))
+        let model = TspIosTapeModel.parse(tapeNode: tapeNode, in: doc)
+
+        XCTAssertEqual(model.startMs, 1000)
+        XCTAssertEqual(model.nowMs, 5000)
+        XCTAssertEqual(model.lanes.count, 1)
+        XCTAssertEqual(model.lanes[0].name, "Worker")
+        XCTAssertEqual(model.lanes[0].spans.count, 1)
+        XCTAssertEqual(model.lanes[0].spans[0].cmds.count, 1)
+
+        let geom = TspIosTapeOverlayView.barGeometry(
+            t0: 1000, t1: 3000, startMs: 1000, nowMs: 5000, spanMs: 4000, trackLeft: 10, trackWidth: 200
+        )
+        XCTAssertEqual(geom.x, 10, accuracy: 0.1)
+        XCTAssertEqual(geom.width, 100, accuracy: 0.1)
+
+        // Safe duration clamping for huge/non-finite inputs.
+        XCTAssertFalse(TspIosTapeModel.safeDurationText(.infinity).isEmpty)
+        XCTAssertFalse(TspIosTapeModel.safeDurationText(1e30).isEmpty)
+    }
+
+    @MainActor
+    func testTrayHelpersAndVisibility() throws {
+        let session = TspSession(role: .mirror) { _ in }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s1","mode":"inline","listen":true,"title":"omp"}"#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"""
+            f;{"sf":"s1","s":1,"ops":[
+              ["add","dock","s1",null,{"id":"dock","k":"col","c":[
+                {"id":"tray","k":"col","p":{"role":"omp.tray","batch":true},"c":[
+                  {"id":"card1","k":"card","p":{"role":"omp.tray.card","ref":"agent-1","item":"agent","status":"running","actions":{"menu":[{"id":"tray.stop=agent-1","label":"Stop turn","tone":"warning"}]}}}
+                ]},
+                {"id":"to","k":"row","p":{"role":"omp.composer.to","title":"Worker"}}
+              ]}]
+            ]}
+            """#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, transient: false
+        ))
+        let doc = try XCTUnwrap(session.activeSurface?.document)
+        XCTAssertTrue(TspIosNodeView.hasVisibleContent(try XCTUnwrap(doc.node("tray")), in: doc, inDock: true))
+        XCTAssertTrue(TspIosNodeView.hasVisibleContent(try XCTUnwrap(doc.node("to")), in: doc, inDock: true))
+
+        let menu = TspIosTrayCardDescriptor.parseMenuActions(from: try XCTUnwrap(doc.node("card1")))
+        XCTAssertEqual(menu.count, 1)
+        XCTAssertEqual(menu[0].id, "tray.stop=agent-1")
+        XCTAssertEqual(TspIosTrayView.encodeRefArrayJSON(["a1", "a2"]), #"["a1","a2"]"#)
     }
 }

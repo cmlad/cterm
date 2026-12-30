@@ -136,7 +136,7 @@ struct TspIosSurfaceView: View {
                                 )
                             }
                         }
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 10)
                         .padding(.bottom, 6)
                     }
 
@@ -154,7 +154,7 @@ struct TspIosSurfaceView: View {
                                 )
                             }
                         }
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 10)
                         .padding(.top, 4)
                         .padding(.bottom, 8)
                         .background(TspIosPalette.canvasBg)
@@ -167,7 +167,15 @@ struct TspIosSurfaceView: View {
                     Color.black.opacity(0.55)
                         .ignoresSafeArea()
                         .onTapGesture {
-                            pane.tspSession.sendRawPty(Data([0x1B]))
+                            if let topID = layout.overlayIDs.last, let topNode = doc.node(topID) {
+                                TspIosInteractions.dismissModalOverlay(
+                                    top: topNode,
+                                    surfaceID: surface.id,
+                                    session: pane.tspSession
+                                )
+                            } else {
+                                pane.tspSession.sendRawPty(Data([0x1B]))
+                            }
                         }
                     VStack(spacing: 10) {
                         ForEach(layout.overlayIDs, id: \.self) { childID in
@@ -182,7 +190,7 @@ struct TspIosSurfaceView: View {
                             )
                         }
                     }
-                    .padding(16)
+                    .padding(14)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 }
 
@@ -267,6 +275,29 @@ struct TspIosSurfaceView: View {
                             }
                         }
                 }
+            }
+            .sheet(
+                item: Binding(
+                    get: { widgetState.pasteEditorRequest },
+                    set: { widgetState.pasteEditorRequest = $0 }
+                )
+            ) { req in
+                TspIosPasteEditorSheetView(
+                    request: req,
+                    onSave: { updated in
+                        if updated != req.text {
+                            pane.tspSession.sendChange(
+                                surfaceId: req.surfaceID,
+                                nodeId: req.nodeID,
+                                value: .string(updated)
+                            )
+                        }
+                        widgetState.pasteEditorRequest = nil
+                    },
+                    onCancel: {
+                        widgetState.pasteEditorRequest = nil
+                    }
+                )
             }
             .onGeometryChange(for: CGSize.self) { proxy in
                 proxy.size
@@ -495,14 +526,13 @@ struct TspIosSurfaceView: View {
             return 18
         }
         if role == "omp.user" {
-            return 6
+            return 13
         }
         if role == "omp.assistant" {
             let hasUsage = node.children.contains { cid in
                 doc.node(cid).map { $0.role == "omp.turn.usage" && !$0.isHidden } ?? false
             }
-            if hasUsage { return 4 }
-            if nextRole == "omp.user" { return 14 }
+            if hasUsage || nextRole == "omp.user" { return 14 }
             return 6
         }
         return 6
@@ -1056,7 +1086,7 @@ struct TspIosTranscriptTableView: UIViewRepresentable {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, row.bottomGap)
             }
-            .margins(.horizontal, 12)
+            .margins(.horizontal, 10)
             .margins(.vertical, 0)
         }
 

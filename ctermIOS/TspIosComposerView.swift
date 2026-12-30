@@ -26,7 +26,7 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
     private var currentLocalCursor: Int = 0
 
     private static let pendingEditTimeoutSeconds: TimeInterval = 0.5
-    private static let maxPendingEditRetries = 3
+    private static let maxPendingEditRetries = 6
 
     init(surfaceID: String, nodeID: String, session: TspSession) {
         self.surfaceID = surfaceID
