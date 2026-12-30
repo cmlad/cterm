@@ -86,13 +86,6 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
         return result
     }
 
-    private func revealAllHoverPanels(in root: NSView) {
-        if let container = root as? TspHoverRevealContainer {
-            container.revealedView?.alphaValue = 1
-        }
-        for sub in root.subviews { revealAllHoverPanels(in: sub) }
-    }
-
     private func relativeLuminance(_ color: NSColor) -> CGFloat {
         let c = color.usingColorSpace(.sRGB) ?? color
         return 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
@@ -1208,7 +1201,14 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
         view.renderNow()
         view.layoutSubtreeIfNeeded()
 
-        // 1. Prompt & response hover panels: BOTH left-aligned, BOTH dim gray, BOTH vertically ink-aligned.
+        // 1. Prompt & response meta panels: always visible (no hover), right-aligned, dim gray, 11pt base (+1pt bump).
+        let pTools = try XCTUnwrap(findView(tspId: "u1/tools", in: view))
+        let rUsage = try XCTUnwrap(findView(tspId: "a1/usage", in: view))
+        XCTAssertNil(TspHoverRevealContainer.findContainer(containing: pTools), "Prompt meta panel must not use hover reveal")
+        XCTAssertNil(TspHoverRevealContainer.findContainer(containing: rUsage), "Response meta panel must not use hover reveal")
+        XCTAssertEqual(pTools.superview?.alphaValue, 1, "Prompt meta panel must be always visible")
+        XCTAssertEqual(rUsage.superview?.alphaValue, 1, "Response meta panel must be always visible")
+
         let pCopy = try XCTUnwrap(findView(tspId: "u1/tools/copy", in: view))
         let pTime = try XCTUnwrap(findView(tspId: "u1/tools/time", in: view) as? NSTextField)
         let pBody = try XCTUnwrap(findView(tspId: "u1/m", in: view))
@@ -1216,19 +1216,24 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
         let rText = try XCTUnwrap(findView(tspId: "a1/usage/text", in: view) as? NSTextField)
         let rBody = try XCTUnwrap(findView(tspId: "a1/m", in: view))
 
+        XCTAssertEqual((pTime.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize ?? 0,
+                       12.0, accuracy: 0.1, "Prompt metadata font must be 11pt base (+1pt main bump)")
+        XCTAssertEqual((rText.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize ?? 0,
+                       12.0, accuracy: 0.1, "Response metadata font must be 11pt base (+1pt main bump)")
+
         assertColorEqual(pTime.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor,
                          TspPalette.dim, "Prompt metadata must be TspPalette.dim")
         assertColorEqual(rText.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor,
                          TspPalette.dim, "Response metadata must match prompt metadata (TspPalette.dim, never white)")
 
-        let pCopyImg = try XCTUnwrap(findAllViews(ofType: NSImageView.self, in: pCopy).first)
+        _ = try XCTUnwrap(findAllViews(ofType: NSImageView.self, in: pCopy).first)
         let rCopyImg = try XCTUnwrap(findAllViews(ofType: NSImageView.self, in: rCopy).first)
-        XCTAssertEqual(pCopyImg.convert(pCopyImg.bounds, to: nil).minX, pBody.convert(pBody.bounds, to: nil).minX, accuracy: 2.5,
-                       "Prompt hover row must be left-aligned with prompt body")
-        XCTAssertEqual(rCopyImg.convert(rCopyImg.bounds, to: nil).minX, rBody.convert(rBody.bounds, to: nil).minX, accuracy: 2.5,
-                       "Response hover row must be left-aligned with response body")
+        XCTAssertEqual(pTime.convert(pTime.bounds, to: nil).maxX, pBody.convert(pBody.bounds, to: nil).maxX, accuracy: 2.5,
+                       "Prompt meta row must be right-aligned with prompt body")
+        XCTAssertEqual(rText.convert(rText.bounds, to: nil).maxX, rBody.convert(rBody.bounds, to: nil).maxX, accuracy: 2.5,
+                       "Response meta row must be right-aligned with response body")
         XCTAssertLessThan(rText.convert(rText.bounds, to: nil).minX - rCopyImg.convert(rCopyImg.bounds, to: nil).maxX, 24.0,
-                          "Response hover metadata must stay left-aligned beside copy icon (never split to far right!)")
+                          "Response metadata must stay adjacent beside copy icon")
 
         // 2. Single-line usageless assistant turn maintains balanced top/bottom spacing between prompt cards.
         let u2Card = try XCTUnwrap(findView(tspId: "u2/m", in: view)?.superview?.superview)

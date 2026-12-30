@@ -2542,7 +2542,7 @@ final class TspSurfaceView: NSView {
                     if hasUsage {
                         setSpacingIfChanged(2, after: view)
                     } else if nextRole == "omp.user" {
-                        setSpacingIfChanged(23, after: view)
+                        setSpacingIfChanged(25, after: view)
                     } else {
                         setSpacingIfChanged(mainStack.spacing, after: view)
                     }

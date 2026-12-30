@@ -309,13 +309,13 @@ extension TspSurfaceView {
                 usageRow.translatesAutoresizingMaskIntoConstraints = false
                 usageRow.addSubview(cv)
                 let isTrailing = idx == visibleChildren.count - 1
-                let leadingInset: CGFloat = isTrailing ? max(0, assistantHPad - Self.turnMetaIconPadInset) : 0
+                let hInset: CGFloat = isTrailing ? assistantHPad : 0
                 let topInset: CGFloat = isTrailing ? 1 : 0
                 NSLayoutConstraint.activate([
-                    cv.leadingAnchor.constraint(equalTo: usageRow.leadingAnchor, constant: leadingInset),
-                    cv.trailingAnchor.constraint(lessThanOrEqualTo: usageRow.trailingAnchor, constant: -assistantHPad),
+                    cv.leadingAnchor.constraint(greaterThanOrEqualTo: usageRow.leadingAnchor, constant: hInset),
+                    cv.trailingAnchor.constraint(equalTo: usageRow.trailingAnchor, constant: -hInset),
                     cv.topAnchor.constraint(equalTo: usageRow.topAnchor, constant: topInset),
-                    cv.bottomAnchor.constraint(equalTo: usageRow.bottomAnchor, constant: -Self.turnMetaBottomMargin),
+                    cv.bottomAnchor.constraint(equalTo: usageRow.bottomAnchor, constant: -Self.turnMetaResponseBottomMargin),
                 ])
                 if isTrailing {
                     detachedUsageRow = usageRow
@@ -1959,11 +1959,10 @@ extension TspSurfaceView {
         ]), selectable: false, wraps: false)
     }
 
-    /// Horizontal padding inside a `16×16` action-icon hitbox around its `13pt` icon box
-    /// (`(16 - 13) / 2`), used to pull the footer flush with the prompt/response text above.
-    private static let turnMetaIconPadInset: CGFloat = 1.5
-    /// Bottom breathing room below the always-visible prompt/response metadata strip.
+    /// Bottom breathing room below the always-visible prompt metadata strip.
     private static let turnMetaBottomMargin: CGFloat = 6
+    /// Bottom breathing room below the always-visible response metadata strip.
+    private static let turnMetaResponseBottomMargin: CGFloat = 4
 
     /// Shared always-visible metadata/action footer for both user prompts (`omp.user.tools`)
     /// and assistant turns (`omp.turn.usage`).
@@ -2135,9 +2134,9 @@ extension TspSurfaceView {
             toolsRow.translatesAutoresizingMaskIntoConstraints = false
             toolsRow.addSubview(toolsView)
             NSLayoutConstraint.activate([
-                toolsView.leadingAnchor.constraint(equalTo: toolsRow.leadingAnchor, constant: max(0, hPad - Self.turnMetaIconPadInset)),
-                toolsView.trailingAnchor.constraint(lessThanOrEqualTo: toolsRow.trailingAnchor, constant: -hPad),
-                toolsView.topAnchor.constraint(equalTo: toolsRow.topAnchor, constant: 1),
+                toolsView.leadingAnchor.constraint(greaterThanOrEqualTo: toolsRow.leadingAnchor, constant: hPad),
+                toolsView.trailingAnchor.constraint(equalTo: toolsRow.trailingAnchor, constant: -hPad),
+                toolsView.topAnchor.constraint(equalTo: toolsRow.topAnchor, constant: 3),
                 toolsView.bottomAnchor.constraint(equalTo: toolsRow.bottomAnchor, constant: -Self.turnMetaBottomMargin),
             ])
 
