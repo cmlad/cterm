@@ -59,6 +59,7 @@ final class TabBarView: NSView {
     private var items: [Item] = []
     private var itemViews: [TabItemView] = []
     private var currentTabWidth: CGFloat = maxTabWidth
+    private let dimmingView = InactiveWindowDimmingView()
     private let dropIndicator: NSView
     private var dropIndicatorIndex: Int?
     private let serverLabel: NSTextField
@@ -78,6 +79,13 @@ final class TabBarView: NSView {
             applyShortcutHints()
         }
     }
+    /// False while the owning window is not key; dims the tab bar to match the window contents.
+    var isWindowActive = true {
+        didSet {
+            guard isWindowActive != oldValue else { return }
+            dimmingView.isHidden = isWindowActive
+        }
+    }
     /// X where the first tab starts: past the remote server label when one is shown.
     private var tabsOriginX: CGFloat = TabBarView.leadingPadding
 
@@ -86,7 +94,7 @@ final class TabBarView: NSView {
         didSet {
             guard serverTint != oldValue else { return }
             for itemView in itemViews { itemView.tint = serverTint }
-            layer?.backgroundColor = serverTint.map { TabBarPalette.barBackground(tint: $0) }
+            layer?.backgroundColor = TabBarPalette.barBackground(tint: serverTint)
         }
     }
 
@@ -180,9 +188,13 @@ final class TabBarView: NSView {
         dropIndicator.isHidden = true
         super.init(frame: frameRect)
         wantsLayer = true
+        layer?.backgroundColor = TabBarPalette.barBackground(tint: nil)
+        dimmingView.isHidden = true
+        dimmingView.frame = bounds
         addSubview(serverLabel)
         addSubview(serverRouteIcon)
         addSubview(serverUpdateIcon)
+        addSubview(dimmingView)
         addSubview(dropIndicator)
     }
     @available(*, unavailable)
@@ -225,7 +237,7 @@ final class TabBarView: NSView {
             itemView.onClose = { [weak self] in
                 self?.onCloseTab?(index)
             }
-            addSubview(itemView, positioned: .below, relativeTo: dropIndicator)
+            addSubview(itemView, positioned: .below, relativeTo: dimmingView)
             itemViews.append(itemView)
         }
         while itemViews.count > items.count {
@@ -284,6 +296,7 @@ final class TabBarView: NSView {
 
     override func layout() {
         super.layout()
+        dimmingView.frame = bounds
         if !serverLabel.isHidden {
             let size = serverLabel.fittingSize
             serverLabel.frame = NSRect(
@@ -804,6 +817,21 @@ private final class TabItemView: NSView {
     override func mouseDown(with event: NSEvent) {
         onMouseDown?(event)
     }
+}
+
+/// Translucent black wash over a non-key window (panes and tab bar). Ignores hits so clicks still
+/// reach (and focus) the controls underneath.
+@MainActor
+final class InactiveWindowDimmingView: NSView {
+    static let alpha: CGFloat = 0.33
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        layer?.backgroundColor = NSColor(white: 0, alpha: Self.alpha).cgColor
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 /// Large white window-number square (the tab shortcut badge, scaled up) overlaid on a window's center; never takes mouse input.

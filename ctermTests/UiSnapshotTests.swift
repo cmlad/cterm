@@ -1175,6 +1175,119 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertEqual(TabBarView.tabIndex(forShortcutNumber: 9, count: 1), 0)
     }
 
+    func testSnapshotInactiveWindowDimming() throws {
+        XCTAssertEqual(InactiveWindowDimmingView.alpha, 0.33, accuracy: 0.001)
+        let probeDim = InactiveWindowDimmingView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        XCTAssertNil(probeDim.hitTest(NSPoint(x: 50, y: 50)), "Inactive window dimming overlay must pass clicks through")
+
+        func makePreviewColumn(isActive: Bool, remoteTint: Int?) -> NSView {
+            let colW: CGFloat = 460
+            let barH: CGFloat = 28
+            let bodyH: CGFloat = 110
+            let root = NSView(frame: NSRect(x: 0, y: 0, width: colW, height: barH + 1 + bodyH))
+            root.wantsLayer = true
+            root.layer?.backgroundColor = NSColor.black.cgColor
+
+            let tabBar = TabBarView(frame: NSRect(x: 0, y: bodyH + 1, width: colW, height: barH))
+            if let remoteTint {
+                tabBar.serverName = "gpu-node-04"
+                tabBar.serverRoute = .direct
+                tabBar.serverTint = remoteTint
+            }
+            tabBar.isWindowActive = isActive
+            tabBar.update(items: [
+                .init(title: isActive ? "Active Window — zsh" : "Inactive Window — zsh", isSelected: true, isMaximized: false),
+                .init(title: "omp — refactor", isSelected: false, isMaximized: false, attention: .waiting),
+            ], availableWidth: colW)
+            root.addSubview(tabBar)
+
+            let sep = NSView(frame: NSRect(x: 0, y: bodyH, width: colW, height: 1))
+            sep.wantsLayer = true
+            sep.layer?.backgroundColor = TabBarPalette.contentSeparator(tint: remoteTint)
+            root.addSubview(sep)
+
+            let body = NSView(frame: NSRect(x: 0, y: 0, width: colW, height: bodyH))
+            body.wantsLayer = true
+            body.layer?.backgroundColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.09, alpha: 1).cgColor
+            let title = NSTextField(labelWithString: isActive ? "Active window contents (100%)" : "Inactive window contents (dimmed 33%)")
+            title.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
+            title.textColor = .white
+            title.frame = NSRect(x: 16, y: 66, width: colW - 32, height: 22)
+            body.addSubview(title)
+            let subtitle = NSTextField(labelWithString: "Tab bar and pane area share the same 0.33 black wash.")
+            subtitle.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+            subtitle.textColor = NSColor(white: 0.72, alpha: 1)
+            subtitle.frame = NSRect(x: 16, y: 36, width: colW - 32, height: 18)
+            body.addSubview(subtitle)
+            root.addSubview(body)
+
+            if !isActive {
+                let dim = InactiveWindowDimmingView(frame: NSRect(x: 0, y: 0, width: colW, height: bodyH + 1))
+                dim.wantsLayer = true
+                root.addSubview(dim)
+            }
+            return root
+        }
+
+        // Verify pixel-level dimming on the tab bar itself (active vs inactive, remote tint 0).
+        let activeBar = TabBarView(frame: NSRect(x: 0, y: 0, width: 460, height: 28))
+        activeBar.serverName = "gpu-node-04"
+        activeBar.serverRoute = .direct
+        activeBar.serverTint = 0
+        activeBar.isWindowActive = true
+        activeBar.update(items: [.init(title: "zsh", isSelected: true, isMaximized: false)], availableWidth: 460)
+        let activeWin = makeOffscreenWindow(width: 460, height: 28, contentView: activeBar)
+        activeWin.displayIfNeeded()
+
+        let inactiveBar = TabBarView(frame: NSRect(x: 0, y: 0, width: 460, height: 28))
+        inactiveBar.serverName = "gpu-node-04"
+        inactiveBar.serverRoute = .direct
+        inactiveBar.serverTint = 0
+        inactiveBar.isWindowActive = false
+        inactiveBar.update(items: [.init(title: "zsh", isSelected: true, isMaximized: false)], availableWidth: 460)
+        let inactiveWin = makeOffscreenWindow(width: 460, height: 28, contentView: inactiveBar)
+        inactiveWin.displayIfNeeded()
+
+        func sampleRed(in view: NSView, pointX: CGFloat, pointY: CGFloat) throws -> CGFloat {
+            let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: rep)
+            let scaleX = CGFloat(rep.pixelsWide) / max(1, view.bounds.width)
+            let scaleY = CGFloat(rep.pixelsHigh) / max(1, view.bounds.height)
+            let color = try XCTUnwrap(
+                rep.colorAt(x: Int(round(pointX * scaleX)), y: Int(round(pointY * scaleY)))?
+                    .usingColorSpace(.sRGB)
+            )
+            return color.redComponent
+        }
+        // Sample inside the selected tab background (near the bottom edge, away from text).
+        let activeRed = try sampleRed(in: activeBar, pointX: 200, pointY: 24)
+        let inactiveRed = try sampleRed(in: inactiveBar, pointX: 200, pointY: 24)
+        XCTAssertGreaterThan(activeRed, 0.35, "Expected bright red-tinted active tab fill")
+        XCTAssertEqual(inactiveRed / activeRed, 1.0 - InactiveWindowDimmingView.alpha, accuracy: 0.06,
+                       "Inactive tab bar must dim by ~\(Int(InactiveWindowDimmingView.alpha * 100))%")
+
+        // Render side-by-side comparison (local + remote) for visual review.
+        let canvas = NSView(frame: NSRect(x: 0, y: 0, width: 952, height: 310))
+        canvas.wantsLayer = true
+        canvas.layer?.backgroundColor = NSColor(white: 0.14, alpha: 1).cgColor
+
+        let localActive = makePreviewColumn(isActive: true, remoteTint: nil)
+        localActive.setFrameOrigin(NSPoint(x: 12, y: 160))
+        let localInactive = makePreviewColumn(isActive: false, remoteTint: nil)
+        localInactive.setFrameOrigin(NSPoint(x: 480, y: 160))
+
+        let remoteActive = makePreviewColumn(isActive: true, remoteTint: 0)
+        remoteActive.setFrameOrigin(NSPoint(x: 12, y: 12))
+        let remoteInactive = makePreviewColumn(isActive: false, remoteTint: 0)
+        remoteInactive.setFrameOrigin(NSPoint(x: 480, y: 12))
+
+        for v in [localActive, localInactive, remoteActive, remoteInactive] {
+            canvas.addSubview(v)
+        }
+        let window = makeOffscreenWindow(width: 952, height: 310, contentView: canvas)
+        try renderAndAudit(name: "inactive_window_dimming", view: canvas, window: window)
+    }
+
     // MARK: - Fixture 5: Blockquote After Table + Subtle Typo Underline in Editor
 
     func testSnapshotTspBlockquoteAndSubtleTypo() throws {

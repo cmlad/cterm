@@ -119,19 +119,6 @@ private final class WindowBorderView: NSView {
     }
 }
 
-/// Translucent black wash over the pane area of a non-key window. Ignores hits so clicks still
-/// reach (and focus) the panes underneath.
-@MainActor
-private final class InactiveWindowDimmingView: NSView {
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        layer?.backgroundColor = NSColor(white: 0, alpha: 0.22).cgColor
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
 /// In-window placeholder shown when another client displaces this session.
 @MainActor
 private final class DisplacedSessionView: NSView {
@@ -288,7 +275,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
     }
     private let windowNumberBadge = WindowNumberBadgeView()
-    /// Dims the pane area while the window is not key, so the focused window stands out.
+    /// Dims the window contents and titlebar strip while the window is not key, so the focused window stands out.
     private let inactiveWindowDimmingView = InactiveWindowDimmingView()
     /// Lighter outer hairline so dark windows stay separated from other dark backgrounds.
     private let windowBorderView = WindowBorderView(frame: .zero)
@@ -463,13 +450,14 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         inactiveWindowDimmingView.translatesAutoresizingMaskIntoConstraints = false
         inactiveWindowDimmingView.wantsLayer = true
         inactiveWindowDimmingView.isHidden = session.appDelegate.noActivate
+        tabBarView.isWindowActive = session.appDelegate.noActivate
         rootView.addSubview(inactiveWindowDimmingView)
         rootView.addSubview(windowNumberBadge)
         NSLayoutConstraint.activate([
-            inactiveWindowDimmingView.topAnchor.constraint(equalTo: paneContainerController.view.topAnchor),
-            inactiveWindowDimmingView.leadingAnchor.constraint(equalTo: paneContainerController.view.leadingAnchor),
-            inactiveWindowDimmingView.trailingAnchor.constraint(equalTo: paneContainerController.view.trailingAnchor),
-            inactiveWindowDimmingView.bottomAnchor.constraint(equalTo: paneContainerController.view.bottomAnchor),
+            inactiveWindowDimmingView.topAnchor.constraint(equalTo: rootView.topAnchor),
+            inactiveWindowDimmingView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            inactiveWindowDimmingView.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            inactiveWindowDimmingView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             windowNumberBadge.centerXAnchor.constraint(equalTo: paneContainerController.view.centerXAnchor),
             windowNumberBadge.centerYAnchor.constraint(equalTo: paneContainerController.view.centerYAnchor),
         ])
@@ -2199,8 +2187,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         return defaultFieldEditor
     }
 
+    private func updateInactiveWindowDimming(isActive: Bool) {
+        inactiveWindowDimmingView.isHidden = isActive
+        tabBarView.isWindowActive = isActive
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
-        inactiveWindowDimmingView.isHidden = true
+        updateInactiveWindowDimming(isActive: true)
         updateWindowBorder()
         adjustTrafficLights()
         synchronizeSurfaceState()
@@ -2214,7 +2207,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        inactiveWindowDimmingView.isHidden = isEffectivelyActiveWindow
+        updateInactiveWindowDimming(isActive: isEffectivelyActiveWindow)
         updateWindowBorder()
         synchronizeSurfaceState()
         cancelFocusDwell()
