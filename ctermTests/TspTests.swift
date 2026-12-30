@@ -4800,6 +4800,196 @@ f;{"sf":"s:1","s":1,"ops":[
         )
     }
 
+    /// Block copy buttons emitted as `button` (with no `actions` prop) or `icon` with generic
+    /// `"copy"` / omitted `actions` must copy full markdown in both assistant blocks and prompt boxes.
+    @MainActor
+    func testTurnCopyButtonVariantsAndPromptCopy() throws {
+        var events: [String] = []
+        let session = TspSession(role: .authoritative) { data in
+            if let s = String(data: data, encoding: .utf8) { events.append(s) }
+        }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"features":["events"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","listen":true}"#.utf8))
+        let blockMd = "Spawned 3 agents:\n\n| Agent | Branch |\n| --- | --- |\n| A1 | feat/a1 |\n\nI'll integrate all 3 onto main."
+        let blockMdJson = try String(data: JSONSerialization.data(withJSONObject: blockMd, options: [.fragmentsAllowed]), encoding: .utf8)!
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col","c":[
+            {"id":"main/u1","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"main/u1/m","k":"md","p":{"text":"Prompt text to copy"}},
+              {"id":"main/u1/tools","k":"row","p":{"role":"omp.user.tools"},"c":[
+                {"id":"main/u1/tools/cp","k":"icon","p":{"name":"copy","actions":{"click":"copy"}}}
+              ]}
+            ]},
+            {"id":"main/a1","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"main/a1/m","k":"md","p":{"text":\#(blockMdJson)}},
+              {"id":"main/a1/u","k":"row","p":{"role":"omp.turn.usage"},"c":[
+                {"id":"main/a1/u/cp","k":"button","p":{"role":"omp.turn.copy","icon":"copy"}}
+              ]}
+            ]},
+            {"id":"main/a2","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"main/a2/m","k":"md","p":{"text":"Second block reply."}},
+              {"id":"main/a2/u","k":"row","p":{"role":"omp.turn.usage"},"c":[
+                {"id":"main/a2/u/cp","k":"icon","p":{"name":"copy"}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#.utf8))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 900, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TspSurfaceView(session: session)
+        window.contentView = view
+        view.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func findView(id rawId: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == rawId { return root }
+            for sub in root.subviews {
+                if let found = findView(id: rawId, in: sub) { return found }
+            }
+            return nil
+        }
+
+        let pb = NSPasteboard.general
+        let prev = pb.string(forType: .string)
+        defer {
+            pb.clearContents()
+            if let prev { pb.setString(prev, forType: .string) }
+        }
+
+        func clickCopy(id: String) throws {
+            let box = try XCTUnwrap(findView(id: id, in: view) as? TspInteractiveBox, "missing interactive box \(id)")
+            let hover = try XCTUnwrap(TspHoverRevealContainer.findContainer(containing: box))
+            TspHoverRevealContainer.simulateHover(on: hover)
+            let pt = box.convert(NSPoint(x: box.bounds.midX, y: box.bounds.midY), to: nil)
+            let hit = view.hitTest(view.convert(pt, from: nil))
+            XCTAssertTrue(hit === box, "expected hit on \(id), got \(String(describing: hit))")
+            let down = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: pt, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1.0
+            ))
+            hit?.mouseDown(with: down)
+            TspHoverRevealContainer.clearSimulatedHover()
+        }
+
+        // 1. Prompt box copy icon with generic `"copy"` action and no role.
+        pb.clearContents()
+        pb.setString("SENTINEL", forType: .string)
+        try clickCopy(id: "tsp:main/u1/tools/cp")
+        XCTAssertEqual(pb.string(forType: .string), "Prompt text to copy")
+
+        // 2. Assistant block copy button (`k: "button"`, `role: "omp.turn.copy"`, no `actions` prop).
+        pb.clearContents()
+        pb.setString("SENTINEL", forType: .string)
+        try clickCopy(id: "tsp:main/a1/u/cp")
+        XCTAssertEqual(pb.string(forType: .string), blockMd)
+
+        // 3. Assistant block copy icon with no `actions` prop at all.
+        pb.clearContents()
+        pb.setString("SENTINEL", forType: .string)
+        try clickCopy(id: "tsp:main/a2/u/cp")
+        XCTAssertEqual(pb.string(forType: .string), "Second block reply.")
+    }
+
+    /// Dragging across multiple markdown blocks, tables, and separate response blocks selects and copies
+    /// the combined text across all spanned labels.
+    @MainActor
+    func testCrossBlockTranscriptTextSelection() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"features":["events"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","listen":true}"#.utf8))
+        let md1 = "First intro paragraph.\n\n| Agent | Scope |\n| --- | --- |\n| Alpha | Wire |\n\nTrailing summary line."
+        let md1Json = try String(data: JSONSerialization.data(withJSONObject: md1, options: [.fragmentsAllowed]), encoding: .utf8)!
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col","c":[
+            {"id":"main/a1","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"main/a1/m","k":"md","p":{"text":\#(md1Json)}}
+            ]},
+            {"id":"main/a2","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"main/a2/m","k":"md","p":{"text":"Second response block text."}}
+            ]}
+          ]}]
+        ]}
+        """#.utf8))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 900, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TspSurfaceView(session: session)
+        window.contentView = view
+        view.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func allLabels(in root: NSView) -> [TspSelectableLabel] {
+            var out: [TspSelectableLabel] = []
+            if let l = root as? TspSelectableLabel, l.isSelectable { out.append(l) }
+            for s in root.subviews { out.append(contentsOf: allLabels(in: s)) }
+            return out
+        }
+
+        let labels = allLabels(in: view.mainStack)
+        let firstLabel = try XCTUnwrap(labels.first { $0.stringValue.contains("First intro paragraph") })
+        let lastLabel = try XCTUnwrap(labels.first { $0.stringValue.contains("Second response block text") })
+
+        let startPt = firstLabel.convert(NSPoint(x: 2, y: firstLabel.bounds.midY), to: nil)
+        let endPt = lastLabel.convert(NSPoint(x: lastLabel.bounds.maxX - 2, y: lastLabel.bounds.midY), to: nil)
+
+        let pb = NSPasteboard.general
+        let prev = pb.string(forType: .string)
+        defer {
+            pb.clearContents()
+            if let prev { pb.setString(prev, forType: .string) }
+        }
+        pb.clearContents()
+        pb.setString("SENTINEL", forType: .string)
+
+        let ts = ProcessInfo.processInfo.systemUptime
+        let down = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: startPt, modifierFlags: [], timestamp: ts,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1.0
+        ))
+        let drag = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: endPt, modifierFlags: [], timestamp: ts + 0.02,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1.0
+        ))
+        let up = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: endPt, modifierFlags: [], timestamp: ts + 0.04,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0.0
+        ))
+
+        firstLabel.mouseDown(with: down)
+        firstLabel.mouseDragged(with: drag)
+        firstLabel.mouseUp(with: up)
+
+        let copied = try XCTUnwrap(pb.string(forType: .string))
+        XCTAssertTrue(copied.contains("First intro paragraph."), "Missing first paragraph: \(copied)")
+        XCTAssertTrue(copied.contains("Alpha\tWire"), "Missing table row with tab separator: \(copied)")
+        XCTAssertTrue(copied.contains("Trailing summary line."), "Missing trailing paragraph: \(copied)")
+        XCTAssertTrue(copied.contains("Second response block text."), "Missing second response block: \(copied)")
+        XCTAssertTrue(view.hasTranscriptSelection)
+
+        // Escape clears the active cross-block selection.
+        let esc = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: ts + 0.06,
+            windowNumber: window.windowNumber, context: nil, characters: "\u{1B}",
+            charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53
+        ))
+        XCTAssertNil(view.handleSelectionKeyDown(esc))
+        XCTAssertFalse(view.hasTranscriptSelection)
+    }
+
     func testLazyPerChildRestoreBeforeAnchorAndDaemonSearch() throws {
         let auth = TspSession(role: .authoritative) { _ in }
         auth.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"features":["blobs","dock","settle","scroll"]}"#.utf8))

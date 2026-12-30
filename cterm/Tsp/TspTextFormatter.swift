@@ -2530,13 +2530,15 @@ extension TspTextFormatter {
         }
 
         let effectiveAction: String
-        if actionName == "copy" {
-            if liveNode.role == "omp.turn.copy" {
+        if actionName == "copy" || actionName == "click" || actionName.contains("copy") {
+            if actionName == "copy-answer" || actionName == "copy-message" || actionName == "btw-copy" {
+                effectiveAction = actionName
+            } else if liveNode.role == "omp.turn.copy" || findAncestor(matching: { $0.role == "omp.turn.usage" }) != nil {
                 effectiveAction = "copy-answer"
-            } else if liveNode.role == "omp.user.tool" {
+            } else if liveNode.role == "omp.user.tool" || findAncestor(matching: { $0.role == "omp.user.tools" }) != nil {
                 effectiveAction = "copy-message"
             } else {
-                effectiveAction = actionName
+                effectiveAction = "copy-auto"
             }
         } else {
             effectiveAction = actionName
@@ -2554,6 +2556,16 @@ extension TspTextFormatter {
             }
         case "btw-copy":
             container = findAncestor { $0.kind == "card" || ($0.role?.hasPrefix("omp.btw") == true) }
+        case "copy-auto":
+            container = findAncestor {
+                $0.role == "omp.assistant"
+                    || $0.role == "omp.assistant.rewound"
+                    || $0.role == "omp.user"
+                    || $0.role == "omp.user.synthetic"
+                    || $0.props["tone"]?.stringValue == "user"
+                    || $0.role?.hasPrefix("omp.btw") == true
+                    || $0.kind == "card"
+            }
         default:
             container = nil
         }
@@ -2679,6 +2691,49 @@ extension TspTextFormatter {
             case "table":
                 if let table = markdownTable(from: child) {
                     parts.append(table)
+                }
+            case "kv":
+                if let items = child.props["items"]?.arrayValue {
+                    let lines = items.compactMap { item -> String? in
+                        let k = item["k"]?.textValue ?? item["key"]?.textValue ?? item["label"]?.textValue ?? ""
+                        let v = item["v"]?.textValue ?? item["value"]?.textValue ?? item["text"]?.textValue ?? ""
+                        guard !k.isEmpty || !v.isEmpty else { return nil }
+                        return k.isEmpty ? v : "\(k): \(v)"
+                    }
+                    if !lines.isEmpty { parts.append(lines.joined(separator: "\n")) }
+                }
+            case "stats":
+                if let items = child.props["items"]?.arrayValue {
+                    let lines = items.compactMap { item -> String? in
+                        let label = item["label"]?.textValue ?? ""
+                        let val = item["value"]?.textValue ?? ""
+                        guard !label.isEmpty || !val.isEmpty else { return nil }
+                        return label.isEmpty ? val : "\(val) · \(label)"
+                    }
+                    if !lines.isEmpty { parts.append(lines.joined(separator: "\n")) }
+                }
+            case "rows":
+                if let rows = child.props["rows"]?.arrayValue {
+                    let lines = rows.compactMap { row -> String? in
+                        if let cells = row.arrayValue {
+                            let s = cells.compactMap(\.textValue).joined(separator: "  ")
+                            return s.isEmpty ? nil : s
+                        }
+                        return row.textValue
+                    }
+                    if !lines.isEmpty { parts.append(lines.joined(separator: "\n")) }
+                }
+            case "ansi":
+                let raw = child.props["text"]?.stringValue ?? ""
+                let stripped = raw
+                    .replacingOccurrences(of: #"\u{1B}\[[0-9;?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !stripped.isEmpty { parts.append(stripped) }
+            case "json":
+                if let val = child.props["value"] ?? child.props["data"] ?? child.props["text"],
+                   let text = val.textValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !text.isEmpty {
+                    parts.append(fencedCodeBlock(text, language: "json"))
                 }
             case "section":
                 if let title = child.props["title"]?.textValue?.trimmingCharacters(in: .whitespacesAndNewlines),

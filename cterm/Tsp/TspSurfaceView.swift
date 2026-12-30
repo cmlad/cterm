@@ -126,6 +126,22 @@ final class TspSurfaceView: NSView {
     var lastCopiedSelection: String = ""
     var copiedIconNodeIds: Set<String> = []
     var selectionFlashWorkItem: DispatchWorkItem?
+
+    // MARK: - Cross-Block Transcript Selection State
+    private struct TranscriptDragState {
+        let downPointInWindow: NSPoint
+        let anchorPointInDoc: NSPoint
+        weak var initialLabel: TspSelectableLabel?
+        var hasDragged: Bool = false
+        var lastWindowPoint: NSPoint
+    }
+    private var transcriptDragState: TranscriptDragState?
+    private var transcriptSelectionEntries: [(label: TspSelectableLabel, range: NSRange)] = []
+    private var transcriptAutoScrollTimer: Timer?
+    private var transcriptFlashWorkItem: DispatchWorkItem?
+    var isDraggingTranscriptSelection: Bool { transcriptDragState != nil }
+    var hasTranscriptSelection: Bool { !transcriptSelectionEntries.isEmpty }
+    private var mainDocumentView: NSView { mainScrollView.documentView ?? mainStack }
     var activeOptionMenu: TspOptionMenuPopover?
     var optionMenuBackdrop: TspInteractiveBox?
     var optionMenuKeyMonitor: Any?
@@ -503,8 +519,29 @@ final class TspSurfaceView: NSView {
     func handleSelectionKeyDown(_ event: NSEvent) -> NSEvent? {
         guard !isHidden,
               let window,
-              event.window === window,
-              let fieldEditor = isOurSelectionFieldEditor(window.firstResponder) else {
+              event.window === window else {
+            return event
+        }
+        if hasTranscriptSelection {
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "c" {
+                let text = joinedTranscriptSelectionText()
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    copyTextToPasteboard(text)
+                    flashTranscriptSelectionGreen()
+                }
+                return nil
+            }
+            if event.keyCode == 53 { // Escape
+                clearTranscriptSelection()
+                return nil
+            }
+            if !mods.contains(.command) {
+                clearTranscriptSelection()
+            }
+            return event
+        }
+        guard let fieldEditor = isOurSelectionFieldEditor(window.firstResponder) else {
             return event
         }
         // NEVER swallow Command shortcuts (Cmd+T, Cmd+W, Cmd+C, Cmd+A, etc.) so they fire on the first press.
@@ -521,6 +558,295 @@ final class TspSurfaceView: NSView {
             return nil
         }
         return event
+    }
+
+    // MARK: - Cross-Block Transcript Selection
+
+    func clearTranscriptSelection() {
+        transcriptAutoScrollTimer?.invalidate()
+        transcriptAutoScrollTimer = nil
+        transcriptFlashWorkItem?.cancel()
+        transcriptFlashWorkItem = nil
+        for entry in transcriptSelectionEntries {
+            entry.label.transcriptSelectionRange = nil
+            entry.label.transcriptSelectionColor = nil
+        }
+        transcriptSelectionEntries.removeAll()
+        transcriptDragState = nil
+    }
+
+    func beginTranscriptSelectionDrag(from event: NSEvent, initialLabel: TspSelectableLabel?) {
+        clearTranscriptSelection()
+        if let fe = isOurSelectionFieldEditor(window?.firstResponder) {
+            fe.setSelectedRange(NSRange(location: 0, length: 0))
+        }
+        let winPt = event.locationInWindow
+        let docPt = mainDocumentView.convert(winPt, from: nil)
+        transcriptDragState = TranscriptDragState(
+            downPointInWindow: winPt,
+            anchorPointInDoc: docPt,
+            initialLabel: initialLabel,
+            hasDragged: false,
+            lastWindowPoint: winPt
+        )
+    }
+
+    func updateTranscriptSelectionDrag(with event: NSEvent) {
+        guard var state = transcriptDragState else { return }
+        let winPt = event.locationInWindow
+        state.lastWindowPoint = winPt
+        if !state.hasDragged {
+            let dist = hypot(winPt.x - state.downPointInWindow.x, winPt.y - state.downPointInWindow.y)
+            guard dist > 3 else {
+                transcriptDragState = state
+                return
+            }
+            state.hasDragged = true
+            startTranscriptAutoScrollTimer()
+        }
+        transcriptDragState = state
+        let currentDocPt = mainDocumentView.convert(winPt, from: nil)
+        applyTranscriptSelection(from: state.anchorPointInDoc, to: currentDocPt)
+    }
+
+    func endTranscriptSelectionDrag(with event: NSEvent) {
+        guard let state = transcriptDragState else { return }
+        transcriptAutoScrollTimer?.invalidate()
+        transcriptAutoScrollTimer = nil
+        transcriptDragState = nil
+
+        if !state.hasDragged {
+            clearTranscriptSelection()
+            if let label = state.initialLabel {
+                let localPt = label.convert(state.downPointInWindow, from: nil)
+                if let hit = label.linkHit(at: localPt) {
+                    let fallback = hit.toolTip ?? TspTextFormatter.removingJoiners(hit.text)
+                    let handled = handleMarkdownLink(
+                        hit.link,
+                        in: nil,
+                        at: hit.charIndex,
+                        sourceLabel: label,
+                        labelRange: hit.range,
+                        labelFallbackText: fallback
+                    )
+                    if !handled,
+                       let url = (hit.link as? URL) ?? (hit.link as? String).flatMap({ URL(string: $0) }) {
+                        NSWorkspace.shared.open(url)
+                    }
+                    return
+                }
+            }
+            restoreAppropriateFirstResponder()
+            return
+        }
+
+        let currentDocPt = mainDocumentView.convert(event.locationInWindow, from: nil)
+        applyTranscriptSelection(from: state.anchorPointInDoc, to: currentDocPt)
+        let text = joinedTranscriptSelectionText()
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            copyTextToPasteboard(text)
+            flashTranscriptSelectionGreen()
+        } else {
+            clearTranscriptSelection()
+        }
+    }
+
+    private func startTranscriptAutoScrollTimer() {
+        guard transcriptAutoScrollTimer == nil else { return }
+        transcriptAutoScrollTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.stepTranscriptAutoScroll()
+            }
+        }
+    }
+
+    private func stepTranscriptAutoScroll() {
+        guard let state = transcriptDragState, state.hasDragged else {
+            transcriptAutoScrollTimer?.invalidate()
+            transcriptAutoScrollTimer = nil
+            return
+        }
+        let clip = mainScrollView.contentView
+        let ptInClip = clip.convert(state.lastWindowPoint, from: nil)
+        let vis = clip.bounds
+        let delta: CGFloat
+        if ptInClip.y < vis.minY {
+            delta = max(-24, (ptInClip.y - vis.minY) * 0.35)
+        } else if ptInClip.y > vis.maxY {
+            delta = min(24, (ptInClip.y - vis.maxY) * 0.35)
+        } else {
+            return
+        }
+        let maxY = max(0, mainDocumentView.frame.height - vis.height)
+        let nextY = max(0, min(maxY, vis.origin.y + delta))
+        guard abs(nextY - vis.origin.y) > 0.5 else { return }
+        clip.scroll(to: NSPoint(x: vis.origin.x, y: nextY))
+        mainScrollView.reflectScrolledClipView(clip)
+        let currentDocPt = mainDocumentView.convert(state.lastWindowPoint, from: nil)
+        applyTranscriptSelection(from: state.anchorPointInDoc, to: currentDocPt)
+    }
+
+    private func collectSelectableLabels(in root: NSView, into out: inout [TspSelectableLabel]) {
+        guard !root.isHidden, root.alphaValue > 0.01 else { return }
+        if let label = root as? TspSelectableLabel {
+            if label.isSelectable, label.attributedStringValue.length > 0 {
+                out.append(label)
+            }
+            return
+        }
+        for sub in root.subviews {
+            collectSelectableLabels(in: sub, into: &out)
+        }
+    }
+
+    private func applyTranscriptSelection(from anchorDocPt: NSPoint, to currentDocPt: NSPoint) {
+        let startPt: NSPoint
+        let endPt: NSPoint
+        if anchorDocPt.y < currentDocPt.y - 1 || (abs(anchorDocPt.y - currentDocPt.y) <= 1 && anchorDocPt.x <= currentDocPt.x) {
+            startPt = anchorDocPt
+            endPt = currentDocPt
+        } else {
+            startPt = currentDocPt
+            endPt = anchorDocPt
+        }
+
+        var labels: [TspSelectableLabel] = []
+        collectSelectableLabels(in: mainStack, into: &labels)
+
+        var newEntries: [(label: TspSelectableLabel, range: NSRange)] = []
+        var newMap: [ObjectIdentifier: NSRange] = [:]
+
+        for label in labels {
+            let frame = label.convert(label.bounds, to: mainDocumentView)
+            guard !frame.isEmpty else { continue }
+            let length = label.attributedStringValue.length
+            guard length > 0 else { continue }
+
+            // Completely above selection start or completely below selection end.
+            if frame.maxY <= startPt.y || frame.minY >= endPt.y {
+                // Single-line horizontal drag inside this label is still possible if startPt/endPt lie in its Y band.
+                if !(startPt.y >= frame.minY && startPt.y <= frame.maxY)
+                    && !(endPt.y >= frame.minY && endPt.y <= frame.maxY) {
+                    continue
+                }
+            }
+
+            let startInsideY = startPt.y >= frame.minY && startPt.y <= frame.maxY
+            let endInsideY = endPt.y >= frame.minY && endPt.y <= frame.maxY
+
+            let selStart: Int
+            let selEnd: Int
+            if startInsideY && endInsideY {
+                let minX = min(startPt.x, endPt.x)
+                let maxX = max(startPt.x, endPt.x)
+                if frame.maxX <= minX || frame.minX >= maxX {
+                    continue
+                }
+                let localA = label.convert(anchorDocPt, from: mainDocumentView)
+                let localB = label.convert(currentDocPt, from: mainDocumentView)
+                selStart = label.insertionIndex(at: localA)
+                selEnd = label.insertionIndex(at: localB)
+            } else {
+                if startInsideY && frame.maxX <= startPt.x { continue }
+                if endInsideY && frame.minX >= endPt.x { continue }
+
+                if startPt.y < frame.minY || (startInsideY && startPt.x <= frame.minX) {
+                    selStart = 0
+                } else if startInsideY {
+                    selStart = label.insertionIndex(at: label.convert(startPt, from: mainDocumentView))
+                } else {
+                    continue
+                }
+
+                if endPt.y > frame.maxY || (endInsideY && endPt.x >= frame.maxX) {
+                    selEnd = length
+                } else if endInsideY {
+                    selEnd = label.insertionIndex(at: label.convert(endPt, from: mainDocumentView))
+                } else {
+                    continue
+                }
+            }
+
+            let lo = max(0, min(selStart, selEnd))
+            let hi = min(length, max(selStart, selEnd))
+            if hi > lo {
+                let range = NSRange(location: lo, length: hi - lo)
+                newEntries.append((label, range))
+                newMap[ObjectIdentifier(label)] = range
+            }
+        }
+
+        for old in transcriptSelectionEntries {
+            if newMap[ObjectIdentifier(old.label)] == nil {
+                old.label.transcriptSelectionRange = nil
+                old.label.transcriptSelectionColor = nil
+            }
+        }
+        for entry in newEntries {
+            entry.label.transcriptSelectionColor = nil
+            entry.label.transcriptSelectionRange = entry.range
+        }
+        transcriptSelectionEntries = newEntries
+    }
+
+    private func enclosingTable(of view: NSView) -> NSView? {
+        var cur: NSView? = view.superview
+        while let v = cur, v !== mainStack {
+            if v is TspTableContainerView || v is TspGridTableView { return v }
+            cur = v.superview
+        }
+        return nil
+    }
+
+    func joinedTranscriptSelectionText() -> String {
+        guard !transcriptSelectionEntries.isEmpty else { return "" }
+        var result = ""
+        var prevFrame: NSRect?
+        var prevTable: NSView?
+
+        for entry in transcriptSelectionEntries {
+            let ns = entry.label.attributedStringValue.string as NSString
+            guard entry.range.location >= 0, NSMaxRange(entry.range) <= ns.length else { continue }
+            let chunk = TspTextFormatter.removingJoiners(ns.substring(with: entry.range))
+            guard !chunk.isEmpty else { continue }
+            let frame = entry.label.convert(entry.label.bounds, to: mainDocumentView)
+            let table = enclosingTable(of: entry.label)
+
+            if let prev = prevFrame {
+                let sameRow = abs(prev.midY - frame.midY) < 6
+                if let table, table === prevTable {
+                    result += sameRow ? "\t" : "\n"
+                } else if sameRow {
+                    result += " "
+                } else if frame.minY - prev.maxY <= 4 {
+                    result += "\n"
+                } else {
+                    result += "\n\n"
+                }
+            }
+            result += chunk
+            prevFrame = frame
+            prevTable = table
+        }
+        return result
+    }
+
+    private func flashTranscriptSelectionGreen() {
+        transcriptFlashWorkItem?.cancel()
+        let entries = transcriptSelectionEntries
+        guard !entries.isEmpty else { return }
+        let green = TspPalette.success.withAlphaComponent(0.28)
+        for entry in entries {
+            entry.label.transcriptSelectionColor = green
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            for entry in self.transcriptSelectionEntries {
+                entry.label.transcriptSelectionColor = nil
+            }
+        }
+        transcriptFlashWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
     }
 
     func containsFirstResponder(in window: NSWindow?) -> Bool {
@@ -1156,8 +1482,30 @@ final class TspSurfaceView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        let localPt = convert(event.locationInWindow, from: nil)
+        if mainScrollView.frame.contains(localPt), event.clickCount == 1 {
+            beginTranscriptSelectionDrag(from: event, initialLabel: nil)
+            return
+        }
+        clearTranscriptSelection()
         restoreAppropriateFirstResponder()
         super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if isDraggingTranscriptSelection {
+            updateTranscriptSelectionDrag(with: event)
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if isDraggingTranscriptSelection {
+            endTranscriptSelectionDrag(with: event)
+            return
+        }
+        super.mouseUp(with: event)
     }
 
     override func setFrameSize(_ newSize: NSSize) {

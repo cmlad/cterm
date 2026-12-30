@@ -627,7 +627,14 @@ extension TspSurfaceView {
     /// document (`openableExtensions`) on this Mac and its path is copied otherwise
     /// (`cterm-md://copy` marks one with no folder to resolve under). Other links fall back to the
     /// system (returns `false`).
-    func handleMarkdownLink(_ link: Any, in textView: NSTextView?, at charIndex: Int) -> Bool {
+    func handleMarkdownLink(
+        _ link: Any,
+        in textView: NSTextView?,
+        at charIndex: Int,
+        sourceLabel: TspSelectableLabel? = nil,
+        labelRange: NSRange? = nil,
+        labelFallbackText: String? = nil
+    ) -> Bool {
         guard let url = (link as? URL) ?? (link as? String).flatMap({ URL(string: $0) }) else { return false }
         if url.scheme == "cterm-md" {
             let query = (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
@@ -639,11 +646,17 @@ extension TspSurfaceView {
                     session.sendAction(surfaceId: surfaceId, nodeId: nodeId, rawAction: "fleet.thread=\(id)")
                 }
             case "copy":
-                copyLocationChip(in: textView, at: charIndex, fallback: nil)
+                copyLocationChip(
+                    in: textView,
+                    at: charIndex,
+                    fallback: labelFallbackText,
+                    sourceLabel: sourceLabel,
+                    labelRange: labelRange
+                )
             case "expand":
                 if let nodeId = query["node"], let mark = query["mark"].flatMap({ Int($0) }),
                    let text = markdownExpansion(nodeId: nodeId, mark: mark) {
-                    showMarkdownExpansion(text, from: textView, at: charIndex)
+                    showMarkdownExpansion(text, from: textView, at: charIndex, sourceLabel: sourceLabel)
                 }
             case "link":
                 if let href = query["href"], !href.isEmpty,
@@ -663,7 +676,13 @@ extension TspSurfaceView {
             } else {
                 // Another type (a script could run) or not on this Mac (a remote host's path):
                 // copy it for use where it lives.
-                copyLocationChip(in: textView, at: charIndex, fallback: url.path)
+                copyLocationChip(
+                    in: textView,
+                    at: charIndex,
+                    fallback: labelFallbackText ?? url.path,
+                    sourceLabel: sourceLabel,
+                    labelRange: labelRange
+                )
             }
             return true
         }
@@ -675,7 +694,13 @@ extension TspSurfaceView {
 
     /// Copies the path of the location chip at `charIndex` (its tooltip, without the position) and
     /// flashes the chip green, as a copied selection does.
-    func copyLocationChip(in textView: NSTextView?, at charIndex: Int, fallback: String?) {
+    func copyLocationChip(
+        in textView: NSTextView?,
+        at charIndex: Int,
+        fallback: String?,
+        sourceLabel: TspSelectableLabel? = nil,
+        labelRange: NSRange? = nil
+    ) {
         var range = NSRange(location: NSNotFound, length: 0)
         var text = fallback
         if let storage = textView?.textStorage, charIndex < storage.length {
@@ -690,17 +715,25 @@ extension TspSurfaceView {
             }
         }
         guard let text, !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        guard range.location != NSNotFound, let textView else { return }
-        textView.tspAddDrawingAttributes([
-            .backgroundColor: TspPalette.success.withAlphaComponent(0.28),
-            .foregroundColor: TspPalette.success,
-        ], for: range)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak textView] in
-            guard let textView, NSMaxRange(range) <= (textView.string as NSString).length else { return }
-            textView.tspRemoveDrawingAttribute(.backgroundColor, for: range)
-            textView.tspRemoveDrawingAttribute(.foregroundColor, for: range)
+        copyTextToPasteboard(text)
+        if range.location != NSNotFound, let textView {
+            textView.tspAddDrawingAttributes([
+                .backgroundColor: TspPalette.success.withAlphaComponent(0.28),
+                .foregroundColor: TspPalette.success,
+            ], for: range)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak textView] in
+                guard let textView, NSMaxRange(range) <= (textView.string as NSString).length else { return }
+                textView.tspRemoveDrawingAttribute(.backgroundColor, for: range)
+                textView.tspRemoveDrawingAttribute(.foregroundColor, for: range)
+            }
+        } else if let sourceLabel, let labelRange, labelRange.length > 0 {
+            sourceLabel.transcriptSelectionColor = TspPalette.success.withAlphaComponent(0.28)
+            sourceLabel.transcriptSelectionRange = labelRange
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak sourceLabel] in
+                guard let sourceLabel, sourceLabel.transcriptSelectionRange == labelRange else { return }
+                sourceLabel.transcriptSelectionRange = nil
+                sourceLabel.transcriptSelectionColor = nil
+            }
         }
     }
 
@@ -727,8 +760,13 @@ extension TspSurfaceView {
     }
 
     /// Shows a mark's full pasted text read-only in a popover by the clicked chip.
-    func showMarkdownExpansion(_ text: String, from textView: NSTextView?, at charIndex: Int) {
-        let anchor: NSView = textView ?? self
+    func showMarkdownExpansion(
+        _ text: String,
+        from textView: NSTextView?,
+        at charIndex: Int,
+        sourceLabel: TspSelectableLabel? = nil
+    ) {
+        let anchor: NSView = textView ?? sourceLabel ?? self
         var rect = anchor.bounds
         if let textView, charIndex < (textView.string as NSString).length,
            let charRect = textView.tspRect(forCharacterRange: NSRange(location: charIndex, length: 1)) {

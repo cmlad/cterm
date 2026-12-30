@@ -1482,7 +1482,59 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
         isDrawingInterior = true
         defer { isDrawingInterior = false }
         if drawCachedLayout(withFrame: cellFrame, in: controlView) { return }
+        if let label = controlView as? TspSelectableLabel,
+           let selRange = label.transcriptSelectionRange, selRange.length > 0 {
+            drawSingleLineSelection(selRange, color: label.transcriptSelectionColor, cellFrame: cellFrame, in: label)
+        }
         super.drawInterior(withFrame: cellFrame, in: controlView)
+    }
+
+    private func drawSelectionHighlight(
+        _ selRange: NSRange,
+        color: NSColor?,
+        length: Int,
+        manager: NSLayoutManager,
+        container: NSTextContainer,
+        origin: NSPoint
+    ) {
+        guard length > 0 else { return }
+        let loc = max(0, min(selRange.location, length))
+        let end = max(loc, min(NSMaxRange(selRange), length))
+        guard end > loc else { return }
+        let clamped = NSRange(location: loc, length: end - loc)
+        let glyphs = manager.glyphRange(forCharacterRange: clamped, actualCharacterRange: nil)
+        guard glyphs.length > 0 else { return }
+        (color ?? NSColor.selectedTextBackgroundColor).setFill()
+        manager.enumerateEnclosingRects(
+            forGlyphRange: glyphs,
+            withinSelectedGlyphRange: glyphs,
+            in: container
+        ) { rect, _ in
+            rect.offsetBy(dx: origin.x, dy: origin.y).fill()
+        }
+    }
+
+    private func drawSingleLineSelection(
+        _ selRange: NSRange,
+        color: NSColor?,
+        cellFrame: NSRect,
+        in label: TspSelectableLabel
+    ) {
+        let rect = titleRect(forBounds: cellFrame)
+        guard rect.width > 0 else { return }
+        let rawValue = super.attributedStringValue
+        guard rawValue.length > 0 else { return }
+        let storage = NSTextStorage(attributedString: rawValue)
+        let manager = NSLayoutManager()
+        manager.usesFontLeading = false
+        let container = NSTextContainer(containerSize: NSSize(width: wraps ? rect.width : CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 2
+        container.maximumNumberOfLines = label.maximumNumberOfLines
+        container.lineBreakMode = label.lineBreakMode
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
+        manager.ensureLayout(for: container)
+        drawSelectionHighlight(selRange, color: color, length: storage.length, manager: manager, container: container, origin: rect.origin)
     }
 
     /// Multi-line text laid out once per (text, width) and drawn glyph range by glyph range.
@@ -1543,6 +1595,10 @@ private final class TspSelectableLabelCell: NSTextFieldCell {
         let glyphRange = manager.glyphRange(forBoundingRect: visibleInContainer, in: container)
         guard glyphRange.length > 0 else { return true }
         manager.drawBackground(forGlyphRange: glyphRange, at: rect.origin)
+        if let label = field as? TspSelectableLabel,
+           let selRange = label.transcriptSelectionRange, selRange.length > 0 {
+            drawSelectionHighlight(selRange, color: label.transcriptSelectionColor, length: rawValue.length, manager: manager, container: container, origin: rect.origin)
+        }
         manager.drawGlyphs(forGlyphRange: glyphRange, at: rect.origin)
         return true
     }
@@ -1622,6 +1678,34 @@ final class TspSelectableLabel: NSTextField, NSTextViewDelegate {
     /// a temporary layout attribute of the field editor while selecting.
     private var hoverUnderlineRange: NSRange?
     private var isApplyingHoverUnderline = false
+
+    /// Active cross-block transcript selection range (UTF-16 offsets) drawn directly by the cell
+    /// without activating a field editor.
+    var transcriptSelectionRange: NSRange? {
+        didSet {
+            if oldValue != transcriptSelectionRange {
+                needsDisplay = true
+            }
+        }
+    }
+
+    /// Optional override fill color for `transcriptSelectionRange` (e.g. green flash on copy).
+    var transcriptSelectionColor: NSColor? {
+        didSet {
+            if oldValue != transcriptSelectionColor {
+                needsDisplay = true
+            }
+        }
+    }
+
+    private var enclosingTspSurface: TspSurfaceView? {
+        var cursor: NSView? = superview
+        while let v = cursor {
+            if let tsp = v as? TspSurfaceView { return tsp }
+            cursor = v.superview
+        }
+        return nil
+    }
 
     override func becomeFirstResponder() -> Bool {
         // The field editor copies `attributedStringValue`; never let a baked hover underline leak into it.
@@ -1711,16 +1795,18 @@ final class TspSelectableLabel: NSTextField, NSTextViewDelegate {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if let tsp = enclosingTspSurface,
+           isSelectable,
+           event.clickCount == 1,
+           isDescendant(of: tsp.mainScrollView) {
+            tsp.onEditorDidFocus?()
+            tsp.beginTranscriptSelectionDrag(from: event, initialLabel: self)
+            return
+        }
+        enclosingTspSurface?.clearTranscriptSelection()
         let scrollView = enclosingScrollView
         let savedOrigin = scrollView?.contentView.bounds.origin
-        var cursor: NSView? = superview
-        while let v = cursor {
-            if let tsp = v as? TspSurfaceView {
-                tsp.onEditorDidFocus?()
-                break
-            }
-            cursor = v.superview
-        }
+        enclosingTspSurface?.onEditorDidFocus?()
         super.mouseDown(with: event)
         if let editor = currentEditor() as? NSTextView {
             editor.textContainer?.lineFragmentPadding = 2
@@ -1936,6 +2022,75 @@ final class TspSelectableLabel: NSTextField, NSTextViewDelegate {
         let char = layoutManager.characterIndexForGlyph(at: glyph)
         guard char < length else { return nil }
         return char
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if let tsp = enclosingTspSurface, tsp.isDraggingTranscriptSelection {
+            tsp.updateTranscriptSelectionDrag(with: event)
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if let tsp = enclosingTspSurface, tsp.isDraggingTranscriptSelection {
+            tsp.endTranscriptSelectionDrag(with: event)
+            return
+        }
+        super.mouseUp(with: event)
+    }
+
+    /// Returns the link metadata at `point` (label coordinates), if any.
+    func linkHit(at point: NSPoint) -> (link: Any, range: NSRange, charIndex: Int, toolTip: String?, text: String)? {
+        guard let hit = characterHit(at: point) else { return nil }
+        let full = NSRange(location: 0, length: hit.storage.length)
+        var range = NSRange(location: NSNotFound, length: 0)
+        guard let link = hit.storage.attribute(.link, at: hit.index, longestEffectiveRange: &range, in: full) else {
+            return nil
+        }
+        let tip = hit.storage.attribute(.toolTip, at: hit.index, effectiveRange: nil) as? String
+        let text = (hit.storage.string as NSString).substring(with: range)
+        return (link, range, hit.index, tip, text)
+    }
+
+    /// Nearest UTF-16 character boundary (`0...length`) for `point` in label coordinates.
+    func insertionIndex(at point: NSPoint) -> Int {
+        let attr = attributedStringValue
+        let length = attr.length
+        guard length > 0, let cell else { return 0 }
+        let rect = cell.titleRect(forBounds: bounds)
+        guard rect.width > 0 else { return 0 }
+        let local = NSPoint(x: point.x - rect.minX, y: isFlipped ? point.y - rect.minY : rect.maxY - point.y)
+        if local.y < 0 { return 0 }
+        let width = cell.wraps ? rect.width : CGFloat.greatestFiniteMagnitude
+        let manager: NSLayoutManager
+        let container: NSTextContainer
+        if let labelCell = cell as? TspSelectableLabelCell,
+           let cached = labelCell.cachedLayout(for: attr, width: width) {
+            manager = cached.manager
+            container = cached.container
+        } else {
+            let storage = Self.sharedHitTestStorage
+            container = Self.sharedHitTestContainer
+            manager = Self.sharedHitTestLayoutManager
+            container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+            container.maximumNumberOfLines = maximumNumberOfLines
+            container.lineBreakMode = lineBreakMode
+            storage.setAttributedString(attr)
+        }
+        manager.ensureLayout(for: container)
+        let glyphCount = manager.numberOfGlyphs
+        guard glyphCount > 0 else { return 0 }
+        let used = manager.usedRect(for: container)
+        if local.y > used.maxY { return length }
+        var frac: CGFloat = 0
+        let glyph = manager.glyphIndex(for: local, in: container, fractionOfDistanceThroughGlyph: &frac)
+        if glyph >= glyphCount { return length }
+        var charIdx = manager.characterIndexForGlyph(at: glyph)
+        if frac >= 0.5, charIdx < length {
+            charIdx = min(length, (attr.string as NSString).rangeOfComposedCharacterSequence(at: charIdx).upperBound)
+        }
+        return max(0, min(length, charIdx))
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {

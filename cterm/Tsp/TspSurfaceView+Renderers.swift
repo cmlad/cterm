@@ -1983,11 +1983,11 @@ extension TspSurfaceView {
         for cid in node.children {
             guard let child = doc.node(cid), !child.isHidden else { continue }
             guard child.kind == "icon" || child.kind == "button" else { continue }
+            let isCopy = child.props["name"]?.stringValue == "copy"
+                || child.props["icon"]?.stringValue == "copy"
+                || child.role == "omp.turn.copy"
+                || (child.props["actions"]?["click"]?.stringValue?.contains("copy") == true)
             if copyOnly {
-                let isCopy = child.props["name"]?.stringValue == "copy"
-                    || child.props["icon"]?.stringValue == "copy"
-                    || child.role == "omp.turn.copy"
-                    || child.props["actions"]?["click"]?.stringValue == "copy-answer"
                 guard isCopy else { continue }
             }
             let itemView: NSView
@@ -2013,7 +2013,26 @@ extension TspSurfaceView {
                     iconView.topAnchor.constraint(greaterThanOrEqualTo: pad.topAnchor),
                     iconView.bottomAnchor.constraint(lessThanOrEqualTo: pad.bottomAnchor),
                 ])
-                itemView = attachActionsIfNeeded(pad, node: child, surface: surface)
+                let attached = attachActionsIfNeeded(pad, node: child, surface: surface)
+                if attached === pad, isCopy {
+                    let fallbackAct = copyOnly ? "copy-answer" : "copy-message"
+                    let box = TspInteractiveBox()
+                    box.translatesAutoresizingMaskIntoConstraints = false
+                    box.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+                    box.onClick = { [weak self, weak box] event in
+                        self?.performAction(fallbackAct, node: child, surface: surface, event: event, sourceView: box)
+                    }
+                    box.addSubview(pad)
+                    NSLayoutConstraint.activate([
+                        pad.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+                        pad.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+                        pad.topAnchor.constraint(equalTo: box.topAnchor),
+                        pad.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+                    ])
+                    itemView = box
+                } else {
+                    itemView = attached
+                }
             } else {
                 itemView = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
             }
@@ -4315,8 +4334,8 @@ extension TspSurfaceView {
         box.translatesAutoresizingMaskIntoConstraints = false
         box.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
         let act = node.props["act"]?.stringValue ?? node.props["action"]?.stringValue ?? "click"
-        box.onClick = { [weak self] event in
-            self?.session.sendAction(surfaceId: surface.id, nodeId: node.id, rawAction: act, mods: Self.modifierNames(event))
+        box.onClick = { [weak self, weak box] event in
+            self?.performAction(act, node: node, surface: surface, event: event, sourceView: box)
         }
         box.addSubview(plate)
         NSLayoutConstraint.activate([
@@ -4719,10 +4738,14 @@ extension TspSurfaceView {
                 : (localCopyText(for: actionName, node: node, in: surface.document) ?? "")
             if !copyText.isEmpty {
                 copyTextToPasteboard(copyText)
+                markCopyIconChecked(nodeId: node.id, inside: sourceView)
             }
-            markCopyIconChecked(nodeId: node.id, inside: sourceView)
+            if node.role == "omp.turn.copy" || node.role == "omp.user.tool" {
+                let mods = event.map(Self.modifierNames) ?? []
+                session.sendAction(surfaceId: surface.id, nodeId: node.id, rawAction: actionName, mods: mods)
+            }
         case "copy-message", "copy-answer", "btw-copy":
-            if let fallback = localCopyText(for: actionName, node: node, in: surface.document) {
+            if let fallback = localCopyText(for: actionName, node: node, in: surface.document), !fallback.isEmpty {
                 copyTextToPasteboard(fallback)
             }
             markCopyIconChecked(nodeId: node.id, inside: sourceView)
@@ -4739,6 +4762,16 @@ extension TspSurfaceView {
         case "activate":
             session.sendActivate(surfaceId: surface.id, nodeId: node.id, item: node.props["value"] ?? .string(node.id))
         default:
+            let isCopyNode = node.role == "omp.turn.copy"
+                || node.props["icon"]?.stringValue == "copy"
+                || node.props["name"]?.stringValue == "copy"
+                || actionName.contains("copy")
+            if isCopyNode,
+               let fallback = localCopyText(for: actionName, node: node, in: surface.document),
+               !fallback.isEmpty {
+                copyTextToPasteboard(fallback)
+                markCopyIconChecked(nodeId: node.id, inside: sourceView)
+            }
             let mods = event.map(Self.modifierNames) ?? []
             session.sendAction(surfaceId: surface.id, nodeId: node.id, rawAction: actionName, mods: mods)
         }
