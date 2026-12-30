@@ -667,9 +667,255 @@ extension TspSurfaceView {
             return buildTray(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "omp.composer.to" where node.kind == "row":
             return buildComposerTo(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        case "omp.fleet.receipt" where node.kind == "col":
+            return buildFleetReceipt(node, doc: doc, surface: surface, sans: sans)
+        case "omp.fleet.sent" where node.kind == "row":
+            return buildFleetSent(node, doc: doc, sans: sans)
         default:
             return nil
         }
+    }
+
+    // MARK: - Fleet receipts (`omp.fleet.receipt`, `omp.fleet.sent`)
+
+    /// Strips duration and cost segments (e.g. `31.0s`, `3m46s`, `$0.168`) from a `·`-separated
+    /// `omp.fleet.receipt.meta` string, keeping non-timing diagnostics such as `exit 1` or `+12 −3`.
+    static func filteredFleetReceiptMeta(_ raw: String) -> String {
+        let parts = raw
+            .components(separatedBy: "·")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let kept = parts.filter { part in
+            if part.hasPrefix("$") || part.hasPrefix("<$") { return false }
+            if Self.isFleetDurationToken(part) { return false }
+            return true
+        }
+        return kept.joined(separator: " · ")
+    }
+
+    private static func isFleetDurationToken(_ token: String) -> Bool {
+        var s = token[...]
+        if s.hasPrefix("<") { s = s.dropFirst() }
+        guard !s.isEmpty else { return false }
+        var matchedUnit = false
+        while !s.isEmpty {
+            let numStart = s.startIndex
+            var seenDigit = false
+            var seenDot = false
+            while let ch = s.first {
+                if ch.isASCII && ch.isNumber {
+                    seenDigit = true
+                    s = s.dropFirst()
+                } else if ch == "." && !seenDot {
+                    seenDot = true
+                    s = s.dropFirst()
+                } else {
+                    break
+                }
+            }
+            guard seenDigit, s.startIndex > numStart else { return false }
+            if s.hasPrefix("ms") {
+                s = s.dropFirst(2)
+                matchedUnit = true
+            } else if let unit = s.first, unit == "s" || unit == "m" || unit == "h" || unit == "d" {
+                s = s.dropFirst()
+                matchedUnit = true
+            } else {
+                return false
+            }
+        }
+        return matchedUnit
+    }
+
+    func buildFleetReceipt(
+        _ node: TspNode,
+        doc: TspDocument,
+        surface: TspSurface,
+        sans: Bool
+    ) -> NSView {
+        let children = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
+        let headNode = children.first { $0.role == "omp.fleet.receipt.head" }
+        let lineNode = children.first { $0.role == "omp.fleet.receipt.line" }
+        let actsNode = children.first { $0.role == "omp.fleet.receipt.acts" }
+
+        let headChildren = headNode?.children.compactMap { doc.node($0) }.filter { !$0.isHidden } ?? []
+        let nameText = headChildren
+            .first { $0.role == "omp.fleet.receipt.name" }
+            .map { plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let verbText = headChildren
+            .first { $0.role == "omp.fleet.receipt.verb" }
+            .map { plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let rawMeta = headChildren
+            .first { $0.role == "omp.fleet.receipt.meta" }
+            .map { plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let filteredMeta = Self.filteredFleetReceiptMeta(rawMeta)
+
+        let summaryText = lineNode
+            .map { plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let hasSummary = !summaryText.isEmpty
+
+        let status: String = {
+            if let s = node.props["status"]?.stringValue, !s.isEmpty { return s }
+            switch verbText.lowercased() {
+            case "failed": return "failed"
+            case "stopped": return "stopped"
+            default: return "done"
+            }
+        }()
+
+        let (glyph, verbColor, verbWeight, railColor): (TspGlyphView, NSColor, NSFont.Weight, NSColor) = {
+            switch status {
+            case "failed":
+                return (
+                    TspGlyphView(.triangle, color: TspPalette.error, side: 12),
+                    TspPalette.error,
+                    .medium,
+                    TspPalette.error.withAlphaComponent(0.80)
+                )
+            case "stopped":
+                return (
+                    TspGlyphView(.square, color: TspPalette.warning, side: 12),
+                    TspPalette.warning,
+                    .medium,
+                    TspPalette.warning.withAlphaComponent(0.75)
+                )
+            default:
+                return (
+                    TspGlyphView(.check, color: TspPalette.success, side: 12),
+                    TspPalette.muted,
+                    .regular,
+                    TspPalette.success.withAlphaComponent(0.45)
+                )
+            }
+        }()
+
+        let headRow = agentStack(.horizontal, spacing: 6)
+        headRow.addArrangedSubview(glyph)
+
+        if !nameText.isEmpty {
+            let nameColor: NSColor = (hasSummary || status == "failed") ? TspPalette.fg : TspPalette.muted
+            let nameLbl = agentLabel(nameText, sans: sans, size: 12.5, weight: .medium, color: nameColor, compression: 250)
+            nameLbl.lineBreakMode = .byTruncatingTail
+            headRow.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: nameLbl))
+        }
+
+        if !verbText.isEmpty {
+            let verbLbl = agentLabel(verbText, sans: sans, size: 12, weight: verbWeight, color: verbColor, compression: 600)
+            headRow.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: verbLbl))
+        }
+
+        if !filteredMeta.isEmpty {
+            let metaLbl = agentLabel(filteredMeta, sans: sans, size: 11.5, weight: .regular, color: TspPalette.dim, compression: 500)
+            metaLbl.lineBreakMode = .byTruncatingTail
+            headRow.addArrangedSubview(TspLabelAlignment.inkCenteredWrapper(for: metaLbl))
+        }
+
+        headRow.addArrangedSubview(agentFlexSpacer(minWidth: 8))
+
+        if let actsNode {
+            let buttons = actsNode.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
+            for btn in buttons {
+                guard let parsed = Self.parsedTrayButton(btn, in: doc), !parsed.label.isEmpty else { continue }
+                let tone = parsed.tone ?? (btn.props["variant"]?.stringValue == "primary" ? "accent" : nil)
+                let pill = makeTrayRailButton(
+                    title: parsed.label,
+                    tone: tone,
+                    sans: sans,
+                    enabled: parsed.enabled
+                ) { [weak self] in
+                    guard let act = parsed.action else { return }
+                    self?.session.sendAction(surfaceId: surface.id, nodeId: parsed.nodeId, rawAction: act)
+                }
+                pill.identifier = NSUserInterfaceItemIdentifier("tsp:\(parsed.nodeId)")
+                headRow.addArrangedSubview(pill)
+            }
+        }
+
+        let bodyStack = agentStack(.vertical, spacing: 3)
+        bodyStack.addArrangedSubview(headRow)
+        headRow.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+
+        if hasSummary {
+            let summaryLbl = makeLabel(NSAttributedString(string: summaryText, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 12, weight: .regular),
+                .foregroundColor: TspPalette.muted,
+            ]), selectable: false, wraps: false)
+            summaryLbl.lineBreakMode = .byTruncatingTail
+            summaryLbl.setContentCompressionResistancePriority(.init(100), for: .horizontal)
+            bodyStack.addArrangedSubview(summaryLbl)
+            summaryLbl.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+        }
+
+        let insideAssistant = isInsideAssistantTurn(node, in: doc)
+        let hPad: CGFloat = insideAssistant ? 0 : 8
+
+        let container = FlippedView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+
+        let rail = NSView()
+        rail.translatesAutoresizingMaskIntoConstraints = false
+        rail.wantsLayer = true
+        rail.layer?.backgroundColor = railColor.cgColor
+        rail.layer?.cornerRadius = 1
+
+        container.addSubview(rail)
+        container.addSubview(bodyStack)
+
+        NSLayoutConstraint.activate([
+            rail.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: hPad),
+            rail.widthAnchor.constraint(equalToConstant: 2),
+            rail.topAnchor.constraint(equalTo: container.topAnchor, constant: 4),
+            rail.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -4),
+
+            bodyStack.leadingAnchor.constraint(equalTo: rail.trailingAnchor, constant: 8),
+            bodyStack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -hPad),
+            bodyStack.topAnchor.constraint(equalTo: container.topAnchor, constant: 3),
+            bodyStack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -3),
+        ])
+        return container
+    }
+
+    func buildFleetSent(
+        _ node: TspNode,
+        doc: TspDocument,
+        sans: Bool
+    ) -> NSView {
+        let children = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
+        let toNode = children.first { $0.role == "omp.fleet.sent.to" }
+        let msgNode = children.first { $0.id != toNode?.id }
+        let toText = toNode.map { plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let msgText = msgNode.map { plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+
+        let attr = NSMutableAttributedString()
+        let style = TspPalette.bodyParagraphStyle(lineSpacing: 3)
+        if !toText.isEmpty {
+            attr.append(NSAttributedString(string: "\(toText) ", attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 12, weight: .regular),
+                .foregroundColor: TspPalette.dim,
+                .paragraphStyle: style,
+            ]))
+        }
+        if !msgText.isEmpty {
+            attr.append(NSAttributedString(string: msgText, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 12, weight: .regular),
+                .foregroundColor: TspAskStyle.secondaryText,
+                .paragraphStyle: style,
+            ]))
+        }
+
+        let insideAssistant = isInsideAssistantTurn(node, in: doc)
+        let hPad: CGFloat = insideAssistant ? 0 : 8
+        let wrap = FlippedView()
+        wrap.translatesAutoresizingMaskIntoConstraints = false
+        let lbl = makeLabel(attr, selectable: true, wraps: true)
+        wrap.addSubview(lbl)
+        NSLayoutConstraint.activate([
+            lbl.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: hPad),
+            lbl.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -hPad),
+            lbl.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 2),
+            lbl.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -2),
+        ])
+        return wrap
     }
 
     // MARK: - Shared helpers

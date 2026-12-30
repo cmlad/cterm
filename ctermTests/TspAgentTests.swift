@@ -1462,4 +1462,79 @@ final class TspAgentTests: XCTestCase {
             "reordered focused card a1 must be revealed into view (card=\(movedFrame), visible=\(scrollAfterMove.contentView.bounds))"
         )
     }
+
+    @MainActor
+    func testFleetReceiptFiltersDurationAndCostAndDispatchesActions() throws {
+        XCTAssertEqual(TspSurfaceView.filteredFleetReceiptMeta("3m46s · $0.441"), "")
+        XCTAssertEqual(TspSurfaceView.filteredFleetReceiptMeta("31.0s · $0.168"), "")
+        XCTAssertEqual(TspSurfaceView.filteredFleetReceiptMeta("420ms · <$0.01"), "")
+        XCTAssertEqual(TspSurfaceView.filteredFleetReceiptMeta("+12 −3 · 31.0s · exit 1 · $0.168"), "+12 −3 · exit 1")
+
+        let ops = #"""
+        ["add","r1","main",null,{"id":"r1","k":"col","p":{"role":"omp.fleet.receipt","propRef":"a1","status":"done","gap":"xs"},"c":[
+          {"id":"r1.h","k":"row","p":{"role":"omp.fleet.receipt.head","gap":"xs","align":"baseline"},"c":[
+            {"id":"r1.g","k":"text","p":{"role":"omp.fleet.receipt.glyph","text":"✓"}},
+            {"id":"r1.n","k":"text","p":{"role":"omp.fleet.receipt.name","text":"cterm-voice-check"}},
+            {"id":"r1.v","k":"text","p":{"role":"omp.fleet.receipt.verb","text":"finished"}},
+            {"id":"r1.m","k":"text","p":{"role":"omp.fleet.receipt.meta","spans":[{"s":"dim","t":"31.0s · $0.168"}]}}
+          ]},
+          {"id":"r1.l","k":"text","p":{"role":"omp.fleet.receipt.line","text":"This is functionality of the native cTerm.app."}},
+          {"id":"r1.a","k":"row","p":{"role":"omp.fleet.receipt.acts","gap":"xs","align":"center"},"c":[
+            {"id":"r1.show","k":"button","p":{"text":"Show","size":"sm","actions":{"click":"tray.open=a1"}}}
+          ]}
+        ]}],
+        ["add","r2","main",null,{"id":"r2","k":"col","p":{"role":"omp.fleet.receipt","propRef":"a1","status":"stopped","gap":"xs"},"c":[
+          {"id":"r2.h","k":"row","p":{"role":"omp.fleet.receipt.head","gap":"xs","align":"baseline"},"c":[
+            {"id":"r2.g","k":"text","p":{"role":"omp.fleet.receipt.glyph","text":"▪"}},
+            {"id":"r2.n","k":"text","p":{"role":"omp.fleet.receipt.name","text":"cterm-voice-check"}},
+            {"id":"r2.v","k":"text","p":{"role":"omp.fleet.receipt.verb","text":"stopped"}}
+          ]},
+          {"id":"r2.l","k":"text","p":{"role":"omp.fleet.receipt.line","text":"The recognizer configuration was interrupted."}},
+          {"id":"r2.a","k":"row","p":{"role":"omp.fleet.receipt.acts","gap":"xs","align":"center"},"c":[
+            {"id":"r2.show","k":"button","p":{"text":"Show","size":"sm","actions":{"click":"tray.open=a1"}}}
+          ]}
+        ]}]
+        """#
+        events = []
+        let (view, _) = makeView(ops, width: 640, height: 320)
+
+        XCTAssertNotNil(label("cterm-voice-check", in: view.mainScrollView))
+        XCTAssertNotNil(label("finished", in: view.mainScrollView))
+        XCTAssertNotNil(label("stopped", in: view.mainScrollView))
+        XCTAssertNil(label("31.0s", in: view.mainScrollView), "duration must be stripped from fleet receipt")
+        XCTAssertNil(label("$0.168", in: view.mainScrollView), "cost must be stripped from fleet receipt")
+
+        // Verify distinct verb colors between done ("finished") and stopped ("stopped").
+        let finishedLbl = try XCTUnwrap(label("finished", in: view.mainScrollView))
+        let stoppedLbl = try XCTUnwrap(label("stopped", in: view.mainScrollView))
+        let finishedColor = finishedLbl.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        let stoppedColor = stoppedLbl.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        XCTAssertNotEqual(finishedColor, stoppedColor, "stopped receipt must be visually distinct from done")
+
+        // Verify Show button is wired to its click action.
+        func findView(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews {
+                if let hit = findView(id, in: sub) { return hit }
+            }
+            return nil
+        }
+        let showBtn = try XCTUnwrap(findView("tsp:r1.show", in: view.mainScrollView) as? TspInteractiveBox)
+        let dummy = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ))
+        showBtn.onClick?(dummy)
+        XCTAssertTrue(
+            events.contains { $0.contains(#""act":"tray.open""#) && $0.contains(#""value":"a1""#) },
+            "Show button must dispatch tray.open action with ref value"
+        )
+    }
 }

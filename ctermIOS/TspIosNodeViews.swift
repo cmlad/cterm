@@ -107,6 +107,18 @@ struct TspIosNodeView: View {
                 document: document,
                 session: session
             )
+        } else if role == "omp.fleet.receipt" && node.kind == "col" {
+            TspIosFleetReceiptView(
+                node: node,
+                document: document,
+                surfaceID: surfaceID,
+                session: session
+            )
+        } else if role == "omp.fleet.sent" && node.kind == "row" {
+            TspIosFleetSentView(
+                node: node,
+                document: document
+            )
         } else if role == "omp.overlay.tape",
                   let tapeNode = Self.findDescendant(in: document, root: node, matching: { $0.role == "omp.tape" }) {
             TspIosTapeOverlayView(

@@ -2107,6 +2107,187 @@ struct TspIosRecapView: View {
     }
 }
 
+struct TspIosFleetReceiptView: View {
+    let node: TspNode
+    let document: TspDocument
+    let surfaceID: String
+    let session: TspSession
+
+    private static func filteredMeta(_ raw: String) -> String {
+        let parts = raw
+            .components(separatedBy: "·")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let kept = parts.filter { part in
+            if part.hasPrefix("$") || part.hasPrefix("<$") { return false }
+            var s = part[...]
+            if s.hasPrefix("<") { s = s.dropFirst() }
+            guard !s.isEmpty else { return true }
+            var matchedUnit = false
+            while !s.isEmpty {
+                var seenDigit = false
+                var seenDot = false
+                while let ch = s.first {
+                    if ch.isASCII && ch.isNumber {
+                        seenDigit = true
+                        s = s.dropFirst()
+                    } else if ch == "." && !seenDot {
+                        seenDot = true
+                        s = s.dropFirst()
+                    } else {
+                        break
+                    }
+                }
+                guard seenDigit else { return true }
+                if s.hasPrefix("ms") {
+                    s = s.dropFirst(2)
+                    matchedUnit = true
+                } else if let u = s.first, u == "s" || u == "m" || u == "h" || u == "d" {
+                    s = s.dropFirst()
+                    matchedUnit = true
+                } else {
+                    return true
+                }
+            }
+            return !matchedUnit
+        }
+        return kept.joined(separator: " · ")
+    }
+
+    var body: some View {
+        let children = node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
+        let headNode = children.first { $0.role == "omp.fleet.receipt.head" }
+        let lineNode = children.first { $0.role == "omp.fleet.receipt.line" }
+        let actsNode = children.first { $0.role == "omp.fleet.receipt.acts" }
+        let headChildren = headNode?.children.compactMap { document.node($0) }.filter { !$0.isHidden } ?? []
+
+        let name = headChildren.first { $0.role == "omp.fleet.receipt.name" }
+            .map { TspIosNodeView.plainText($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let verb = headChildren.first { $0.role == "omp.fleet.receipt.verb" }
+            .map { TspIosNodeView.plainText($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let rawMeta = headChildren.first { $0.role == "omp.fleet.receipt.meta" }
+            .map { TspIosNodeView.plainText($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let meta = Self.filteredMeta(rawMeta)
+        let summary = lineNode.map { TspIosNodeView.plainText($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let hasSummary = !summary.isEmpty
+
+        let status: String = {
+            if let s = node.props["status"]?.stringValue, !s.isEmpty { return s }
+            switch verb.lowercased() {
+            case "failed": return "failed"
+            case "stopped": return "stopped"
+            default: return "done"
+            }
+        }()
+
+        let (symbol, statusColor, verbColor, railColor): (String, Color, Color, Color) = {
+            switch status {
+            case "failed":
+                return ("exclamationmark.triangle.fill", TspIosPalette.error, TspIosPalette.error, TspIosPalette.error.opacity(0.8))
+            case "stopped":
+                return ("stop.fill", TspIosPalette.warning, TspIosPalette.warning, TspIosPalette.warning.opacity(0.75))
+            default:
+                return ("checkmark", TspIosPalette.success, TspIosPalette.muted, TspIosPalette.success.opacity(0.45))
+            }
+        }()
+
+        let buttons: [TspNode] = actsNode?.children.compactMap { document.node($0) }.filter { !$0.isHidden } ?? []
+
+        HStack(alignment: .top, spacing: 8) {
+            RoundedRectangle(cornerRadius: 1)
+                .fill(railColor)
+                .frame(width: 2)
+                .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(statusColor)
+                    if !name.isEmpty {
+                        Text(name)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle((hasSummary || status == "failed") ? TspIosPalette.fg : TspIosPalette.muted)
+                            .lineLimit(1)
+                    }
+                    if !verb.isEmpty {
+                        Text(verb)
+                            .font(.system(size: 12.5, weight: status == "done" ? .regular : .medium))
+                            .foregroundStyle(verbColor)
+                            .lineLimit(1)
+                    }
+                    if !meta.isEmpty {
+                        Text(meta)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(TspIosPalette.dim)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    ForEach(buttons, id: \.id) { btn in
+                        let title = btn.props["label"]?.stringValue ?? btn.props["text"]?.stringValue ?? TspIosNodeView.plainText(btn)
+                        let act = btn.props["actions"]?["click"]?.stringValue ?? btn.props["act"]?.stringValue
+                        let isPrimary = btn.props["variant"]?.stringValue == "primary"
+                        if !title.isEmpty {
+                            Button {
+                                if let act {
+                                    session.sendAction(surfaceId: surfaceID, nodeId: btn.id, rawAction: act)
+                                }
+                            } label: {
+                                Text(title)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(isPrimary ? TspIosPalette.link : TspIosPalette.footerFg)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(isPrimary ? TspIosPalette.link.opacity(0.14) : TspIosPalette.pillBg)
+                                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5)
+                                            .stroke(isPrimary ? TspIosPalette.link.opacity(0.4) : TspIosPalette.border, lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                if hasSummary {
+                    Text(summary)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(TspIosPalette.muted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+struct TspIosFleetSentView: View {
+    let node: TspNode
+    let document: TspDocument
+
+    var body: some View {
+        let children = node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
+        let toNode = children.first { $0.role == "omp.fleet.sent.to" }
+        let msgNode = children.first { $0.id != toNode?.id }
+        let toText = toNode.map { TspIosNodeView.plainText($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let msgText = msgNode.map { TspIosNodeView.plainText($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            if !toText.isEmpty {
+                Text(toText)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(TspIosPalette.dim)
+            }
+            if !msgText.isEmpty {
+                Text(msgText)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(TspIosPalette.muted)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
 struct TspIosCompactionView: View {
     let node: TspNode
     let document: TspDocument

@@ -3679,6 +3679,87 @@ final class UiSnapshotTests: XCTestCase {
             try renderAndAudit(name: "tsp-work-tape-\(label)", view: view, window: window)
         }
     }
+
+    func testSnapshotTspFleetReceiptsAndSent() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","tray"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:fleet","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+
+        let frame = #"""
+        f;{"sf":"s:fleet","s":1,"ops":[
+          ["add","main","s:fleet",null,{"id":"main","k":"col"}],
+          ["add","dock","s:fleet",null,{"id":"dock","k":"col"}],
+          ["add","layer","s:fleet",null,{"id":"layer","k":"col"}],
+          ["add","u1","main",null,{"id":"u1","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+            {"id":"u1t","k":"text","p":{"text":"what is the best current tool to talk to my mac?"}}
+          ]}],
+          ["add","r1","main",null,{"id":"r1","k":"col","p":{"role":"omp.fleet.receipt","propRef":"a1","status":"done","gap":"xs"},"c":[
+            {"id":"r1.h","k":"row","p":{"role":"omp.fleet.receipt.head","gap":"xs","align":"baseline"},"c":[
+              {"id":"r1.g","k":"text","p":{"role":"omp.fleet.receipt.glyph","text":"✓"}},
+              {"id":"r1.n","k":"text","p":{"role":"omp.fleet.receipt.name","text":"cterm-voice-check"}},
+              {"id":"r1.v","k":"text","p":{"role":"omp.fleet.receipt.verb","text":"finished"}},
+              {"id":"r1.m","k":"text","p":{"role":"omp.fleet.receipt.meta","spans":[{"s":"dim","t":"31.0s · $0.168"}]}}
+            ]},
+            {"id":"r1.l","k":"text","p":{"role":"omp.fleet.receipt.line","text":"This is functionality of the native cTerm.app, not a separate speech capability..."}},
+            {"id":"r1.a","k":"row","p":{"role":"omp.fleet.receipt.acts","gap":"xs","align":"center"},"c":[
+              {"id":"r1.show","k":"button","p":{"text":"Show","size":"sm","actions":{"click":"tray.open=a1"}}}
+            ]}
+          ]}],
+          ["add","r2","main",null,{"id":"r2","k":"col","p":{"role":"omp.fleet.receipt","propRef":"a1","status":"stopped","gap":"xs"},"c":[
+            {"id":"r2.h","k":"row","p":{"role":"omp.fleet.receipt.head","gap":"xs","align":"baseline"},"c":[
+              {"id":"r2.g","k":"text","p":{"role":"omp.fleet.receipt.glyph","text":"▪"}},
+              {"id":"r2.n","k":"text","p":{"role":"omp.fleet.receipt.name","text":"cterm-voice-check"}},
+              {"id":"r2.v","k":"text","p":{"role":"omp.fleet.receipt.verb","text":"stopped"}}
+            ]},
+            {"id":"r2.l","k":"text","p":{"role":"omp.fleet.receipt.line","text":"The recognizer’s nemo_transducer configuration and these encoder/decoder/joiner..."}},
+            {"id":"r2.a","k":"row","p":{"role":"omp.fleet.receipt.acts","gap":"xs","align":"center"},"c":[
+              {"id":"r2.show","k":"button","p":{"text":"Show","size":"sm","actions":{"click":"tray.open=a1"}}}
+            ]}
+          ]}],
+          ["add","r3","main",null,{"id":"r3","k":"col","p":{"role":"omp.fleet.receipt","propRef":"a2","status":"done","gap":"xs"},"c":[
+            {"id":"r3.h","k":"row","p":{"role":"omp.fleet.receipt.head","gap":"xs","align":"baseline"},"c":[
+              {"id":"r3.g","k":"text","p":{"role":"omp.fleet.receipt.glyph","text":"✓"}},
+              {"id":"r3.n","k":"text","p":{"role":"omp.fleet.receipt.name","text":"mac-dictation-research"}},
+              {"id":"r3.v","k":"text","p":{"role":"omp.fleet.receipt.verb","text":"finished"}},
+              {"id":"r3.m","k":"text","p":{"role":"omp.fleet.receipt.meta","spans":[{"s":"dim","t":"3m46s · $0.441"}]}}
+            ]},
+            {"id":"r3.a","k":"row","p":{"role":"omp.fleet.receipt.acts","gap":"xs","align":"center"},"c":[
+              {"id":"r3.show","k":"button","p":{"text":"Show","size":"sm","actions":{"click":"tray.open=a2"}}}
+            ]}
+          ]}],
+          ["add","r4","main",null,{"id":"r4","k":"col","p":{"role":"omp.fleet.receipt","propRef":"j1","status":"failed","gap":"xs"},"c":[
+            {"id":"r4.h","k":"row","p":{"role":"omp.fleet.receipt.head","gap":"xs","align":"baseline"},"c":[
+              {"id":"r4.g","k":"text","p":{"role":"omp.fleet.receipt.glyph","text":"✗"}},
+              {"id":"r4.n","k":"text","p":{"role":"omp.fleet.receipt.name","text":"swiftlint-check"}},
+              {"id":"r4.v","k":"text","p":{"role":"omp.fleet.receipt.verb","text":"failed"}},
+              {"id":"r4.m","k":"text","p":{"role":"omp.fleet.receipt.meta","spans":[{"s":"dim","t":"14.2s · exit 1 · $0.082"}]}}
+            ]},
+            {"id":"r4.l","k":"text","p":{"role":"omp.fleet.receipt.line","text":"2 violations in TspSurfaceView+Agent.swift"}},
+            {"id":"r4.a","k":"row","p":{"role":"omp.fleet.receipt.acts","gap":"xs","align":"center"},"c":[
+              {"id":"r4.show","k":"button","p":{"text":"Show","size":"sm","actions":{"click":"tray.thread=j1"}}},
+              {"id":"r4.retry","k":"button","p":{"text":"Retry","size":"sm","variant":"primary","actions":{"click":"tray.retry=j1"}}}
+            ]}
+          ]}],
+          ["add","s1","main",null,{"id":"s1","k":"row","p":{"role":"omp.fleet.sent","propRef":"a1","gap":"xs","align":"baseline"},"c":[
+            {"id":"s1.to","k":"text","p":{"role":"omp.fleet.sent.to","spans":[{"s":"dim","t":"You → cterm-voice-check:"}]}},
+            {"id":"s1.t","k":"text","p":{"text":"Check whether macOS dictation supports custom vocabularies."}}
+          ]}],
+          ["add","a1","main",null,{"id":"a1","k":"col","p":{"role":"omp.assistant"},"c":[
+            {"id":"a1.md","k":"md","p":{"text":"Best for recordings and exports: MacWhisper, rather than built-in dictation."}}
+          ]}],
+          ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+            {"id":"input","k":"editor","p":{"text":"","cursor":0}}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 720, height: 520, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp-fleet-receipts", view: view, window: window)
+    }
 }
 
 /// Clicks selectable labels the way a user does and measures whether any text moves.

@@ -1284,7 +1284,7 @@ extension TspSurfaceView {
 
     // MARK: - Tray Helpers
 
-    private func makeTrayRailButton(
+    func makeTrayRailButton(
         title: String,
         tone: String?,
         sans: Bool,
@@ -1365,7 +1365,7 @@ extension TspSurfaceView {
         }
     }
 
-    private static func parsedTrayButton(
+    static func parsedTrayButton(
         _ btn: TspNode,
         in doc: TspDocument
     ) -> (nodeId: String, label: String, action: String?, tone: String?, enabled: Bool)? {
