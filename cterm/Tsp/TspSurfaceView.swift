@@ -1646,12 +1646,9 @@ final class TspSurfaceView: NSView {
         }
 
         let isFullScreenPicker = singleScreenPickerNode(in: doc, surface: surface) != nil
-        // A trailing user prompt's hover-tools strip already pads below its card.
-        let endsWithUserPrompt = doc.mainNode?.children.last(where: { doc.node($0).map { !$0.isHidden } ?? false })
-            .flatMap { doc.node($0)?.role } == "omp.user"
         mainStack.edgeInsets = isFullScreenPicker
             ? NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-            : NSEdgeInsets(top: 6, left: 8, bottom: endsWithUserPrompt ? 0 : 10, right: 8)
+            : NSEdgeInsets(top: 6, left: 8, bottom: 10, right: 8)
         let savedScrollOrigin = mainScrollView.contentView.bounds.origin
         let foldChanged = (session.localFoldVersion != lastRenderedFoldVersion)
         lastRenderedFoldVersion = session.localFoldVersion
@@ -2531,18 +2528,15 @@ final class TspSurfaceView: NSView {
                     }
                 }
                 if role == "omp.user" {
-                    // User prompts already carry a tools/metadata strip with bottom margin below their card.
-                    setSpacingIfChanged(0, after: view)
+                    // Action pill overlays the top-right corner; use clean symmetric turn spacing below the card.
+                    setSpacingIfChanged(13, after: view)
                 } else if role == "omp.assistant" {
-                    // A turn cut short by a follow-up prompt has no usage row; pad by that row's
-                    // height so the gap below the reply matches the user tools strip above it.
-                    // Intermediate thinking/assistant turns followed by tool calls keep normal stack spacing.
+                    // Intermediate thinking/assistant turns followed by tool calls keep normal stack spacing;
+                    // turns followed by a follow-up prompt (or ending a reply) get symmetric turn spacing.
                     let hasUsage = entry.node.children.contains { doc.node($0).map { $0.role == "omp.turn.usage" && !$0.isHidden } ?? false }
                     let nextRole = index + 1 < resolvedEntries.count ? (resolvedEntries[index + 1].node.role ?? "") : nil
-                    if hasUsage {
-                        setSpacingIfChanged(2, after: view)
-                    } else if nextRole == "omp.user" {
-                        setSpacingIfChanged(25, after: view)
+                    if hasUsage || nextRole == "omp.user" {
+                        setSpacingIfChanged(14, after: view)
                     } else {
                         setSpacingIfChanged(mainStack.spacing, after: view)
                     }

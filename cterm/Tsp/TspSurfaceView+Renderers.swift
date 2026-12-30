@@ -38,7 +38,16 @@ extension TspSurfaceView {
         } else if node.role == "omp.composer.effort" {
             content = buildComposerEffort(node, doc: doc, sans: sans)
         } else if node.role == "omp.turn.usage" || node.role == "omp.user.tools" {
-            content = buildTurnMetaRow(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+            let bg = node.role == "omp.user.tools" ? TspPalette.userCardBg : TspPalette.canvasBg
+            content = buildTurnActionOverlay(
+                node,
+                backgroundColor: bg,
+                copyOnly: node.role == "omp.turn.usage",
+                doc: doc,
+                surface: surface,
+                sans: sans,
+                nowMs: nowMs
+            ) ?? NSView()
         } else if let toolsView = buildToolsRole(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs) {
             content = toolsView
         } else if let agentView = buildAgentRole(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs) {
@@ -299,36 +308,14 @@ extension TspSurfaceView {
             stack.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
         }
 
-        var detachedUsageRow: NSView?
-        var lastBodyView: NSView?
-        for (idx, child) in visibleChildren.enumerated() {
-            let cv = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-            var arranged: NSView
+        var assistantUsageNode: TspNode?
+        for child in visibleChildren {
             if isAssistantTurn && child.role == "omp.turn.usage" {
-                let usageRow = FlippedView()
-                usageRow.translatesAutoresizingMaskIntoConstraints = false
-                usageRow.addSubview(cv)
-                let isTrailing = idx == visibleChildren.count - 1
-                let hInset: CGFloat = isTrailing ? assistantHPad : 0
-                let topInset: CGFloat = isTrailing ? 1 : 0
-                NSLayoutConstraint.activate([
-                    cv.leadingAnchor.constraint(greaterThanOrEqualTo: usageRow.leadingAnchor, constant: hInset),
-                    cv.trailingAnchor.constraint(equalTo: usageRow.trailingAnchor, constant: -hInset),
-                    cv.topAnchor.constraint(equalTo: usageRow.topAnchor, constant: topInset),
-                    cv.bottomAnchor.constraint(equalTo: usageRow.bottomAnchor, constant: -Self.turnMetaResponseBottomMargin),
-                ])
-                if isTrailing {
-                    detachedUsageRow = usageRow
-                    continue
-                }
-                arranged = usageRow
-                if let prev = lastBodyView {
-                    stack.setCustomSpacing(1, after: prev)
-                }
-            } else {
-                lastBodyView = cv
-                arranged = cv
+                assistantUsageNode = child
+                continue
             }
+            let cv = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            var arranged = cv
             if (isWorkingRow || (orientation == .horizontal && node.role == "omp.working.stop")),
                let label = arranged as? NSTextField {
                 // Mixed mono/sans/braille sizes: center each glyph band, not each line box.
@@ -394,17 +381,30 @@ extension TspSurfaceView {
             stack.addArrangedSubview(trailingSpacer)
 
         }
-        if let detachedUsageRow {
-            let outerStack = NSStackView()
-            outerStack.translatesAutoresizingMaskIntoConstraints = false
-            outerStack.orientation = .vertical
-            outerStack.alignment = .leading
-            outerStack.spacing = 0
-            outerStack.addArrangedSubview(stack)
-            outerStack.addArrangedSubview(detachedUsageRow)
-            stack.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
-            detachedUsageRow.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
-            return outerStack
+        if let assistantUsageNode,
+           let pill = buildTurnActionOverlay(
+               assistantUsageNode,
+               backgroundColor: TspPalette.canvasBg,
+               copyOnly: true,
+               doc: doc,
+               surface: surface,
+               sans: sans,
+               nowMs: nowMs
+           ) {
+            let wrapper = TspHoverRevealContainer()
+            wrapper.translatesAutoresizingMaskIntoConstraints = false
+            wrapper.revealedView = pill
+            wrapper.addSubview(stack)
+            wrapper.addSubview(pill)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
+                stack.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
+                stack.topAnchor.constraint(equalTo: wrapper.topAnchor),
+                stack.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor),
+                pill.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -assistantHPad),
+                pill.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 0),
+            ])
+            return wrapper
         }
         return stack
     }
@@ -1959,20 +1959,18 @@ extension TspSurfaceView {
         ]), selectable: false, wraps: false)
     }
 
-    /// Bottom breathing room below the always-visible prompt metadata strip.
-    private static let turnMetaBottomMargin: CGFloat = 6
-    /// Bottom breathing room below the always-visible response metadata strip.
-    private static let turnMetaResponseBottomMargin: CGFloat = 4
-
-    /// Shared always-visible metadata/action footer for both user prompts (`omp.user.tools`)
-    /// and assistant turns (`omp.turn.usage`).
-    func buildTurnMetaRow(
+    /// Hover-revealed top-right action overlay pill for user prompts (`omp.user.tools`: copy + edit)
+    /// and assistant responses (`omp.turn.usage`: copy only). Uses a solid background so it masks
+    /// underlying text cleanly without taking vertical layout space.
+    func buildTurnActionOverlay(
         _ node: TspNode,
+        backgroundColor: NSColor,
+        copyOnly: Bool,
         doc: TspDocument,
         surface: TspSurface,
         sans: Bool,
         nowMs: Double
-    ) -> NSView {
+    ) -> NSView? {
         let row = NSStackView()
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
@@ -1980,55 +1978,42 @@ extension TspSurfaceView {
         row.spacing = 4
         row.setHuggingPriority(.required, for: .horizontal)
         row.setHuggingPriority(.required, for: .vertical)
-        let metaColor = TspPalette.dim
-        let metaFont = TspPalette.bodyFont(sans: sans, size: 11)
-        let iconVerticalOffset: CGFloat = 0
+        let iconColor = TspPalette.muted
 
         for cid in node.children {
             guard let child = doc.node(cid), !child.isHidden else { continue }
+            guard child.kind == "icon" || child.kind == "button" else { continue }
+            if copyOnly {
+                let isCopy = child.props["name"]?.stringValue == "copy"
+                    || child.props["icon"]?.stringValue == "copy"
+                    || child.role == "omp.turn.copy"
+                    || child.props["actions"]?["click"]?.stringValue == "copy-answer"
+                guard isCopy else { continue }
+            }
             let itemView: NSView
-            var isPaddedIcon = false
-            if child.kind == "text" {
-                let rawText = plainText(of: child)
-                guard !rawText.isEmpty else { continue }
-                let isSeparator = rawText == "·" || rawText == "•"
-                let lbl = makeLabel(TspTextFormatter.costUsageAttributedString(rawText, attributes: [
-                    .font: metaFont,
-                    .foregroundColor: metaColor,
-                ]), selectable: !isSeparator, wraps: false)
-                itemView = attachActionsIfNeeded(lbl, node: child, surface: surface)
-            } else if child.kind == "icon" {
-                let iconView = buildIcon(child, overrideColor: metaColor, pointSize: 10.5)
-                let hasActions = !(child.props["actions"]?.objectValue?.isEmpty ?? true)
-                if hasActions {
-                    // Align the icon inside the 16×16 hitbox directly via constraints so it matches
-                    // text ink without overhanging the hitbox frame.
-                    (iconView as? TspAlignedIconView)?.verticalNudge = 0
-                    let pad = FlippedView()
-                    pad.translatesAutoresizingMaskIntoConstraints = false
-                    pad.addSubview(iconView)
-                    let idealW = pad.widthAnchor.constraint(equalToConstant: 16)
-                    idealW.priority = .defaultHigh
-                    let idealH = pad.heightAnchor.constraint(equalToConstant: 16)
-                    idealH.priority = .defaultHigh
-                    NSLayoutConstraint.activate([
-                        pad.widthAnchor.constraint(greaterThanOrEqualToConstant: 16),
-                        pad.heightAnchor.constraint(greaterThanOrEqualToConstant: 16),
-                        idealW,
-                        idealH,
-                        iconView.centerXAnchor.constraint(equalTo: pad.centerXAnchor),
-                        iconView.leadingAnchor.constraint(greaterThanOrEqualTo: pad.leadingAnchor),
-                        iconView.trailingAnchor.constraint(lessThanOrEqualTo: pad.trailingAnchor),
-                        iconView.centerYAnchor.constraint(equalTo: pad.centerYAnchor, constant: iconVerticalOffset),
-                        iconView.topAnchor.constraint(greaterThanOrEqualTo: pad.topAnchor),
-                        iconView.bottomAnchor.constraint(lessThanOrEqualTo: pad.bottomAnchor),
-                    ])
-                    itemView = attachActionsIfNeeded(pad, node: child, surface: surface)
-                    isPaddedIcon = true
-                } else {
-                    (iconView as? TspAlignedIconView)?.verticalNudge = -iconVerticalOffset
-                    itemView = iconView
-                }
+            if child.kind == "icon" {
+                let iconView = buildIcon(child, overrideColor: iconColor, pointSize: 11)
+                (iconView as? TspAlignedIconView)?.verticalNudge = 0
+                let pad = FlippedView()
+                pad.translatesAutoresizingMaskIntoConstraints = false
+                pad.addSubview(iconView)
+                let idealW = pad.widthAnchor.constraint(equalToConstant: 18)
+                idealW.priority = .defaultHigh
+                let idealH = pad.heightAnchor.constraint(equalToConstant: 18)
+                idealH.priority = .defaultHigh
+                NSLayoutConstraint.activate([
+                    pad.widthAnchor.constraint(greaterThanOrEqualToConstant: 18),
+                    pad.heightAnchor.constraint(greaterThanOrEqualToConstant: 18),
+                    idealW,
+                    idealH,
+                    iconView.centerXAnchor.constraint(equalTo: pad.centerXAnchor),
+                    iconView.leadingAnchor.constraint(greaterThanOrEqualTo: pad.leadingAnchor),
+                    iconView.trailingAnchor.constraint(lessThanOrEqualTo: pad.trailingAnchor),
+                    iconView.centerYAnchor.constraint(equalTo: pad.centerYAnchor),
+                    iconView.topAnchor.constraint(greaterThanOrEqualTo: pad.topAnchor),
+                    iconView.bottomAnchor.constraint(lessThanOrEqualTo: pad.bottomAnchor),
+                ])
+                itemView = attachActionsIfNeeded(pad, node: child, surface: surface)
             } else {
                 itemView = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
             }
@@ -2036,13 +2021,25 @@ extension TspSurfaceView {
                 itemView.identifier = NSUserInterfaceItemIdentifier("tsp:\(child.id)")
             }
             row.addArrangedSubview(itemView)
-            if isPaddedIcon {
-                // The 16×16 hitbox includes 1pt trailing padding around the 14pt icon box; add 2pt so
-                // icon-to-dot visual gap (3pt) stays symmetric with dot-to-text spacing (4pt).
-                row.setCustomSpacing(2, after: itemView)
-            }
         }
-        return row
+
+        guard !row.arrangedSubviews.isEmpty else { return nil }
+
+        let pill = TspHoverOverlayPill()
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        pill.wantsLayer = true
+        pill.layer?.backgroundColor = backgroundColor.cgColor
+        pill.layer?.cornerRadius = 5
+        pill.alphaValue = 0
+        pill.identifier = NSUserInterfaceItemIdentifier("tsp:\(node.id)")
+        pill.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 4),
+            row.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -4),
+            row.topAnchor.constraint(equalTo: pill.topAnchor, constant: 2),
+            row.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -2),
+        ])
+        return pill
     }
 
     func buildCard(
@@ -2127,29 +2124,30 @@ extension TspSurfaceView {
             stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
 
-        if let toolsChild {
-            // Place always-visible tools/metadata strip OUTSIDE and below the prompt background.
-            let toolsView = buildView(for: toolsChild, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-            let toolsRow = FlippedView()
-            toolsRow.translatesAutoresizingMaskIntoConstraints = false
-            toolsRow.addSubview(toolsView)
+        if let toolsChild,
+           let pill = buildTurnActionOverlay(
+               toolsChild,
+               backgroundColor: TspPalette.cardBackground(forTone: tone),
+               copyOnly: false,
+               doc: doc,
+               surface: surface,
+               sans: sans,
+               nowMs: nowMs
+           ) {
+            let wrapper = TspHoverRevealContainer()
+            wrapper.translatesAutoresizingMaskIntoConstraints = false
+            wrapper.revealedView = pill
+            wrapper.addSubview(container)
+            wrapper.addSubview(pill)
             NSLayoutConstraint.activate([
-                toolsView.leadingAnchor.constraint(greaterThanOrEqualTo: toolsRow.leadingAnchor, constant: hPad),
-                toolsView.trailingAnchor.constraint(equalTo: toolsRow.trailingAnchor, constant: -hPad),
-                toolsView.topAnchor.constraint(equalTo: toolsRow.topAnchor, constant: 3),
-                toolsView.bottomAnchor.constraint(equalTo: toolsRow.bottomAnchor, constant: -Self.turnMetaBottomMargin),
+                container.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
+                container.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
+                container.topAnchor.constraint(equalTo: wrapper.topAnchor),
+                container.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor),
+                pill.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
+                pill.topAnchor.constraint(equalTo: container.topAnchor, constant: 3),
             ])
-
-            let outerStack = NSStackView()
-            outerStack.translatesAutoresizingMaskIntoConstraints = false
-            outerStack.orientation = .vertical
-            outerStack.alignment = .leading
-            outerStack.spacing = 0
-            outerStack.addArrangedSubview(container)
-            outerStack.addArrangedSubview(toolsRow)
-            container.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
-            toolsRow.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
-            return outerStack
+            return wrapper
         }
         return container
     }

@@ -291,6 +291,14 @@ final class TspMainItemSlot: NSView {
     }
 }
 
+/// Solid-background hover overlay pill that passes clicks through to underlying text while hidden (`alphaValue == 0`).
+final class TspHoverOverlayPill: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        alphaValue > 0.01 ? super.hitTest(point) : nil
+    }
+}
+
 @MainActor
 final class TspHoverRevealContainer: NSView {
     private static weak var activeHovered: TspHoverRevealContainer?

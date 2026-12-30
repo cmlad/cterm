@@ -4703,24 +4703,19 @@ f;{"sf":"s:1","s":1,"ops":[
             return nil
         }
 
-        // 1. Copy button hitbox is padded (16x16, not stretched across the row) and metadata stays left-aligned next to it.
+        // 1. Copy button hitbox is compact and text metadata (dots/timestamps/stats) is omitted from the hover pills.
         let copyBox = try XCTUnwrap(findView(id: "tsp:main/2/turn-usage/copy", in: view) as? TspInteractiveBox)
         XCTAssertGreaterThanOrEqual(copyBox.bounds.width, 16)
         XCTAssertLessThanOrEqual(copyBox.bounds.width, 24)
         XCTAssertGreaterThanOrEqual(copyBox.bounds.height, 16)
         XCTAssertLessThanOrEqual(copyBox.bounds.height, 22)
-        let dotLabel = try XCTUnwrap(findView(id: "tsp:main/2/turn-usage/dot", in: view) as? TspSelectableLabel)
-        XCTAssertFalse(dotLabel.isSelectable)
-        let copyRect = copyBox.convert(copyBox.bounds, to: view)
-        let dotRect = dotLabel.convert(dotLabel.bounds, to: view)
-        XCTAssertLessThanOrEqual(dotRect.minX - copyRect.maxX, 8, "turn usage metadata must stay left-aligned beside copy button")
+        XCTAssertNil(findView(id: "tsp:main/2/turn-usage/dot", in: view))
+        XCTAssertNil(findView(id: "tsp:main/2/turn-usage/text", in: view))
 
         let userCopyBox = try XCTUnwrap(findView(id: "tsp:main/1/tools/copy", in: view) as? TspInteractiveBox)
-        let userDotLabel = try XCTUnwrap(findView(id: "tsp:main/1/tools/dot", in: view) as? TspSelectableLabel)
         XCTAssertLessThanOrEqual(userCopyBox.bounds.width, 24)
-        let userCopyRect = userCopyBox.convert(userCopyBox.bounds, to: view)
-        let userDotRect = userDotLabel.convert(userDotLabel.bounds, to: view)
-        XCTAssertLessThanOrEqual(userDotRect.minX - userCopyRect.maxX, 8, "user prompt tools must stay left-aligned beside copy button")
+        XCTAssertNil(findView(id: "tsp:main/1/tools/dot", in: view))
+        XCTAssertNil(findView(id: "tsp:main/1/tools/time", in: view))
 
         // 2. Clicking copy-answer populates pasteboard immediately from the document AND emits action.
         let pb = NSPasteboard.general
@@ -4747,12 +4742,18 @@ f;{"sf":"s:1","s":1,"ops":[
         view.handleFieldEditorSelectionChanged(editor)
         XCTAssertEqual(pb.string(forType: .string), "First answer paragraph.\n\nSecond answer paragraph.")
 
-        // 4. Real mouseDown hit-test on copyBox triggers copy-answer and swaps icon to checkmark.
+        // 4. Hidden hover pill passes clicks through; once hovered, mouseDown hits copyBox and swaps icon to checkmark.
         pb.clearContents()
         pb.setString("SENTINEL2", forType: .string)
         let copyCenterInWindow = copyBox.convert(NSPoint(x: copyBox.bounds.midX, y: copyBox.bounds.midY), to: nil)
+        let unhoveredHit = view.hitTest(view.convert(copyCenterInWindow, from: nil))
+        XCTAssertFalse(unhoveredHit === copyBox, "Unhovered top-right pill must not swallow clicks on underlying text")
+
+        let replyHover = try XCTUnwrap(TspHoverRevealContainer.findContainer(containing: copyBox))
+        TspHoverRevealContainer.simulateHover(on: replyHover)
+        defer { TspHoverRevealContainer.clearSimulatedHover() }
         let hitView = view.hitTest(view.convert(copyCenterInWindow, from: nil))
-        XCTAssertTrue(hitView === copyBox, "Clicking copy button must hit TspInteractiveBox, got \(String(describing: hitView))")
+        XCTAssertTrue(hitView === copyBox, "Clicking hovered copy button must hit TspInteractiveBox, got \(String(describing: hitView))")
         let clickEvent = try XCTUnwrap(NSEvent.mouseEvent(
             with: .leftMouseDown,
             location: copyCenterInWindow,
@@ -5274,6 +5275,9 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertEqual(TspTextFormatter.formatCostUsageText("$0.42"), "$0.42")
         XCTAssertEqual(TspTextFormatter.formatCostUsageText("42(+5)"), "42(+5)")
         XCTAssertEqual(TspTextFormatter.formatCostUsageText("\u{F067A} 24.77(+100.15)"), "\u{F067A} 24.77(+$100.15)")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("11.7s · 3.6K tok · $0.05 this turn"), "11.7s · 3.6K tok · $0.05")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("\u{F067A} 0.05 this turn"), "\u{F067A} 0.05")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("saved this turn"), "saved this turn")
     }
 
     @MainActor

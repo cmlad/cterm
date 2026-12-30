@@ -2836,30 +2836,36 @@ extension TspTextFormatter {
         return out
     }
 
-    /// Formats currency delta costs such as `$24.77(+100.15)` as `$24.77(+$100.15)`.
+    /// Formats currency delta costs such as `$24.77(+100.15)` as `$24.77(+$100.15)`,
+    /// and trims the redundant `" this turn"` suffix on turn cost readouts (`$0.05 this turn` → `$0.05`).
     static func formatCostUsageText(_ raw: String) -> String {
-        guard raw.contains("(+"),
-              raw.contains("$") || containsCurrencyGlyph(raw)
-        else {
+        guard raw.contains("$") || containsCurrencyGlyph(raw) else {
             return raw
         }
+        var text = raw
+        if text.contains(" this turn") {
+            text = text.replacingOccurrences(of: " this turn", with: "")
+        }
+        guard text.contains("(+") else {
+            return text
+        }
         var out = ""
-        out.reserveCapacity(raw.utf8.count + 2)
-        var i = raw.startIndex
-        while i < raw.endIndex {
-            if raw[i] == "(" {
-                let plusIdx = raw.index(after: i)
-                if plusIdx < raw.endIndex, raw[plusIdx] == "+" {
-                    let digitIdx = raw.index(after: plusIdx)
-                    if digitIdx < raw.endIndex, raw[digitIdx].isASCII, raw[digitIdx].isNumber {
+        out.reserveCapacity(text.utf8.count + 2)
+        var i = text.startIndex
+        while i < text.endIndex {
+            if text[i] == "(" {
+                let plusIdx = text.index(after: i)
+                if plusIdx < text.endIndex, text[plusIdx] == "+" {
+                    let digitIdx = text.index(after: plusIdx)
+                    if digitIdx < text.endIndex, text[digitIdx].isASCII, text[digitIdx].isNumber {
                         out.append("(+$")
                         i = digitIdx
                         continue
                     }
                 }
             }
-            out.append(raw[i])
-            i = raw.index(after: i)
+            out.append(text[i])
+            i = text.index(after: i)
         }
         return out
     }

@@ -1536,10 +1536,9 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertEqual(gapAbove, gapBelow, accuracy: 1.5, "above \(gapAbove) below \(gapBelow)")
     }
 
-    /// Always-visible action/metadata rows on user prompts (`omp.user.tools`) and assistant turns
-    /// (`omp.turn.usage`) must stay visible without hover, right-align with the turn body, use the
-    /// 1pt-smaller metadata font, keep expected top/bottom margins, and vertically align icon ink
-    /// with metadata text ink.
+    /// Hover-revealed top-right action pills on user prompts (`omp.user.tools`: copy + edit on solid
+    /// gray) and assistant turns (`omp.turn.usage`: copy only on solid black) must stay hidden until
+    /// hovered, overlay the top-right corner without adding vertical height, and omit metadata text.
     func testTurnMetaHoverPanelsAlignment() throws {
         let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
@@ -1578,21 +1577,11 @@ final class UiSnapshotTests: XCTestCase {
         view.renderNow()
         view.layoutSubtreeIfNeeded()
 
-        try renderAndAudit(name: "tsp_turn_meta_hover_panels", view: view, window: window)
-
         func find(_ id: String, in root: NSView) -> NSView? {
             if root.identifier?.rawValue == "tsp:\(id)" { return root }
             for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
             return nil
         }
-
-        // Both prompt and response metadata panels are always visible and never hover-gated.
-        let toolsPanel = try XCTUnwrap(find("u1/tools", in: view))
-        let usagePanel = try XCTUnwrap(find("a1/usage", in: view))
-        XCTAssertNil(TspHoverRevealContainer.findContainer(containing: toolsPanel), "Prompt meta panel must not use hover reveal")
-        XCTAssertNil(TspHoverRevealContainer.findContainer(containing: usagePanel), "Response meta panel must not use hover reveal")
-        XCTAssertEqual(toolsPanel.superview?.alphaValue, 1, "Prompt meta panel must be always visible")
-        XCTAssertEqual(usagePanel.superview?.alphaValue, 1, "Response meta panel must be always visible")
         func iconImage(in box: NSView) -> NSImageView? {
             if let iv = box as? NSImageView { return iv }
             for sub in box.subviews { if let iv = iconImage(in: sub) { return iv } }
@@ -1600,11 +1589,26 @@ final class UiSnapshotTests: XCTestCase {
         }
         func winRect(_ v: NSView) -> NSRect { v.convert(v.bounds, to: nil) }
 
-        // User prompt meta row: right-aligned, 11pt base (+1pt main bump = 12pt), 3pt below prompt box, 6pt bottom margin.
+        // Both prompt and response hover pills start hidden inside TspHoverRevealContainer.
+        let toolsPill = try XCTUnwrap(find("u1/tools", in: view))
+        let usagePill = try XCTUnwrap(find("a1/usage", in: view))
+        let promptHover = try XCTUnwrap(TspHoverRevealContainer.findContainer(containing: toolsPill), "Prompt pill must be hover-revealed")
+        let replyHover = try XCTUnwrap(TspHoverRevealContainer.findContainer(containing: usagePill), "Response pill must be hover-revealed")
+        XCTAssertEqual(toolsPill.alphaValue, 0, "Prompt hover pill must start hidden")
+        XCTAssertEqual(usagePill.alphaValue, 0, "Response hover pill must start hidden")
+
+        // Reveal both hover pills simultaneously for visual & geometric verification.
+        promptHover.revealedView?.alphaValue = 1
+        replyHover.revealedView?.alphaValue = 1
+        view.layoutSubtreeIfNeeded()
+
+        try renderAndAudit(name: "tsp_turn_meta_hover_panels", view: view, window: window)
+
+        // Prompt hover pill: solid gray background, copy + edit only (no dot/timestamp), overlaid at top-right of card.
         let promptCopyBox = try XCTUnwrap(find("u1/tools/copy", in: view))
         let promptEditBox = try XCTUnwrap(find("u1/tools/edit", in: view))
-        let promptDot = try XCTUnwrap(find("u1/tools/dot", in: view))
-        let promptTime = try XCTUnwrap(find("u1/tools/time", in: view) as? NSTextField)
+        XCTAssertNil(find("u1/tools/dot", in: view), "Prompt hover pill must omit separator dot")
+        XCTAssertNil(find("u1/tools/time", in: view), "Prompt hover pill must omit timestamp text")
         let promptBody = try XCTUnwrap(find("u1/m", in: view))
         let promptCard = try XCTUnwrap(promptBody.superview?.superview)
         let promptCopyIcon = try XCTUnwrap(iconImage(in: promptCopyBox))
@@ -1612,45 +1616,29 @@ final class UiSnapshotTests: XCTestCase {
 
         let pCopyRect = winRect(promptCopyIcon)
         let pEditRect = winRect(promptEditIcon)
-        let pDotRect = winRect(promptDot)
-        let pTimeRect = winRect(promptTime)
-        let pBodyRect = winRect(promptBody)
         let pCardRect = winRect(promptCard)
-        let pToolsRect = winRect(toolsPanel)
+        let pPillRect = winRect(toolsPill)
 
-        let pFont = try XCTUnwrap(promptTime.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
-        XCTAssertEqual(pFont.pointSize, 12.0, accuracy: 0.1, "Prompt meta font must be 11pt base (+1pt main bump = 12pt)")
-        XCTAssertEqual(pCardRect.minY - pToolsRect.maxY, 3.0, accuracy: 0.5, "Prompt meta row must sit 3pt below prompt card")
-        XCTAssertEqual(pCopyRect.midY, pEditRect.midY, accuracy: 0.5, "Prompt meta icons must share vertical center")
-        XCTAssertEqual(pCopyRect.midY, pTimeRect.midY, accuracy: 1.6, "Prompt icon must align with text ink")
-        XCTAssertEqual(pTimeRect.maxX, pBodyRect.maxX, accuracy: 2.0, "Prompt meta row must be right-aligned with prompt text")
-        XCTAssertGreaterThan(pCopyRect.minX, pBodyRect.midX, "Prompt meta row must sit on the right half")
-        XCTAssertLessThanOrEqual(pDotRect.minX - pEditRect.maxX, 7.0, "Edit icon to dot gap must not have excess dead space")
-        XCTAssertEqual(pDotRect.minX - pEditRect.maxX, pTimeRect.minX - pDotRect.maxX, accuracy: 3.0, "Separator dot should sit evenly between edit icon and timestamp")
+        XCTAssertEqual(toolsPill.layer?.backgroundColor, TspPalette.userCardBg.cgColor, "Prompt hover pill must have solid gray background")
+        XCTAssertEqual(pCopyRect.midY, pEditRect.midY, accuracy: 0.5, "Prompt hover icons must share vertical center")
+        XCTAssertGreaterThanOrEqual(pPillRect.minY, pCardRect.minY - 0.5, "Prompt hover pill must overlay inside card vertically")
+        XCTAssertLessThanOrEqual(pPillRect.maxY, pCardRect.maxY + 0.5, "Prompt hover pill must sit at top of card")
+        XCTAssertEqual(pPillRect.maxX, pCardRect.maxX - 4, accuracy: 1.5, "Prompt hover pill must sit at top-right of card")
 
-        // Assistant turn meta row: right-aligned, 11pt base (+1pt main bump = 12pt), tighter 4pt bottom margin (+2pt stack gap = 6pt).
+        // Response hover pill: solid black background, copy only (no dot/stats), overlaid at top-right of response.
         let replyCopyBox = try XCTUnwrap(find("a1/usage/copy", in: view))
-        let replyDot = try XCTUnwrap(find("a1/usage/dot", in: view))
-        let replyText = try XCTUnwrap(find("a1/usage/text", in: view) as? NSTextField)
+        XCTAssertNil(find("a1/usage/dot", in: view), "Response hover pill must omit separator dot")
+        XCTAssertNil(find("a1/usage/text", in: view), "Response hover pill must omit usage text")
         let replyBody = try XCTUnwrap(find("a1/m", in: view))
-        let u2Card = try XCTUnwrap(find("u2/m", in: view)?.superview?.superview)
         let replyCopyIcon = try XCTUnwrap(iconImage(in: replyCopyBox))
 
-        let rCopyRect = winRect(replyCopyIcon)
-        let rDotRect = winRect(replyDot)
-        let rTextRect = winRect(replyText)
         let rBodyRect = winRect(replyBody)
-        let rUsageRect = winRect(usagePanel)
-        let u2CardRect = winRect(u2Card)
+        let rPillRect = winRect(usagePill)
+        _ = winRect(replyCopyIcon)
 
-        let rFont = try XCTUnwrap(replyText.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
-        XCTAssertEqual(rFont.pointSize, 12.0, accuracy: 0.1, "Response meta font must be 11pt base (+1pt main bump = 12pt)")
-        XCTAssertEqual(pToolsRect.minY - rBodyRect.maxY, 7.0, accuracy: 1.0, "Prompt meta bottom margin (6pt) + assistant top inset (1pt)")
-        XCTAssertEqual(rUsageRect.minY - u2CardRect.maxY, 6.0, accuracy: 1.0, "Response meta bottom margin (4pt) + stack gap (2pt)")
-        XCTAssertEqual(rCopyRect.midY, rTextRect.midY, accuracy: 1.6, "Response icon must align with text ink")
-        XCTAssertEqual(rTextRect.maxX, rBodyRect.maxX, accuracy: 2.0, "Response meta row must be right-aligned with response text")
-        XCTAssertGreaterThan(rCopyRect.minX, rBodyRect.midX, "Response meta row must sit on the right half")
-        XCTAssertEqual(rDotRect.minX - rCopyRect.maxX, rTextRect.minX - rDotRect.maxX, accuracy: 2.0, "Separator dot should sit evenly between copy icon and turn stats")
+        XCTAssertEqual(usagePill.layer?.backgroundColor, TspPalette.canvasBg.cgColor, "Response hover pill must have solid black background")
+        XCTAssertEqual(rPillRect.maxX, rBodyRect.maxX, accuracy: 2.0, "Response hover pill must align with right edge of response")
+        XCTAssertEqual(rPillRect.maxY, rBodyRect.maxY + 1, accuracy: 2.0, "Response hover pill must sit at top-right of response")
     }
 
     /// A freshly submitted prompt sits at the bottom of `main` right above the dock's working row.
@@ -1714,9 +1702,9 @@ final class UiSnapshotTests: XCTestCase {
         let docHeight = try XCTUnwrap(state["document_height"] as? Double)
         let viewport = try XCTUnwrap(state["viewport_height"] as? Double)
         XCTAssertGreaterThan(docHeight, viewport, "fixture must scroll so the prompt sits flush above the dock")
-        // Tools strip (3 top + 16 row + 6 bottom margin = 25) + dock top inset (4); no extra main bottom inset.
+        // Main bottom inset (10) + dock top inset (4); action pill overlays top-right so it adds no vertical gap.
         let gap = rect(card).minY - rect(working).maxY
-        XCTAssertEqual(gap, 29, accuracy: 1, "card→working gap \(gap)")
+        XCTAssertEqual(gap, 14, accuracy: 1, "card→working gap \(gap)")
     }
 
     // MARK: - Fixture 7: Autocomplete Dropdown (`TspListView`) + Option Menu Popover

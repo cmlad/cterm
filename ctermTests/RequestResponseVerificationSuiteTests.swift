@@ -1201,39 +1201,27 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
         view.renderNow()
         view.layoutSubtreeIfNeeded()
 
-        // 1. Prompt & response meta panels: always visible (no hover), right-aligned, dim gray, 11pt base (+1pt bump).
+        // 1. Prompt & response hover pills: hidden until hovered, top-right solid-background overlays (gray/black), icons only.
         let pTools = try XCTUnwrap(findView(tspId: "u1/tools", in: view))
         let rUsage = try XCTUnwrap(findView(tspId: "a1/usage", in: view))
-        XCTAssertNil(TspHoverRevealContainer.findContainer(containing: pTools), "Prompt meta panel must not use hover reveal")
-        XCTAssertNil(TspHoverRevealContainer.findContainer(containing: rUsage), "Response meta panel must not use hover reveal")
-        XCTAssertEqual(pTools.superview?.alphaValue, 1, "Prompt meta panel must be always visible")
-        XCTAssertEqual(rUsage.superview?.alphaValue, 1, "Response meta panel must be always visible")
+        let pHover = try XCTUnwrap(TspHoverRevealContainer.findContainer(containing: pTools), "Prompt pill must use hover reveal")
+        let rHover = try XCTUnwrap(TspHoverRevealContainer.findContainer(containing: rUsage), "Response pill must use hover reveal")
+        XCTAssertEqual(pTools.alphaValue, 0, "Prompt hover pill must start hidden")
+        XCTAssertEqual(rUsage.alphaValue, 0, "Response hover pill must start hidden")
+        pHover.revealedView?.alphaValue = 1
+        rHover.revealedView?.alphaValue = 1
 
         let pCopy = try XCTUnwrap(findView(tspId: "u1/tools/copy", in: view))
-        let pTime = try XCTUnwrap(findView(tspId: "u1/tools/time", in: view) as? NSTextField)
-        let pBody = try XCTUnwrap(findView(tspId: "u1/m", in: view))
+        let pEdit = try XCTUnwrap(findView(tspId: "u1/tools/edit", in: view))
+        XCTAssertNil(findView(tspId: "u1/tools/time", in: view), "Prompt hover pill must omit timestamp text")
         let rCopy = try XCTUnwrap(findView(tspId: "a1/usage/copy", in: view))
-        let rText = try XCTUnwrap(findView(tspId: "a1/usage/text", in: view) as? NSTextField)
-        let rBody = try XCTUnwrap(findView(tspId: "a1/m", in: view))
-
-        XCTAssertEqual((pTime.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize ?? 0,
-                       12.0, accuracy: 0.1, "Prompt metadata font must be 11pt base (+1pt main bump)")
-        XCTAssertEqual((rText.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize ?? 0,
-                       12.0, accuracy: 0.1, "Response metadata font must be 11pt base (+1pt main bump)")
-
-        assertColorEqual(pTime.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor,
-                         TspPalette.dim, "Prompt metadata must be TspPalette.dim")
-        assertColorEqual(rText.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor,
-                         TspPalette.dim, "Response metadata must match prompt metadata (TspPalette.dim, never white)")
+        XCTAssertNil(findView(tspId: "a1/usage/text", in: view), "Response hover pill must omit usage text")
 
         _ = try XCTUnwrap(findAllViews(ofType: NSImageView.self, in: pCopy).first)
-        let rCopyImg = try XCTUnwrap(findAllViews(ofType: NSImageView.self, in: rCopy).first)
-        XCTAssertEqual(pTime.convert(pTime.bounds, to: nil).maxX, pBody.convert(pBody.bounds, to: nil).maxX, accuracy: 2.5,
-                       "Prompt meta row must be right-aligned with prompt body")
-        XCTAssertEqual(rText.convert(rText.bounds, to: nil).maxX, rBody.convert(rBody.bounds, to: nil).maxX, accuracy: 2.5,
-                       "Response meta row must be right-aligned with response body")
-        XCTAssertLessThan(rText.convert(rText.bounds, to: nil).minX - rCopyImg.convert(rCopyImg.bounds, to: nil).maxX, 24.0,
-                          "Response metadata must stay adjacent beside copy icon")
+        _ = try XCTUnwrap(findAllViews(ofType: NSImageView.self, in: pEdit).first)
+        _ = try XCTUnwrap(findAllViews(ofType: NSImageView.self, in: rCopy).first)
+        XCTAssertEqual(pTools.layer?.backgroundColor, TspPalette.userCardBg.cgColor, "Prompt hover pill must have solid gray background")
+        XCTAssertEqual(rUsage.layer?.backgroundColor, TspPalette.canvasBg.cgColor, "Response hover pill must have solid black background")
 
         // 2. Single-line usageless assistant turn maintains balanced top/bottom spacing between prompt cards.
         let u2Card = try XCTUnwrap(findView(tspId: "u2/m", in: view)?.superview?.superview)
