@@ -597,14 +597,20 @@ final class RemoteAccess {
             try? await service.unregister()
         }
         if let stalePid = oldPid {
-            await Task.detached(priority: .userInitiated) {
-                let waitDeadline = Date().addingTimeInterval(0.4)
-                while Date() < waitDeadline {
-                    if kill(stalePid, 0) != 0 && errno == ESRCH { return }
-                    Thread.sleep(forTimeInterval: 0.05)
+            let waitDeadline = Date().addingTimeInterval(0.4)
+            var exited = false
+            while Date() < waitDeadline {
+                if kill(stalePid, 0) != 0 && errno == ESRCH {
+                    exited = true
+                    break
                 }
-                Self.terminateStaleServePid(stalePid)
-            }.value
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            if !exited {
+                await Task.detached(priority: .userInitiated) {
+                    Self.terminateStaleServePid(stalePid)
+                }.value
+            }
         }
         try? FileManager.default.removeItem(atPath: readyPath)
         try? FileManager.default.removeItem(atPath: pidPath)
