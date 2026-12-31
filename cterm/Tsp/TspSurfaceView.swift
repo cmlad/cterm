@@ -201,6 +201,7 @@ final class TspSurfaceView: NSView {
     let nativeEditorPlaceholder = NSTextField(labelWithString: "")
     var nativeEditorHeightConstraint: NSLayoutConstraint?
     var isUsingNativeEditor = false
+    private var isFocusingNativeEditor = false
     var preeditText: String = "" {
         didSet {
             if preeditText != oldValue {
@@ -888,18 +889,30 @@ final class TspSurfaceView: NSView {
         return responder === self || responder.isDescendant(of: self)
     }
 
+    private func isNativeEditorDisabledForAsk(in doc: TspDocument) -> Bool {
+        guard let nodeId = nativeEditorView.activeNodeId,
+              let node = doc.node(nodeId) else {
+            return false
+        }
+        return isDockComposerDisabledForAsk(node, in: doc)
+    }
+
     @discardableResult
     func focusNativeEditorIfEligible() -> Bool {
-        guard !isHidden,
+        guard !isFocusingNativeEditor,
+              !isHidden,
               isUsingNativeEditor,
               let surface = session.activeSurface,
               surface.drawsInline,
               surface === session.inputSurface,
               !session.hasModalLayerOverlay,
+              !isNativeEditorDisabledForAsk(in: surface.document),
               let window,
               nativeEditorBox.window === window else {
             return false
         }
+        isFocusingNativeEditor = true
+        defer { isFocusingNativeEditor = false }
         if window.firstResponder !== nativeEditorView {
             _ = window.makeFirstResponder(nativeEditorView)
         }
@@ -1286,9 +1299,8 @@ final class TspSurfaceView: NSView {
         nativeEditorView.onDidBecomeFirstResponder = { [weak self] in
             guard let self else { return }
             if let doc = self.session.activeSurface?.document,
-               let nodeId = self.nativeEditorView.activeNodeId,
-               let node = doc.node(nodeId),
-               self.isDockComposerDisabledForAsk(node, in: doc) {
+               self.isNativeEditorDisabledForAsk(in: doc) {
+                self.isUsingNativeEditor = false
                 self.onRequestTerminalFirstResponder?()
                 return
             }
@@ -2246,9 +2258,7 @@ final class TspSurfaceView: NSView {
             }
         }
         let modalOverlayActive = session.hasModalLayerOverlay
-        let nativeEditorDisabledForAsk = nativeEditorView.activeNodeId
-            .flatMap { doc.node($0) }
-            .map { isDockComposerDisabledForAsk($0, in: doc) } ?? false
+        let nativeEditorDisabledForAsk = isNativeEditorDisabledForAsk(in: doc)
         let userActivelyEditingInline = !modalOverlayActive
             && !nativeEditorDisabledForAsk
             && surface.drawsInline

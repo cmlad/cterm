@@ -4338,6 +4338,89 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.dockContainer))
     }
 
+    /// Regression: when an ask card arrives while a tab is occluded, its catch-up render is deferred.
+    /// Switching back to that tab calls `focusNativeEditorIfEligible()` before the dock rebuilds; it
+    /// must not ping-pong `makeFirstResponder` with the terminal view until stack overflow.
+    @MainActor
+    func testAskArrivingWhileOccludedDoesNotRecurseOnTabFocus() throws {
+        final class FakeTerminalHostView: NSView {
+            weak var tspOverlayView: TspSurfaceView?
+            var becomeFirstResponderCount = 0
+
+            override var acceptsFirstResponder: Bool { true }
+
+            override func becomeFirstResponder() -> Bool {
+                let accepted = super.becomeFirstResponder()
+                if accepted {
+                    becomeFirstResponderCount += 1
+                    if becomeFirstResponderCount > 10 {
+                        // Break infinite recursion so a regression fails cleanly instead of overflowing the stack.
+                        return accepted
+                    }
+                    _ = tspOverlayView?.focusNativeEditorIfEligible()
+                }
+                return accepted
+            }
+        }
+
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"k.input","k":"editor","p":{"text":"","cursor":0}}
+          ]}],
+          ["focus","k.input"]
+        ]}
+        """#.utf8))
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: true)
+        let terminal = FakeTerminalHostView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        let view = TspSurfaceView(session: session)
+        view.frame = terminal.bounds
+        terminal.addSubview(view)
+        terminal.tspOverlayView = view
+        window.contentView = terminal
+        view.isActivePaneProvider = { true }
+        view.onRequestTerminalFirstResponder = { [weak window, weak terminal] in
+            guard let window, let terminal, window.firstResponder !== terminal else { return }
+            window.makeFirstResponder(terminal)
+        }
+        view.renderNow()
+        XCTAssertTrue(view.isUsingNativeEditor)
+        XCTAssertTrue(window.firstResponder === view.nativeEditorView)
+
+        // Move tab to background (occluded, another tab owns first responder) and deliver an ask card while occluded.
+        _ = window.makeFirstResponder(nil)
+        view.setOccluded(true)
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":2,"ops":[
+          ["add","t","main",null,{"id":"t","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
+            {"id":"t.opts","k":"list","p":{"role":"omp.ask.options","selected":"t.opts/0"},"c":[
+              {"id":"t.opts/0","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Option A"}]}}
+            ]}
+          ]}]
+        ]}
+        """#.utf8))
+
+        // Switch back to the tab: `setOccluded(false)` defers rendering, then `mountSelectedTab()`
+        // calls `focusNativeEditorIfEligible()` immediately.
+        terminal.becomeFirstResponderCount = 0
+        view.setOccluded(false)
+        let focusedEditor = view.focusNativeEditorIfEligible()
+        XCTAssertFalse(focusedEditor, "dock composer disabled for ask must not take first responder")
+        XCTAssertLessThanOrEqual(terminal.becomeFirstResponderCount, 1, "must not ping-pong first responder with terminal")
+
+        // Terminal becoming first responder while still pre-render must also not bounce back to editor.
+        terminal.becomeFirstResponderCount = 0
+        _ = window.makeFirstResponder(terminal)
+        XCTAssertTrue(window.firstResponder === terminal)
+        XCTAssertEqual(terminal.becomeFirstResponderCount, 1, "terminal must become first responder once without recursion")
+    }
+
     /// omp focuses the dock ask card (it owns the keys) rather than its open text field: the field
     /// still takes the native editor over the composer, and keeps it while the user types.
     @MainActor
