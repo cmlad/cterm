@@ -711,21 +711,21 @@ final class TspTests: XCTestCase {
         let wideBar = try XCTUnwrap(findBarRow(view))
         let wideModelRect = view.convert(wideModel.bounds, from: wideModel)
         let wideEffortRect = view.convert(wideEffort.bounds, from: wideEffort)
-        // Effort sits right after model name (6pt alignment-rect gap ≈ 1-2 spaces, vs 16pt normal spacing).
-        XCTAssertEqual(wideBar.customSpacing(after: try XCTUnwrap(wideBar.modelView)), 6, accuracy: 0.5)
+        // Effort sits right after model name (5pt alignment-rect gap, no dot separator).
+        XCTAssertEqual(wideBar.customSpacing(after: try XCTUnwrap(wideBar.modelView)), 5, accuracy: 0.5)
         XCTAssertLessThan(wideEffortRect.minX - wideModelRect.maxX, 8)
-        XCTAssertEqual(wideBar.spacing, 16, accuracy: 0.5)
+        XCTAssertEqual(wideBar.spacing, 5, accuracy: 0.5)
         XCTAssertFalse(wideCtx.isHidden)
         XCTAssertEqual(branchLbl.lineBreakMode, .byTruncatingTail)
 
-        // On tight widths: spacing halves (16 -> 8), context hides completely, and directory + branch shrink together equally.
-        view.frame = NSRect(x: 0, y: 0, width: 420, height: 400)
+        // On tight widths: spacing tightens (5 -> 4), context hides completely, and directory + branch shrink together equally.
+        view.frame = NSRect(x: 0, y: 0, width: 380, height: 400)
         view.renderNow()
         view.layoutSubtreeIfNeeded()
         let tightDir = try XCTUnwrap(findLabel("~/src/very/deep/nested/project/directory", in: view))
         let tightBranch = try XCTUnwrap(findLabel("feature/very-long-branch-name", in: view))
         let tightBar = try XCTUnwrap(findBarRow(view))
-        XCTAssertEqual(tightBar.spacing, 8, accuracy: 0.5, "Expected half spacing when bar is tight")
+        XCTAssertEqual(tightBar.spacing, 4, accuracy: 0.5, "Expected tight spacing when bar is constrained")
         XCTAssertEqual(tightBar.contextView?.isHidden, true, "Expected context to hide completely when not enough space")
         XCTAssertGreaterThan(tightDir.frame.width, 40, "Directory must not collapse to near-zero while branch stays wide")
         XCTAssertEqual(tightDir.frame.width, tightBranch.frame.width, accuracy: 2.0, "Directory and branch should shrink together equally when constrained")
@@ -2752,7 +2752,9 @@ final class TspTests: XCTestCase {
         let spacerIndex = try XCTUnwrap(bar.arrangedSubviews.firstIndex { $0 === bar.flexSpacer })
         let contextIndex = try XCTUnwrap(bar.arrangedSubviews.firstIndex { $0 === bar.contextView })
         XCTAssertTrue(bar.arrangedSubviews[spacerIndex + 1] === rate, "Rate must sit on the right side after the flexible spacer")
-        XCTAssertEqual(contextIndex, spacerIndex + 2, "Rate must sit immediately left of context")
+        let sepLabel = bar.arrangedSubviews[spacerIndex + 2] as? NSTextField
+        XCTAssertEqual(sepLabel?.stringValue, "·", "Rate and context must be separated by a centered dot")
+        XCTAssertEqual(contextIndex, spacerIndex + 3, "Rate must sit left of context with a single dot separator between them")
         XCTAssertEqual(rate.toolTip, "Generation rate")
 
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["set","bar/rate",{"value":128.4}]]}"#.utf8))
@@ -2924,6 +2926,52 @@ final class TspTests: XCTestCase {
         let labels = allLabels(in: view)
         // 1. Empty section and bodyless section must never display an empty toggle chevron.
         XCTAssertFalse(labels.contains { $0.stringValue == "▾" || $0.stringValue == "▸" }, "Empty/bodyless sections must not show toggle chevrons")
+
+        // Lazy collapsible section (e.g. omp.skill.prompt: collapsible=true, collapsed=true, children=[])
+        // MUST show a toggle chevron and emit a toggle event when clicked so omp can mount its body.
+        var emittedEvents: [String] = []
+        let skillSession = TspSession(role: .authoritative) { data in
+            emittedEvents.append(String(decoding: data, as: UTF8.self))
+        }
+        skillSession.handleApcPayload(Data(#"o;{"id":"s:skill","mode":"inline","title":"omp","listen":true}"#.utf8))
+        let skillFrame = #"""
+        f;{"sf":"s:skill","s":1,"ops":[
+          ["add","main","s:skill",null,{"id":"main","k":"col","c":[
+            {"id":"sk","k":"card","p":{"role":"omp.skill","tone":"user","head":[{"t":"\uF0EB ","s":"customMessageLabel"},{"t":"requirements-review","s":"customMessageLabel strong"},{"t":"  86 lines","s":"muted"}]},"c":[
+              {"id":"sk/draft","k":"md","p":{"text":"use @docs/requirements.md"}},
+              {"id":"sk/prompt","k":"section","p":{"role":"omp.skill.prompt","head":[{"t":"prompt","s":"muted"}],"collapsible":true,"collapsed":true}}
+            ]}
+          ]}]
+        ]}
+        """#
+        skillSession.handleApcPayload(Data(skillFrame.utf8))
+        let skillView = TspSurfaceView(session: skillSession)
+        skillView.frame = NSRect(x: 0, y: 0, width: 600, height: 300)
+        skillView.renderNow()
+        skillView.layoutSubtreeIfNeeded()
+        let skillLabels = allLabels(in: skillView)
+        XCTAssertTrue(skillLabels.contains { $0.stringValue == "▸" }, "Lazy collapsed omp.skill.prompt must display a collapsed disclosure chevron")
+        let promptLbl = try XCTUnwrap(skillLabels.first { $0.stringValue == "prompt" })
+        var clickTarget: NSView? = promptLbl
+        while let cur = clickTarget, !(cur is TspInteractiveBox) { clickTarget = cur.superview }
+        let box = try XCTUnwrap(clickTarget as? TspInteractiveBox, "Lazy collapsed omp.skill.prompt header must be clickable")
+        let clickEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ))
+        box.onClick?(clickEvent)
+        XCTAssertTrue(
+            emittedEvents.contains { $0.contains("\"ev\":\"toggle\"") && $0.contains("\"id\":\"sk/prompt\"") && $0.contains("\"collapsed\":false") },
+            "Clicking lazy collapsed omp.skill.prompt must emit toggle event to omp, got \(emittedEvents)"
+        )
+
         XCTAssertTrue(labels.contains { $0.stringValue.contains("Thought for 2s") }, "Section with span-array head must display its header text")
 
         // 2. omp.compaction (Shaken) must render borderless like Recap with decorative glyphs stripped.

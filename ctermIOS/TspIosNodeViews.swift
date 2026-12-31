@@ -1137,36 +1137,43 @@ private struct TspIosComposerCardView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(alignment: .center, spacing: 10) {
-                if let rateNode {
-                    let rateText = TspIosNodeView.formattedRate(rateNode)
-                    if !rateText.isEmpty {
-                        Text(rateText)
-                            .font(TspIosPalette.digitFont(size: 12, weight: .regular))
-                            .foregroundStyle(TspIosPalette.footerFg)
-                            .lineLimit(1)
-                    }
+            let rateText = rateNode.map { TspIosNodeView.formattedRate($0) } ?? ""
+            let ctxLabel = contextNode?.props["label"]?.textValue ?? ""
+            let rawUsage = usageNode.map { TspIosNodeView.plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            HStack(alignment: .center, spacing: 5) {
+                if !rateText.isEmpty {
+                    Text(rateText)
+                        .font(TspIosPalette.digitFont(size: 12, weight: .regular))
+                        .foregroundStyle(TspIosPalette.footerFg)
+                        .lineLimit(1)
                 }
 
-                if let contextNode, let label = contextNode.props["label"]?.textValue, !label.isEmpty {
-                    let val = contextNode.props["value"]?.numberValue ?? 0
+                if !ctxLabel.isEmpty {
+                    if !rateText.isEmpty {
+                        Text("·")
+                            .font(TspIosPalette.digitFont(size: 12, weight: .regular))
+                            .foregroundStyle(TspIosPalette.dim)
+                    }
+                    let val = contextNode?.props["value"]?.numberValue ?? 0
                     let color: Color = val > 0.85 ? TspIosPalette.error : (val > 0.65 ? TspIosPalette.warning : TspIosPalette.muted)
-                    Text(label)
+                    Text(ctxLabel)
                         .font(TspIosPalette.digitFont(size: 12, weight: .regular))
                         .foregroundStyle(color)
                         .lineLimit(1)
                 }
 
-                if let usageNode {
-                    let rawUsage = TspIosNodeView.plainText(of: usageNode).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !rawUsage.isEmpty {
-                        TspIosPalette.richText(
-                            TspTextFormatter.formatCostUsageText(rawUsage),
-                            font: TspIosPalette.digitFont(size: 12, weight: .regular),
-                            color: TspIosPalette.muted
-                        )
-                        .lineLimit(1)
+                if !rawUsage.isEmpty {
+                    if !rateText.isEmpty || !ctxLabel.isEmpty {
+                        Text("·")
+                            .font(TspIosPalette.digitFont(size: 12, weight: .regular))
+                            .foregroundStyle(TspIosPalette.dim)
                     }
+                    TspIosPalette.richText(
+                        TspTextFormatter.formatCostUsageText(rawUsage),
+                        font: TspIosPalette.digitFont(size: 12, weight: .regular),
+                        color: TspIosPalette.muted
+                    )
+                    .lineLimit(1)
                 }
 
                 if isBusy {

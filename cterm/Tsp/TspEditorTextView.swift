@@ -1904,23 +1904,102 @@ enum TspGitPrHelper {
     }
 }
 
-/// Responsive composer footer bar: keeps model + effort tightly paired (`6pt`), narrows inter-item
-/// spacing (`16pt` → `8pt`) when horizontal space gets tight, and completely hides context summary
-/// before dir/branch get crushed.
+/// Responsive composer footer bar: separates logical fields with centered dots (`·`), keeps
+/// model + effort and branch + git-status tightly paired, narrows spacing (`5pt` → `4pt`, keeping
+/// `NSTextField` frames non-overlapping while saving space vs `16pt` empty gaps) when horizontal
+/// space gets tight, and hides context summary before dir/branch get crushed.
 final class TspComposerBarRow: NSStackView {
-    var normalSpacing: CGFloat = 16
-    var tightSpacing: CGFloat = 8
-    var modelEffortSpacing: CGFloat = 6
+    var normalSpacing: CGFloat = 5
+    var tightSpacing: CGFloat = 4
+    var modelEffortSpacing: CGFloat = 5
+    var branchStatusSpacing: CGFloat = 6
     weak var modelView: NSView?
     weak var effortView: NSView?
+    weak var branchChipView: NSView?
+    weak var branchStatusView: NSView?
     weak var contextView: NSView?
     weak var flexSpacer: NSView?
+    var separatorViews: Set<ObjectIdentifier> = []
     var shrinkableViews: [NSView] = []
     private var cachedNaturalWidths: [ObjectIdentifier: CGFloat] = [:]
 
     func invalidateNaturalWidth(of view: NSView) {
         cachedNaturalWidths.removeValue(forKey: ObjectIdentifier(view))
         needsLayout = true
+    }
+
+    private func isSeparator(_ view: NSView) -> Bool {
+        separatorViews.contains(ObjectIdentifier(view))
+    }
+
+    private func isContentVisible(_ view: NSView, includeContext: Bool) -> Bool {
+        if view === flexSpacer || isSeparator(view) { return false }
+        if view === contextView { return includeContext }
+        return !view.isHidden
+    }
+
+    private func visibleItems(includeContext: Bool) -> [NSView] {
+        let views = arrangedSubviews
+        let spacerIdx = views.firstIndex { $0 === flexSpacer }
+        func sideItems(_ slice: ArraySlice<NSView>) -> [NSView] {
+            var out: [NSView] = []
+            var seenVisibleContent = false
+            var pendingSeparator: NSView?
+            for v in slice {
+                if isSeparator(v) {
+                    if seenVisibleContent { pendingSeparator = v }
+                } else if isContentVisible(v, includeContext: includeContext) {
+                    if let sep = pendingSeparator {
+                        out.append(sep)
+                        pendingSeparator = nil
+                    }
+                    out.append(v)
+                    seenVisibleContent = true
+                }
+            }
+            return out
+        }
+        if let spacerIdx {
+            return sideItems(views[..<spacerIdx]) + sideItems(views[views.index(after: spacerIdx)...])
+        }
+        return sideItems(views[...])
+    }
+
+    func syncSeparatorVisibility() {
+        let views = arrangedSubviews
+        let spacerIdx = views.firstIndex { $0 === flexSpacer }
+        let includeContext = contextView.map { !$0.isHidden } ?? true
+        func syncSide(_ slice: ArraySlice<NSView>) {
+            var seenVisibleContent = false
+            var pendingSeparator: NSView?
+            for v in slice {
+                if isSeparator(v) {
+                    if let prev = pendingSeparator, !prev.isHidden {
+                        prev.isHidden = true
+                    }
+                    if seenVisibleContent {
+                        pendingSeparator = v
+                    } else if !v.isHidden {
+                        v.isHidden = true
+                    }
+                } else if isContentVisible(v, includeContext: includeContext) {
+                    if let sep = pendingSeparator {
+                        if sep.isHidden { sep.isHidden = false }
+                        pendingSeparator = nil
+                    }
+                    seenVisibleContent = true
+                }
+            }
+            if let trailing = pendingSeparator, !trailing.isHidden {
+                trailing.isHidden = true
+            }
+        }
+        if let spacerIdx {
+            syncSide(views[..<spacerIdx])
+            syncSide(views[views.index(after: spacerIdx)...])
+        } else {
+            syncSide(views[...])
+        }
     }
 
     private func naturalWidth(of view: NSView) -> CGFloat {
@@ -1936,13 +2015,7 @@ final class TspComposerBarRow: NSStackView {
 
     private func totalWidth(spacing sp: CGFloat, includeContext: Bool, useShrinkFloor: Bool) -> CGFloat {
         let shrinkSet = Set(shrinkableViews.map(ObjectIdentifier.init))
-        var items: [NSView] = []
-        for v in arrangedSubviews {
-            if v === flexSpacer { continue }
-            if v === contextView && !includeContext { continue }
-            if v.isHidden && v !== contextView { continue }
-            items.append(v)
-        }
+        let items = visibleItems(includeContext: includeContext)
         guard !items.isEmpty else { return 0 }
         var sum: CGFloat = edgeInsets.left + edgeInsets.right
         for (idx, v) in items.enumerated() {
@@ -1954,6 +2027,8 @@ final class TspComposerBarRow: NSStackView {
             if idx + 1 < items.count {
                 if v === modelView && items[idx + 1] === effortView {
                     sum += modelEffortSpacing
+                } else if v === branchChipView && items[idx + 1] === branchStatusView {
+                    sum += branchStatusSpacing
                 } else {
                     sum += sp
                 }
@@ -1978,6 +2053,9 @@ final class TspComposerBarRow: NSStackView {
             if let modelView, effortView != nil {
                 setCustomSpacing(modelEffortSpacing, after: modelView)
             }
+            if let branchChipView, branchStatusView != nil {
+                setCustomSpacing(branchStatusSpacing, after: branchChipView)
+            }
             if let contextView {
                 let minNeededWithContext = totalWidth(spacing: desiredSpacing, includeContext: true, useShrinkFloor: true)
                 let shouldHideContext = minNeededWithContext > avail
@@ -1986,6 +2064,7 @@ final class TspComposerBarRow: NSStackView {
                 }
             }
         }
+        syncSeparatorVisibility()
         super.layout()
     }
 }

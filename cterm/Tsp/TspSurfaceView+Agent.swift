@@ -1831,7 +1831,9 @@ extension TspSurfaceView {
         let body = node.children.filter { $0 != headId }
             .compactMap { doc.node($0) }
             .filter { hasVisibleContent($0, in: doc) }
-        let canToggle = (node.props["collapsible"]?.boolValue ?? true) && !body.isEmpty
+        let isLazyCollapsible = (node.props["collapsible"]?.boolValue == true)
+            && (node.props["collapsed"]?.boolValue == true)
+        let canToggle = ((node.props["collapsible"]?.boolValue ?? true) && !body.isEmpty) || isLazyCollapsible
         let collapsed = canToggle
             ? session.effectiveCollapsed(node: node, defaultValue: node.props["collapsed"]?.boolValue ?? false)
             : false

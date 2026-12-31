@@ -1692,6 +1692,31 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertLessThanOrEqual(todoRect.maxX, view.dockContainer.bounds.maxX + 0.5, "todo pill must stay inside dock")
     }
 
+    /// Snapshot: `omp.skill` card with lazy collapsed `omp.skill.prompt` disclosure (`▸ prompt`).
+    @MainActor
+    func testSnapshotSkillCardCollapsiblePrompt() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"o;{"id":"s:skill","mode":"inline","title":"omp","listen":true}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:skill","s":1,"ops":[
+          ["add","main","s:skill",null,{"id":"main","k":"col","c":[
+            {"id":"sk","k":"card","p":{"role":"omp.skill","tone":"user","head":[{"t":"\uF0EB ","s":"customMessageLabel"},{"t":"requirements-review","s":"customMessageLabel strong"},{"t":"  86 lines","s":"muted"}]},"c":[
+              {"id":"sk/draft","k":"md","p":{"text":"use @docs/requirements.md"}},
+              {"id":"sk/prompt","k":"section","p":{"role":"omp.skill.prompt","head":[{"t":"prompt","s":"muted"}],"collapsible":true,"collapsed":true}}
+            ]}
+          ]}]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 600, height: 220, contentView: view)
+        view.renderNow()
+
+        try renderAndAudit(name: "tsp_skill_card_prompt", view: view, window: window)
+    }
+
     /// Composer footer bar: every text item (model, effort, rate, cwd, branch, git counts, context, usage)
     /// must share one consistent font size and align vertically with git status icons on both 2x and 1x displays.
     func testSnapshotComposerFooterConsistentFontAndIconAlignment() throws {
@@ -1765,6 +1790,26 @@ final class UiSnapshotTests: XCTestCase {
                 : nil) ?? lbl.textColor
             XCTAssertEqual(color, TspPalette.footerFg, "git status token '\(token)' must match footerFg")
         }
+
+        // Verify dot separators sit between logical fields and hide cleanly when context collapses at narrow widths.
+        let visibleTopLevel = barRow.arrangedSubviews.filter { !$0.isHidden && $0 !== barRow.flexSpacer }
+        let dotCountWide = visibleTopLevel.compactMap { ($0 as? NSTextField)?.stringValue == "·" ? $0 : nil }.count
+        XCTAssertEqual(dotCountWide, 4, "Expected 4 dot separators: model/effort · cwd · branch/counts | rate · context · usage")
+
+        window.setContentSize(NSSize(width: 440, height: 180))
+        view.frame = NSRect(x: 0, y: 0, width: 440, height: 180)
+        view.layoutSubtreeIfNeeded()
+        let visibleNarrow = barRow.arrangedSubviews.filter { !$0.isHidden && $0 !== barRow.flexSpacer }
+        let adjacentDots = zip(visibleNarrow, visibleNarrow.dropFirst()).contains { a, b in
+            (a as? NSTextField)?.stringValue == "·" && (b as? NSTextField)?.stringValue == "·"
+        }
+        XCTAssertFalse(adjacentDots, "Hiding context at narrow widths must never leave adjacent '· ·' separators")
+        XCTAssertNotEqual((visibleNarrow.first as? NSTextField)?.stringValue, "·", "Footer must never start with a leading dot")
+        XCTAssertNotEqual((visibleNarrow.last as? NSTextField)?.stringValue, "·", "Footer must never end with a trailing dot")
+
+        window.setContentSize(NSSize(width: 960, height: 180))
+        view.frame = NSRect(x: 0, y: 0, width: 960, height: 180)
+        view.layoutSubtreeIfNeeded()
 
         // Measure rendered vertical ink centers at both 2x (Retina) and 1x (non-Retina).
         for scale in [CGFloat(2.0), CGFloat(1.0)] {

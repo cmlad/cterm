@@ -332,7 +332,9 @@ struct TspIosThinkingView: View {
     }
 
     private var canToggle: Bool {
-        (node.props["collapsible"]?.boolValue ?? true) && !bodyNodes.isEmpty
+        let isLazyCollapsible = (node.props["collapsible"]?.boolValue == true)
+            && (node.props["collapsed"]?.boolValue == true)
+        return ((node.props["collapsible"]?.boolValue ?? true) && !bodyNodes.isEmpty) || isLazyCollapsible
     }
 
     private var isCollapsed: Bool {

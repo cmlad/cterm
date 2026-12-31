@@ -1563,9 +1563,9 @@ extension TspSurfaceView {
         nativeDictationSans = sans
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.normalSpacing = 16
-        row.tightSpacing = 8
-        row.spacing = 16
+        row.normalSpacing = 5
+        row.tightSpacing = 4
+        row.spacing = 5
         // Keep vertical edgeInsets symmetric on a `.centerY`-aligned NSStackView so AppKit's
         // equal-priority Min.Top / Min.Bottom constraints never become ambiguous (±6pt jitter);
         // top spacing is applied via the outer wrapper below. Reserve the 22pt height of the
@@ -1581,18 +1581,38 @@ extension TspSurfaceView {
             row.addArrangedSubview(v)
         }
 
+        func addDotSeparator() {
+            let dot = makeLabel(NSAttributedString(string: "·", attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
+                .foregroundColor: TspPalette.dim,
+            ]), selectable: false, wraps: false)
+            dot.setContentHuggingPriority(.required, for: .horizontal)
+            dot.setContentCompressionResistancePriority(.required, for: .horizontal)
+            row.separatorViews.insert(ObjectIdentifier(dot))
+            row.addArrangedSubview(dot)
+        }
+
+        var hasItemOnSide = false
+        func addField(_ v: NSView, compression: Float = 230, separated: Bool = true) {
+            if separated && hasItemOnSide {
+                addDotSeparator()
+            }
+            addFixed(v, compression: compression)
+            hasItemOnSide = true
+        }
+
         // 1. Model (+ inline effort if nested inside `omp.composer.model`)
         var modelView: NSView?
         if let modelNode {
             let mv = buildView(for: modelNode, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-            addFixed(mv)
+            addField(mv, separated: false)
             modelView = mv
             row.modelView = mv
         }
-        // 2. Effort (when sibling node — sits right after model name with 6pt gap)
+        // 2. Effort (when sibling node — sits right after model name without a dot)
         if let effortNode {
             let ev = buildView(for: effortNode, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-            addFixed(ev)
+            addField(ev, separated: false)
             row.effortView = ev
             if let modelView {
                 row.setCustomSpacing(row.modelEffortSpacing, after: modelView)
@@ -1611,7 +1631,7 @@ extension TspSurfaceView {
                 lineBreakMode: .byTruncatingMiddle,
                 compressionPriority: 130
             )
-            addFixed(cwdChip, compression: 130)
+            addField(cwdChip, compression: 130)
             cwdChipView = cwdChip
         }
         // 4. Git branch / extras (flattened directly into row so branch ellipsizes cleanly with full name in tooltip)
@@ -1629,18 +1649,20 @@ extension TspSurfaceView {
                     let isBranchExtra = Self.isGitBranchSeg(extra)
                     if isPrExtra { hasPrExtra = true }
                     let ev = buildView(for: extra, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-                    // Branch chip + git counts: only the chip shrinks; the counts keep their width.
+                    // Branch chip + git counts: only the chip shrinks; the counts keep their width and stay paired without a dot.
                     if isBranchExtra, let pair = ev as? NSStackView, pair.arrangedSubviews.count == 2,
                        let chip = pair.arrangedSubviews[0] as? TspInteractiveBox {
                         let status = pair.arrangedSubviews[1]
                         pair.arrangedSubviews.forEach { $0.removeFromSuperview() }
-                        addFixed(chip, compression: 130)
-                        addFixed(status, compression: 230)
-                        row.setCustomSpacing(8, after: chip)
+                        addField(chip, compression: 130)
+                        addField(status, compression: 230, separated: false)
+                        row.branchChipView = chip
+                        row.branchStatusView = status
+                        row.setCustomSpacing(row.branchStatusSpacing, after: chip)
                         if branchChipView == nil { branchChipView = chip }
                         continue
                     }
-                    addFixed(ev, compression: isPrExtra ? 220 : 130)
+                    addField(ev, compression: isPrExtra ? 220 : 130)
                     if isBranchExtra && branchChipView == nil {
                         branchChipView = ev
                     } else if !isPrExtra {
@@ -1649,7 +1671,7 @@ extension TspSurfaceView {
                 }
             } else {
                 let extrasView = buildView(for: extrasNode, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-                addFixed(extrasView, compression: 130)
+                addField(extrasView, compression: 130)
             }
         }
         // Shrink directory and git branch together instead of crushing directory to 0 before branch trims.
@@ -1669,12 +1691,12 @@ extension TspSurfaceView {
                 sans: sans,
                 compressionPriority: 220
             )
-            addFixed(prChip, compression: 220)
+            addField(prChip, compression: 220)
         }
         // Any other status controls (e.g. rate / stop / inline context row)
         for other in otherNodes {
             let ov = buildView(for: other, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-            addFixed(ov, compression: 220)
+            addField(ov, compression: 220)
             if other.role == "omp.composer.context" && row.contextView == nil {
                 row.contextView = ov
             }
@@ -1688,6 +1710,7 @@ extension TspSurfaceView {
         flexSpacer.heightAnchor.constraint(equalToConstant: 0).isActive = true
         row.addArrangedSubview(flexSpacer)
         row.flexSpacer = flexSpacer
+        hasItemOnSide = false
 
         // 5a. Generation rate (`composer.tokenRate`): right side, immediately left of context; updated in place
         // while streaming so each new reading does not rebuild the dock.
@@ -1711,12 +1734,12 @@ extension TspSurfaceView {
                     }
                 }
             }
-            addFixed(rateLbl, compression: 220)
+            addField(rateLbl, compression: 220)
         }
 
         // 5. Context (% / total) — display-only (non-clickable), hidden completely when horizontal space is tight
         if let ctx = contextNode, let ctxView = buildContextSummary(ctx, sans: sans) {
-            addFixed(ctxView)
+            addField(ctxView)
             row.contextView = ctxView
         }
         // 6. Cost / usage
@@ -1744,17 +1767,19 @@ extension TspSurfaceView {
                         }
                     }
                 }
-                addFixed(attachActionsIfNeeded(usageLbl, node: usageNode, surface: surface))
+                addField(attachActionsIfNeeded(usageLbl, node: usageNode, surface: surface))
             }
         }
         // 7. Active dictation block (recording waveform + clock + Stop, or downloading/starting/finalizing) pinned far right.
         if eligibleNativeDictationEditor(in: doc, surface: surface) != nil {
             let slot = buildNativeComposerDictationFooterSlot(sans: sans)
-            addFixed(slot, compression: 1000)
+            addField(slot, compression: 1000)
         } else if let dictationNode, composerDictationState(of: dictationNode, in: doc) != .idle {
             let pill = buildComposerDictationFooterBlock(dictationNode, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
-            addFixed(pill, compression: 1000)
+            addField(pill, compression: 1000)
         }
+
+        row.syncSeparatorVisibility()
 
         let wrapper = FlippedView()
         wrapper.translatesAutoresizingMaskIntoConstraints = false
@@ -2227,7 +2252,9 @@ extension TspSurfaceView {
             .compactMap { doc.node($0) }
             .filter { hasVisibleContent($0, in: doc) }
         let hasHeader = sectionHasVisibleHeader(node, in: doc)
-        let canToggle = (node.props["collapsible"]?.boolValue ?? true) && !bodyChildren.isEmpty && hasHeader
+        let isLazyCollapsible = (node.props["collapsible"]?.boolValue == true)
+            && (node.props["collapsed"]?.boolValue == true)
+        let canToggle = hasHeader && (((node.props["collapsible"]?.boolValue ?? true) && !bodyChildren.isEmpty) || isLazyCollapsible)
         let collapsed = canToggle
             ? session.effectiveCollapsed(node: node, defaultValue: node.props["collapsed"]?.boolValue ?? false)
             : false
