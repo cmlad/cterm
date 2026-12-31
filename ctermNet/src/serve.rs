@@ -251,6 +251,106 @@ async fn bind_host_endpoint(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RebindKind {
+    StalledDial,
+    Soft,
+    Wake,
+}
+
+impl RebindKind {
+    fn max_priority(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Wake, _) | (_, Self::Wake) => Self::Wake,
+            (Self::Soft, _) | (_, Self::Soft) => Self::Soft,
+            (Self::StalledDial, Self::StalledDial) => Self::StalledDial,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::StalledDial => "stalled dial",
+            Self::Soft => "relay reconnect",
+            Self::Wake => "wake",
+        }
+    }
+}
+
+pub(crate) struct RebindRequest {
+    kind: RebindKind,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+struct SharedEndpointInner {
+    endpoint: Endpoint,
+    generation: u64,
+    active_sessions: usize,
+    rebinding: bool,
+}
+
+pub(crate) struct ActiveSessionGuard(Arc<Mutex<SharedEndpointInner>>);
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        let mut inner = self.0.lock().expect("shared endpoint lock");
+        inner.active_sessions = inner.active_sessions.saturating_sub(1);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedEndpoint {
+    inner: Arc<Mutex<SharedEndpointInner>>,
+    rebind_tx: tokio::sync::mpsc::UnboundedSender<RebindRequest>,
+    rebind_gen: tokio::sync::watch::Receiver<u64>,
+}
+
+impl SharedEndpoint {
+    pub(crate) fn current(&self) -> (Endpoint, u64) {
+        let inner = self.inner.lock().expect("shared endpoint lock");
+        (inner.endpoint.clone(), inner.generation)
+    }
+
+    /// Waits briefly if a rebind is currently in progress so a dial doesn't race against `old.close()`.
+    pub(crate) async fn current_ready(&self, wait: Duration) -> (Endpoint, u64) {
+        let (rebinding, gen_before) = {
+            let inner = self.inner.lock().expect("shared endpoint lock");
+            (inner.rebinding, inner.generation)
+        };
+        if rebinding {
+            let mut rx = self.rebind_gen.clone();
+            let _ = tokio::time::timeout(wait, rx.wait_for(|&g| g != gen_before)).await;
+        }
+        self.current()
+    }
+
+    pub(crate) fn enter_session(&self) -> ActiveSessionGuard {
+        let mut inner = self.inner.lock().expect("shared endpoint lock");
+        inner.active_sessions += 1;
+        ActiveSessionGuard(Arc::clone(&self.inner))
+    }
+
+    pub(crate) fn has_active_sessions(&self) -> bool {
+        self.inner.lock().expect("shared endpoint lock").active_sessions > 0
+    }
+
+    /// Requests that `serve` rebind its endpoint when no active sessions would be disrupted,
+    /// waiting up to `wait` for this specific request to complete before returning the latest endpoint.
+    pub(crate) async fn request_idle_rebind(&self, wait: Duration) -> (Endpoint, u64) {
+        if self.has_active_sessions() {
+            return self.current();
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .rebind_tx
+            .send(RebindRequest { kind: RebindKind::StalledDial, done: Some(tx) })
+            .is_ok()
+        {
+            let _ = tokio::time::timeout(wait, rx).await;
+        }
+        self.current()
+    }
+}
+
 pub struct Host {
     endpoint: Endpoint,
     state: Arc<StateDir>,
@@ -261,7 +361,8 @@ pub struct Host {
     sleep: SleepInhibitor,
     _watcher: Option<Arc<LeaseWatcherHandle>>,
     _wake_monitor: Option<WakeMonitor>,
-    rebind_rx: tokio::sync::mpsc::UnboundedReceiver<bool>,
+    rebind_tx: tokio::sync::mpsc::UnboundedSender<RebindRequest>,
+    rebind_rx: tokio::sync::mpsc::UnboundedReceiver<RebindRequest>,
     dial_proxy_listener: Option<UnixListener>,
     _dial_proxy_cleanup: Option<DialProxySocketCleanup>,
 }
@@ -315,7 +416,7 @@ impl Host {
 
         let initial = load_state_swarm(&state).ok().flatten();
         let gate = SessionGate::new(self_id, initial);
-        let (rebind_tx, rebind_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        let (rebind_tx, rebind_rx) = tokio::sync::mpsc::unbounded_channel::<RebindRequest>();
 
         let gate_cb = gate.clone();
         let watch_rebind_tx = rebind_tx.clone();
@@ -326,17 +427,18 @@ impl Host {
             None,
             move |ev| {
                 if gate_cb.on_watcher_event(ev) {
-                    let _ = watch_rebind_tx.send(false);
+                    let _ = watch_rebind_tx
+                        .send(RebindRequest { kind: RebindKind::Soft, done: None });
                 }
             },
         ));
 
         let wake_watcher = Arc::clone(&watcher);
-        let wake_rebind_tx = rebind_tx;
+        let wake_rebind_tx = rebind_tx.clone();
         let wake_monitor = WakeMonitor::start(move || {
             eprintln!("cterm-net: system wake detected, reconnecting to relay");
             wake_watcher.notify_wake();
-            let _ = wake_rebind_tx.send(true);
+            let _ = wake_rebind_tx.send(RebindRequest { kind: RebindKind::Wake, done: None });
         });
 
         Ok(Self {
@@ -349,6 +451,7 @@ impl Host {
             sleep: SleepInhibitor::new(DEFAULT_KEEP_AWAKE),
             _watcher: Some(watcher),
             _wake_monitor: Some(wake_monitor),
+            rebind_tx,
             rebind_rx,
             dial_proxy_listener: Some(dial_proxy_listener),
             _dial_proxy_cleanup: Some(dial_proxy_cleanup),
@@ -367,23 +470,35 @@ impl Host {
         let sleep = self.sleep;
         let relay = self.relay;
         let port_policy = self.port_policy;
+        let rebind_tx = self.rebind_tx;
         let mut rebind_rx = self.rebind_rx;
         let _watcher = self._watcher;
         let _wake_monitor = self._wake_monitor;
         let _dial_proxy_cleanup = self._dial_proxy_cleanup;
-        let current_endpoint = Arc::new(std::sync::RwLock::new(self.endpoint.clone()));
+        let shared_inner = Arc::new(Mutex::new(SharedEndpointInner {
+            endpoint: self.endpoint.clone(),
+            generation: 0,
+            active_sessions: 0,
+            rebinding: false,
+        }));
+        let (rebind_gen_tx, rebind_gen_rx) = tokio::sync::watch::channel(0u64);
+        let shared_endpoint = SharedEndpoint {
+            inner: Arc::clone(&shared_inner),
+            rebind_tx,
+            rebind_gen: rebind_gen_rx,
+        };
         let mut endpoint = self.endpoint;
         let mut last_rebind: Option<Instant> = None;
         let dial_proxy_task = self.dial_proxy_listener.map(|listener| {
-            let current_endpoint = Arc::clone(&current_endpoint);
+            let shared = shared_endpoint.clone();
             let state = self.state.clone();
             tokio::spawn(async move {
                 loop {
                     match listener.accept().await {
                         Ok((stream, _)) => {
-                            let ep = current_endpoint.read().expect("endpoint lock").clone();
+                            let shared = shared.clone();
                             let st = state.clone();
-                            tokio::spawn(dial::serve_dial_proxy_stream(ep, st, lease, stream));
+                            tokio::spawn(dial::serve_dial_proxy_stream(shared, st, lease, stream));
                         }
                         Err(err) => {
                             eprintln!("cterm-net: dial proxy accept error: {err}");
@@ -393,6 +508,7 @@ impl Host {
                 }
             })
         });
+        let mut fatal_err: Option<anyhow::Error> = None;
         loop {
             tokio::select! {
                 incoming = endpoint.accept() => {
@@ -401,7 +517,12 @@ impl Host {
                     let mux_exe = mux_exe.clone();
                     let gate = gate.clone();
                     let sleep = sleep.clone();
+                    // Reserve an active-session slot synchronously before spawning so a queued
+                    // `StalledDial` rebind cannot close `endpoint` underneath an incoming session
+                    // (mux or admin).
+                    let session = shared_endpoint.enter_session();
                     tokio::spawn(async move {
+                        let _session = session;
                         let conn = match incoming.accept() {
                             Ok(accepting) => match accepting.await {
                                 Ok(conn) => conn,
@@ -420,25 +541,69 @@ impl Host {
                         }
                     });
                 }
-                Some(mut force) = rebind_rx.recv() => {
-                    while let Ok(more_force) = rebind_rx.try_recv() {
-                        force |= more_force;
+                Some(first) = rebind_rx.recv() => {
+                    let mut kind = first.kind;
+                    let mut waiters = Vec::new();
+                    if let Some(tx) = first.done {
+                        waiters.push(tx);
+                    }
+                    while let Ok(more) = rebind_rx.try_recv() {
+                        kind = kind.max_priority(more.kind);
+                        if let Some(tx) = more.done {
+                            waiters.push(tx);
+                        }
                     }
                     if relay == Relay::Off {
                         endpoint.network_change().await;
+                        for tx in waiters {
+                            let _ = tx.send(());
+                        }
                         continue;
                     }
-                    if !force {
-                        endpoint.network_change().await;
-                        let connected = endpoint
-                            .home_relay_status()
-                            .get()
-                            .iter()
-                            .any(|s| s.is_connected());
-                        if connected
-                            && last_rebind.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
-                        {
-                            continue;
+                    match kind {
+                        RebindKind::StalledDial => {
+                            let skip = {
+                                let mut inner = shared_inner.lock().expect("shared endpoint lock");
+                                if inner.active_sessions > 0
+                                    || last_rebind.is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+                                {
+                                    true
+                                } else {
+                                    inner.rebinding = true;
+                                    false
+                                }
+                            };
+                            if skip {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    endpoint.network_change(),
+                                )
+                                .await;
+                                for tx in waiters {
+                                    let _ = tx.send(());
+                                }
+                                continue;
+                            }
+                        }
+                        RebindKind::Soft => {
+                            endpoint.network_change().await;
+                            let connected = endpoint
+                                .home_relay_status()
+                                .get()
+                                .iter()
+                                .any(|s| s.is_connected());
+                            if connected
+                                && last_rebind.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                            {
+                                for tx in waiters {
+                                    let _ = tx.send(());
+                                }
+                                continue;
+                            }
+                            shared_inner.lock().expect("shared endpoint lock").rebinding = true;
+                        }
+                        RebindKind::Wake => {
+                            shared_inner.lock().expect("shared endpoint lock").rebinding = true;
                         }
                     }
                     // Close the old endpoint so any half-open :40000 relay TCP socket (which iroh's
@@ -446,15 +611,52 @@ impl Host {
                     // immediately, then bind a fresh Endpoint with the same node key.
                     let old = endpoint.clone();
                     let _ = tokio::time::timeout(Duration::from_secs(2), old.close()).await;
-                    match bind_host_endpoint(&self.state, relay, port_policy).await {
+                    let mut bind_res = bind_host_endpoint(&self.state, relay, port_policy).await;
+                    if bind_res.is_err() {
+                        for _ in 0..3 {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            bind_res = bind_host_endpoint(&self.state, relay, port_policy).await;
+                            if bind_res.is_ok() {
+                                break;
+                            }
+                        }
+                    }
+                    match bind_res {
                         Ok(new_ep) => {
-                            *current_endpoint.write().expect("endpoint lock") = new_ep.clone();
+                            let next_gen = {
+                                let mut inner = shared_inner.lock().expect("shared endpoint lock");
+                                inner.endpoint = new_ep.clone();
+                                inner.generation = inner.generation.wrapping_add(1);
+                                inner.rebinding = false;
+                                inner.generation
+                            };
                             endpoint = new_ep;
                             last_rebind = Some(Instant::now());
-                            eprintln!("cterm-net: rebound endpoint to refresh relay connection");
+                            let _ = rebind_gen_tx.send(next_gen);
+                            for tx in waiters {
+                                let _ = tx.send(());
+                            }
+                            eprintln!(
+                                "cterm-net: rebound endpoint ({}) to refresh relay connection",
+                                kind.label()
+                            );
                         }
                         Err(err) => {
-                            eprintln!("cterm-net: failed to rebind endpoint after wake: {err:#}");
+                            let next_gen = {
+                                let mut inner = shared_inner.lock().expect("shared endpoint lock");
+                                inner.generation = inner.generation.wrapping_add(1);
+                                inner.rebinding = false;
+                                inner.generation
+                            };
+                            let _ = rebind_gen_tx.send(next_gen);
+                            for tx in waiters {
+                                let _ = tx.send(());
+                            }
+                            eprintln!(
+                                "cterm-net: failed to rebind endpoint ({}): {err:#}",
+                                kind.label()
+                            );
+                            fatal_err = Some(err.context("rebinding endpoint"));
                             break;
                         }
                     }
@@ -463,6 +665,9 @@ impl Host {
         }
         if let Some(task) = dial_proxy_task {
             task.abort();
+        }
+        if let Some(err) = fatal_err {
+            return Err(err);
         }
         Ok(())
     }

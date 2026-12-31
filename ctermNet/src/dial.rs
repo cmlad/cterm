@@ -24,7 +24,7 @@ use crate::{
         spawn_lease_watcher,
     },
     endpoint::{self, ADMIN_ALPN, MUX_ALPN, Relay},
-    serve::{CLOSE_MUX_FAILED, CLOSE_NOT_AUTHORIZED},
+    serve::{ActiveSessionGuard, CLOSE_MUX_FAILED, CLOSE_NOT_AUTHORIZED, SharedEndpoint},
     state::StateDir,
     swarm::load_state_swarm,
 };
@@ -64,6 +64,7 @@ pub struct MuxStream {
     /// Fires with a human-readable reason when the local swarm lease watcher revokes or expires
     /// the connection.
     pub lease_revoked: Option<tokio::sync::watch::Receiver<Option<String>>>,
+    _session: Option<ActiveSessionGuard>,
 }
 
 /// Connects to `host` via the pinned relay and direct IP paths (using remembered addresses and
@@ -77,6 +78,34 @@ pub async fn connect(
     connect_with_lease_config(state, host, extra, timeout, LeaseConfig::default()).await
 }
 
+const STALE_RETRY_DELAY: Duration = Duration::from_secs(4);
+const REBIND_RETRY_DELAY: Duration = Duration::from_secs(4);
+
+fn start_connect(
+    endpoint: Endpoint,
+    addr: EndpointAddr,
+    alpn: &'static [u8],
+) -> std::pin::Pin<
+    Box<dyn Future<Output = Result<Connection, iroh::endpoint::ConnectError>> + Send>,
+> {
+    Box::pin(async move { endpoint.connect(addr, alpn).await })
+}
+
+enum DialEndpoint {
+    BindFresh,
+    Borrowed(Endpoint),
+    Shared(SharedEndpoint),
+}
+
+impl DialEndpoint {
+    fn shared(&self) -> Option<&SharedEndpoint> {
+        match self {
+            Self::Shared(shared) => Some(shared),
+            Self::BindFresh | Self::Borrowed(_) => None,
+        }
+    }
+}
+
 /// Connects to `host` using an explicit `LeaseConfig` for swarm freshness enforcement.
 pub async fn connect_with_lease_config(
     state: Arc<StateDir>,
@@ -85,7 +114,7 @@ pub async fn connect_with_lease_config(
     timeout: Duration,
     lease: LeaseConfig,
 ) -> Result<MuxStream, DialError> {
-    connect_with_endpoint(None, state, host, extra, timeout, lease, None, MUX_ALPN).await
+    connect_with_endpoint(DialEndpoint::BindFresh, state, host, extra, timeout, lease, None, MUX_ALPN).await
 }
 
 /// Connects to `host` on an explicit ALPN (e.g. `ADMIN_ALPN`).
@@ -95,7 +124,7 @@ pub async fn connect_alpn(
     timeout: Duration,
     alpn: &'static [u8],
 ) -> Result<MuxStream, DialError> {
-    connect_with_endpoint(None, state, host, &[], timeout, LeaseConfig::default(), None, alpn).await
+    connect_with_endpoint(DialEndpoint::BindFresh, state, host, &[], timeout, LeaseConfig::default(), None, alpn).await
 }
 
 /// Connects to `host` reusing an existing `Endpoint` (e.g. `cterm-net serve`'s endpoint) so
@@ -109,11 +138,11 @@ pub async fn connect_on_endpoint(
     lease: LeaseConfig,
     path_tx: Option<mpsc::UnboundedSender<&'static str>>,
 ) -> Result<MuxStream, DialError> {
-    connect_with_endpoint(Some(endpoint), state, host, extra, timeout, lease, path_tx, MUX_ALPN).await
+    connect_with_endpoint(DialEndpoint::Borrowed(endpoint), state, host, extra, timeout, lease, path_tx, MUX_ALPN).await
 }
 
 async fn connect_with_endpoint(
-    shared_endpoint: Option<Endpoint>,
+    dial_endpoint: DialEndpoint,
     state: Arc<StateDir>,
     host: EndpointId,
     extra: &[SocketAddr],
@@ -143,15 +172,18 @@ async fn connect_with_endpoint(
     if !local.is_member(&host) {
         return Err(DialError::Denied(format!("host {host} is not an active swarm member")));
     }
+    if host == self_id {
+        return Err(DialError::Unreachable("cannot dial this machine's own node id".into()));
+    }
     let client = ControlClient::from_swarm(&state, &local)
         .map_err(|err| DialError::Unreachable(format!("relay control init: {err:#}")))?;
     let relay = state
         .relay()?
         .ok_or_else(|| DialError::Unreachable("no relay configured".into()))?;
-    let is_shared_endpoint = shared_endpoint.is_some();
-    let endpoint = match shared_endpoint {
-        Some(ep) => ep,
-        None => endpoint::bind(&state, &[], Relay::Configured).await?,
+    let (mut endpoint, mut endpoint_gen) = match &dial_endpoint {
+        DialEndpoint::BindFresh => (endpoint::bind(&state, &[], Relay::Configured).await?, 0),
+        DialEndpoint::Borrowed(ep) => (ep.clone(), 0),
+        DialEndpoint::Shared(shared) => shared.current_ready(remaining(Duration::from_secs(4))).await,
     };
     let mut addr = EndpointAddr::new(host).with_relay_url(relay);
     let mut seen_addrs = Vec::new();
@@ -176,20 +208,22 @@ async fn connect_with_endpoint(
     // Run relay freshness verification concurrently with the QUIC handshake so high-RTT links
     // don't pay serial TCP+TLS control round trips before dialing, while still failing closed
     // before `open_bi()` (and immediately aborting dials to kicked/offline peers).
-    let (conn, sent_at) = {
+    let (conn, sent_at, session_guard) = {
         let freshness_budget = remaining(Duration::from_secs(10));
         let mut freshness_fut = Some(Box::pin(client.freshness_check(&state, Some(host), freshness_budget)));
-        let mut connect_fut = Some(Box::pin(endpoint.connect(addr.clone(), alpn)));
+        let mut connect_fut = Some(start_connect(endpoint.clone(), addr.clone(), alpn));
         let mut verified_sent_at: Option<Instant> = None;
-        let mut connected: Option<Result<Connection, DialError>> = None;
-        let mut nudged_shared_endpoint = false;
+        let mut connected: Option<Result<(Connection, Option<ActiveSessionGuard>), DialError>> = None;
+        let mut nudged = false;
+        let mut rebound = false;
         let mut stale_nudge_at: Option<tokio::time::Instant> = None;
+        let mut rebind_at: Option<tokio::time::Instant> = None;
         let deadline_at = tokio::time::Instant::from_std(deadline);
 
         loop {
-        if let (Some(sent_at), Some(Ok(conn))) = (verified_sent_at, connected.as_ref()) {
-            let conn = conn.clone();
-            break (conn, sent_at);
+        if let (Some(sent_at), Some(Ok(_))) = (verified_sent_at, connected.as_ref()) {
+            let (conn, guard) = connected.take().expect("checked").expect("checked");
+            break (conn, sent_at, guard);
         }
         tokio::select! {
             res = async { freshness_fut.as_mut().expect("checked").await }, if freshness_fut.is_some() => {
@@ -199,29 +233,40 @@ async fn connect_with_endpoint(
                         verified_sent_at = Some(sent_at);
                         if let Some(conn_result) = connected.take() {
                             match conn_result {
-                                Ok(conn) => break (conn, sent_at),
+                                Ok((conn, guard)) => break (conn, sent_at, guard),
                                 Err(err) => {
-                                    if is_shared_endpoint
-                                        && !nudged_shared_endpoint
-                                        && deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(1)
-                                    {
-                                        nudged_shared_endpoint = true;
-                                        endpoint.network_change().await;
-                                        connect_fut = Some(Box::pin(endpoint.connect(addr.clone(), alpn)));
+                                    let left = deadline.saturating_duration_since(Instant::now());
+                                    if !nudged && left > Duration::from_secs(2) {
+                                        nudged = true;
+                                        let refreshed = refresh_or_nudge(
+                                            &dial_endpoint,
+                                            &mut endpoint,
+                                            &mut endpoint_gen,
+                                            remaining(Duration::from_secs(2)),
+                                        )
+                                        .await;
+                                        if refreshed {
+                                            rebound = true;
+                                        }
+                                        connect_fut = Some(start_connect(endpoint.clone(), addr.clone(), alpn));
+                                        if dial_endpoint.shared().is_some() && !rebound {
+                                            rebind_at = Some(tokio::time::Instant::now() + REBIND_RETRY_DELAY);
+                                        }
                                     } else {
                                         return Err(err);
                                     }
                                 }
                             }
-                        } else if is_shared_endpoint && !nudged_shared_endpoint {
+                        } else if !nudged {
                             // Freshness succeeded (relay IP is reachable on the current network);
-                            // if the shared endpoint's relay socket is stale after a network
-                            // switch, nudge it instead of waiting out the full dial timeout.
-                            stale_nudge_at = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                            // if the initial QUIC handshake stalls (stale relay socket, NAT mapping,
+                            // or early packet loss), refresh the endpoint and restart `connect`
+                            // instead of waiting out the full dial timeout.
+                            stale_nudge_at = Some(tokio::time::Instant::now() + STALE_RETRY_DELAY);
                         }
                     }
                     Err(err) => {
-                        if let Some(Ok(conn)) = connected.take() {
+                        if let Some(Ok((conn, _guard))) = connected.take() {
                             conn.close(CLOSE_NOT_AUTHORIZED.into(), b"swarm freshness check denied");
                         }
                         return Err(map_freshness_error(err));
@@ -231,12 +276,16 @@ async fn connect_with_endpoint(
             res = async { connect_fut.as_mut().expect("checked").await }, if connect_fut.is_some() => {
                 connect_fut = None;
                 stale_nudge_at = None;
+                rebind_at = None;
                 match res {
                     Ok(conn) => {
+                        // Reserve an active-session slot before `open_bi()` so a concurrent
+                        // `StalledDial` rebind cannot close the endpoint underneath us.
+                        let guard = dial_endpoint.shared().map(|s| s.enter_session());
                         if let Some(sent_at) = verified_sent_at {
-                            break (conn, sent_at);
+                            break (conn, sent_at, guard);
                         }
-                        connected = Some(Ok(conn));
+                        connected = Some(Ok((conn, guard)));
                     }
                     Err(err) => {
                         if let Some(denied) = relay_denial(&endpoint) {
@@ -244,13 +293,33 @@ async fn connect_with_endpoint(
                         }
                         let dial_err = DialError::Unreachable(format!("{host}: {err}"));
                         if verified_sent_at.is_some() {
-                            if is_shared_endpoint
-                                && !nudged_shared_endpoint
-                                && deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(1)
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            if !nudged && left > Duration::from_secs(2) {
+                                nudged = true;
+                                let refreshed = refresh_or_nudge(
+                                    &dial_endpoint,
+                                    &mut endpoint,
+                                    &mut endpoint_gen,
+                                    remaining(Duration::from_secs(2)),
+                                )
+                                .await;
+                                if refreshed {
+                                    rebound = true;
+                                }
+                                connect_fut = Some(start_connect(endpoint.clone(), addr.clone(), alpn));
+                                if dial_endpoint.shared().is_some() && !rebound {
+                                    rebind_at = Some(tokio::time::Instant::now() + REBIND_RETRY_DELAY);
+                                }
+                            } else if !rebound
+                                && let Some(shared) = dial_endpoint.shared()
+                                && !shared.has_active_sessions()
+                                && left > Duration::from_secs(3)
                             {
-                                nudged_shared_endpoint = true;
-                                endpoint.network_change().await;
-                                connect_fut = Some(Box::pin(endpoint.connect(addr.clone(), alpn)));
+                                rebound = true;
+                                (endpoint, endpoint_gen) = shared
+                                    .request_idle_rebind(remaining(Duration::from_secs(4)))
+                                    .await;
+                                connect_fut = Some(start_connect(endpoint.clone(), addr.clone(), alpn));
                             } else {
                                 return Err(dial_err);
                             }
@@ -263,19 +332,50 @@ async fn connect_with_endpoint(
             }
             _ = async { tokio::time::sleep_until(stale_nudge_at.expect("checked")).await }, if stale_nudge_at.is_some() => {
                 stale_nudge_at = None;
-                if is_shared_endpoint && !nudged_shared_endpoint {
-                    nudged_shared_endpoint = true;
-                    let ep = endpoint.clone();
-                    tokio::spawn(async move {
-                        ep.network_change().await;
-                    });
+                let left = deadline.saturating_duration_since(Instant::now());
+                if !nudged && connect_fut.is_some() && left > Duration::from_secs(2) {
+                    nudged = true;
+                    // Cancel the stalled handshake so QUIC restarts with fresh PTO timers after
+                    // refreshing network/relay paths.
+                    drop(connect_fut.take());
+                    let refreshed = refresh_or_nudge(
+                        &dial_endpoint,
+                        &mut endpoint,
+                        &mut endpoint_gen,
+                        remaining(Duration::from_secs(2)),
+                    )
+                    .await;
+                    if refreshed {
+                        rebound = true;
+                    }
+                    connect_fut = Some(start_connect(endpoint.clone(), addr.clone(), alpn));
+                    if dial_endpoint.shared().is_some() && !rebound {
+                        rebind_at = Some(tokio::time::Instant::now() + REBIND_RETRY_DELAY);
+                    }
+                }
+            }
+            _ = async { tokio::time::sleep_until(rebind_at.expect("checked")).await }, if rebind_at.is_some() => {
+                rebind_at = None;
+                let left = deadline.saturating_duration_since(Instant::now());
+                if !rebound
+                    && connect_fut.is_some()
+                    && let Some(shared) = dial_endpoint.shared()
+                    && !shared.has_active_sessions()
+                    && left > Duration::from_secs(3)
+                {
+                    rebound = true;
+                    drop(connect_fut.take());
+                    (endpoint, endpoint_gen) = shared
+                        .request_idle_rebind(remaining(Duration::from_secs(4)))
+                        .await;
+                    connect_fut = Some(start_connect(endpoint.clone(), addr.clone(), alpn));
                 }
             }
             _ = tokio::time::sleep_until(deadline_at) => {
-                if let Some(Ok(conn)) = connected.take() {
+                if let Some(Ok((conn, _guard))) = connected.take() {
                     conn.close(0u32.into(), b"dial timed out");
                 }
-                if is_shared_endpoint && !nudged_shared_endpoint {
+                if !nudged && !matches!(dial_endpoint, DialEndpoint::BindFresh) {
                     let ep = endpoint.clone();
                     tokio::spawn(async move {
                         ep.network_change().await;
@@ -328,7 +428,43 @@ async fn connect_with_endpoint(
         .map_err(|_| DialError::Unreachable(format!("{host}: opening mux stream timed out")))?
         .map_err(|err| closed_error(&conn).unwrap_or(DialError::Unreachable(err.to_string())))?;
     watch_path(state, conn.clone(), path_tx);
-    Ok(MuxStream { endpoint, conn, send, recv, _lease: lease_handle, lease_revoked })
+    Ok(MuxStream {
+        endpoint,
+        conn,
+        send,
+        recv,
+        _lease: lease_handle,
+        lease_revoked,
+        _session: session_guard,
+    })
+}
+
+/// Refreshes a shared endpoint (waiting out an in-progress rebind if any) or nudges `network_change()`
+/// on the current endpoint. Returns `true` if `serve` already swapped to a newer endpoint generation.
+async fn refresh_or_nudge(
+    dial_endpoint: &DialEndpoint,
+    endpoint: &mut Endpoint,
+    endpoint_gen: &mut u64,
+    budget: Duration,
+) -> bool {
+    if let Some(shared) = dial_endpoint.shared() {
+        let (latest, latest_gen) = shared.current_ready(budget).await;
+        if latest_gen != *endpoint_gen {
+            *endpoint = latest;
+            *endpoint_gen = latest_gen;
+            return true;
+        }
+    }
+    let _ = tokio::time::timeout(budget, endpoint.network_change()).await;
+    if let Some(shared) = dial_endpoint.shared() {
+        let (latest, latest_gen) = shared.current();
+        if latest_gen != *endpoint_gen {
+            *endpoint = latest;
+            *endpoint_gen = latest_gen;
+            return true;
+        }
+    }
+    false
 }
 
 fn map_freshness_error(err: ControlError) -> DialError {
@@ -475,7 +611,7 @@ async fn read_proxy_frame<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Resu
 
 /// Handles one local `cterm-net dial` client connected to `serve.sock` using `serve`'s endpoint.
 pub(crate) async fn serve_dial_proxy_stream(
-    endpoint: Endpoint,
+    shared: SharedEndpoint,
     state: Arc<StateDir>,
     lease: LeaseConfig,
     stream: UnixStream,
@@ -518,8 +654,8 @@ pub(crate) async fn serve_dial_proxy_stream(
             return;
         }
     };
-    let mux_stream = match connect_with_endpoint(
-        Some(endpoint),
+    let connect_fut = connect_with_endpoint(
+        DialEndpoint::Shared(shared.clone()),
         state,
         host,
         &req.addrs,
@@ -527,17 +663,26 @@ pub(crate) async fn serve_dial_proxy_stream(
         lease,
         Some(path_tx),
         alpn,
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(DialError::Denied(msg)) => {
-            let _ = write_proxy_frame(&mut write_half, PROXY_TAG_ERR_DENIED, msg.as_bytes()).await;
-            return;
-        }
-        Err(DialError::Unreachable(msg)) => {
-            let _ = write_proxy_frame(&mut write_half, PROXY_TAG_ERR_UNREACHABLE, msg.as_bytes()).await;
-            return;
+    );
+    tokio::pin!(connect_fut);
+    let mut watch_client_eof = true;
+    let mux_stream = loop {
+        tokio::select! {
+            res = &mut connect_fut => match res {
+                Ok(s) => break s,
+                Err(DialError::Denied(msg)) => {
+                    let _ = write_proxy_frame(&mut write_half, PROXY_TAG_ERR_DENIED, msg.as_bytes()).await;
+                    return;
+                }
+                Err(DialError::Unreachable(msg)) => {
+                    let _ = write_proxy_frame(&mut write_half, PROXY_TAG_ERR_UNREACHABLE, msg.as_bytes()).await;
+                    return;
+                }
+            },
+            eof = reader.fill_buf(), if watch_client_eof => match eof {
+                Ok([]) | Err(_) => return,
+                Ok(_) => watch_client_eof = false,
+            }
         }
     };
 
@@ -546,7 +691,15 @@ pub(crate) async fn serve_dial_proxy_stream(
         return;
     }
 
-    let MuxStream { endpoint: _shared, conn, mut send, mut recv, _lease, lease_revoked } = mux_stream;
+    let MuxStream {
+        endpoint: _shared,
+        conn,
+        mut send,
+        mut recv,
+        _lease,
+        lease_revoked,
+        _session,
+    } = mux_stream;
 
     // Upload: raw bytes from local client -> remote QUIC send stream.
     let up = tokio::spawn(async move {

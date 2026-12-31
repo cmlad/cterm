@@ -546,7 +546,7 @@ pub unsafe extern "C" fn cterm_net_start_dial(
             }
         };
 
-        let dial::MuxStream { endpoint, conn, send, recv, _lease, lease_revoked } = stream;
+        let dial::MuxStream { endpoint, conn, send, recv, _lease, lease_revoked, .. } = stream;
         let conn_closed = conn.clone();
         pump_stream_with_lease(
             tokio_sock,

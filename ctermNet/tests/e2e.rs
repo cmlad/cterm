@@ -1780,3 +1780,83 @@ async fn serve_and_dial_share_endpoint_without_relay_collision() {
     let _ = tokio::time::timeout(Duration::from_secs(5), a_to_b.wait()).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), b_to_a.wait()).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_shared_dial_recovers_on_first_attempt_and_preserves_active_sessions() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let world = World::new().await;
+    let host_a = world.machine("host-a", false);
+    let host_b = world.machine("host-b", false);
+    let host_c = world.machine("host-c", false);
+    let id_b = id(&host_b);
+    let id_c = id(&host_c);
+
+    world.init_swarm(
+        &host_a,
+        "host-a",
+        vec![
+            MemberRecord { id: id_b, label: "host-b".into(), role: Role::Admin, serves: true, color: None },
+            MemberRecord { id: id_c, label: "host-c".into(), role: Role::Admin, serves: true, color: None },
+        ],
+    );
+    let log_bytes = std::fs::read(host_a.path("swarm.log")).unwrap();
+    swarm::install_verified_log(&host_b, &log_bytes).unwrap();
+    swarm::install_verified_log(&host_c, &log_bytes).unwrap();
+
+    // Start host-a only; host-b is initially unreachable so the initial QUIC handshake stalls
+    // past STALE_RETRY_DELAY (4s).
+    world.host(host_a.clone()).await;
+    let bin = env!("CARGO_BIN_EXE_cterm-net");
+
+    let mut a_to_b = tokio::process::Command::new(bin)
+        .args(["--state-dir", host_a.path("").to_str().unwrap(), "dial", &id_b.to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut a_in = a_to_b.stdin.take().unwrap();
+    let mut a_out = BufReader::new(a_to_b.stdout.take().unwrap());
+
+    // Bring host-b online after the initial dial has stalled past BOTH STALE_RETRY_DELAY (4s)
+    // and REBIND_RETRY_DELAY (4s), exercising the idle endpoint rebind recovery path.
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    world.host(host_b.clone()).await;
+
+    a_in.write_all(b"recovered-first-try\n").await.unwrap();
+    a_in.flush().await.unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), a_out.read_line(&mut line))
+        .await
+        .expect("first dial attempt should recover via idle rebind without manual retry")
+        .unwrap();
+    assert_eq!(line, "recovered-first-try\n");
+
+    // Now dial offline host-c through host-a's serve.sock while A -> B is active.
+    // Even if host-c stalls past both retry timers, serve must NOT close its endpoint and
+    // drop the live A -> B session.
+    let mut a_to_c = tokio::process::Command::new(bin)
+        .args(["--state-dir", host_a.path("").to_str().unwrap(), "dial", &id_c.to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(9)).await;
+
+    a_in.write_all(b"still-healthy\n").await.unwrap();
+    a_in.flush().await.unwrap();
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(5), a_out.read_line(&mut line))
+        .await
+        .expect("active A->B session must survive a stalled dial to an offline peer")
+        .unwrap();
+    assert_eq!(line, "still-healthy\n");
+
+    let _ = a_to_c.kill().await;
+    drop(a_in);
+    let _ = tokio::time::timeout(Duration::from_secs(5), a_to_b.wait()).await;
+}

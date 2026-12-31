@@ -314,7 +314,7 @@ async fn dial_stdio(state: Arc<StateDir>, host: EndpointId, extra: &[SocketAddr]
         return result;
     }
     let stream = dial::connect(state, host, extra, timeout).await?;
-    let dial::MuxStream { endpoint, conn, mut send, mut recv, _lease, lease_revoked: _ } = stream;
+    let dial::MuxStream { endpoint, conn, mut send, mut recv, _lease, lease_revoked: _, .. } = stream;
     let up = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut send).await;
         let _ = send.finish();
