@@ -19,7 +19,6 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
     private var pendingSubmit = false
     private var isUpdatingTextView = false
     private var lastProgramNodeVersion: UInt64?
-    var isInsertingLiteralNewline = false
     var onLocalTextPresenceChanged: ((Bool) -> Void)?
     var onContentHeightChanged: ((CGFloat) -> Void)?
     private var currentLocalText: String = ""
@@ -262,17 +261,6 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         handleLocalChange(newText: text, cursor: cursor)
     }
 
-    func textView(
-        _ textView: UITextView,
-        shouldChangeTextIn range: NSRange,
-        replacementText text: String
-    ) -> Bool {
-        if text == "\n" && !isInsertingLiteralNewline && textView.markedTextRange == nil {
-            submit()
-            return false
-        }
-        return true
-    }
 }
 
 /// Standalone composer view (for non-`omp.editor` standalone `editor`/`input` nodes).
@@ -427,14 +415,11 @@ private struct ComposerTextViewRepresentable: UIViewRepresentable {
         tv.isScrollEnabled = true
         tv.textContainerInset = UIEdgeInsets(top: 9, left: 6, bottom: 8, right: 6)
         tv.keyboardAppearance = .dark
-        tv.returnKeyType = .send
+        tv.returnKeyType = .default
         tv.delegate = context.coordinator
         tv.onSubmit = { [weak coord = context.coordinator] in coord?.submit() }
-        tv.onInsertNewline = { [weak coord = context.coordinator, weak tv] in
-            guard let coord, let tv else { return }
-            coord.isInsertingLiteralNewline = true
-            tv.insertText("\n")
-            coord.isInsertingLiteralNewline = false
+        tv.onInsertNewline = { [weak tv] in
+            tv?.insertText("\n")
         }
         let hasLocalTextBinding = _hasLocalText
         let editorHeightBinding = _editorHeight

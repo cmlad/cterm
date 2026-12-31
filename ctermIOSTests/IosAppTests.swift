@@ -3332,4 +3332,32 @@ extension IosAppTests {
         XCTAssertEqual(menu[0].id, "tray.stop=agent-1")
         XCTAssertEqual(TspIosTrayView.encodeRefArrayJSON(["a1", "a2"]), #"["a1","a2"]"#)
     }
+
+    @MainActor
+    func testSoftwareReturnInsertsNewlineInsteadOfSubmitting() {
+        var sentPayloads: [Data] = []
+        let session = TspSession(role: .mirror) { sentPayloads.append($0) }
+        session.handleAppliedPayload(TspAppliedUpdate(
+            payload: Data(#"o;{"id":"s1","mode":"inline","listen":true,"title":"omp"}"#.utf8),
+            surfaceID: "s1", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, transient: false
+        ))
+        let coordinator = TspIosComposerCoordinator(surfaceID: "s1", nodeID: "ed", session: session)
+        let tv = UITextView()
+        tv.delegate = coordinator
+        coordinator.textView = tv
+
+        tv.insertText("line 1")
+        tv.insertText("\n")
+        tv.insertText("line 2")
+
+        XCTAssertEqual(tv.text, "line 1\nline 2")
+        XCTAssertFalse(sentPayloads.contains(Data([0x0D])), "Software Return must insert a newline, not submit")
+
+        coordinator.submit()
+        XCTAssertTrue(
+            sentPayloads.contains { String(decoding: $0, as: UTF8.self).contains("\r") },
+            "Explicit Send button (submit) must still submit"
+        )
+    }
 }
