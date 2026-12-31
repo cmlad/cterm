@@ -1055,6 +1055,7 @@ extension TspSurfaceView {
             while let current = cursor, let parentId = current.parentId {
                 if parentId == "main" {
                     mainItemCache.removeValue(forKey: current.id)
+                    lastMainSubtreeVersion = 0
                     break
                 }
                 cursor = doc.node(parentId)
@@ -2253,7 +2254,7 @@ extension TspSurfaceView {
 
     /// Shows new or changed toasts in the single floating slot and drops deleted ones; toasts
     /// already present when a surface (re)opens are recorded without popping up.
-    func reconcileToasts(surface: TspSurface, doc: TspDocument, sans: Bool) {
+    func reconcileToasts(surface: TspSurface, doc: TspDocument, sans: Bool, mainDirty: Bool = true) {
         if let popoverId = agentUi.hudPopoverNodeId, doc.node(popoverId) == nil {
             closeChecklistPopover()
         }
@@ -2262,19 +2263,38 @@ extension TspSurfaceView {
         if quiet {
             agentUi.toastSurfaceKey = surfaceKey
             agentUi.toastSeen.removeAll()
+            cachedMainToastIds.removeAll()
             dismissFloatingToast()
         }
         var present = Set<String>()
         var fresh: [TspNode] = []
-        for region in [doc.mainNode, doc.dockNode, doc.layerNode] {
+        func inspectToast(_ node: TspNode) {
+            present.insert(node.id)
+            let signature = Self.toastSignature(node)
+            if agentUi.toastSeen[node.id] != signature {
+                agentUi.toastSeen[node.id] = signature
+                if !quiet { fresh.append(node) }
+            }
+        }
+        if mainDirty || quiet {
+            var mainToastIds: [String] = []
+            for cid in doc.mainNode?.children ?? [] {
+                guard let node = doc.node(cid), node.kind == "toast" else { continue }
+                mainToastIds.append(node.id)
+                guard !node.isHidden, isFloatingToast(node, in: doc) else { continue }
+                inspectToast(node)
+            }
+            cachedMainToastIds = mainToastIds
+        } else {
+            for id in cachedMainToastIds {
+                guard let node = doc.node(id), node.kind == "toast", !node.isHidden, isFloatingToast(node, in: doc) else { continue }
+                inspectToast(node)
+            }
+        }
+        for region in [doc.dockNode, doc.layerNode] {
             for cid in region?.children ?? [] {
                 guard let node = doc.node(cid), node.kind == "toast", !node.isHidden, isFloatingToast(node, in: doc) else { continue }
-                present.insert(node.id)
-                let signature = Self.toastSignature(node)
-                if agentUi.toastSeen[node.id] != signature {
-                    agentUi.toastSeen[node.id] = signature
-                    if !quiet { fresh.append(node) }
-                }
+                inspectToast(node)
             }
         }
         if agentUi.toastSeen.count > present.count {

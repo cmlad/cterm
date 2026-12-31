@@ -1393,6 +1393,10 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             _ = pane.reclaimRetainedState(toward: target, protection: protection)
             return pane.retainedMemoryUsage() <= MuxLimits.retainedBytes - needed
         }
+        pane.onAvailableRetainedBytes = { [weak pane] in
+            guard let pane else { return 0 }
+            return max(0, MuxLimits.retainedBytes - pane.retainedMemoryUsage())
+        }
     }
 
     private func makeChatSurfaceInfo(_ pane: MuxPane) -> MuxHolderChatSurfaceInfo? {

@@ -236,6 +236,7 @@ final class TspSession {
     var onWindowUpdated: ((String, UInt64, Int) -> Void)?
     var onSearchUnloaded: ((String, UInt64, UInt64, String) -> Void)?
     var requestRetainedCapacity: ((Int, TspReclaimProtection) -> Bool)?
+    var availableRetainedBytes: (() -> Int)?
     /// Called whenever surface presence, visibility, title, or document content changes.
     var onUpdate: (() -> Void)?
     /// Called when a listening surface sets an initial title (or clears on teardown).
@@ -1667,7 +1668,8 @@ final class TspSession {
             ops: ops,
             nowMs: nowMsProvider(),
             producerSequence: seq,
-            requestRetainedCapacity: requestRetainedCapacity
+            requestRetainedCapacity: requestRetainedCapacity,
+            availableRetainedBytes: availableRetainedBytes
         )
         if surface.inPlaceOfInline, surface.document.holdsNode {
             surface.hasTakenInlinePlace = true
@@ -1682,23 +1684,33 @@ final class TspSession {
             guard let name = $0.arrayValue?.first?.stringValue else { return false }
             return name == "reveal" || name == "scroll"
         }
-        if let payload = rawPayload(verb: "f", json: [
-            "sf": .string(sf),
-            "s": .number(Double(seq)),
-            "ops": .array(accepted),
-        ]) {
-            queueApplied(
-                payload,
-                surface: surface,
-                producerSequence: seq,
-                transient: transient,
-                kind: .frame(
-                    referencedBlobIDs: frameBlobs,
-                    moves: result.moves,
-                    navigationTargets: result.navigationTargets,
-                    addedMainChildren: result.addedMainChildren
+        if role == .authoritative {
+            let framePayload: Data?
+            if result.errors.isEmpty
+                && accepted.count == ops.count
+                && body.count + 2 <= TspWire.maxMessageReassembledBytes {
+                framePayload = TspWire.payload(TspMessage(verb: "f", params: [], body: body))
+            } else {
+                framePayload = rawPayload(verb: "f", json: [
+                    "sf": .string(sf),
+                    "s": .number(Double(seq)),
+                    "ops": .array(accepted),
+                ])
+            }
+            if let payload = framePayload {
+                queueApplied(
+                    payload,
+                    surface: surface,
+                    producerSequence: seq,
+                    transient: transient,
+                    kind: .frame(
+                        referencedBlobIDs: frameBlobs,
+                        moves: result.moves,
+                        navigationTargets: result.navigationTargets,
+                        addedMainChildren: result.addedMainChildren
+                    )
                 )
-            )
+            }
         }
         onUpdate?()
     }

@@ -342,6 +342,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
     var onExit: (@Sendable (MuxPaneID, Int32) -> Void)?
     var onNotification: (@Sendable (MuxPaneID, String, String) -> Void)?
     var onRetainedCapacityRequest: ((Int, TspReclaimProtection) -> Bool)?
+    var onAvailableRetainedBytes: (() -> Int)?
     var onNeedsResync: (@Sendable (MuxPaneID) -> Void)?
     var onReaped: (@Sendable () -> Void)?
 
@@ -506,6 +507,9 @@ nonisolated final class MuxPane: @unchecked Sendable {
         }
         tspSession.requestRetainedCapacity = { [weak self] bytes, protection in
             self?.onRetainedCapacityRequest?(bytes, protection) ?? false
+        }
+        tspSession.availableRetainedBytes = { [weak self] in
+            self?.onAvailableRetainedBytes?() ?? 0
         }
         tspSession.updateGeometry(
             cols: Int(size.columns),

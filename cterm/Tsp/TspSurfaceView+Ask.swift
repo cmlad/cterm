@@ -203,6 +203,7 @@ extension TspSurfaceView {
 
     /// Returns the active visible ask container (`omp.editor.ask` or `omp.ask.card`), if any.
     func activeAskNode(in doc: TspDocument) -> TspNode? {
+        guard !doc.askCardNodeIds.isEmpty else { return nil }
         func lastMatch(under root: TspNode, matching pred: (TspNode) -> Bool) -> TspNode? {
             var match: TspNode?
             var stack = [root]

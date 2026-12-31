@@ -182,6 +182,8 @@ final class TspDocument {
     private(set) var totalEstimatedBytes: Int = 0
     private(set) var focusedId: String?
     private(set) var suspended: Bool = false
+    /// Node IDs whose role is `omp.ask.card` or `omp.editor.ask` for O(1) `activeAskNode` fast-exit.
+    private(set) var askCardNodeIds: Set<String> = []
     var pendingReveal: (id: String, align: String)?
     var pendingScroll: (id: String, amount: String)?
 
@@ -248,11 +250,45 @@ final class TspDocument {
     /// Apply all ops in a frame sequentially. Growing operations reserve from the
     /// daemon-wide pool before their mutation is committed; rejected operations
     /// leave the document byte-for-byte unchanged while later operations continue.
+    /// Upper bound on `totalEstimatedBytes` growth for a single op; `0` means the op can never grow
+    /// retained bytes, `nil` means malformed/unknown (take the conservative path).
+    private static func estimatedMaxByteGrowth(opName: String, args: [TspValue]) -> Int? {
+        switch opName {
+        case "del", "move", "settle", "focus", "reveal", "scroll", "suspend", "resume":
+            return 0
+        case "text":
+            guard args.count >= 4, let str = args[3].stringValue else { return nil }
+            return str.utf8.count + 32
+        case "splice":
+            guard args.count >= 5, let str = args[4].stringValue else { return nil }
+            return str.utf8.count + 32
+        case "set":
+            guard args.count >= 3, args[2].objectValue != nil else { return nil }
+            return args[2].estimatedBytes + 64
+        case "add":
+            guard args.count >= 5 else { return nil }
+            func countSubtreeNodes(_ value: TspValue) -> Int {
+                guard case let .object(dict) = value else { return 1 }
+                var count = 1
+                if case let .array(children)? = dict["c"] {
+                    for child in children {
+                        count += countSubtreeNodes(child)
+                    }
+                }
+                return count
+            }
+            return countSubtreeNodes(args[4]) * 160 + args[4].estimatedBytes
+        default:
+            return nil
+        }
+    }
+
     func applyFrame(
         ops: [TspValue],
         nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000,
         producerSequence: Int? = nil,
-        requestRetainedCapacity: ((Int, TspReclaimProtection) -> Bool)? = nil
+        requestRetainedCapacity: ((Int, TspReclaimProtection) -> Bool)? = nil,
+        availableRetainedBytes: (() -> Int)? = nil
     ) -> TspFrameApplyResult {
         let initialBytes = totalEstimatedBytes
         var errors: [TspFrameError] = []
@@ -268,9 +304,19 @@ final class TspDocument {
             let preMoveSourceMainChild: String? = (opName == "move" && arr.count >= 4)
                 ? arr[1].stringValue.flatMap { topLevelMainChildID(of: $0) }
                 : nil
-            // Only admission control rolls an applied op back, so only the authority (which
-            // passes `requestRetainedCapacity`) pays for a whole-document snapshot per op.
-            let snapshot = requestRetainedCapacity == nil ? nil : snapshotState()
+            // Only admission control rolls an applied op back. Non-growing ops and ops whose
+            // worst-case growth fits in available pool headroom bypass the O(N) whole-document
+            // snapshot and double-apply completely.
+            let maxGrowth = requestRetainedCapacity == nil ? 0 : Self.estimatedMaxByteGrowth(opName: opName, args: arr)
+            let canBypassSnapshot: Bool
+            if requestRetainedCapacity == nil || maxGrowth == 0 {
+                canBypassSnapshot = true
+            } else if let maxGrowth, let availableRetainedBytes, availableRetainedBytes() >= maxGrowth {
+                canBypassSnapshot = true
+            } else {
+                canBypassSnapshot = false
+            }
+            let snapshot = canBypassSnapshot ? nil : snapshotState()
             let before = totalEstimatedBytes
             if let err = applyOp(opName, args: arr, nowMs: nowMs) {
                 errors.append(TspFrameError(opIndex: idx, message: err))
@@ -654,6 +700,7 @@ final class TspDocument {
 
     private struct DocumentState {
         var nodes: [String: TspNode]
+        var askCardNodeIds: Set<String>
         var versionClock: UInt64
         var totalEstimatedBytes: Int
         var focusedId: String?
@@ -670,6 +717,7 @@ final class TspDocument {
         }
         return DocumentState(
             nodes: copies,
+            askCardNodeIds: askCardNodeIds,
             versionClock: versionClock,
             totalEstimatedBytes: totalEstimatedBytes,
             focusedId: focusedId,
@@ -681,12 +729,17 @@ final class TspDocument {
 
     private func restoreState(_ state: DocumentState) {
         nodes = state.nodes
+        askCardNodeIds = state.askCardNodeIds
         versionClock = state.versionClock
         totalEstimatedBytes = state.totalEstimatedBytes
         focusedId = state.focusedId
         suspended = state.suspended
         pendingReveal = state.pendingReveal
         pendingScroll = state.pendingScroll
+    }
+
+    private static func isAskRole(_ role: String?) -> Bool {
+        role == "omp.ask.card" || role == "omp.editor.ask"
     }
 
     private func subtree(_ id: String) -> [String] {
@@ -930,6 +983,9 @@ final class TspDocument {
                 nowMs: nowMs
             )
             nodes[spec.id] = node
+            if Self.isAskRole(node.role) {
+                askCardNodeIds.insert(spec.id)
+            }
             totalEstimatedBytes += node.estimatedBytes
             if let parentNode = nodes[pId] {
                 if let before, let idx = parentNode.children.firstIndex(of: before) {
@@ -986,6 +1042,13 @@ final class TspDocument {
                         node.props[k] = v
                     }
                 }
+            }
+        }
+        if patch["role"] != nil {
+            if Self.isAskRole(node.role) {
+                askCardNodeIds.insert(id)
+            } else {
+                askCardNodeIds.remove(id)
             }
         }
         node.updateAgeStarts(from: patch, nowMs: nowMs)
@@ -1207,6 +1270,7 @@ final class TspDocument {
         var stack = [id]
         while let curId = stack.popLast() {
             guard let cur = nodes.removeValue(forKey: curId) else { continue }
+            askCardNodeIds.remove(curId)
             totalEstimatedBytes -= cur.estimatedBytes
             if focusedId == curId {
                 focusedId = nil

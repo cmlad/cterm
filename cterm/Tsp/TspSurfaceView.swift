@@ -57,8 +57,9 @@ final class TspSurfaceView: NSView {
     var mainItemCache: [String: (view: NSView, slot: TspMainItemSlot, subtreeVersion: UInt64, foldVersion: UInt64, blobVersion: UInt64, hasBlobRef: Bool, hasLiveClock: Bool)] = [:]
     private var mainItemOrder: [String] = []
     /// Clip origin of the last `updateMainItemMounting` pass; scrolling re-evaluates once it moves a
-    /// quarter viewport from here.
+    /// half viewport from here (or when the clip grows taller).
     var lastMountPassClipY: CGFloat?
+    var lastMountPassClipHeight: CGFloat?
     var isUpdatingMainItemMounting = false
     var isRenderingMainLayout = false
     var mainMountCheckScheduled = false
@@ -77,6 +78,13 @@ final class TspSurfaceView: NSView {
     }
     private weak var lastRenderedSurface: TspSurface?
     private var lastRenderedSurfaceIdentity: RenderedSurfaceIdentity?
+    var lastMainSubtreeVersion: UInt64 = 0
+    var lastMainBlobVersion: UInt64 = 0
+    var lastMainDrawsInline: Bool = false
+    var cachedMainIsFullScreenPicker: Bool = false
+    var cachedMainHasLiveClockNodes: Bool = false
+    var mainVisibilityCache: [String: (subtreeVersion: UInt64, visible: Bool)] = [:]
+    var cachedMainToastIds: [String] = []
     var lastDockSubtreeVersion: UInt64 = 0
     var lastDockBlobVersion: UInt64 = 0
     var lastRenderedFoldVersion: UInt64 = 0
@@ -2002,6 +2010,14 @@ final class TspSurfaceView: NSView {
             }
             lastRenderedSurface = nil
             lastRenderedSurfaceIdentity = nil
+            lastMainSubtreeVersion = 0
+            lastMainBlobVersion = 0
+            lastMainDrawsInline = false
+            lastMountPassClipHeight = nil
+            cachedMainIsFullScreenPicker = false
+            cachedMainHasLiveClockNodes = false
+            mainVisibilityCache.removeAll()
+            cachedMainToastIds.removeAll()
             findDidRender(mainChanged: true)
             lastRenderedComposerCwd = nil
             lastRenderedComposerSessionName = nil
@@ -2076,6 +2092,14 @@ final class TspSurfaceView: NSView {
                 mainStack.removeArrangedSubview($0)
                 $0.removeFromSuperview()
             }
+            lastMainSubtreeVersion = 0
+            lastMainBlobVersion = 0
+            lastMainDrawsInline = false
+            lastMountPassClipHeight = nil
+            cachedMainIsFullScreenPicker = false
+            cachedMainHasLiveClockNodes = false
+            mainVisibilityCache.removeAll()
+            cachedMainToastIds.removeAll()
             lastDockSubtreeVersion = 0
             lastDockStructuralSignature = ""
             lastDockNativeDictationEditorId = nil
@@ -2089,13 +2113,35 @@ final class TspSurfaceView: NSView {
             }
         }
 
-        let isFullScreenPicker = singleScreenPickerNode(in: doc, surface: surface) != nil
-        mainStack.edgeInsets = isFullScreenPicker
-            ? NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-            : NSEdgeInsets(top: 6, left: 8, bottom: 10, right: 8)
         let savedScrollOrigin = mainScrollView.contentView.bounds.origin
         let foldChanged = (session.localFoldVersion != lastRenderedFoldVersion)
         lastRenderedFoldVersion = session.localFoldVersion
+        let mainVer = doc.mainNode?.subtreeVersion ?? 0
+        var mainEditorFocusChanged = false
+        if lastFocusedId != doc.focusedId {
+            for fid in [lastFocusedId, doc.focusedId].compactMap({ keyboardEditorId(forFocus: $0, in: doc) }) {
+                if let rootId = mainRootChildId(ofEditor: fid, in: doc) {
+                    mainItemCache.removeValue(forKey: rootId)
+                    mainEditorFocusChanged = true
+                }
+            }
+        }
+        let mainDirty = surfaceChanged
+            || mainVer != lastMainSubtreeVersion
+            || surface.drawsInline != lastMainDrawsInline
+            || foldChanged
+            || session.blobVersion != lastMainBlobVersion
+            || mainEditorFocusChanged
+        let isFullScreenPicker: Bool
+        if mainDirty {
+            isFullScreenPicker = singleScreenPickerNode(in: doc, surface: surface) != nil
+            cachedMainIsFullScreenPicker = isFullScreenPicker
+        } else {
+            isFullScreenPicker = cachedMainIsFullScreenPicker
+        }
+        mainStack.edgeInsets = isFullScreenPicker
+            ? NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+            : NSEdgeInsets(top: 6, left: 8, bottom: 10, right: 8)
         let wasNearBottom = surface.drawsInline && mainFollowsBottom
         hasLiveClockNodes = false
         mainHasLiveClockNodes = false
@@ -2148,20 +2194,10 @@ final class TspSurfaceView: NSView {
         let layerVer = doc.layerNode?.subtreeVersion ?? 0
         let willRebuildLayer = surfaceChanged || layerVer != lastLayerSubtreeVersion || focusChanged
 
-        // An editor in `main` (the inline ask's text field) swaps between the native editor and its
-        // static face when focus enters or leaves it, which bumps no subtree version.
-        if lastFocusedId != doc.focusedId {
-            for fid in [lastFocusedId, doc.focusedId].compactMap({ keyboardEditorId(forFocus: $0, in: doc) }) {
-                if let rootId = mainRootChildId(ofEditor: fid, in: doc) {
-                    mainItemCache.removeValue(forKey: rootId)
-                }
-            }
-        }
-
         // 1. Reconcile `main` region incrementally by top-level child `subtreeVersion`.
         let previousFirstID = mainItemOrder.first
         var scrollAnchor: (id: String, offset: CGFloat)?
-        if surface.chat && !surfaceChanged && !wasNearBottom,
+        if mainDirty, surface.chat && !surfaceChanged && !wasNearBottom,
            doc.pendingScroll == nil, doc.pendingReveal == nil,
            let previousFirstID, doc.mainChildIDs.first != previousFirstID {
             for (id, slot) in zip(mainItemOrder, mainStack.arrangedSubviews) {
@@ -2172,9 +2208,22 @@ final class TspSurfaceView: NSView {
                 }
             }
         }
-        let mainChanged = reconcileMain(surface: surface, doc: doc, sans: sans, isFullScreenPicker: isFullScreenPicker)
-        if mainChanged {
-            lastMainRenderUptime = ProcessInfo.processInfo.systemUptime
+        let mainChanged: Bool
+        if mainDirty {
+            mainChanged = reconcileMain(surface: surface, doc: doc, sans: sans, isFullScreenPicker: isFullScreenPicker)
+            lastMainSubtreeVersion = mainVer
+            lastMainBlobVersion = session.blobVersion
+            lastMainDrawsInline = surface.drawsInline
+            cachedMainHasLiveClockNodes = mainHasLiveClockNodes
+            if mainChanged {
+                lastMainRenderUptime = ProcessInfo.processInfo.systemUptime
+            }
+        } else {
+            mainChanged = false
+            mainHasLiveClockNodes = cachedMainHasLiveClockNodes
+            if mainHasLiveClockNodes {
+                hasLiveClockNodes = true
+            }
         }
 
         // Keep any active push-to-talk hold alive while the dock transiently detaches and re-mounts the native editor.
@@ -2205,7 +2254,7 @@ final class TspSurfaceView: NSView {
             lastLayerSubtreeVersion = layerVer
         }
         // Floating toasts sit bottom-centered over the transcript, above the dock.
-        reconcileToasts(surface: surface, doc: doc, sans: sans)
+        reconcileToasts(surface: surface, doc: doc, sans: sans, mainDirty: mainDirty)
 
         lastFocusedId = doc.focusedId
         lastPreeditText = preeditText
@@ -2283,8 +2332,10 @@ final class TspSurfaceView: NSView {
                 }
             }
         }
-        if needsLayoutPass {
+        if mainChanged || surfaceChanged || consumedTransients {
             updateMainItemMounting(force: true)
+        } else if needsLayoutPass {
+            updateMainItemMounting(force: false)
         }
 
         if !nativeEditorBox.isDescendant(of: self) {
@@ -2424,7 +2475,7 @@ final class TspSurfaceView: NSView {
         updateMainItemMounting(force: false)
     }
 
-    /// Attaches `main` items within one viewport of the visible rect and detaches those more than two
+    /// Attaches `main` items within 1.5 viewports of the visible rect and detaches those more than 3
     /// viewports away (the gap keeps small scrolls from churning). Attaching can change an item's
     /// height (its spacer kept a stale one across width changes or async content), so the first
     /// visible item stays put on screen, or the bottom pin holds.
@@ -2432,7 +2483,8 @@ final class TspSurfaceView: NSView {
         guard !isUpdatingMainItemMounting else { return }
         let initialClip = mainScrollView.contentView.bounds
         guard initialClip.height > 0 else { return }
-        if !force, let last = lastMountPassClipY, abs(initialClip.minY - last) < initialClip.height / 4 { return }
+        let clipGrew = lastMountPassClipHeight.map { initialClip.height > $0 + 0.5 } ?? true
+        if !force, !clipGrew, let last = lastMountPassClipY, abs(initialClip.minY - last) < initialClip.height / 2 { return }
         let slots = mainStack.arrangedSubviews.compactMap { $0 as? TspMainItemSlot }
         guard !slots.isEmpty else { return }
         isUpdatingMainItemMounting = true
@@ -2446,7 +2498,8 @@ final class TspSurfaceView: NSView {
         for _ in 0..<4 {
             let clip = mainScrollView.contentView.bounds
             guard clip.height > 0 else { break }
-            let attachRange = (clip.minY - clip.height)...(clip.maxY + clip.height)
+            let attachMargin = clip.height * 1.5
+            let attachRange = (clip.minY - attachMargin)...(clip.maxY + attachMargin)
             var toAttach: [TspMainItemSlot] = []
             for slot in slots {
                 let frame = mainStack.convert(slot.frame, to: mainContentView)
@@ -2464,8 +2517,10 @@ final class TspSurfaceView: NSView {
         // Detach only once the viewport has settled so far-off slots never take a mid-reanchor frame.
         let settledClip = mainScrollView.contentView.bounds
         lastMountPassClipY = settledClip.minY
+        lastMountPassClipHeight = settledClip.height
         guard !keepAll, settledClip.height > 0 else { return }
-        let keepRange = (settledClip.minY - 2 * settledClip.height)...(settledClip.maxY + 2 * settledClip.height)
+        let keepMargin = settledClip.height * 3.0
+        let keepRange = (settledClip.minY - keepMargin)...(settledClip.maxY + keepMargin)
         for slot in slots where slot.isContentAttached {
             let frame = mainStack.convert(slot.frame, to: mainContentView)
             let span = frame.minY...max(frame.minY, frame.maxY)
@@ -2853,9 +2908,13 @@ final class TspSurfaceView: NSView {
         guard let main = doc.mainNode else { return nil }
         var current = main
         while true {
-            let visible = current.children.compactMap { doc.node($0) }.filter { hasVisibleContent($0, in: doc) }
-            guard visible.count == 1 else { return nil }
-            let only = visible[0]
+            var soleVisible: TspNode?
+            for cid in current.children {
+                guard let child = doc.node(cid), hasVisibleContent(child, in: doc) else { continue }
+                if soleVisible != nil { return nil }
+                soleVisible = child
+            }
+            guard let only = soleVisible else { return nil }
             if only.kind == "picker" {
                 return (!surface.drawsInline || only.props["size"]?.stringValue == "screen") ? only : nil
             }
@@ -2873,11 +2932,25 @@ final class TspSurfaceView: NSView {
         sans: Bool,
         isFullScreenPicker: Bool
     ) -> Bool {
-        let rawDesiredIds = (doc.mainNode?.children ?? []).filter { cid in
+        let mainChildren = doc.mainNode?.children ?? []
+        if mainVisibilityCache.count > mainChildren.count + 64 {
+            let liveChildren = Set(mainChildren)
+            mainVisibilityCache = mainVisibilityCache.filter { liveChildren.contains($0.key) }
+        }
+        let rawDesiredIds = mainChildren.filter { cid in
             guard let node = doc.node(cid) else { return false }
             // Skip bare `spacer` nodes and empty containers in `main` so hidden/collapsed items never leave black voids.
             guard node.kind != "spacer" else { return false }
-            return hasVisibleContent(node, in: doc)
+            // Sections with an external `head` ref can depend on a sibling's subtreeVersion.
+            let canCache = !(node.kind == "section" && node.props["head"] != nil)
+            if canCache, let cached = mainVisibilityCache[cid], cached.subtreeVersion == node.subtreeVersion {
+                return cached.visible
+            }
+            let visible = hasVisibleContent(node, in: doc)
+            if canCache {
+                mainVisibilityCache[cid] = (node.subtreeVersion, visible)
+            }
+            return visible
         }
         // Collapse back-to-back duplicate compaction nodes (e.g. `Shaken · 445K → 183K` or
         // `Snapcompacted · 705K → 83K tokens` followed by a bare `Shaken`/`Snapcompacted` stub)

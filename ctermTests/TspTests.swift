@@ -6332,5 +6332,87 @@ f;{"sf":"s:2","s":1,"ops":[
         XCTAssertEqual(payloads[6]["item"]?.stringValue, "p0")
     }
 
+    func testApplyFrameHeadroomFastPathAndTightAdmissionFallback() throws {
+        let doc = TspDocument(surfaceId: "s:1")
+        var capacityCalls = 0
+        var headroom = 1024 * 1024
+        var allowAdmission = true
+
+        let addMain: [TspValue] = [
+            .array([.string("add"), .string("main"), .string("s:1"), .null, .object([
+                "id": .string("main"), "k": .string("col"), "c": .array([
+                    .object(["id": .string("m0"), "k": .string("text"), "p": .object(["text": .string("hi")])]),
+                ]),
+            ])]),
+        ]
+        let r1 = doc.applyFrame(
+            ops: addMain,
+            requestRetainedCapacity: { _, _ in capacityCalls += 1; return allowAdmission },
+            availableRetainedBytes: { headroom }
+        )
+        XCTAssertTrue(r1.errors.isEmpty)
+        XCTAssertEqual(capacityCalls, 0, "Sufficient headroom must bypass snapshot + admission callback")
+        XCTAssertEqual(doc.node("m0")?.props["text"]?.stringValue, "hi")
+
+        // Non-growing ops (focus/settle/del) must also bypass admission even when headroom is 0.
+        headroom = 0
+        let nonGrowing: [TspValue] = [
+            .array([.string("settle"), .string("m0")]),
+            .array([.string("focus"), .string("m0")]),
+        ]
+        let r2 = doc.applyFrame(
+            ops: nonGrowing,
+            requestRetainedCapacity: { _, _ in capacityCalls += 1; return false },
+            availableRetainedBytes: { headroom }
+        )
+        XCTAssertTrue(r2.errors.isEmpty)
+        XCTAssertEqual(capacityCalls, 0)
+
+        // Tight headroom with growing op must fall back to snapshot + requestRetainedCapacity and roll back on rejection.
+        allowAdmission = false
+        let growAsk: [TspValue] = [
+            .array([.string("add"), .string("m_ask"), .string("main"), .null, .object([
+                "id": .string("m_ask"), "k": .string("card"), "p": .object(["role": .string("omp.ask.card")]),
+            ])]),
+        ]
+        let r3 = doc.applyFrame(
+            ops: growAsk,
+            requestRetainedCapacity: { _, _ in capacityCalls += 1; return allowAdmission },
+            availableRetainedBytes: { headroom }
+        )
+        XCTAssertEqual(capacityCalls, 1)
+        XCTAssertEqual(r3.errors.count, 1)
+        XCTAssertNil(doc.node("m_ask"), "Rejected op must roll back cleanly")
+        XCTAssertTrue(doc.askCardNodeIds.isEmpty, "Rejected ask card must not leak into askCardNodeIds")
+
+        // Allow admission, verify askCardNodeIds tracks add, set role change, and del.
+        allowAdmission = true
+        let r4 = doc.applyFrame(
+            ops: growAsk,
+            requestRetainedCapacity: { _, _ in capacityCalls += 1; return allowAdmission },
+            availableRetainedBytes: { headroom }
+        )
+        XCTAssertTrue(r4.errors.isEmpty)
+        XCTAssertEqual(doc.askCardNodeIds, ["m_ask"])
+
+        let clearRole: [TspValue] = [
+            .array([.string("set"), .string("m_ask"), .object(["role": .null])]),
+        ]
+        _ = doc.applyFrame(ops: clearRole)
+        XCTAssertTrue(doc.askCardNodeIds.isEmpty)
+
+        let restoreRole: [TspValue] = [
+            .array([.string("set"), .string("m_ask"), .object(["role": .string("omp.ask.card")])]),
+        ]
+        _ = doc.applyFrame(ops: restoreRole)
+        XCTAssertEqual(doc.askCardNodeIds, ["m_ask"])
+
+        let delAsk: [TspValue] = [
+            .array([.string("del"), .string("m_ask")]),
+        ]
+        _ = doc.applyFrame(ops: delAsk)
+        XCTAssertTrue(doc.askCardNodeIds.isEmpty)
+    }
+
 }
 
