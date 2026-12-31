@@ -4339,7 +4339,7 @@ final class ControlServerTests: XCTestCase {
                                         ]}
                                     ]}
                                     send_tsp("f;" + json.dumps({"sf":"s:1","s":next_seq(),"ops":[["add","ov_tape","layer",None,ov]]}, separators=(",",":")))
-                                elif act == "fleet.tape" and val == "off" and tape_open:
+                                elif act == "fleet.tape" and val == "off" and ev.get("id") == "tape" and tape_open:
                                     tape_open = False
                                     send_tsp("f;" + json.dumps({"sf":"s:1","s":next_seq(),"ops":[["del","ov_tape"]]}, separators=(",",":")))
                         continue

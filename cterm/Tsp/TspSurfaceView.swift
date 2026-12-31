@@ -3422,8 +3422,9 @@ final class TspSurfaceView: NSView {
                     self?.session.sendAction(surfaceId: surface.id, nodeId: top.id, rawAction: "close")
                 }
             } else if top.role == "omp.overlay.tape" {
+                let targetId = findDescendant(in: doc, root: top, matching: { $0.role == "omp.tape" })?.id ?? top.id
                 layerHost.onOutsideClick = { [weak self] in
-                    self?.session.sendAction(surfaceId: surface.id, nodeId: top.id, rawAction: "fleet.tape=off")
+                    self?.session.sendAction(surfaceId: surface.id, nodeId: targetId, rawAction: "fleet.tape=off")
                 }
             } else if TspSession.isModalOverlayNode(top) {
                 layerHost.onOutsideClick = { [weak self] in
@@ -3565,7 +3566,8 @@ final class TspSurfaceView: NSView {
               top.role == "omp.overlay.tape" else {
             return false
         }
-        session.sendAction(surfaceId: surface.id, nodeId: top.id, rawAction: "fleet.tape=off")
+        let targetId = findDescendant(in: doc, root: top, matching: { $0.role == "omp.tape" })?.id ?? top.id
+        session.sendAction(surfaceId: surface.id, nodeId: targetId, rawAction: "fleet.tape=off")
         return true
     }
 

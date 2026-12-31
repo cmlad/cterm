@@ -170,6 +170,7 @@ struct TspIosSurfaceView: View {
                             if let topID = layout.overlayIDs.last, let topNode = doc.node(topID) {
                                 TspIosInteractions.dismissModalOverlay(
                                     top: topNode,
+                                    document: doc,
                                     surfaceID: surface.id,
                                     session: pane.tspSession
                                 )

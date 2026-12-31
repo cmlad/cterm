@@ -1016,7 +1016,7 @@ struct TspIosTapeOverlayView: View {
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Button {
-                    session.sendAction(surfaceId: surfaceID, nodeId: overlayNode.id, rawAction: "fleet.tape=off")
+                    session.sendAction(surfaceId: surfaceID, nodeId: tapeNode.id, rawAction: "fleet.tape=off")
                 } label: {
                     Text("Close")
                         .font(TspIosPalette.bodyFont(size: 12, weight: .medium))

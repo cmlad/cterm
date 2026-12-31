@@ -3118,7 +3118,9 @@ extension IosAppTests {
                 {"id":"ov_optout","k":"overlay","p":{"layer":"modal","actions":{"outside":null}}},
                 {"id":"ov_esc","k":"overlay","p":{"layer":"modal","actions":[{"id":"dismiss","keys":["Esc"]}]}},
                 {"id":"ov_pick","k":"picker","p":{"layer":"modal","items":[]}},
-                {"id":"ov_tape","k":"overlay","p":{"role":"omp.overlay.tape","layer":"modal"}},
+                {"id":"ov_tape","k":"overlay","p":{"role":"omp.overlay.tape","layer":"modal"},"c":[
+                  {"id":"tape_inner","k":"col","p":{"role":"omp.tape","start":1000,"now":2000}}
+                ]},
                 {"id":"ov_generic","k":"overlay","p":{"layer":"modal"}}
               ]}]
             ]}
@@ -3146,8 +3148,8 @@ extension IosAppTests {
         XCTAssertEqual(actions.last?.nodeID, "ov_pick")
         XCTAssertEqual(actions.last?.raw, "close")
 
-        TspIosInteractions.dismissModalOverlay(top: try XCTUnwrap(doc.node("ov_tape")), surfaceID: "s1", session: session)
-        XCTAssertEqual(actions.last?.nodeID, "ov_tape")
+        TspIosInteractions.dismissModalOverlay(top: try XCTUnwrap(doc.node("ov_tape")), document: doc, surfaceID: "s1", session: session)
+        XCTAssertEqual(actions.last?.nodeID, "tape_inner")
         XCTAssertEqual(actions.last?.raw, "fleet.tape=off")
 
         TspIosInteractions.dismissModalOverlay(top: try XCTUnwrap(doc.node("ov_generic")), surfaceID: "s1", session: session)

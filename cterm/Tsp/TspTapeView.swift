@@ -195,7 +195,7 @@ final class TspTapeView: NSView {
         closeButton.setAccessibilityLabel("Close")
         closeButton.onClick = { [weak self] _ in
             guard let self else { return }
-            self.onClose?(self.surfaceId, self.overlayNodeId)
+            self.onClose?(self.surfaceId, self.tapeNodeId)
         }
 
         closeLabel.translatesAutoresizingMaskIntoConstraints = false

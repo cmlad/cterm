@@ -1085,24 +1085,24 @@ final class TspAgentTests: XCTestCase {
         canvas.mouseDown(with: laneClick)
         XCTAssertTrue(events.contains { $0.contains(#""act":"fleet.open""#) && $0.contains(#""value":"j1""#) }, "got \(events)")
 
-        // Ghostty-responder Escape emits `fleet.tape=off`.
+        // Ghostty-responder Escape emits `fleet.tape=off` targeting the `omp.tape` node (where omp binds `onAction`), not `omp.overlay.tape`.
         events.removeAll()
         XCTAssertTrue(view.handleTopmostTapeEscape())
-        XCTAssertTrue(events.contains { $0.contains(#""act":"fleet.tape""#) && $0.contains(#""value":"off""#) })
+        XCTAssertTrue(events.contains { $0.contains(#""id":"tape""#) && $0.contains(#""act":"fleet.tape""#) && $0.contains(#""value":"off""#) }, "escape must target omp.tape node, got \(events)")
 
-        // Close button also emits `fleet.tape=off`.
+        // Close button also emits `fleet.tape=off` targeting the `omp.tape` node.
         events.removeAll()
         try click("Close", in: view)
-        XCTAssertTrue(events.contains { $0.contains(#""act":"fleet.tape""#) && $0.contains(#""value":"off""#) })
+        XCTAssertTrue(events.contains { $0.contains(#""id":"tape""#) && $0.contains(#""act":"fleet.tape""#) && $0.contains(#""value":"off""#) }, "close button must target omp.tape node, got \(events)")
 
-        // Outside-click on the dimmed backdrop around Work Tape also emits `fleet.tape=off` (not raw ESC).
+        // Outside-click on the dimmed backdrop around Work Tape also emits `fleet.tape=off` targeting `omp.tape` (not raw ESC).
         events.removeAll()
         let backdropClick = try XCTUnwrap(NSEvent.mouseEvent(
             with: .leftMouseDown, location: NSPoint(x: 4, y: 4), modifierFlags: [], timestamp: 0,
             windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
         ))
         view.layerHost.mouseDown(with: backdropClick)
-        XCTAssertTrue(events.contains { $0.contains(#""act":"fleet.tape""#) && $0.contains(#""value":"off""#) }, "backdrop click must emit fleet.tape=off, got \(events)")
+        XCTAssertTrue(events.contains { $0.contains(#""id":"tape""#) && $0.contains(#""act":"fleet.tape""#) && $0.contains(#""value":"off""#) }, "backdrop click must target omp.tape node with fleet.tape=off, got \(events)")
 
         // Replacing Work Tape directly with a picker prunes `tapeViewCache` and disables `handleTopmostTapeEscape`.
         send(session, view, seq: 3, #"""

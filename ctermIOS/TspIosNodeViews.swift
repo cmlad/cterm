@@ -2178,7 +2178,12 @@ enum TspIosInteractions {
     /// Mirrors macOS outside-click dismissal precedence for modal overlays:
     /// `actions.outside` (with explicit opt-out when empty/null) -> `esc` action -> picker `close` ->
     /// `omp.overlay.tape` (`fleet.tape=off`) -> raw Esc (`0x1B`).
-    static func dismissModalOverlay(top: TspNode, surfaceID: String, session: TspSession) {
+    static func dismissModalOverlay(
+        top: TspNode,
+        document: TspDocument? = nil,
+        surfaceID: String,
+        session: TspSession
+    ) {
         if let outsideProp = top.props["actions"]?["outside"] {
             if let outsideAct = outsideProp.stringValue, !outsideAct.isEmpty {
                 session.sendAction(surfaceId: surfaceID, nodeId: top.id, rawAction: outsideAct)
@@ -2190,7 +2195,10 @@ enum TspIosInteractions {
         } else if top.kind == "picker" {
             session.sendAction(surfaceId: surfaceID, nodeId: top.id, rawAction: "close")
         } else if top.role == "omp.overlay.tape" {
-            session.sendAction(surfaceId: surfaceID, nodeId: top.id, rawAction: "fleet.tape=off")
+            let targetID = document.flatMap {
+                TspIosNodeView.findDescendant(in: $0, root: top, matching: { $0.role == "omp.tape" })?.id
+            } ?? top.id
+            session.sendAction(surfaceId: surfaceID, nodeId: targetID, rawAction: "fleet.tape=off")
         } else if TspSession.isModalOverlayNode(top) {
             session.sendRawPty(Data([0x1B]))
         }
