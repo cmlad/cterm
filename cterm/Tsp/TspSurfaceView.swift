@@ -6,10 +6,16 @@ final class TspSurfaceView: NSView {
     /// The scroll view can consume a wheel event even when its clip is already at the top.
     private final class MainScrollView: NSScrollView {
         var onScrollUp: (() -> Void)?
+        var onTile: (() -> Void)?
 
         override func scrollWheel(with event: NSEvent) {
             super.scrollWheel(with: event)
             if event.scrollingDeltaY > 0 { onScrollUp?() }
+        }
+
+        override func tile() {
+            super.tile()
+            onTile?()
         }
     }
 
@@ -36,6 +42,7 @@ final class TspSurfaceView: NSView {
         case fullModal(width: NSLayoutConstraint, height: NSLayoutConstraint)
     }
 
+    var mainStackLeadingConstraint: NSLayoutConstraint?
     var mainStackWidthConstraint: NSLayoutConstraint?
     var dockStackWidthConstraint: NSLayoutConstraint?
     var layerOverlayLayouts: [LayerOverlayLayout] = []
@@ -303,6 +310,7 @@ final class TspSurfaceView: NSView {
         self.mainScrollView = mainScrollView
         super.init(frame: .zero)
         mainScrollView.onScrollUp = { [weak self] in self?.maybeRequestOlderHistory() }
+        mainScrollView.onTile = { [weak self] in self?.updateContentWidths() }
         wantsLayer = true
         layer?.backgroundColor = TspPalette.canvasBg.cgColor
         // Sit above the Ghostty Metal view (zPosition 0) but below PaneTree.DimmingView
@@ -1501,7 +1509,6 @@ final class TspSurfaceView: NSView {
             mainContentView.topAnchor.constraint(equalTo: clipView.topAnchor),
             mainContentView.widthAnchor.constraint(equalTo: clipView.widthAnchor),
 
-            mainStack.centerXAnchor.constraint(equalTo: mainContentView.centerXAnchor),
             mainStack.topAnchor.constraint(equalTo: mainContentView.topAnchor),
             mainStack.bottomAnchor.constraint(equalTo: mainContentView.bottomAnchor),
             dockSeparator.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -1524,6 +1531,9 @@ final class TspSurfaceView: NSView {
         // Explicit constant width updated from `bounds.width` so `mainStack` and `dock` always
         // match identically (capped at `contentMaxWidth`) without ever feeding width constraints
         // back into `NSSplitView`'s divider solver.
+        let mainLeading = mainStack.leadingAnchor.constraint(equalTo: mainContentView.leadingAnchor, constant: 0)
+        mainStackLeadingConstraint = mainLeading
+        mainLeading.isActive = true
         let mainWidth = mainStack.widthAnchor.constraint(equalToConstant: 0)
         mainWidth.priority = .init(999)
         mainStackWidthConstraint = mainWidth
@@ -1593,8 +1603,32 @@ final class TspSurfaceView: NSView {
 
     func updateContentWidths(forWidth width: CGFloat? = nil) {
         let available = max(0, width ?? bounds.width)
-        let mainTarget = mainIsFullScreenPicker ? available : min(available, Self.contentMaxWidth)
+        let mainAvailable: CGFloat
+        if width == nil {
+            let clipWidth = mainScrollView.contentView.bounds.width
+            mainAvailable = clipWidth > 0 ? min(available, clipWidth) : available
+        } else {
+            // During `setFrameSize`, `mainScrollView` has not tiled its clip view for `newSize` yet;
+            // subtract the reserved legacy scroller strip when one is currently shown so `mainStack`
+            // does not momentarily overshoot `mainContentView` before `tile()`/`layout()` runs.
+            let scrollerInset: CGFloat
+            if mainScrollView.scrollerStyle == .legacy,
+               mainScrollView.hasVerticalScroller,
+               let scroller = mainScrollView.verticalScroller,
+               !scroller.isHidden {
+                scrollerInset = NSScroller.scrollerWidth(for: scroller.controlSize, scrollerStyle: .legacy)
+            } else {
+                scrollerInset = 0
+            }
+            mainAvailable = max(0, available - scrollerInset)
+        }
+        let mainTarget = mainIsFullScreenPicker ? mainAvailable : min(mainAvailable, Self.contentMaxWidth)
         let dockTarget = min(available, Self.contentMaxWidth)
+        let dockLeading = max(0, floor((available - dockTarget) / 2))
+        let mainLeading = mainIsFullScreenPicker ? 0 : min(dockLeading, max(0, mainAvailable - mainTarget))
+        if let c = mainStackLeadingConstraint, abs(c.constant - mainLeading) > 0.5 {
+            c.constant = mainLeading
+        }
         if let c = mainStackWidthConstraint, abs(c.constant - mainTarget) > 0.5 {
             c.constant = mainTarget
         }

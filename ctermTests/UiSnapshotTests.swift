@@ -3452,6 +3452,77 @@ final class UiSnapshotTests: XCTestCase {
         _ = th1
     }
 
+    func testSnapshotTspLegacyScrollerPreservesLeftMargin() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        var msgOps: [String] = [#"["add","main","s:1",null,{"id":"main","k":"col"}]"#]
+        for i in 1...8 {
+            msgOps.append("""
+            ["add","u\(i)","main",null,{"id":"u\(i)","k":"col","p":{"role":"omp.user"},"c":[{"id":"u\(i)/t","k":"text","p":{"text":"User turn \(i)"}}]}]
+            """)
+            msgOps.append("""
+            ["add","a\(i)","main",null,{"id":"a\(i)","k":"col","p":{"role":"omp.assistant"},"c":[{"id":"a\(i)/m","k":"md","p":{"text":"Assistant response \(i) with enough text to keep the transcript taller than the viewport so the vertical scroller is always active."}}]}]
+            """)
+        }
+        msgOps.append("""
+        ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+          {"id":"status","k":"row","p":{"role":"omp.status"},"c":[
+            {"id":"st/t","k":"text","p":{"text":"1m 27s · Waiting for background job dfu-util-13"}}
+          ]},
+          {"id":"ed","k":"editor","p":{"role":"omp.editor","placeholder":"Ask anything..."}}
+        ]}]
+        """)
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":1,"ops":[\#(msgOps.joined(separator: ","))]}"#.utf8))
+
+        let view = TspSurfaceView(session: session)
+        let window = makeOffscreenWindow(width: 864, height: 420, contentView: view)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        let overlaySlot = try XCTUnwrap(view.mainStack.arrangedSubviews.last)
+        let overlayLeft = overlaySlot.convert(overlaySlot.bounds, to: view).minX
+        XCTAssertEqual(overlayLeft, 8.0, accuracy: 0.5, "baseline overlay left margin should be 8pt")
+
+        // Simulate macOS legacy scrollbars ("Show scroll bars: Always" or external mouse).
+        view.mainScrollView.scrollerStyle = .legacy
+        view.mainScrollView.autohidesScrollers = false
+        view.mainScrollView.tile()
+        view.layoutSubtreeIfNeeded()
+
+        let clipWidth = view.mainScrollView.contentView.bounds.width
+        XCTAssertLessThan(clipWidth, view.bounds.width - 10, "legacy scroller must reserve width from clipView")
+        XCTAssertGreaterThanOrEqual(view.mainStack.frame.minX, -0.5, "mainStack must not shift left past mainContentView")
+        XCTAssertLessThanOrEqual(view.mainStack.frame.maxX, view.mainContentView.bounds.width + 0.5, "mainStack must not overflow mainContentView")
+
+        let legacyLeft = overlaySlot.convert(overlaySlot.bounds, to: view).minX
+        XCTAssertEqual(legacyLeft, overlayLeft, accuracy: 0.5, "legacy scroller must not shift main left margin from \(overlayLeft) to \(legacyLeft)")
+        try renderAndAudit(name: "tsp_legacy_scroller_margin", view: view, window: window)
+
+        // Switching back to overlay must keep the left margin identical.
+        view.mainScrollView.scrollerStyle = .overlay
+        view.mainScrollView.autohidesScrollers = true
+        view.mainScrollView.tile()
+        view.layoutSubtreeIfNeeded()
+        let restoredLeft = overlaySlot.convert(overlaySlot.bounds, to: view).minX
+        XCTAssertEqual(restoredLeft, overlayLeft, accuracy: 0.5, "restoring overlay scroller must keep left margin invariant")
+
+        // Wide window (> contentMaxWidth): toggling legacy scroller must keep main left margin aligned with dock.
+        window.setContentSize(NSSize(width: 1400, height: 420))
+        view.setFrameSize(NSSize(width: 1400, height: 420))
+        view.layoutSubtreeIfNeeded()
+        let wideOverlayLeft = overlaySlot.convert(overlaySlot.bounds, to: view).minX
+        XCTAssertEqual(wideOverlayLeft, 108.0, accuracy: 0.5, "wide overlay left margin should center contentMaxWidth")
+
+        view.mainScrollView.scrollerStyle = .legacy
+        view.mainScrollView.autohidesScrollers = false
+        view.mainScrollView.tile()
+        view.layoutSubtreeIfNeeded()
+        let wideLegacyLeft = overlaySlot.convert(overlaySlot.bounds, to: view).minX
+        XCTAssertEqual(wideLegacyLeft, wideOverlayLeft, accuracy: 0.5, "wide legacy scroller must not shift main left margin")
+        XCTAssertLessThanOrEqual(view.mainStack.frame.maxX, view.mainContentView.bounds.width + 0.5)
+    }
+
     // MARK: - Fixture 11: Non-TSP PaneTree Chrome (Splits, Dimming, SearchBar, ProgressBar, LinkPreview, MaximizedBadge)
 
     func testSnapshotPaneTreeChromeOverlays() throws {

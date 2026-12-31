@@ -538,8 +538,8 @@ enum ViewLayoutAudit {
         func walk(_ view: NSView, boundsRef: NSView, skipHorizontal: Bool) {
             total += 1
             if view.isHidden || view.alphaValue <= 0.001 || view.layer?.isHidden == true { return }
-            // Skip AppKit internal scrollers/titlebar chrome internals when auditing content.
-            if view is NSScroller { return }
+            // Skip AppKit internal scrollers/scrollview chrome internals when auditing content.
+            if view is NSScroller || NSStringFromClass(type(of: view)).hasPrefix("_NSScrollView") { return }
             visible += 1
 
             let f = view.frame
