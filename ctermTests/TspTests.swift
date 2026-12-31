@@ -3469,6 +3469,191 @@ f;{"sf":"s:1","s":1,"ops":[
     }
 
     @MainActor
+    func testLazyHeaderResyncPreservesTypedPromptAndSyncsDraft() throws {
+        _ = NSApplication.shared
+        var mirrorEvents: [(sf: String, incarnation: UInt64, payload: String)] = []
+        let session = TspSession(role: .mirror) { _ in }
+        session.onMirrorInteraction = { sf, incarnation, data in
+            mirrorEvents.append((sf, incarnation, String(decoding: data, as: UTF8.self)))
+        }
+        let hello = Data(#"q;{"q":"hello","v":[1],"features":["edit"]}"#.utf8)
+        let open = Data(#"o;{"id":"s:1","mode":"inline","role":"omp.session","listen":true,"chat":true}"#.utf8)
+        let frame = Data(#"""
+f;{"sf":"s:1","s":1,"ops":[
+  ["add","main","s:1",null,{"id":"main","k":"col"}],
+  ["add","dock","s:1",null,{"id":"dock","k":"col"}],
+  ["add","input","dock",null,{"id":"input","k":"editor","p":{"text":"","cursor":0}}],
+  ["focus","input"]
+]}
+"""#.utf8)
+
+        session.handleAppliedPayload(TspAppliedUpdate(payload: hello, surfaceID: nil, incarnation: nil, producerSequence: nil, updateSequence: 1, transient: false))
+        session.handleAppliedPayload(TspAppliedUpdate(payload: open, surfaceID: "s:1", incarnation: 1, producerSequence: nil, updateSequence: 2, transient: false))
+        session.handleAppliedPayload(TspAppliedUpdate(payload: frame, surfaceID: "s:1", incarnation: 1, producerSequence: 1, updateSequence: 3, transient: false))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 700, height: 500)
+        view.renderNow()
+
+        // User starts typing while remote session is still loading.
+        let editor = view.nativeEditorView
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "check the remote logs"))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: "check the remote logs")
+        editor.setSelectedRange(NSRange(location: 21, length: 0))
+        editor.didChangeText()
+        XCTAssertEqual(editor.string, "check the remote logs")
+        mirrorEvents.removeAll()
+
+        // Remote mux triggers a lazyRestoreHeader resync (reset: true, lazyHeader: true) for the same surface.
+        view.isApplyingLazyHeader = true
+        session.handleAppliedPayload(TspAppliedUpdate(payload: Data(), surfaceID: nil, incarnation: nil, producerSequence: nil, updateSequence: 4, transient: false, reset: true, lazyHeader: true))
+        session.handleAppliedPayload(TspAppliedUpdate(payload: hello, surfaceID: nil, incarnation: nil, producerSequence: nil, updateSequence: 5, transient: false))
+        session.handleAppliedPayload(TspAppliedUpdate(payload: open, surfaceID: "s:1", incarnation: 1, producerSequence: nil, updateSequence: 6, transient: false))
+        session.handleAppliedPayload(TspAppliedUpdate(payload: frame, surfaceID: "s:1", incarnation: 1, producerSequence: 1, updateSequence: 7, transient: false))
+        view.isApplyingLazyHeader = false
+        view.renderNow()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(editor.string, "check the remote logs", "Lazy header resync must not wipe local prompt text")
+        XCTAssertTrue(
+            mirrorEvents.contains { $0.sf == "s:1" && $0.incarnation == 1 && $0.payload.contains("check the remote logs") },
+            "Preserved prompt must be re-sent to remote omp after lazy header resync"
+        )
+    }
+
+    @MainActor
+    func testOmpSessionSurfaceReloadPreservesTypedPromptAndSyncsToNewSurface() throws {
+        _ = NSApplication.shared
+        var mirrorEvents: [(sf: String, incarnation: UInt64, payload: String)] = []
+        let session = TspSession(role: .mirror) { _ in }
+        session.onMirrorInteraction = { sf, incarnation, data in
+            mirrorEvents.append((sf, incarnation, String(decoding: data, as: UTF8.self)))
+        }
+        let hello = Data(#"q;{"q":"hello","v":[1],"features":["edit"]}"#.utf8)
+        let open1 = Data(#"o;{"id":"s:1","mode":"inline","role":"omp.session","listen":true,"chat":true}"#.utf8)
+        let frame1 = Data(#"""
+f;{"sf":"s:1","s":1,"ops":[
+  ["add","main","s:1",null,{"id":"main","k":"col"}],
+  ["add","dock","s:1",null,{"id":"dock","k":"col"}],
+  ["add","input","dock",null,{"id":"input","k":"editor","p":{"text":"","cursor":0}}],
+  ["focus","input"]
+]}
+"""#.utf8)
+
+        session.handleAppliedPayload(TspAppliedUpdate(payload: hello, surfaceID: nil, incarnation: nil, producerSequence: nil, updateSequence: 1, transient: false))
+        session.handleAppliedPayload(TspAppliedUpdate(payload: open1, surfaceID: "s:1", incarnation: 1, producerSequence: nil, updateSequence: 2, transient: false))
+        session.handleAppliedPayload(TspAppliedUpdate(payload: frame1, surfaceID: "s:1", incarnation: 1, producerSequence: 1, updateSequence: 3, transient: false))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 700, height: 500)
+        view.renderNow()
+
+        let editor = view.nativeEditorView
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "fix the deploy"))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: "fix the deploy")
+        editor.setSelectedRange(NSRange(location: 14, length: 0))
+        editor.didChangeText()
+        mirrorEvents.removeAll()
+
+        // At the end of session resume load, omp opens a new incarnation of the inline omp.session surface with an empty composer.
+        let open2 = Data(#"o;{"id":"s:2","mode":"inline","role":"omp.session","listen":true,"chat":true}"#.utf8)
+        let frame2 = Data(#"""
+f;{"sf":"s:2","s":1,"ops":[
+  ["add","main","s:2",null,{"id":"main","k":"col"}],
+  ["add","dock","s:2",null,{"id":"dock","k":"col"}],
+  ["add","input2","dock",null,{"id":"input2","k":"editor","p":{"text":"","cursor":0}}],
+  ["focus","input2"]
+]}
+"""#.utf8)
+        session.handleAppliedPayload(TspAppliedUpdate(payload: open2, surfaceID: "s:2", incarnation: 2, producerSequence: nil, updateSequence: 4, transient: false))
+        session.handleAppliedPayload(TspAppliedUpdate(payload: frame2, surfaceID: "s:2", incarnation: 2, producerSequence: 1, updateSequence: 5, transient: false))
+        view.renderNow()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(editor.string, "fix the deploy", "Reloading inline omp.session surface with empty composer must preserve typed prompt")
+        XCTAssertTrue(
+            mirrorEvents.contains { $0.sf == "s:2" && $0.incarnation == 2 && $0.payload.contains("fix the deploy") },
+            "Preserved prompt must be sent to the reloaded omp.session surface"
+        )
+
+        // Exiting back to shell (activeSurface == nil) must still clear the editor.
+        session.handlePromptStart()
+        view.renderNow()
+        XCTAssertEqual(editor.string, "", "Exiting omp session must clear the editor")
+    }
+
+    @MainActor
+    func testDockComposerNodeReplacementPreservesDraftWithoutLeakingToAskEditor() throws {
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+        var sentEdits: [(nodeId: String, from: Int, to: Int, text: String, len: Int)] = []
+        editor.onEdit = { _, nodeId, from, to, text, _, len in
+            sentEdits.append((nodeId, from, to, text, len))
+        }
+
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "in1", text: "", cursorUtf16: 0, isDockComposer: true)
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "continue loading"))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: "continue loading")
+        editor.setSelectedRange(NSRange(location: 16, length: 0))
+        editor.didChangeText()
+        sentEdits.removeAll()
+
+        // Dock rebuild replaces the composer node with a fresh empty editor node on the same surface.
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "in2", text: "", cursorUtf16: 0, isDockComposer: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(editor.string, "continue loading", "Replacing dock composer node with empty editor must preserve draft")
+        XCTAssertEqual(sentEdits.count, 1)
+        XCTAssertEqual(sentEdits[0].nodeId, "in2")
+        XCTAssertEqual(sentEdits[0].text, "continue loading")
+        XCTAssertEqual(sentEdits[0].len, 0)
+
+        // Switching to a non-dock Ask editor must NOT leak the dock composer draft into Ask.
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "ask-in", text: "", cursorUtf16: 0, isDockComposer: false)
+        XCTAssertEqual(editor.string, "", "Switching from dock composer to Ask editor must clear to Ask's text")
+
+        // Typing in Ask and returning to dock composer must NOT leak Ask text into dock composer.
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "ask answer"))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: "ask answer")
+        editor.didChangeText()
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "in2", text: "", cursorUtf16: 0, isDockComposer: true)
+        XCTAssertEqual(editor.string, "", "Switching from Ask editor back to dock composer must load dock's text")
+    }
+
+    @MainActor
+    func testLateEchoAfterPendingEditTimeoutDoesNotClobberNewerLocalTyping() throws {
+        let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+        editor.pendingEditTimeoutSeconds = 0.02
+        var sentEdits: [(from: Int, to: Int, text: String, len: Int)] = []
+        editor.onEdit = { _, _, from, to, text, _, len in
+            sentEdits.append((from, to, text, len))
+        }
+
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "", cursorUtf16: 0, isDockComposer: true)
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "h"))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: "h")
+        editor.setSelectedRange(NSRange(location: 1, length: 0))
+        editor.didChangeText()
+        XCTAssertTrue(editor.shouldChangeText(in: NSRange(location: 1, length: 0), replacementString: "ello world"))
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 1, length: 0), with: "ello world")
+        editor.setSelectedRange(NSRange(location: 11, length: 0))
+        editor.didChangeText()
+
+        // Wait past all 6 retry timeouts (7 * 0.02s = 0.14s) while remote omp is busy loading.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        sentEdits.removeAll()
+
+        // Remote omp finishes loading and echoes the first buffered edit "h".
+        editor.pendingEditTimeoutSeconds = 0.5
+        editor.syncFromProgram(surfaceId: "s:1", nodeId: "input", text: "h", cursorUtf16: 1, isDockComposer: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(editor.string, "hello world", "Late echo after retry timeout must not wipe newer local typing")
+        XCTAssertEqual(sentEdits.count, 1)
+        XCTAssertEqual(sentEdits[0].from, 1)
+        XCTAssertEqual(sentEdits[0].to, 1)
+        XCTAssertEqual(sentEdits[0].text, "ello world")
+        XCTAssertEqual(sentEdits[0].len, 1)
+    }
+
+    @MainActor
     func testTypoDecorUsesNormalTextColorAndSubtleDashedOrangeUnderline() throws {
         let editor = TspEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
         let typoDecor = TspEditorDecor.parse(.array([

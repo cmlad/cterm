@@ -4259,7 +4259,8 @@ extension TspSurfaceView {
                 cursorUtf16: cursorUtf16,
                 decor: decor,
                 ghost: ghost,
-                holdKeys: Self.filteredHoldKeys(holdKeys, strippingSpace: ownsNativeDictation)
+                holdKeys: Self.filteredHoldKeys(holdKeys, strippingSpace: ownsNativeDictation),
+                isDockComposer: isDockComposer
             )
             updateNativeEditorHeightAndPlaceholder()
             if effectiveNativeFocus {

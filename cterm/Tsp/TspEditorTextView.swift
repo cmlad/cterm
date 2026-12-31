@@ -137,19 +137,27 @@ final class TspEditorTextView: NSTextView {
     private var lastSyncedProgramDecor: [TspEditorDecor] = []
     private var lastSyncedProgramGhost: String = ""
     private var lastSyncedNodeId: String?
+    private var lastSyncedWasDockComposer = false
     private var lastEmittedCursor: Int = 0
     /// Texts omp will echo for edits sent but not yet acknowledged. Only one edit is in flight at a
     /// time: omp drops an `ev:edit` that arrives back-to-back with another, then rejects every later
     /// edit on the `len` mismatch, so the field silently diverges from what omp submits.
     private var pendingLocalExpectedTexts: [String] = []
+    /// Earlier local texts whose retry budget expired while remote omp was busy (e.g. loading a
+    /// resumed session). A late echo of one of these must re-diff instead of clobbering newer text.
+    private var timedOutExpectedTexts: Set<String> = []
     /// Local changes (text or caret) made while an edit is in flight; sent as one edit on the ack.
     private var hasUnsentLocalEdit = false
     private var pendingEditRetries = 0
     private var pendingEditTimeout: DispatchWorkItem?
     /// Keys and pastes held until omp has applied every earlier edit, so they never overtake text.
     private var afterAckActions: [() -> Void] = []
-    private static let pendingEditTimeoutSeconds: TimeInterval = 0.5
+    var pendingEditTimeoutSeconds: TimeInterval = 0.5
     private static let maxPendingEditRetries = 6
+    private struct PreservedReloadDraft {
+        let sameSurface: Bool
+    }
+    private var preservedReloadDraft: PreservedReloadDraft?
     private(set) var needsProgramResync: Bool = false
     private var selectionAnchor: Int?
     private var hasAppliedDecorAttributes = false
@@ -449,11 +457,14 @@ final class TspEditorTextView: NSTextView {
         activeNodeId = nil
         holdKeys = []
         lastSyncedNodeId = nil
+        lastSyncedWasDockComposer = false
         lastSyncedProgramText = ""
         lastSyncedProgramCursor = 0
         lastSyncedProgramDecor = []
         lastSyncedProgramGhost = ""
         dropPendingEdits()
+        timedOutExpectedTexts.removeAll()
+        preservedReloadDraft = nil
         afterAckActions.removeAll()
         needsProgramResync = false
         activeDecor = []
@@ -469,6 +480,36 @@ final class TspEditorTextView: NSTextView {
         setSelectedRange(NSRange(location: 0, length: 0))
     }
 
+    /// Resets program sync state for a surface reload (lazy header resync or inline `omp.session`
+    /// reload) while preserving the user's in-progress dock composer text so it is re-synced once
+    /// the reloaded dock editor mounts.
+    func prepareForSurfaceReload(sameSurface: Bool) {
+        releaseActiveHold()
+        invalidateDictationAnchorAndNotify()
+        isSyncingFromProgram = true
+        defer { isSyncingFromProgram = false }
+        preservedReloadDraft = PreservedReloadDraft(sameSurface: sameSurface)
+        activeSurfaceId = nil
+        activeNodeId = nil
+        holdKeys = []
+        lastSyncedNodeId = nil
+        lastSyncedWasDockComposer = false
+        lastSyncedProgramText = ""
+        lastSyncedProgramCursor = 0
+        lastSyncedProgramDecor = []
+        lastSyncedProgramGhost = ""
+        dropPendingEdits()
+        timedOutExpectedTexts.removeAll()
+        afterAckActions.removeAll()
+        needsProgramResync = false
+        activeDecor = []
+        hasAppliedDecorAttributes = false
+        ghostText = ""
+        lastEmittedCursor = 0
+        selectionAnchor = nil
+        applyDefaultTypingAttributes()
+    }
+
     func syncFromProgram(
         surfaceId: String,
         nodeId: String,
@@ -476,7 +517,8 @@ final class TspEditorTextView: NSTextView {
         cursorUtf16: Int,
         decor: [TspEditorDecor] = [],
         ghost: String = "",
-        holdKeys: [String] = []
+        holdKeys: [String] = [],
+        isDockComposer: Bool = false
     ) {
         if activeSurfaceId != surfaceId || activeNodeId != nodeId {
             releaseActiveHold()
@@ -487,9 +529,53 @@ final class TspEditorTextView: NSTextView {
         let clampedCursor = max(0, min((text as NSString).length, cursorUtf16))
 
         defer { resumeIfAcknowledged() }
+
+        if let preserved = preservedReloadDraft {
+            preservedReloadDraft = nil
+            if isDockComposer && !string.isEmpty && (preserved.sameSurface || text.isEmpty) {
+                lastSyncedNodeId = nodeId
+                lastSyncedWasDockComposer = true
+                lastSyncedProgramText = text
+                lastSyncedProgramCursor = clampedCursor
+                lastSyncedProgramDecor = decor
+                lastSyncedProgramGhost = ghost
+                needsProgramResync = false
+                isSyncingFromProgram = true
+                activeDecor = decor
+                ghostText = ghost
+                applyDefaultTypingAttributes()
+                isSyncingFromProgram = false
+                onContentHeightChanged?()
+                if string != text {
+                    hasUnsentLocalEdit = true
+                }
+                return
+            }
+        }
+
         let nodeChanged = (nodeId != lastSyncedNodeId)
         if nodeChanged {
+            if isDockComposer && lastSyncedWasDockComposer && text.isEmpty && !string.isEmpty {
+                dropPendingEdits()
+                timedOutExpectedTexts.removeAll()
+                lastSyncedNodeId = nodeId
+                lastSyncedWasDockComposer = true
+                lastSyncedProgramText = ""
+                lastSyncedProgramCursor = clampedCursor
+                lastSyncedProgramDecor = decor
+                lastSyncedProgramGhost = ghost
+                needsProgramResync = false
+                isSyncingFromProgram = true
+                activeDecor = decor
+                ghostText = ghost
+                applyDefaultTypingAttributes()
+                isSyncingFromProgram = false
+                onContentHeightChanged?()
+                hasUnsentLocalEdit = true
+                return
+            }
             dropPendingEdits()
+            timedOutExpectedTexts.removeAll()
         }
         let previousProgramText = lastSyncedProgramText
         let decorChanged = (decor != lastSyncedProgramDecor)
@@ -505,6 +591,7 @@ final class TspEditorTextView: NSTextView {
             && pendingLocalExpectedTexts.last != ""
         if programClearedEditor {
             dropPendingEdits()
+            timedOutExpectedTexts.removeAll()
         }
         let programChanged = nodeChanged
             || programTextChanged
@@ -525,12 +612,14 @@ final class TspEditorTextView: NSTextView {
                 // Any retries queued after this echo were sent against an older base `len` and
                 // will be rejected by omp; clear them and re-diff from `text` if local is ahead.
                 pendingLocalExpectedTexts.removeAll()
+                timedOutExpectedTexts.removeAll()
                 pendingEditRetries = 0
                 if string != text {
                     hasUnsentLocalEdit = true
                 }
                 if hasUnackedEdits {
                     lastSyncedNodeId = nodeId
+                    lastSyncedWasDockComposer = isDockComposer
                     lastSyncedProgramText = text
                     lastSyncedProgramCursor = clampedCursor
                     lastSyncedProgramDecor = decor
@@ -540,11 +629,27 @@ final class TspEditorTextView: NSTextView {
             } else if !nodeChanged && !programTextChanged {
                 return
             }
+        } else if !nodeChanged && !programClearedEditor && string != text && timedOutExpectedTexts.contains(text) {
+            // Remote omp finally echoed an earlier edit whose retry window expired while loading;
+            // adopt it as the new base and re-diff the remaining local typing instead of wiping it.
+            timedOutExpectedTexts.remove(text)
+            lastSyncedNodeId = nodeId
+            lastSyncedWasDockComposer = isDockComposer
+            lastSyncedProgramText = text
+            lastSyncedProgramCursor = clampedCursor
+            lastSyncedProgramDecor = decor
+            lastSyncedProgramGhost = ghost
+            hasUnsentLocalEdit = true
+            return
         }
 
+        if string == text {
+            timedOutExpectedTexts.removeAll()
+        }
         let wasNeedsProgramResync = needsProgramResync
         needsProgramResync = false
         lastSyncedNodeId = nodeId
+        lastSyncedWasDockComposer = isDockComposer
         lastSyncedProgramText = text
         lastSyncedProgramCursor = clampedCursor
         lastSyncedProgramDecor = decor
@@ -999,7 +1104,7 @@ final class TspEditorTextView: NSTextView {
             self?.pendingEditTimedOut()
         }
         pendingEditTimeout = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.pendingEditTimeoutSeconds, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + pendingEditTimeoutSeconds, execute: work)
     }
 
     /// No echo for the in-flight edit: omp may have dropped it. Resend everything since the last
@@ -1008,6 +1113,7 @@ final class TspEditorTextView: NSTextView {
         pendingEditTimeout = nil
         guard !pendingLocalExpectedTexts.isEmpty else { return }
         guard pendingEditRetries < Self.maxPendingEditRetries else {
+            timedOutExpectedTexts.formUnion(pendingLocalExpectedTexts)
             dropPendingEdits()
             sendUnsentEditOrRunActions()
             return

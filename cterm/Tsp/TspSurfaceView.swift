@@ -69,7 +69,14 @@ final class TspSurfaceView: NSView {
     /// Eventless folds, the todo popover and the floating toast (`TspSurfaceView+Agent`).
     let agentUi = TspAgentUiState()
     var blobImageCache: [String: NSImage] = [:]
+    private struct RenderedSurfaceIdentity {
+        let id: String
+        let incarnation: UInt64
+        let role: String?
+        let drawsInline: Bool
+    }
     private weak var lastRenderedSurface: TspSurface?
+    private var lastRenderedSurfaceIdentity: RenderedSurfaceIdentity?
     var lastDockSubtreeVersion: UInt64 = 0
     var lastDockBlobVersion: UInt64 = 0
     var lastRenderedFoldVersion: UInt64 = 0
@@ -1957,7 +1964,8 @@ final class TspSurfaceView: NSView {
             cursorUtf16: cursorUtf16,
             decor: decor,
             ghost: ghost,
-            holdKeys: Self.filteredHoldKeys(holdKeys, strippingSpace: ownsNativeDictation)
+            holdKeys: Self.filteredHoldKeys(holdKeys, strippingSpace: ownsNativeDictation),
+            isDockComposer: true
         )
         if nativeDictationState.isActive && activeNativeDictationTarget() == nil {
             onNativeDictationTargetLost?()
@@ -1993,6 +2001,7 @@ final class TspSurfaceView: NSView {
                 onNativeDictationTargetLost?()
             }
             lastRenderedSurface = nil
+            lastRenderedSurfaceIdentity = nil
             findDidRender(mainChanged: true)
             lastRenderedComposerCwd = nil
             lastRenderedComposerSessionName = nil
@@ -2023,10 +2032,32 @@ final class TspSurfaceView: NSView {
         for sync in docLiveDraftSyncByNodeId.values { sync() }
         let doc = surface.document
         let sans = surface.font == "sans"
+        let previousSurfaceIdentity = lastRenderedSurfaceIdentity
         let surfaceChanged = lastRenderedSurface !== surface
 
         if surfaceChanged {
+            let sameSurfaceInstanceResync = previousSurfaceIdentity != nil
+                && previousSurfaceIdentity?.id == surface.id
+                && previousSurfaceIdentity?.incarnation == surface.incarnation
+                && previousSurfaceIdentity?.drawsInline == true
+                && surface.drawsInline
+            let sameOmpSessionReload = previousSurfaceIdentity != nil
+                && previousSurfaceIdentity?.drawsInline == true
+                && surface.drawsInline
+                && previousSurfaceIdentity?.role == "omp.session"
+                && surface.role == "omp.session"
+            let preserveDockDraft = (sameSurfaceInstanceResync || sameOmpSessionReload)
+                && lastMountedDockEditorId != nil
+                && nativeEditorView.activeNodeId == lastMountedDockEditorId
+                && !nativeEditorView.string.isEmpty
+
             lastRenderedSurface = surface
+            lastRenderedSurfaceIdentity = RenderedSurfaceIdentity(
+                id: surface.id,
+                incarnation: surface.incarnation,
+                role: surface.role,
+                drawsInline: surface.drawsInline
+            )
             dismissActiveOptionMenu()
             resetDocAndTreeState()
             mainItemOrder.removeAll()
@@ -2036,7 +2067,11 @@ final class TspSurfaceView: NSView {
             listViewCache.removeAll()
             layerOverlayLayouts.removeAll()
             agentUi.resetTrayState(preserveFocusCounter: false)
-            nativeEditorView.resetForNewSurface()
+            if preserveDockDraft {
+                nativeEditorView.prepareForSurfaceReload(sameSurface: sameSurfaceInstanceResync)
+            } else {
+                nativeEditorView.resetForNewSurface()
+            }
             mainStack.arrangedSubviews.forEach {
                 mainStack.removeArrangedSubview($0)
                 $0.removeFromSuperview()
