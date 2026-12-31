@@ -146,8 +146,15 @@ extension TspSurfaceView {
             well.layer?.backgroundColor = TspAskStyle.fill.cgColor
             well.layer?.cornerRadius = 8
             return well
+        case "omp.ask.card.body":
+            if askVisibleChildren(node, doc: doc).contains(where: { $0.role == "omp.swipe.deck" }) {
+                return buildSwipeCardBody(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+            }
+            return nil
         case "omp.swipe.deck":
             return buildSwipeDeck(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+        case "omp.swipe.done.keys":
+            return askEmpty()
         case "omp.swipe.pips":
             return buildSwipePips(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
         case "omp.swipe.buttons":
@@ -185,7 +192,9 @@ extension TspSurfaceView {
         case "omp.ask.notice": return (12.5, .regular, TspPalette.muted, true)
         case "omp.ask.summary": return (12.5, .regular, TspPalette.fg, false)
         case "omp.ask.skip": return (12.5, .medium, TspPalette.fg, true)
-        case "omp.swipe.title": return (13.5, .semibold, TspPalette.fg, true)
+        case "omp.swipe.title": return (13.5, .bold, TspPalette.fg, true)
+        case "omp.swipe.done.title": return (13, .regular, TspPalette.fg, true)
+        case "omp.swipe.done.tally": return (12.5, .medium, TspPalette.fg, true)
         default: return nil
         }
     }
@@ -985,16 +994,6 @@ extension TspSurfaceView {
         }
 
         var isPrimary: Bool { self == .yes || self == .no }
-
-        var symbolName: String {
-            switch self {
-            case .yes: return "checkmark"
-            case .no: return "xmark"
-            case .skip: return "forward.end"
-            case .note: return "pencil"
-            case .undo: return "arrow.uturn.backward"
-            }
-        }
     }
 
     private func isSwipeNodeDisabled(_ node: TspNode) -> Bool {
@@ -1002,8 +1001,74 @@ extension TspSurfaceView {
         return disabled?.boolValue == true || disabled?.stringValue != nil
     }
 
-    /// The `<booldeck>` stack: compact, left-aligned card matching normal ask questions; the card
-    /// under it, leaving cards and the stamps only matter mid-drag, which cterm leaves to the buttons and keys.
+    /// True when `node` is a progress-pip container (`omp.swipe.pips` directly, or omp's unroled
+    /// `col { row { text(role: "omp.swipe.pips")... } }` wrapper).
+    private func isSwipePipsContainer(_ node: TspNode, in doc: TspDocument) -> Bool {
+        if node.role == "omp.swipe.pips" { return true }
+        if node.kind == "row" {
+            let kids = askVisibleChildren(node, doc: doc)
+            return !kids.isEmpty && kids.allSatisfy { $0.role == "omp.swipe.pips" }
+        }
+        if node.kind == "col" {
+            let kids = askVisibleChildren(node, doc: doc)
+            return kids.count == 1 && isSwipePipsContainer(kids[0], in: doc)
+        }
+        return false
+    }
+
+    private func swipePipNodes(in node: TspNode, doc: TspDocument) -> [TspNode] {
+        if node.kind == "text" && node.role == "omp.swipe.pips" { return [node] }
+        if node.kind == "col" {
+            let kids = askVisibleChildren(node, doc: doc)
+            if kids.count == 1 { return swipePipNodes(in: kids[0], doc: doc) }
+        }
+        return askVisibleChildren(node, doc: doc)
+    }
+
+    /// The `<booldeck>` body: title (`omp.ask.intro`), then the current question right below it
+    /// (or the plain done summary with a top margin), then the answer controls, then the progress
+    /// dots grouped on the left after the answers.
+    private func buildSwipeCardBody(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        let children = askVisibleChildren(node, doc: doc)
+        let pipsNodes = children.filter { isSwipePipsContainer($0, in: doc) }
+        let nonPips = children.filter { !isSwipePipsContainer($0, in: doc) }
+
+        var ordered: [TspNode] = []
+        var insertedPips = false
+        for child in nonPips {
+            ordered.append(child)
+            if child.role == "omp.swipe.buttons" && !insertedPips {
+                ordered.append(contentsOf: pipsNodes)
+                insertedPips = true
+            }
+        }
+        if !insertedPips {
+            ordered.append(contentsOf: pipsNodes)
+        }
+
+        let isDone = nonPips.first(where: { $0.role == "omp.swipe.deck" })
+            .map { deck in askVisibleChildren(deck, doc: doc).contains { $0.role == "omp.swipe.done" } } ?? false
+
+        let stack = askVerticalStack(spacing: 8)
+        for child in ordered {
+            let view: NSView
+            if isSwipePipsContainer(child, in: doc) {
+                view = buildSwipePipsRow(child, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+            } else {
+                view = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
+            }
+            askAppend(view, node: child, to: stack)
+            if child.role == "omp.ask.intro" {
+                stack.setCustomSpacing(isDone ? 10 : 2, after: view)
+            } else if child.role == "omp.swipe.buttons" {
+                stack.setCustomSpacing(6, after: view)
+            }
+        }
+        return stack
+    }
+
+    /// The `<booldeck>` stack: compact, left-aligned question or done summary with no extra bubble;
+    /// the card under it, leaving cards and the stamps only matter mid-drag, which cterm leaves to the buttons and keys.
     func buildSwipeDeck(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
         let shown = askVisibleChildren(node, doc: doc).filter {
             $0.role == "omp.swipe.card" || $0.role == "omp.swipe.done"
@@ -1017,37 +1082,35 @@ extension TspSurfaceView {
             stack.addArrangedSubview(face)
             face.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
-        return askPadded(stack, NSEdgeInsets(top: 0, left: 0, bottom: 2, right: 0))
+        return stack
     }
 
     private func buildSwipeDone(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
-        let content = askChildStack(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 4)
-        let card = askPadded(content, NSEdgeInsets(top: 8, left: 10, bottom: 9, right: 10))
-        card.wantsLayer = true
-        card.layer?.masksToBounds = true
-        card.layer?.cornerRadius = 10
-        card.layer?.backgroundColor = TspAskStyle.raised.cgColor
-        card.layer?.borderWidth = 1
-        card.layer?.borderColor = TspAskStyle.hairline.cgColor
-        return card
+        askChildStack(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 4)
     }
 
-    /// The progress dots under a `<booldeck>`: either a single text run or a row of clickable pips,
-    /// kept compact and left-aligned so Auto Layout never stretches the first dot across the row.
+    /// One progress pip (`text`) or a container of clickable pips, kept compact and left-aligned so
+    /// Auto Layout never stretches the first dot across the row.
     private func buildSwipePips(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
         if node.kind == "text" {
-            let label = askLabel(node, doc: doc, sans: sans, size: 10, weight: .regular, color: TspPalette.dim, wraps: false)
-            return askLeading(label)
+            let label = askLabel(node, doc: doc, sans: sans, size: 11, weight: .regular, color: TspPalette.dim, wraps: false)
+            label.setContentHuggingPriority(.required, for: .horizontal)
+            label.setContentCompressionResistancePriority(.required, for: .horizontal)
+            return label
         }
-        let children = askVisibleChildren(node, doc: doc)
-        guard !children.isEmpty else { return askEmpty() }
+        return buildSwipePipsRow(node, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+    }
+
+    private func buildSwipePipsRow(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
+        let pipNodes = swipePipNodes(in: node, doc: doc)
+        guard !pipNodes.isEmpty else { return askEmpty() }
         let row = NSStackView()
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = max(gapPoints(node.props["gap"]?.stringValue), 5)
+        row.spacing = 6
         row.setHuggingPriority(.required, for: .horizontal)
-        for child in children {
+        for child in pipNodes {
             let view = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
             view.setContentHuggingPriority(.required, for: .horizontal)
             view.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -1057,7 +1120,7 @@ extension TspSurfaceView {
     }
 
     private func buildSwipeCard(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
-        let column = askVerticalStack(spacing: 0)
+        let column = askVerticalStack(spacing: 6)
         for child in askVisibleChildren(node, doc: doc) where child.role != "omp.swipe.stamp" {
             let view: NSView
             if child.role == "omp.swipe.media" {
@@ -1066,27 +1129,19 @@ extension TspSurfaceView {
                     NSEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
                 )
                 media.wantsLayer = true
+                media.layer?.masksToBounds = true
+                media.layer?.cornerRadius = 8
                 media.layer?.backgroundColor = NSColor(srgbRed: 0.086, green: 0.09, blue: 0.106, alpha: 1).cgColor
                 view = media
             } else if child.role == "omp.swipe.copy" {
-                view = askPadded(
-                    askChildStack(child, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 4),
-                    NSEdgeInsets(top: 8, left: 10, bottom: 9, right: 10)
-                )
+                view = askChildStack(child, doc: doc, surface: surface, sans: sans, nowMs: nowMs, spacing: 3)
             } else {
                 view = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
             }
             column.addArrangedSubview(view)
             view.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
         }
-        let card = askPadded(column, NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0))
-        card.wantsLayer = true
-        card.layer?.masksToBounds = true
-        card.layer?.cornerRadius = 10
-        card.layer?.backgroundColor = TspAskStyle.raised.cgColor
-        card.layer?.borderWidth = 1
-        card.layer?.borderColor = TspAskStyle.hairline.cgColor
-        return card
+        return column
     }
 
     /// The deck's controls: primary verdict options stacked vertically on separate lines (`yes →`
@@ -1171,6 +1226,16 @@ extension TspSurfaceView {
         return parsed
     }
 
+    /// Leading shortcut glyph for ask footer actions (`Cancel` → `esc`, `Submit` → `↵`).
+    func askActionShortcut(_ node: TspNode, doc: TspDocument) -> String? {
+        guard node.parentId.flatMap({ doc.node($0) })?.role == "omp.actions",
+              isInsideAsk(node, in: doc) else { return nil }
+        let clickAction = node.props["actions"]?["click"]?.stringValue
+        if node.id.hasSuffix("/cancel") || clickAction == "cancel" { return "esc" }
+        if node.id.hasSuffix("/submit") || clickAction == "submit" { return "↵" }
+        return nil
+    }
+
     // MARK: Buttons
 
     /// Whether `node` sits in a sheet (overlay panel, the ask docked or inline) where a button says
@@ -1193,6 +1258,7 @@ extension TspSurfaceView {
     func buildOmpButtonPlate(
         label: NSAttributedString?,
         icon: String?,
+        leadingKey: String? = nil,
         trailing: [NSView],
         node: TspNode,
         doc: TspDocument,
@@ -1257,18 +1323,36 @@ extension TspSurfaceView {
         row.spacing = 6
         row.setHuggingPriority(isDeckPrimary ? .defaultLow : .required, for: .horizontal)
         let fontSize: CGFloat = isDeckPrimary ? 12.5 : (isDeckSecondary ? 11.5 : (isSmall ? 12 : 13))
-        let resolvedSymbol: String? = deckKind?.symbolName
-            ?? (!isPill ? icon.flatMap { TspPalette.symbolName(forIcon: $0) } : nil)
-        if let symbol = resolvedSymbol,
-           let image = NSImage(systemSymbolName: symbol, accessibilityDescription: icon ?? symbol) {
-            let weight: NSFont.Weight = isDeckPrimary ? .semibold : .medium
-            let view = TspAlignedIconView(image: image.withSymbolConfiguration(.init(pointSize: fontSize - 1, weight: weight)) ?? image)
-            view.verticalNudge = 0
-            view.translatesAutoresizingMaskIntoConstraints = false
-            view.contentTintColor = iconTint ?? ink
-            view.setContentHuggingPriority(.required, for: .horizontal)
-            view.setContentCompressionResistancePriority(.required, for: .horizontal)
-            row.addArrangedSubview(view)
+        if let leadingKey, !leadingKey.isEmpty {
+            let keyColor = iconTint ?? (isPrimary ? TspAskStyle.primaryInk.withAlphaComponent(0.6) : TspPalette.muted)
+            let keyField = makeLabel(
+                NSAttributedString(string: leadingKey, attributes: [
+                    .font: TspPalette.monoFont(size: fontSize - 0.5, weight: isDeckPrimary ? .semibold : .medium),
+                    .foregroundColor: keyColor,
+                ]),
+                selectable: false,
+                wraps: false
+            )
+            keyField.setContentHuggingPriority(.required, for: .horizontal)
+            keyField.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let keyWrap = TspLabelAlignment.inkCenteredWrapper(for: keyField)
+            keyWrap.setContentHuggingPriority(.required, for: .horizontal)
+            keyWrap.setContentCompressionResistancePriority(.required, for: .horizontal)
+            row.addArrangedSubview(keyWrap)
+        } else {
+            let resolvedSymbol: String? = !isPill && !isDeckChoice
+                ? icon.flatMap { TspPalette.symbolName(forIcon: $0) }
+                : nil
+            if let symbol = resolvedSymbol,
+               let image = NSImage(systemSymbolName: symbol, accessibilityDescription: icon ?? symbol) {
+                let view = TspAlignedIconView(image: image.withSymbolConfiguration(.init(pointSize: fontSize - 1, weight: .medium)) ?? image)
+                view.verticalNudge = 0
+                view.translatesAutoresizingMaskIntoConstraints = false
+                view.contentTintColor = iconTint ?? ink
+                view.setContentHuggingPriority(.required, for: .horizontal)
+                view.setContentCompressionResistancePriority(.required, for: .horizontal)
+                row.addArrangedSubview(view)
+            }
         }
         if let label, label.length > 0 {
             let restyled = askReweighted(label, sans: sans, size: fontSize, weight: .medium)

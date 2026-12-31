@@ -880,11 +880,11 @@ final class UiSnapshotTests: XCTestCase {
         let undoBtn = try XCTUnwrap(find("tsp:t.buttons/undo", in: view))
         let noteBtn = try XCTUnwrap(find("tsp:t.buttons/note", in: view))
         let skipBtn = try XCTUnwrap(find("tsp:t.buttons/skip", in: view))
-        XCTAssertEqual(texts(in: noBtn), ["Keep", "←"])
-        XCTAssertEqual(texts(in: yesBtn), ["Remove", "→"])
-        XCTAssertEqual(texts(in: undoBtn), ["Back", "↓"])
-        XCTAssertEqual(texts(in: noteBtn), ["Note", "↑"])
-        XCTAssertEqual(texts(in: skipBtn), ["Skip", "s"])
+        XCTAssertEqual(texts(in: noBtn), ["←", "Keep"])
+        XCTAssertEqual(texts(in: yesBtn), ["→", "Remove"])
+        XCTAssertEqual(texts(in: undoBtn), ["↓", "Back"])
+        XCTAssertEqual(texts(in: noteBtn), ["↑", "Note"])
+        XCTAssertEqual(texts(in: skipBtn), ["s", "Skip"])
         let noFrame = noBtn.convert(noBtn.bounds, to: view)
         let yesFrame = yesBtn.convert(yesBtn.bounds, to: view)
         let undoFrame = undoBtn.convert(undoBtn.bounds, to: view)
@@ -900,9 +900,10 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertNotNil(find("tsp:ask.esc.cancel", in: view), "ask card header shows esc Cancel hint")
     }
 
-    /// Reproduces `<booldeck yes="Do" no="Skip">` with a row of clickable progress pips:
-    /// pips stay grouped and centered (never stretched to the right edge), and the omit button
-    /// disambiguates to "Pass" so there are never two identical "Skip" buttons.
+    /// Reproduces real omp's `<booldeck yes="Fix" no="Skip">` wire tree:
+    /// small intro title, bold current question directly below with no bubble, answer buttons,
+    /// and omp's nested `col { row { text(role: "omp.swipe.pips")... } }` dots grouped on the left
+    /// below the answers; omit button disambiguates to "Pass".
     func testSnapshotTspSwipeDeckSkipDisambiguationAndCenteredPips() throws {
         let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
@@ -911,26 +912,37 @@ final class UiSnapshotTests: XCTestCase {
         f;{"sf":"s:deck2","s":1,"ops":[
           ["add","main","s:deck2",null,{"id":"main","k":"col"}],
           ["add","t","main",null,{"id":"t","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
-            {"id":"t.body","k":"col","p":{"role":"omp.ask.card.body","gap":"md"},"c":[
+            {"id":"t.body","k":"col","p":{"role":"omp.ask.card.body","gap":"lg"},"c":[
+              {"id":"t.intro","k":"col","p":{"role":"omp.ask.intro","gap":"md"},"c":[
+                {"id":"t.intro/0","k":"text","p":{"role":"omp.ask.text","wrap":"word","text":"Fix the clipboard bug?"}}
+              ]},
               {"id":"t.deck","k":"col","p":{"role":"omp.swipe.deck"},"c":[
                 {"id":"t.deck/0","k":"col","p":{"role":"omp.swipe.card"},"c":[
                   {"id":"t.deck/0/c","k":"col","p":{"role":"omp.swipe.copy","gap":"xs"},"c":[
-                    {"id":"t.deck/0/t","k":"text","p":{"role":"omp.swipe.title","wrap":"word","text":"Update AGENTS.md with the proposed gates?"}}
+                    {"id":"t.deck/0/t","k":"text","p":{"role":"omp.swipe.title","wrap":"word","spans":[{"t":"Add a regression test in "},{"t":"MuxTests","s":"code"},{"t":" for the read path"}]}}
                   ]}
                 ]}
               ]},
-              {"id":"t.pips","k":"row","p":{"role":"omp.swipe.pips","gap":"xs"},"c":[
-                {"id":"t.pips/0","k":"text","p":{"spans":[{"t":"●","s":"fg"}],"actions":{"click":"jump:0"}}},
-                {"id":"t.pips/1","k":"text","p":{"spans":[{"t":"●","s":"muted"}],"actions":{"click":"jump:1"}}},
-                {"id":"t.pips/2","k":"text","p":{"spans":[{"t":"●","s":"muted"}],"actions":{"click":"jump:2"}}}
+              {"id":"t.pips","k":"col","p":{"align":"center"},"c":[
+                {"id":"t.pips/row","k":"row","p":{"align":"center","gap":"sm"},"c":[
+                  {"id":"t.pips/0","k":"text","p":{"role":"omp.swipe.pips","spans":[{"t":"●","s":"success"}],"actions":{"click":"jump:0"}}},
+                  {"id":"t.pips/1","k":"text","p":{"role":"omp.swipe.pips","spans":[{"t":"●","s":"success"}],"actions":{"click":"jump:1"}}},
+                  {"id":"t.pips/2","k":"text","p":{"role":"omp.swipe.pips","spans":[{"t":"●","s":"accent"}]}},
+                  {"id":"t.pips/3","k":"text","p":{"role":"omp.swipe.pips","spans":[{"t":"●","s":"dim"}],"actions":{"click":"jump:3"}}}
+                ]}
               ]},
               {"id":"t.buttons","k":"row","p":{"role":"omp.swipe.buttons","align":"center","gap":"md"},"c":[
-                {"id":"t.buttons/undo","k":"button","p":{"label":"↺","tone":"warning","title":"Back  ↓","disabled":"This is the first card","actions":{"click":"undo"}}},
+                {"id":"t.buttons/undo","k":"button","p":{"label":"↺","tone":"warning","title":"Back  ↓","actions":{"click":"undo"}}},
                 {"id":"t.buttons/no","k":"button","p":{"label":"✕","tone":"error","title":"Skip  ←","actions":{"click":"no"}}},
                 {"id":"t.buttons/note","k":"button","p":{"label":"✎","tone":"accent","title":"Note  ↑","actions":{"click":"note"}}},
-                {"id":"t.buttons/yes","k":"button","p":{"label":"♥","tone":"success","title":"Do  →","actions":{"click":"yes"}}},
+                {"id":"t.buttons/yes","k":"button","p":{"label":"♥","tone":"success","title":"Fix  →","actions":{"click":"yes"}}},
                 {"id":"t.buttons/skip","k":"button","p":{"label":"","icon":"frame-next","tone":"info","title":"Skip  s","actions":{"click":"skip"}}}
               ]}
+            ]},
+            {"id":"t.actions","k":"row","p":{"role":"omp.actions","align":"center","gap":"sm"},"c":[
+              {"id":"t.actions/sp","k":"spacer","p":{"grow":1}},
+              {"id":"t.actions/cancel","k":"button","p":{"label":"Cancel","actions":{"click":"cancel"}}},
+              {"id":"t.actions/submit","k":"button","p":{"label":"Submit","tone":"accent","actions":{"click":"submit"}}}
             ]}
           ]}]
         ]}
@@ -951,23 +963,41 @@ final class UiSnapshotTests: XCTestCase {
         func texts(in root: NSView) -> [String] {
             ((root as? NSTextField).map { [$0.stringValue] } ?? []) + root.subviews.flatMap { texts(in: $0) }
         }
-        let pips = try (0..<3).map { try XCTUnwrap(find("tsp:t.pips/\($0)", in: view)) }
+        let pips = try (0..<4).map { try XCTUnwrap(find("tsp:t.pips/\($0)", in: view)) }
         let pipFrames = pips.map { $0.convert($0.bounds, to: view) }
         let spread = (pipFrames.map(\.maxX).max() ?? 0) - (pipFrames.map(\.minX).min() ?? 0)
-        XCTAssertLessThan(spread, 80, "progress pips stay grouped tightly together: \(pipFrames)")
+        XCTAssertLessThan(spread, 80, "all 4 progress pips stay grouped tightly together: \(pipFrames)")
         let firstPipMinX = pipFrames.map(\.minX).min() ?? 0
         XCTAssertLessThan(firstPipMinX, view.bounds.midX - 100, "progress pips align left")
+
+        let introView = try XCTUnwrap(find("tsp:t.intro/0", in: view))
+        let questionView = try XCTUnwrap(find("tsp:t.deck/0/t", in: view))
+        let introFrame = introView.convert(introView.bounds, to: view)
+        let questionFrame = questionView.convert(questionView.bounds, to: view)
+        let undoBtn = try XCTUnwrap(find("tsp:t.buttons/undo", in: view))
+        let undoFrame = undoBtn.convert(undoBtn.bounds, to: view)
+        if view.isFlipped {
+            XCTAssertLessThan(questionFrame.minY - introFrame.maxY, 8, "question sits right below title with no extra space")
+            XCTAssertGreaterThan(pipFrames[0].minY, undoFrame.maxY, "progress pips sit below the answers")
+        } else {
+            XCTAssertLessThan(introFrame.minY - questionFrame.maxY, 8, "question sits right below title with no extra space")
+            XCTAssertLessThan(pipFrames[0].maxY, undoFrame.minY, "progress pips sit below the answers")
+        }
 
         let noBtn = try XCTUnwrap(find("tsp:t.buttons/no", in: view))
         let yesBtn = try XCTUnwrap(find("tsp:t.buttons/yes", in: view))
         let skipBtn = try XCTUnwrap(find("tsp:t.buttons/skip", in: view))
-        XCTAssertEqual(texts(in: noBtn), ["Skip", "←"])
-        XCTAssertEqual(texts(in: yesBtn), ["Do", "→"])
-        XCTAssertEqual(texts(in: skipBtn), ["Pass", "s"], "omit button disambiguates when no is labeled Skip")
+        let cancelBtn = try XCTUnwrap(find("tsp:t.actions/cancel", in: view))
+        let submitBtn = try XCTUnwrap(find("tsp:t.actions/submit", in: view))
+        XCTAssertEqual(texts(in: noBtn), ["←", "Skip"])
+        XCTAssertEqual(texts(in: yesBtn), ["→", "Fix"])
+        XCTAssertEqual(texts(in: skipBtn), ["s", "Pass"], "omit button disambiguates when no is labeled Skip")
+        XCTAssertEqual(texts(in: cancelBtn), ["esc", "Cancel"])
+        XCTAssertEqual(texts(in: submitBtn), ["↵", "Submit"])
     }
 
-    /// Done screen (`omp.swipe.done`): hides dead card-action buttons and shows only enabled Back,
-    /// with centered progress pips and a card-styled summary.
+    /// Done screen (`omp.swipe.done`): plain text summary with margin below the title (no bubble),
+    /// only enabled Back button, and progress pips grouped on the left below Back.
     func testSnapshotTspSwipeDeckDoneScreen() throws {
         let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
@@ -976,27 +1006,40 @@ final class UiSnapshotTests: XCTestCase {
         f;{"sf":"s:deck3","s":1,"ops":[
           ["add","main","s:deck3",null,{"id":"main","k":"col"}],
           ["add","t","main",null,{"id":"t","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
-            {"id":"t.body","k":"col","p":{"role":"omp.ask.card.body","gap":"md"},"c":[
+            {"id":"t.body","k":"col","p":{"role":"omp.ask.card.body","gap":"lg"},"c":[
+              {"id":"t.intro","k":"col","p":{"role":"omp.ask.intro","gap":"md"},"c":[
+                {"id":"t.intro/0","k":"text","p":{"role":"omp.ask.text","wrap":"word","text":"Fix the clipboard bug?"}}
+              ]},
               {"id":"t.deck","k":"col","p":{"role":"omp.swipe.deck"},"c":[
-                {"id":"t.deck/done","k":"col","p":{"role":"omp.swipe.done","gap":"xs"},"c":[
-                  {"id":"t.deck/done/0","k":"text","p":{"role":"omp.swipe.title","text":"That's every card"}},
-                  {"id":"t.deck/done/1","k":"text","p":{"spans":[{"t":"3 Do","s":"success"}]}},
-                  {"id":"t.deck/done/2","k":"text","p":{"role":"omp.ask.text","text":"↵ sends your answers"}},
-                  {"id":"t.deck/done/3","k":"text","p":{"role":"omp.ask.text","text":"↺ or a dot goes back to a card"}}
+                {"id":"t.deck/done","k":"col","p":{"role":"omp.swipe.done","gap":"sm","align":"center"},"c":[
+                  {"id":"t.deck/done/0","k":"text","p":{"role":"omp.swipe.done.title","text":"That's every card"}},
+                  {"id":"t.deck/done/1","k":"text","p":{"role":"omp.swipe.done.tally","spans":[{"t":"4 Fix","s":"success"}]}},
+                  {"id":"t.deck/done/keys","k":"col","p":{"role":"omp.swipe.done.keys","align":"center"},"c":[
+                    {"id":"t.deck/done/2","k":"text","p":{"role":"omp.ask.text","spans":[{"t":"↵ sends your answers","s":"muted"}]}},
+                    {"id":"t.deck/done/3","k":"text","p":{"role":"omp.ask.text","spans":[{"t":"↺ or a dot goes back to a card","s":"muted"}]}}
+                  ]}
                 ]}
               ]},
-              {"id":"t.pips","k":"row","p":{"role":"omp.swipe.pips","gap":"xs"},"c":[
-                {"id":"t.pips/0","k":"text","p":{"spans":[{"t":"●","s":"success"}],"actions":{"click":"jump:0"}}},
-                {"id":"t.pips/1","k":"text","p":{"spans":[{"t":"●","s":"success"}],"actions":{"click":"jump:1"}}},
-                {"id":"t.pips/2","k":"text","p":{"spans":[{"t":"●","s":"success"}],"actions":{"click":"jump:2"}}}
+              {"id":"t.pips","k":"col","p":{"align":"center"},"c":[
+                {"id":"t.pips/row","k":"row","p":{"align":"center","gap":"sm"},"c":[
+                  {"id":"t.pips/0","k":"text","p":{"role":"omp.swipe.pips","spans":[{"t":"●","s":"success"}],"actions":{"click":"jump:0"}}},
+                  {"id":"t.pips/1","k":"text","p":{"role":"omp.swipe.pips","spans":[{"t":"●","s":"success"}],"actions":{"click":"jump:1"}}},
+                  {"id":"t.pips/2","k":"text","p":{"role":"omp.swipe.pips","spans":[{"t":"●","s":"success"}],"actions":{"click":"jump:2"}}},
+                  {"id":"t.pips/3","k":"text","p":{"role":"omp.swipe.pips","spans":[{"t":"●","s":"success"}],"actions":{"click":"jump:3"}}}
+                ]}
               ]},
               {"id":"t.buttons","k":"row","p":{"role":"omp.swipe.buttons","align":"center","gap":"md"},"c":[
                 {"id":"t.buttons/undo","k":"button","p":{"label":"↺","tone":"warning","title":"Back  ↓","actions":{"click":"undo"}}},
-                {"id":"t.buttons/no","k":"button","p":{"label":"✕","tone":"error","title":"No  ←","disabled":"No cards left","actions":{"click":"no"}}},
+                {"id":"t.buttons/no","k":"button","p":{"label":"✕","tone":"error","title":"Skip  ←","disabled":"No cards left","actions":{"click":"no"}}},
                 {"id":"t.buttons/note","k":"button","p":{"label":"✎","tone":"accent","title":"Note  ↑","disabled":"No cards left","actions":{"click":"note"}}},
-                {"id":"t.buttons/yes","k":"button","p":{"label":"♥","tone":"success","title":"Yes  →","disabled":"No cards left","actions":{"click":"yes"}}},
+                {"id":"t.buttons/yes","k":"button","p":{"label":"♥","tone":"success","title":"Fix  →","disabled":"No cards left","actions":{"click":"yes"}}},
                 {"id":"t.buttons/skip","k":"button","p":{"label":"","icon":"frame-next","tone":"info","title":"Skip  s","disabled":"No cards left","actions":{"click":"skip"}}}
               ]}
+            ]},
+            {"id":"t.actions","k":"row","p":{"role":"omp.actions","align":"center","gap":"sm"},"c":[
+              {"id":"t.actions/sp","k":"spacer","p":{"grow":1}},
+              {"id":"t.actions/cancel","k":"button","p":{"label":"Cancel","actions":{"click":"cancel"}}},
+              {"id":"t.actions/submit","k":"button","p":{"label":"Submit","tone":"accent","actions":{"click":"submit"}}}
             ]}
           ]}]
         ]}
@@ -1014,11 +1057,35 @@ final class UiSnapshotTests: XCTestCase {
             for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
             return nil
         }
-        XCTAssertNotNil(find("tsp:t.buttons/undo", in: view), "Back stays available on done screen")
+        let introView = try XCTUnwrap(find("tsp:t.intro/0", in: view))
+        let doneTitleView = try XCTUnwrap(find("tsp:t.deck/done/0", in: view))
+        let introFrame = introView.convert(introView.bounds, to: view)
+        let doneTitleFrame = doneTitleView.convert(doneTitleView.bounds, to: view)
+        let titleGap = view.isFlipped ? (doneTitleFrame.minY - introFrame.maxY) : (introFrame.minY - doneTitleFrame.maxY)
+        XCTAssertGreaterThanOrEqual(titleGap, 8, "done text keeps margin below the intro title")
+
+        let undoBtn = try XCTUnwrap(find("tsp:t.buttons/undo", in: view))
+        let undoFrame = undoBtn.convert(undoBtn.bounds, to: view)
+        let pips = try (0..<4).map { try XCTUnwrap(find("tsp:t.pips/\($0)", in: view)) }
+        let pipFrames = pips.map { $0.convert($0.bounds, to: view) }
+        let spread = (pipFrames.map(\.maxX).max() ?? 0) - (pipFrames.map(\.minX).min() ?? 0)
+        XCTAssertLessThan(spread, 80, "all 4 progress pips stay grouped tightly together on done screen: \(pipFrames)")
+        if view.isFlipped {
+            XCTAssertGreaterThan(pipFrames[0].minY, undoFrame.maxY, "progress pips sit below Back on done screen")
+        } else {
+            XCTAssertLessThan(pipFrames[0].maxY, undoFrame.minY, "progress pips sit below Back on done screen")
+        }
+
         XCTAssertNil(find("tsp:t.buttons/yes", in: view), "disabled card actions are hidden on done screen")
         XCTAssertNil(find("tsp:t.buttons/no", in: view), "disabled card actions are hidden on done screen")
         XCTAssertNil(find("tsp:t.buttons/skip", in: view), "disabled card actions are hidden on done screen")
         XCTAssertNil(find("tsp:t.buttons/note", in: view), "disabled card actions are hidden on done screen")
+        func allTexts(in root: NSView) -> [String] {
+            ((root as? NSTextField).map { [$0.stringValue] } ?? []) + root.subviews.flatMap { allTexts(in: $0) }
+        }
+        let doneTexts = allTexts(in: view).joined(separator: " ")
+        XCTAssertFalse(doneTexts.contains("sends your answers"), "done instruction hints are hidden")
+        XCTAssertFalse(doneTexts.contains("goes back to a card"), "done instruction hints are hidden")
     }
 
     /// Inline normal question (`omp.ask.card` in `main`) disables the dock composer and shows `esc Cancel`.

@@ -4395,25 +4395,18 @@ extension TspSurfaceView {
     }
 
     func buildButton(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool) -> NSView {
-        // A card deck's button reads as its answer ("Remove") with its key, not omp's glyph.
+        // A card deck's button shows only its leading shortcut key and worded answer; ask footer
+        // Cancel/Submit also show their leading shortcut key (`esc` / `↵`).
         let choice = swipeChoice(node, doc: doc)
+        let leadingKey = choice?.key ?? askActionShortcut(node, doc: doc)
         let text = choice?.label ?? node.props["label"]?.stringValue ?? node.props["text"]?.stringValue
-        let icon = choice == nil ? node.props["icon"]?.stringValue : nil
+        let icon = (choice == nil && leadingKey == nil) ? node.props["icon"]?.stringValue : nil
         let label = (text?.isEmpty == false || icon == nil) ? (text ?? "Action") : nil
-        let keyHint = choice?.key.map {
-            makeLabel(
-                NSAttributedString(string: $0, attributes: [
-                    .font: TspPalette.bodyFont(sans: sans, size: 12),
-                    .foregroundColor: TspPalette.muted,
-                ]),
-                selectable: false,
-                wraps: false
-            )
-        }
         let plate = buildOmpButtonPlate(
             label: label.map { NSAttributedString(string: $0, attributes: [.font: TspPalette.bodyFont(sans: sans, size: 13)]) },
             icon: icon,
-            trailing: keyHint.map { [$0] } ?? [],
+            leadingKey: leadingKey,
+            trailing: [],
             node: node,
             doc: doc,
             sans: sans
