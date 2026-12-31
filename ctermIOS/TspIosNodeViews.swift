@@ -3013,7 +3013,7 @@ private struct TspIosDocView: View {
     let node: TspNode
     let surfaceID: String
     let session: TspSession
-    let widgetState: TspIosWidgetState
+    let widgetState: TspIosWidgetState?
 
     @State private var isEditing = false
     @State private var draftText = ""

@@ -2164,13 +2164,13 @@ struct TspIosFleetReceiptView: View {
         let headChildren = headNode?.children.compactMap { document.node($0) }.filter { !$0.isHidden } ?? []
 
         let name = headChildren.first { $0.role == "omp.fleet.receipt.name" }
-            .map { TspIosNodeView.plainText($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            .map { TspIosNodeView.plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
         let verb = headChildren.first { $0.role == "omp.fleet.receipt.verb" }
-            .map { TspIosNodeView.plainText($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            .map { TspIosNodeView.plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
         let rawMeta = headChildren.first { $0.role == "omp.fleet.receipt.meta" }
-            .map { TspIosNodeView.plainText($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            .map { TspIosNodeView.plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
         let meta = Self.filteredMeta(rawMeta)
-        let summary = lineNode.map { TspIosNodeView.plainText($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let summary = lineNode.map { TspIosNodeView.plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
         let hasSummary = !summary.isEmpty
 
         let status: String = {
@@ -2226,7 +2226,7 @@ struct TspIosFleetReceiptView: View {
                     }
                     Spacer(minLength: 6)
                     ForEach(buttons, id: \.id) { btn in
-                        let title = btn.props["label"]?.stringValue ?? btn.props["text"]?.stringValue ?? TspIosNodeView.plainText(btn)
+                        let title = btn.props["label"]?.stringValue ?? btn.props["text"]?.stringValue ?? TspIosNodeView.plainText(of: btn)
                         let act = btn.props["actions"]?["click"]?.stringValue ?? btn.props["act"]?.stringValue
                         let isPrimary = btn.props["variant"]?.stringValue == "primary"
                         if !title.isEmpty {
@@ -2272,8 +2272,8 @@ struct TspIosFleetSentView: View {
         let children = node.children.compactMap { document.node($0) }.filter { !$0.isHidden }
         let toNode = children.first { $0.role == "omp.fleet.sent.to" }
         let msgNode = children.first { $0.id != toNode?.id }
-        let toText = toNode.map { TspIosNodeView.plainText($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
-        let msgText = msgNode.map { TspIosNodeView.plainText($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let toText = toNode.map { TspIosNodeView.plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let msgText = msgNode.map { TspIosNodeView.plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
         HStack(alignment: .firstTextBaseline, spacing: 5) {
             if !toText.isEmpty {
                 Text(toText)
