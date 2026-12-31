@@ -46,6 +46,7 @@ const USAGE: &str = "usage: cterm-net [--state-dir DIR] <command>
   swarm kick <id>
   swarm leave [--forget-only]       revoke this node and reset locally; --forget-only skips revocation
   swarm set-serves <true|false>
+  swarm set-color <id> <0..15|auto>
   swarm watch                      stream verified status JSON lines on membership changes
   use-relay <url> <ca>             set this machine's relay and its root (base64url, from `relay ca`)
   relay serve --ip IP [--port P] [--dir DIR]
@@ -432,7 +433,7 @@ async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
             let label = args.get("label").ok_or_else(|| anyhow!("--label is required"))?.to_string();
             let key = state.node_key()?;
             let client = ControlClient::from_state(&state)?;
-            let rec = MemberRecord { id, label, role: Role::Member, serves: true };
+            let rec = MemberRecord { id, label, role: Role::Member, serves: true, color: None };
             match client
                 .commit_with_rebase(&state, Duration::from_secs(10), |cur| {
                     swarm::propose_add_member(cur, &key, rec.clone())
@@ -476,6 +477,37 @@ async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
             match client
                 .commit_with_rebase(&state, Duration::from_secs(10), |cur| {
                     swarm::propose_set_serves(cur, &key, self_id, serves)
+                })
+                .await
+            {
+                Ok(v) => println!("{}", swarm::status_json(&state, &v, false)?),
+                Err(ControlError::Revoked(msg)) => {
+                    eprintln!("cterm-net: {msg}");
+                    return Ok(ExitCode::from(2));
+                }
+                Err(err) => bail!("{err}"),
+            }
+        }
+        "set-color" => {
+            let target: EndpointId = args.pos(2, "member id")?.parse().context("member id")?;
+            let raw = args.pos(3, "0..15|auto")?;
+            let color = if raw.eq_ignore_ascii_case("auto")
+                || raw.eq_ignore_ascii_case("default")
+                || raw.eq_ignore_ascii_case("none")
+            {
+                None
+            } else {
+                let n: u8 = raw.parse().context("0..15|auto")?;
+                if n >= swarm::SERVER_COLOR_COUNT {
+                    bail!("color must be in 0..{} or 'auto'", swarm::SERVER_COLOR_COUNT);
+                }
+                Some(n)
+            };
+            let key = state.node_key()?;
+            let client = ControlClient::from_state(&state)?;
+            match client
+                .commit_with_rebase(&state, Duration::from_secs(10), |cur| {
+                    swarm::propose_set_color(cur, &key, target, color)
                 })
                 .await
             {

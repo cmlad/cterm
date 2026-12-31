@@ -16,12 +16,14 @@ nonisolated struct SwarmMember: Codable, Equatable, Sendable {
     let role: String
     let serves: Bool
     let addrs: [String]
+    let color: Int?
 }
 
 nonisolated struct SwarmServer: Codable, Equatable, Sendable {
     let id: String
     let name: String
     let addrs: [String]
+    let color: Int?
 }
 
 nonisolated struct SwarmStatus: Codable, Equatable, Sendable {
@@ -957,6 +959,21 @@ final class RemoteAccess {
         }
         applySwarmStatus(status)
         return status
+    }
+
+    func setMemberColor(id: String, color: Int?) async throws -> SwarmStatus {
+        try Self.requireNodeID(id)
+        let arg = color.map { String(TabBarPalette.normalizedTint($0)) } ?? "auto"
+        let output = try await net(["swarm", "set-color", id, arg])
+        guard let status = try? JSONDecoder().decode(SwarmStatus.self, from: Data(output.utf8)) else {
+            throw RemoteAccessError("Unexpected reply from cterm-net swarm set-color: \(output)")
+        }
+        applySwarmStatus(status)
+        return status
+    }
+
+    func memberColor(forPeerID id: String) -> Int? {
+        latestSwarmStatus?.members?.first(where: { $0.id == id })?.color
     }
 
     // MARK: - Swarm Peers

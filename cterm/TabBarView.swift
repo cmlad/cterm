@@ -56,10 +56,6 @@ final class TabBarView: NSView {
     var onMoveTab: ((Int, Int) -> Void)?
     var onDragUpdate: ((Int, NSPoint) -> Void)?
     var onDragEnd: ((Int, NSPoint, Bool) -> Void)?
-    /// Called when the user picks a new tint (`0..<64`) or resets to hostname default (`nil`) from the server context menu.
-    var onSelectServerTint: ((Int?) -> Void)?
-    /// True when the connected remote `cterm-mux` supports `serverColor` customization.
-    var canEditServerTint = false
     private var items: [Item] = []
     private var itemViews: [TabItemView] = []
     private var currentTabWidth: CGFloat = maxTabWidth
@@ -162,7 +158,7 @@ final class TabBarView: NSView {
     }
 
     override init(frame frameRect: NSRect) {
-        serverLabel = ServerBadgeLabel(labelWithString: "")
+        serverLabel = NSTextField(labelWithString: "")
         serverLabel.font = .boldSystemFont(ofSize: 12)
         serverLabel.textColor = .white
         serverLabel.lineBreakMode = .byClipping
@@ -282,56 +278,6 @@ final class TabBarView: NSView {
     func containsTab(atWindowPoint point: NSPoint) -> Bool {
         let local = convert(point, from: nil)
         return itemViews.contains { $0.frame.contains(local) }
-    }
-
-    override func menu(for event: NSEvent) -> NSMenu? {
-        guard let serverName, !serverName.isEmpty else { return super.menu(for: event) }
-        let local = convert(event.locationInWindow, from: nil)
-        guard local.x < tabsOriginX else { return super.menu(for: event) }
-        return makeServerColorMenu(serverName: serverName)
-    }
-
-    func makeServerColorMenu(serverName: String) -> NSMenu {
-        let menu = NSMenu(title: "Server Color")
-        menu.autoenablesItems = false
-
-        let header = NSMenuItem(title: "Server Color — \(serverName)", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
-
-        if canEditServerTint {
-            let gridItem = NSMenuItem()
-            let grid = ServerColorSwatchGridView(selectedTint: serverTint) { [weak self, weak menu] tint in
-                self?.onSelectServerTint?(tint)
-                menu?.cancelTracking()
-            }
-            gridItem.view = grid
-            menu.addItem(gridItem)
-
-            menu.addItem(.separator())
-
-            let reset = NSMenuItem(
-                title: "Reset to Default (Hostname)",
-                action: #selector(resetServerTintClicked),
-                keyEquivalent: ""
-            )
-            reset.target = self
-            menu.addItem(reset)
-        } else {
-            let hint = NSMenuItem(
-                title: "Update cterm-mux on \(serverName) to customize color",
-                action: nil,
-                keyEquivalent: ""
-            )
-            hint.isEnabled = false
-            menu.addItem(hint)
-        }
-
-        return menu
-    }
-
-    @objc private func resetServerTintClicked() {
-        onSelectServerTint?(nil)
     }
 
     private func applyShortcutHints() {
@@ -516,16 +462,35 @@ private final class NonInteractiveImageView: NSImageView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-private final class ServerBadgeLabel: NSTextField {
-    override func menu(for event: NSEvent) -> NSMenu? {
-        superview?.menu(for: event)
-    }
-}
-
 private final class ServerBadgeImageView: NSImageView {
     override var mouseDownCanMoveWindow: Bool { true }
-    override func menu(for event: NSEvent) -> NSMenu? {
-        superview?.menu(for: event)
+}
+
+/// Rounded 10×10 color swatch button shown inline after each hosting member's name in Remote Access.
+@MainActor
+final class MemberColorSwatchButton: NSButton {
+    static let size: CGFloat = 10
+
+    init(tint: Int) {
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.size, height: Self.size))
+        isBordered = false
+        title = ""
+        bezelStyle = .regularSquare
+        focusRingType = .none
+        wantsLayer = true
+        layer?.cornerRadius = 2.5
+        layer?.backgroundColor = TabBarPalette.swatchColor(tint: tint).cgColor
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.28).cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var isEnabled: Bool {
+        didSet { alphaValue = isEnabled ? 1.0 : 0.45 }
     }
 }
 
@@ -557,7 +522,7 @@ final class ServerColorSwatchGridView: NSView {
     }
 
     init(selectedTint: Int?, onSelect: @escaping (Int) -> Void) {
-        self.selectedTint = selectedTint.map(MuxServerColor.normalizedTint)
+        self.selectedTint = selectedTint.map(TabBarPalette.normalizedTint)
         self.onSelect = onSelect
         super.init(frame: NSRect(origin: .zero, size: Self.intrinsicSize))
     }
@@ -640,16 +605,29 @@ final class ServerColorSwatchGridView: NSView {
     }
 }
 
-/// Title-bar colors. Remote-server windows are tinted so they are recognizable at a glance; each
-/// server owns its tint (defaulting to a 64-hue OKLCH hash of its hostname). A `nil` tint is the
-/// neutral local palette.
+/// Title-bar colors. Remote-server windows are tinted so they are recognizable at a glance; swarm
+/// peers use their color from `cterm-net` (configured in Remote Access), falling back to a 16-hue
+/// OKLCH hash of the host name. A `nil` tint is the neutral local palette.
 @MainActor
 enum TabBarPalette {
-    static let tintCount = MuxServerColor.tintCount
+    static let tintCount = 16
 
-    /// Stable across launches (64-bit FNV-1a over lowercased UTF-8).
+    static func normalizedTint(_ raw: Int) -> Int {
+        ((raw % tintCount) + tintCount) % tintCount
+    }
+
+    /// Stable across launches (64-bit FNV-1a + MurmurHash3 fmix64 avalanche).
     static func tint(forHost host: String) -> Int {
-        MuxServerColor.defaultTint(forHost: host)
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in host.lowercased().utf8 {
+            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+        }
+        hash ^= hash >> 33
+        hash &*= 0xff51_afd7_ed55_8ccd
+        hash ^= hash >> 33
+        hash &*= 0xc4ce_b9fe_1a85_ec53
+        hash ^= hash >> 33
+        return Int(hash % UInt64(tintCount))
     }
 
     static func barBackground(tint: Int?) -> CGColor { color(.bar, tint) }
@@ -657,9 +635,9 @@ enum TabBarPalette {
     static func tabSeparator(tint: Int?) -> CGColor { color(.tabSeparator, tint) }
     static func contentSeparator(tint: Int?) -> CGColor { color(.contentSeparator, tint) }
 
-    /// Vivid swatch color for the 8×8 picker grid, matching the hue of `tint`.
+    /// Vivid swatch color for the 8×2 picker grid and Remote Access member rows, matching the hue of `tint`.
     static func swatchColor(tint: Int) -> NSColor {
-        swatches[MuxServerColor.normalizedTint(tint)]
+        swatches[normalizedTint(tint)]
     }
 
     private enum Role: Int { case bar, activeTab, tabSeparator, contentSeparator }
@@ -677,17 +655,17 @@ enum TabBarPalette {
     private static let swatchRed: (Int, Int, Int) = (0xd8, 0x34, 0x34)
 
     private static let tinted: [[CGColor]] = (0..<tintCount).map { tint in
-        let rotation = MuxServerColor.rotationRadians(forTint: tint)
+        let rotation = Double(tint) * 2.0 * .pi / Double(tintCount)
         return red.map { hueRotated($0, by: rotation).cgColor }
     }
 
     private static let swatches: [NSColor] = (0..<tintCount).map { tint in
-        hueRotated(swatchRed, by: MuxServerColor.rotationRadians(forTint: tint))
+        hueRotated(swatchRed, by: Double(tint) * 2.0 * .pi / Double(tintCount))
     }
 
     private static func color(_ role: Role, _ tint: Int?) -> CGColor {
         guard let tint else { return local[role.rawValue] }
-        return tinted[MuxServerColor.normalizedTint(tint)][role.rawValue]
+        return tinted[normalizedTint(tint)][role.rawValue]
     }
 
     private static func rgb(_ r: Int, _ g: Int, _ b: Int) -> CGColor {
@@ -696,17 +674,11 @@ enum TabBarPalette {
 
     /// Rotates an sRGB color's OKLCH hue, lowering chroma only as far as needed to stay inside sRGB.
     private static func hueRotated(_ srgb: (Int, Int, Int), by rotation: Double) -> NSColor {
-        let (l, a, b) = MuxServerColor.oklab(
-            fromLinear: (
-                MuxServerColor.srgbToLinear(srgb.0),
-                MuxServerColor.srgbToLinear(srgb.1),
-                MuxServerColor.srgbToLinear(srgb.2)
-            )
-        )
+        let (l, a, b) = oklab(fromLinear: (linear(srgb.0), linear(srgb.1), linear(srgb.2)))
         let chroma = (a * a + b * b).squareRoot()
         let hue = atan2(b, a) + rotation
         func atChroma(_ c: Double) -> (Double, Double, Double) {
-            MuxServerColor.linearRGB(fromOklab: (l, c * cos(hue), c * sin(hue)))
+            linearRGB(fromOklab: (l, c * cos(hue), c * sin(hue)))
         }
         func inGamut(_ rgb: (Double, Double, Double)) -> Bool {
             [rgb.0, rgb.1, rgb.2].allSatisfy { $0 >= -1e-6 && $0 <= 1 + 1e-6 }
@@ -720,11 +692,38 @@ enum TabBarPalette {
             }
             rgb = atChroma(low)
         }
-        return NSColor(
-            srgbRed: CGFloat(MuxServerColor.linearToSrgb(rgb.0)),
-            green: CGFloat(MuxServerColor.linearToSrgb(rgb.1)),
-            blue: CGFloat(MuxServerColor.linearToSrgb(rgb.2)),
-            alpha: 1.0
+        return NSColor(srgbRed: gamma(rgb.0), green: gamma(rgb.1), blue: gamma(rgb.2), alpha: 1.0)
+    }
+
+    private static func linear(_ component: Int) -> Double {
+        let c = Double(component) / 255.0
+        return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    private static func gamma(_ c: Double) -> CGFloat {
+        let c = min(max(c, 0), 1)
+        return CGFloat(c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055)
+    }
+
+    private static func oklab(fromLinear rgb: (Double, Double, Double)) -> (Double, Double, Double) {
+        let l = cbrt(0.4122214708 * rgb.0 + 0.5363325363 * rgb.1 + 0.0514459929 * rgb.2)
+        let m = cbrt(0.2119034982 * rgb.0 + 0.6806995451 * rgb.1 + 0.1073969566 * rgb.2)
+        let s = cbrt(0.0883024619 * rgb.0 + 0.2817188376 * rgb.1 + 0.6299787005 * rgb.2)
+        return (
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+        )
+    }
+
+    private static func linearRGB(fromOklab lab: (Double, Double, Double)) -> (Double, Double, Double) {
+        let l = pow(lab.0 + 0.3963377774 * lab.1 + 0.2158037573 * lab.2, 3)
+        let m = pow(lab.0 - 0.1055613458 * lab.1 - 0.0638541728 * lab.2, 3)
+        let s = pow(lab.0 - 0.0894841775 * lab.1 - 1.2914855480 * lab.2, 3)
+        return (
+            4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
         )
     }
 }

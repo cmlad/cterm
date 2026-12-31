@@ -3253,6 +3253,7 @@ mod tests {
                     label: format!("node-{i}"),
                     role: swarm::Role::Member,
                     serves: true,
+                    color: None,
                 },
             )
             .unwrap()
@@ -3284,6 +3285,7 @@ mod tests {
                     label: format!("node-{i}"),
                     role: swarm::Role::Member,
                     serves: true,
+                    color: None,
                 },
             )
             .unwrap()
@@ -3330,6 +3332,7 @@ mod tests {
                 label: "member".into(),
                 role: swarm::Role::Member,
                 serves: false,
+                color: None,
             }],
         ).unwrap();
         relay::init_swarm(&relay_dir, &swarm::serialize_log(&genesis.entries).unwrap()).unwrap();
@@ -3346,6 +3349,7 @@ mod tests {
             label: "new member".into(),
             role: swarm::Role::Member,
             serves: false,
+            color: None,
         }).unwrap().unwrap();
         for entry in [kick, later] {
             assert!(matches!(
@@ -3411,6 +3415,7 @@ mod tests {
                 label: "m2".into(),
                 role: swarm::Role::Admin,
                 serves: false,
+                color: None,
             }],
         )
         .unwrap();
@@ -3481,12 +3486,14 @@ mod tests {
                     label: "admin2".into(),
                     role: swarm::Role::Admin,
                     serves: false,
+                    color: None,
                 },
                 swarm::MemberRecord {
                     id: member.public(),
                     label: "member".into(),
                     role: swarm::Role::Member,
                     serves: false,
+                    color: None,
                 },
             ],
         )
@@ -3578,6 +3585,7 @@ mod tests {
                     label: format!("admin-{i}"),
                     role: swarm::Role::Admin,
                     serves: false,
+                    color: None,
                 })
                 .collect(),
         )
@@ -3741,6 +3749,7 @@ mod tests {
                     label: "node".into(),
                     role: swarm::Role::Admin,
                     serves: true,
+                    color: None,
                 },
             )
             .unwrap()
@@ -3846,6 +3855,7 @@ mod tests {
                 label: "before".into(),
                 role: swarm::Role::Admin,
                 serves: false,
+                color: None,
             },
         )
         .unwrap()
@@ -3907,6 +3917,7 @@ mod tests {
                 label: "after".into(),
                 role: swarm::Role::Admin,
                 serves: false,
+                color: None,
             },
         )
         .unwrap()
@@ -3948,6 +3959,7 @@ mod tests {
                 label: "admin2".into(),
                 role: swarm::Role::Admin,
                 serves: false,
+                color: None,
             }],
         )
         .unwrap();
@@ -4045,6 +4057,7 @@ mod tests {
                 label: "admin-b".into(),
                 role: swarm::Role::Admin,
                 serves: false,
+                color: None,
             }],
         )
         .unwrap();
@@ -4211,6 +4224,7 @@ mod tests {
                 label: "member".into(),
                 role: swarm::Role::Member,
                 serves: true,
+                color: None,
             }],
         )
         .unwrap();
@@ -4349,6 +4363,7 @@ mod tests {
                 label: "member".into(),
                 role: swarm::Role::Member,
                 serves: true,
+                color: None,
             }],
         )
         .unwrap();

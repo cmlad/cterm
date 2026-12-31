@@ -1244,20 +1244,88 @@ final class UiSnapshotTests: XCTestCase {
         )
         XCTAssertNil(pickedTint)
 
-        // Context menu structure for editable vs outdated servers.
-        let tabBar = TabBarView(frame: NSRect(x: 0, y: 0, width: 600, height: 28))
-        tabBar.serverName = "swarmbox"
-        tabBar.serverTint = 9
-        tabBar.canEditServerTint = true
-        let editableMenu = tabBar.makeServerColorMenu(serverName: "swarmbox")
-        XCTAssertEqual(editableMenu.items.count, 4)
-        XCTAssertTrue(editableMenu.items[1].view is ServerColorSwatchGridView)
-        XCTAssertEqual(editableMenu.items[3].title, "Reset to Default (Hostname)")
-
-        tabBar.canEditServerTint = false
-        let outdatedMenu = tabBar.makeServerColorMenu(serverName: "swarmbox")
-        XCTAssertEqual(outdatedMenu.items.count, 2)
-        XCTAssertTrue(outdatedMenu.items[1].title.contains("Update cterm-mux"))
+        // Preview of Remote Access member rows with clickable color swatches.
+        let cardWidth: CGFloat = 460
+        let rows: [(name: String, tag: String?, meta: String, tint: Int?)] = [
+            ("cmbp work", "(this Mac)", "Mac · hosting · a1b2-c3d4-e5f6-7890", 9),
+            ("swarmbox", nil, "Linux · hosting · 1122-3344-5566-7788", 14),
+            ("iPhone", nil, "Device · client · 99aa-bbcc-ddee-ff00", nil),
+        ]
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 0
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        for (idx, item) in rows.enumerated() {
+            if idx > 0 {
+                let div = NSView()
+                div.wantsLayer = true
+                div.layer?.backgroundColor = NSColor.separatorColor.cgColor
+                div.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    div.widthAnchor.constraint(equalToConstant: cardWidth),
+                    div.heightAnchor.constraint(equalToConstant: 1),
+                ])
+                stack.addArrangedSubview(div)
+            }
+            let row = NSView()
+            row.translatesAutoresizingMaskIntoConstraints = false
+            let nameLabel = NSTextField(labelWithString: item.name)
+            nameLabel.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+            var titleViews: [NSView] = [nameLabel]
+            if let tint = item.tint {
+                let swatch = MemberColorSwatchButton(tint: tint)
+                swatch.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    swatch.widthAnchor.constraint(equalToConstant: MemberColorSwatchButton.size),
+                    swatch.heightAnchor.constraint(equalToConstant: MemberColorSwatchButton.size),
+                ])
+                titleViews.append(swatch)
+            }
+            if let tag = item.tag {
+                let tagLabel = NSTextField(labelWithString: tag)
+                tagLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+                tagLabel.textColor = .secondaryLabelColor
+                titleViews.append(tagLabel)
+            }
+            let titleRow = NSStackView(views: titleViews)
+            titleRow.orientation = .horizontal
+            titleRow.alignment = .centerY
+            titleRow.spacing = 6
+            let metaLabel = NSTextField(labelWithString: item.meta)
+            metaLabel.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize - 1, weight: .regular)
+            metaLabel.textColor = .secondaryLabelColor
+            let leftCol = NSStackView(views: [titleRow, metaLabel])
+            leftCol.orientation = .vertical
+            leftCol.alignment = .leading
+            leftCol.spacing = 2
+            leftCol.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(leftCol)
+            NSLayoutConstraint.activate([
+                row.widthAnchor.constraint(equalToConstant: cardWidth),
+                leftCol.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 12),
+                leftCol.topAnchor.constraint(equalTo: row.topAnchor, constant: 10),
+                leftCol.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -10),
+                leftCol.trailingAnchor.constraint(lessThanOrEqualTo: row.trailingAnchor, constant: -12),
+            ])
+            stack.addArrangedSubview(row)
+        }
+        let card = NSView()
+        card.wantsLayer = true
+        card.layer?.backgroundColor = NSColor(srgbRed: 0.14, green: 0.14, blue: 0.15, alpha: 1).cgColor
+        card.layer?.cornerRadius = 8
+        card.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: card.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+        ])
+        card.layoutSubtreeIfNeeded()
+        let cardSize = card.fittingSize
+        card.frame = NSRect(origin: .zero, size: cardSize)
+        let cardWindow = makeOffscreenWindow(width: cardSize.width, height: cardSize.height, contentView: card)
+        try renderAndAudit(name: "mesh_member_color_rows", view: card, window: cardWindow)
     }
 
     func testSnapshotTabBarShortcutHints() throws {

@@ -743,6 +743,7 @@ async fn commit_and_mark(
         label: sanitize_label(label),
         role: Role::Admin,
         serves,
+        color: None,
     };
     let mut submitted_epoch: Option<u64> = None;
     let committed = match client

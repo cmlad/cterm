@@ -596,6 +596,7 @@ mod tests {
                 label: "peer".into(),
                 role: Role::Admin,
                 serves: true,
+                color: None,
             }],
         )
         .unwrap();

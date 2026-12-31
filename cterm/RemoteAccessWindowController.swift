@@ -116,6 +116,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private weak var activeButton: NSButton?
     private var updatingMemberIDs: Set<String> = []
     private var removingMemberIDs: Set<String> = []
+    private var coloringMemberIDs: Set<String> = []
     private var updatedMemberIDs: Set<String> = []
     private var outdatedMemberIDs: Set<String> = []
     private var probedMemberIDs: Set<String> = []
@@ -543,19 +544,33 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             nameLabel.lineBreakMode = .byTruncatingTail
             nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-            let titleViews: [NSView]
+            var titleViews: [NSView] = [nameLabel]
+            if member.serves {
+                let effectiveTint = member.color.map(TabBarPalette.normalizedTint)
+                    ?? TabBarPalette.tint(forHost: member.label)
+                let swatch = MemberColorSwatchButton(tint: effectiveTint)
+                swatch.identifier = NSUserInterfaceItemIdentifier(member.id)
+                swatch.target = self
+                swatch.action = #selector(pickMemberColor(_:))
+                swatch.isEnabled = !coloringMemberIDs.contains(member.id) && !removingMemberIDs.contains(member.id)
+                swatch.toolTip = "Tab bar color for \(member.label) — click to change"
+                swatch.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    swatch.widthAnchor.constraint(equalToConstant: MemberColorSwatchButton.size),
+                    swatch.heightAnchor.constraint(equalToConstant: MemberColorSwatchButton.size),
+                ])
+                titleViews.append(swatch)
+            }
             if isSelf {
                 let selfLabel = NSTextField(labelWithString: "(this Mac)")
                 selfLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
                 selfLabel.textColor = .secondaryLabelColor
                 selfLabel.setContentHuggingPriority(.required, for: .horizontal)
-                titleViews = [nameLabel, selfLabel]
-            } else {
-                titleViews = [nameLabel]
+                titleViews.append(selfLabel)
             }
             let titleRow = NSStackView(views: titleViews)
             titleRow.orientation = .horizontal
-            titleRow.alignment = .firstBaseline
+            titleRow.alignment = .centerY
             titleRow.spacing = 6
             titleRow.setHuggingPriority(.required, for: .vertical)
 
@@ -1038,6 +1053,70 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    @objc private func pickMemberColor(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue,
+              let member = access.latestSwarmStatus?.members?.first(where: { $0.id == id }) else { return }
+        let menu = Self.makeMemberColorMenu(for: member) { [weak self] tint in
+            self?.applyMemberColor(id: member.id, name: member.label, color: tint)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    static func makeMemberColorMenu(
+        for member: SwarmMember,
+        onPick: @escaping (Int?) -> Void
+    ) -> NSMenu {
+        let effectiveTint = member.color.map(TabBarPalette.normalizedTint)
+            ?? TabBarPalette.tint(forHost: member.label)
+        let menu = NSMenu(title: "Color")
+        menu.autoenablesItems = false
+
+        let header = NSMenuItem(title: "Color — \(member.label)", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+
+        let gridItem = NSMenuItem()
+        let grid = ServerColorSwatchGridView(selectedTint: effectiveTint) { [weak menu] tint in
+            onPick(tint)
+            menu?.cancelTracking()
+        }
+        gridItem.view = grid
+        menu.addItem(gridItem)
+
+        menu.addItem(.separator())
+
+        let resetTarget = MenuActionTarget { onPick(nil) }
+        let reset = NSMenuItem(
+            title: "Reset to Default (Hostname)",
+            action: #selector(MenuActionTarget.invoked),
+            keyEquivalent: ""
+        )
+        reset.target = resetTarget
+        reset.representedObject = resetTarget
+        reset.isEnabled = member.color != nil
+        menu.addItem(reset)
+        return menu
+    }
+
+    private func applyMemberColor(id: String, name: String, color: Int?) {
+        coloringMemberIDs.insert(id)
+        refreshMembersOnly(probeNewMembers: false)
+        setStatus(membersStatus, "Updating color for \(name)…", tone: .neutral)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.access.setMemberColor(id: id, color: color)
+                self.coloringMemberIDs.remove(id)
+                self.refreshMembersOnly(probeNewMembers: false)
+                self.setStatus(self.membersStatus, "✓ Updated color for \(name).", tone: .success)
+            } catch {
+                self.coloringMemberIDs.remove(id)
+                self.refreshMembersOnly(probeNewMembers: false)
+                self.setStatus(self.membersStatus, error.localizedDescription, tone: .error)
+            }
+        }
+    }
+
     @objc private func removeMember(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
         let name = sender.toolTip ?? String(id.prefix(12))
@@ -1134,6 +1213,19 @@ private final class CardContainerView: NSView {
             content.topAnchor.constraint(equalTo: topAnchor),
             content.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+    }
+}
+
+@MainActor
+private final class MenuActionTarget: NSObject {
+    private let handler: () -> Void
+
+    init(_ handler: @escaping () -> Void) {
+        self.handler = handler
+    }
+
+    @objc func invoked() {
+        handler()
     }
 }
 

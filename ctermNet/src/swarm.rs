@@ -18,6 +18,7 @@ use crate::{
 };
 
 pub const ENTRY_VERSION: u8 = 1;
+pub const SERVER_COLOR_COUNT: u8 = 16;
 pub const MAX_ENTRY_BYTES: usize = 256 * 1024;
 const ENTRY_SIGN_DOMAIN: &[u8] = b"cterm-swarm-entry-v1\0";
 const LEGACY_STATE: &[&str] = &[
@@ -69,6 +70,8 @@ pub struct MemberRecord {
     pub label: String,
     pub role: Role,
     pub serves: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +347,7 @@ pub fn create_genesis(
         label: sanitize_label(label),
         role: Role::Admin,
         serves,
+        color: None,
     }];
     for mut m in extra_members {
         if !seen.insert(m.id) {
@@ -412,7 +416,13 @@ pub fn propose_add_member(
         if existing.role != member.role {
             bail!("cannot change role of existing member {}", member.id);
         }
-        if existing.label == member.label && existing.serves == member.serves {
+        if member.color.is_none() {
+            member.color = existing.color;
+        }
+        if existing.label == member.label
+            && existing.serves == member.serves
+            && existing.color == member.color
+        {
             return Ok(None);
         }
     }
@@ -466,6 +476,33 @@ pub fn propose_set_serves(
         return Ok(None);
     }
     rec.serves = serves;
+    propose_entry(current, key, members.into_values(), current.revoked.iter().copied()).map(Some)
+}
+
+/// Proposes updating `color` (`Some(0..16)` or `None` for auto) for `target`. Returns `Ok(None)` if unchanged.
+pub fn propose_set_color(
+    current: &VerifiedSwarm,
+    key: &SecretKey,
+    target: EndpointId,
+    color: Option<u8>,
+) -> Result<Option<SignedEntry>> {
+    let signer = key.public();
+    if !current.is_admin(&signer) {
+        bail!("signer {signer} is not an active admin");
+    }
+    if let Some(c) = color
+        && c >= SERVER_COLOR_COUNT
+    {
+        bail!("color must be in 0..{SERVER_COLOR_COUNT} (got {c})");
+    }
+    let mut members = current.members.clone();
+    let rec = members
+        .get_mut(&target)
+        .ok_or_else(|| anyhow!("node {target} is not a member of the swarm"))?;
+    if rec.color == color {
+        return Ok(None);
+    }
+    rec.color = color;
     propose_entry(current, key, members.into_values(), current.revoked.iter().copied()).map(Some)
 }
 
@@ -672,19 +709,31 @@ pub fn status_json_with_relay_version(
             .get(&m.id)
             .map(|list| list.iter().map(ToString::to_string).collect())
             .unwrap_or_default();
-        members.push(serde_json::json!({
+        let mut member_json = serde_json::json!({
             "id": m.id.to_string(),
             "label": m.label,
             "role": m.role,
             "serves": m.serves,
             "addrs": addrs,
-        }));
+        });
+        if let Some(c) = m.color
+            && let Some(map) = member_json.as_object_mut()
+        {
+            map.insert("color".into(), serde_json::Value::from(c));
+        }
+        members.push(member_json);
         if m.serves && m.id != self_id {
-            servers.push(serde_json::json!({
+            let mut server_json = serde_json::json!({
                 "id": m.id.to_string(),
                 "name": m.label,
                 "addrs": addrs,
-            }));
+            });
+            if let Some(c) = m.color
+                && let Some(map) = server_json.as_object_mut()
+            {
+                map.insert("color".into(), serde_json::Value::from(c));
+            }
+            servers.push(server_json);
         }
     }
 
@@ -731,6 +780,7 @@ mod tests {
                 label: "box".into(),
                 role: Role::Member,
                 serves: true,
+                color: None,
             }],
         )
         .unwrap();
@@ -746,6 +796,7 @@ mod tests {
                 label: "mac2".into(),
                 role: Role::Admin,
                 serves: false,
+                color: None,
             },
         )
         .unwrap()
@@ -764,6 +815,7 @@ mod tests {
                     label: "mac2".into(),
                     role: Role::Admin,
                     serves: false,
+                    color: None,
                 },
             )
             .unwrap()
@@ -786,6 +838,7 @@ mod tests {
                     label: "box".into(),
                     role: Role::Member,
                     serves: true,
+                    color: None,
                 },
             )
             .is_err()
@@ -812,6 +865,7 @@ mod tests {
                 label: "linux".into(),
                 role: Role::Member,
                 serves: true,
+                color: None,
             }],
         )
         .unwrap();
@@ -890,6 +944,7 @@ mod tests {
                 label: "a".repeat(MAX_ENTRY_BYTES),
                 role: Role::Admin,
                 serves: true,
+                color: None,
             }],
             revoked: vec![member.public()],
         };
@@ -910,7 +965,7 @@ mod tests {
         let e2 = propose_add_member(
             &s1,
             &founder,
-            MemberRecord { id: peer.public(), label: "p".into(), role: Role::Admin, serves: true },
+            MemberRecord { id: peer.public(), label: "p".into(), role: Role::Admin, serves: true, color: None },
         )
         .unwrap()
         .unwrap();
@@ -926,7 +981,7 @@ mod tests {
         let e2_fork = propose_add_member(
             &s1,
             &founder,
-            MemberRecord { id: other.public(), label: "o".into(), role: Role::Admin, serves: true },
+            MemberRecord { id: other.public(), label: "o".into(), role: Role::Admin, serves: true, color: None },
         )
         .unwrap()
         .unwrap();
@@ -1012,5 +1067,79 @@ mod tests {
             versioned.get("relay_version").and_then(|v| v.as_str()),
             Some("cterm-net 0.1.0 abc")
         );
+    }
+
+    #[test]
+    fn propose_set_color_validates_replicates_and_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::open(dir.path().join("remote")).unwrap();
+        let founder = state.node_key().unwrap();
+        let linux = SecretKey::generate();
+
+        let s1 = create_genesis(
+            &founder,
+            "mac1",
+            true,
+            test_relay(),
+            vec![MemberRecord {
+                id: linux.public(),
+                label: "swarmbox".into(),
+                role: Role::Member,
+                serves: true,
+                color: None,
+            }],
+        )
+        .unwrap();
+
+        // Out-of-range color rejected.
+        assert!(propose_set_color(&s1, &founder, linux.public(), Some(SERVER_COLOR_COUNT)).is_err());
+        // Non-admin rejected.
+        assert!(propose_set_color(&s1, &linux, linux.public(), Some(3)).is_err());
+        // Unchanged returns Ok(None).
+        assert!(propose_set_color(&s1, &founder, linux.public(), None).unwrap().is_none());
+
+        // Set color to 10.
+        let e2 = propose_set_color(&s1, &founder, linux.public(), Some(10)).unwrap().unwrap();
+        let s2 = verify_next_entry(&s1, &e2).unwrap();
+        assert_eq!(s2.members.get(&linux.public()).unwrap().color, Some(10));
+
+        let json = status_json(&state, &s2, false).unwrap();
+        let linux_str = linux.public().to_string();
+        let member_color = json["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"].as_str() == Some(linux_str.as_str()))
+            .and_then(|m| m["color"].as_u64());
+        assert_eq!(member_color, Some(10));
+        let server_color = json["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"].as_str() == Some(linux_str.as_str()))
+            .and_then(|s| s["color"].as_u64());
+        assert_eq!(server_color, Some(10));
+
+        // Updating an existing member's label via propose_add_member(color: None) preserves its color.
+        let e_relabel = propose_add_member(
+            &s2,
+            &founder,
+            MemberRecord {
+                id: linux.public(),
+                label: "swarmbox-renamed".into(),
+                role: Role::Member,
+                serves: true,
+                color: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let s2_relabeled = verify_next_entry(&s2, &e_relabel).unwrap();
+        assert_eq!(s2_relabeled.members.get(&linux.public()).unwrap().color, Some(10));
+
+        // Reset back to auto (None).
+        let e3 = propose_set_color(&s2_relabeled, &founder, linux.public(), None).unwrap().unwrap();
+        let s3 = verify_next_entry(&s2_relabeled, &e3).unwrap();
+        assert_eq!(s3.members.get(&linux.public()).unwrap().color, None);
     }
 }

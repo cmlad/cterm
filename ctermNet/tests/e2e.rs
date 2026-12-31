@@ -218,6 +218,7 @@ async fn relay_kick_disconnects_duplicate_transports() {
         label: "member".into(),
         role: Role::Member,
         serves: false,
+        color: None,
     }]);
 
     let mut roots = rustls::RootCertStore::empty();
@@ -394,8 +395,8 @@ async fn swarm_inflight_kick_and_independent_lease_teardown() {
         true,
         RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
         vec![
-            MemberRecord { id: id(&mac2), label: "mac2".into(), role: Role::Admin, serves: true },
-            MemberRecord { id: id(&mac3), label: "mac3".into(), role: Role::Admin, serves: true },
+            MemberRecord { id: id(&mac2), label: "mac2".into(), role: Role::Admin, serves: true, color: None },
+            MemberRecord { id: id(&mac3), label: "mac3".into(), role: Role::Admin, serves: true, color: None },
         ],
     )
     .unwrap();
@@ -520,7 +521,7 @@ async fn swarm_concurrent_commit_409_rebase_and_kick_abort() {
         "admin1",
         true,
         RelayInfo::from_der(world.relay_url.clone(), &world.relay_ca),
-        vec![MemberRecord { id: id(&admin2), label: "admin2".into(), role: Role::Admin, serves: false }],
+        vec![MemberRecord { id: id(&admin2), label: "admin2".into(), role: Role::Admin, serves: false, color: None }],
     )
     .unwrap();
     let gbytes = swarm::serialize_log(&genesis.entries).unwrap();
@@ -541,7 +542,7 @@ async fn swarm_concurrent_commit_409_rebase_and_kick_abort() {
             swarm::propose_add_member(
                 cur,
                 &key1,
-                MemberRecord { id: linux_id, label: "linux".into(), role: Role::Member, serves: true },
+                MemberRecord { id: linux_id, label: "linux".into(), role: Role::Member, serves: true, color: None },
             )
         }),
         c2.commit_with_rebase(&a2, Duration::from_secs(5), move |cur| {
@@ -630,7 +631,7 @@ async fn swarm_offer_burn_cancel_recovery_and_already_enabled_reject() {
                 swarm::propose_add_member(
                     cur,
                     &key1,
-                    MemberRecord { id: id(&joiner), label: "joiner".into(), role: Role::Admin, serves: false },
+                    MemberRecord { id: id(&joiner), label: "joiner".into(), role: Role::Admin, serves: false, color: None },
                 )
             },
             |_| Ok(()),
@@ -859,6 +860,7 @@ async fn swarm_offer_silent_submit_and_fenced_commit_reply_drop_recover() {
                         label: "joiner2".into(),
                         role: Role::Admin,
                         serves: false,
+                        color: None,
                     },
                 )
             },
@@ -948,7 +950,7 @@ async fn swarm_relay_init_cleans_legacy_and_enforces_locks_and_fail_closed() {
             swarm::propose_add_member(
                 cur,
                 &key1,
-                MemberRecord { id: id(&peer), label: "peer".into(), role: Role::Member, serves: false },
+                MemberRecord { id: id(&peer), label: "peer".into(), role: Role::Member, serves: false, color: None },
             )
         })
         .await
@@ -1028,7 +1030,7 @@ async fn swarm_leave_commits_self_kick_and_rejects_late_log_save() {
     world.init_swarm(
         &leaving,
         "leaving",
-        vec![MemberRecord { id: id(&remaining), label: "remaining".into(), role: Role::Admin, serves: false }],
+        vec![MemberRecord { id: id(&remaining), label: "remaining".into(), role: Role::Admin, serves: false, color: None }],
     );
     let local = swarm::load_state_swarm(&leaving).unwrap().unwrap();
     let bytes = swarm::serialize_log(&local.entries).unwrap();
@@ -1077,7 +1079,7 @@ async fn swarm_leave_offline_preserves_state_until_explicit_forget() {
     world.init_swarm(
         &founder,
         "founder",
-        vec![MemberRecord { id: id(&other), label: "other".into(), role: Role::Admin, serves: false }],
+        vec![MemberRecord { id: id(&other), label: "other".into(), role: Role::Admin, serves: false, color: None }],
     );
     let old_id = id(&founder);
     let before = std::fs::read(founder.path("swarm.log")).unwrap();
@@ -1111,8 +1113,8 @@ async fn swarm_leave_accepts_fresh_or_persisted_revocation() {
         &founder,
         "founder",
         vec![
-            MemberRecord { id: fresh_id, label: "fresh".into(), role: Role::Admin, serves: false },
-            MemberRecord { id: cached_id, label: "cached".into(), role: Role::Admin, serves: false },
+            MemberRecord { id: fresh_id, label: "fresh".into(), role: Role::Admin, serves: false, color: None },
+            MemberRecord { id: cached_id, label: "cached".into(), role: Role::Admin, serves: false, color: None },
         ],
     );
     let local = swarm::load_state_swarm(&founder).unwrap().unwrap();
@@ -1170,6 +1172,7 @@ async fn swarm_host_started_before_relay_init_recovers_without_restart() {
             label: "client".into(),
             role: Role::Admin,
             serves: false,
+            color: None,
         }],
     )
     .unwrap();
@@ -1231,6 +1234,7 @@ async fn swarm_serve_closes_raw_peer_when_disk_kick_persisted_during_reconnect()
             label: "peer".into(),
             role: Role::Admin,
             serves: false,
+            color: None,
         }],
     )
     .unwrap();
@@ -1296,6 +1300,7 @@ async fn swarm_serve_fails_closed_when_local_key_unreadable_on_reconnect() {
             label: "peer".into(),
             role: Role::Admin,
             serves: false,
+            color: None,
         }],
     )
     .unwrap();
@@ -1396,6 +1401,7 @@ async fn swarm_serve_enforces_self_serves_false_closes_active_and_refuses_new() 
             label: "peer".into(),
             role: Role::Admin,
             serves: false,
+            color: None,
         }],
     )
     .unwrap();
@@ -1465,6 +1471,7 @@ async fn swarm_continuous_watch_enforces_local_disk_kick_on_heartbeat() {
             label: "peer".into(),
             role: Role::Admin,
             serves: false,
+            color: None,
         }],
     )
     .unwrap();
@@ -1585,6 +1592,7 @@ async fn swarm_cancel_after_submit_preserves_admission_through_relay_outage() {
                     label: "guest".into(),
                     role: Role::Admin,
                     serves: false,
+                    color: None,
                 },
             )
         })
@@ -1620,7 +1628,7 @@ async fn swarm_cancel_fences_a_late_admission_before_reporting_absence() {
     let guest = iroh::SecretKey::generate().public();
     let original = swarm::load_state_swarm(&host).unwrap().unwrap();
     let late = swarm::propose_add_member(&original, &key, MemberRecord {
-        id: guest, label: "late".into(), role: Role::Admin, serves: false,
+        id: guest, label: "late".into(), role: Role::Admin, serves: false, color: None,
     }).unwrap().unwrap();
 
     // Crash after recording the submission but before its HTTP request reaches the relay.
@@ -1677,7 +1685,7 @@ async fn swarm_cancel_before_commit_retry_prevents_admission() {
                 swarm::propose_add_member(
                     cur,
                     &key,
-                    MemberRecord { id: target, label: "late".into(), role: Role::Admin, serves: false },
+                    MemberRecord { id: target, label: "late".into(), role: Role::Admin, serves: false, color: None },
                 )
             },
             |_| anyhow::bail!("offer cancelled before commit submission"),
@@ -1702,7 +1710,7 @@ async fn serve_and_dial_share_endpoint_without_relay_collision() {
     world.init_swarm(
         &host_a,
         "host-a",
-        vec![MemberRecord { id: id_b, label: "host-b".into(), role: Role::Admin, serves: true }],
+        vec![MemberRecord { id: id_b, label: "host-b".into(), role: Role::Admin, serves: true, color: None }],
     );
     // Install the same genesis log on host-b.
     let log_bytes = std::fs::read(host_a.path("swarm.log")).unwrap();

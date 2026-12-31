@@ -92,25 +92,36 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         muxClient.onRouteChange = { [weak self] in
             self?.windowControllers.values.forEach { $0.refreshServerLabel() }
         }
-        muxClient.onServerTintChange = { [weak self] in
-            self?.windowControllers.values.forEach { $0.refreshServerLabel() }
+        if muxClient.peerHost != nil {
+            swarmObserver = NotificationCenter.default.addObserver(
+                forName: RemoteAccess.swarmDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.windowControllers.values.forEach { $0.refreshServerLabel() }
+                }
+            }
         }
     }
 
-    /// Tint for remote windows: prefers the server's canonical tint from `cterm-mux`, falling back
-    /// to a 64-hue hash of the connection's host name for older daemons. Always `nil` locally.
+    nonisolated(unsafe) private var swarmObserver: NSObjectProtocol?
+
+    deinit {
+        if let swarmObserver {
+            NotificationCenter.default.removeObserver(swarmObserver)
+        }
+    }
+
+    /// Tint for remote windows: uses the peer's color from `cterm-net` swarm state when set,
+    /// falling back to the 16-hue vivid hash of `remoteHost`. Always `nil` locally (neutral black).
     var effectiveServerTint: Int? {
         guard let remoteHost else { return nil }
-        return muxClient.serverTint ?? MuxServerColor.defaultTint(forHost: remoteHost)
-    }
-
-    var canEditServerTint: Bool {
-        remoteHost != nil && muxClient.serverSupportsServerColor
-    }
-
-    func setRemoteServerTint(_ tint: Int?) {
-        guard remoteHost != nil else { return }
-        muxClient.setServerTint(tint)
+        if let peer = muxClient.peerHost,
+           let tint = RemoteAccess.shared.memberColor(forPeerID: peer.id) {
+            return TabBarPalette.normalizedTint(tint)
+        }
+        return TabBarPalette.tint(forHost: remoteHost)
     }
 
     func connect() {

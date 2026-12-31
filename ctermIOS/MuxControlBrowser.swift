@@ -383,7 +383,7 @@ private nonisolated final class ControlExchange<Value: Sendable>: @unchecked Sen
 
     private func handleMessage(_ message: MuxMessage) {
         switch (phase, message) {
-        case (.awaitingHello, .serverHello(let major, _, _, _, _)):
+        case (.awaitingHello, .serverHello(let major, _, _, _)):
             guard major == MuxProtocolVersion.major else {
                 finish(with: .failure(MuxProtocolError.malformedMessage(
                     "Protocol version mismatch: host speaks \(major), expected \(MuxProtocolVersion.major)."

@@ -45,7 +45,6 @@ final class MuxClient {
     var peerDialer: ((MuxPeerHost) throws -> PeerDialResult)?
     #if os(macOS)
     var onRouteChange: (() -> Void)?
-    var onServerTintChange: (() -> Void)?
     /// `nil` while disconnected, for local sockets, and for a peer connection before `cterm-net`
     /// reports its path.
     private(set) var route: ServerRoute? {
@@ -91,16 +90,6 @@ final class MuxClient {
     private(set) var serverSupportsMultiClient = false
     private var serverSupportsQueuedInput = false
     private(set) var serverSupportsTspWindow = false
-    private(set) var serverSupportsServerColor = false
-    /// Canonical tint (`0..<MuxServerColor.tintCount`) advertised by the connected `cterm-mux`;
-    /// `nil` when talking to an older daemon that predates `serverColor`.
-    private(set) var serverTint: Int? {
-        didSet {
-            #if os(macOS)
-            if serverTint != oldValue { onServerTintChange?() }
-            #endif
-        }
-    }
     private(set) var replacedServerInstance = false
     private var token = UUID()
     private var fd: Int32 = -1
@@ -499,7 +488,6 @@ final class MuxClient {
             MuxCapability.multiClient,
             MuxCapability.clipboard,
             MuxCapability.tspWindow,
-            MuxCapability.serverColor,
         ]
         #else
         let capabilities = [
@@ -507,7 +495,6 @@ final class MuxClient {
             MuxCapability.multiClient,
             MuxCapability.queuedInput,
             MuxCapability.tspWindow,
-            MuxCapability.serverColor,
         ]
         #endif
         send(.clientHello(major: MuxProtocolVersion.major, capabilities: capabilities))
@@ -668,7 +655,7 @@ final class MuxClient {
 
     private func handle(_ message: MuxMessage) -> Bool {
         switch message {
-        case .serverHello(let major, let serverInstance, let build, let capabilities, let tint):
+        case .serverHello(let major, let serverInstance, let build, let capabilities):
             guard major == MuxProtocolVersion.major else {
                 fail(MuxProtocolError.malformedMessage(
                     "The running cterm-mux speaks protocol \(major); this cTerm needs \(MuxProtocolVersion.major). Its sessions keep running; restart that server yourself once they are done."
@@ -679,8 +666,6 @@ final class MuxClient {
             serverSupportsMultiClient = capabilities?.contains(MuxCapability.multiClient) == true
             serverSupportsQueuedInput = capabilities?.contains(MuxCapability.queuedInput) == true
             serverSupportsTspWindow = capabilities?.contains(MuxCapability.tspWindow) == true
-            serverSupportsServerColor = capabilities?.contains(MuxCapability.serverColor) == true
-            serverTint = tint.map(MuxServerColor.normalizedTint)
             let allowTakeover = allowTakeoverOnNextAttach
             allowTakeoverOnNextAttach = false
             let sameInstance = instance == serverInstance
@@ -724,9 +709,6 @@ final class MuxClient {
             disconnectTransport()
             delegate?.muxClientWasDisplaced(self)
             return true
-        case .serverTintUpdated(let tint):
-            serverTint = MuxServerColor.normalizedTint(tint)
-            return true
         case .attachRejected(let error) where error.code == "displaced" || error.code == "token":
             state = .displaced
             disconnectTransport()
@@ -735,12 +717,6 @@ final class MuxClient {
         default:
             return delegate?.muxClient(self, received: message) ?? true
         }
-    }
-
-    /// Persists a new tint (`0..<64`) on the connected server, or resets to its hostname default (`nil`).
-    func setServerTint(_ tint: Int?) {
-        guard serverSupportsServerColor else { return }
-        send(.setServerTint(tint.map(MuxServerColor.normalizedTint)))
     }
 
     func send(_ message: MuxMessage) {

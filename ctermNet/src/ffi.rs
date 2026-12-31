@@ -780,6 +780,7 @@ mod tests {
                 label: "host".to_string(),
                 role: crate::swarm::Role::Admin,
                 serves: true,
+                color: None,
             }],
         )
         .expect("genesis");
