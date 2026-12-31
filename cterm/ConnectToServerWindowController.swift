@@ -223,7 +223,8 @@ final class ConnectToServerWindowController: NSWindowController,
     NSWindowDelegate,
     NSTableViewDataSource,
     NSTableViewDelegate,
-    NSComboBoxDelegate
+    NSComboBoxDelegate,
+    NSSearchFieldDelegate
 {
     private static let panelWidth: CGFloat = 400
     private static let rowHeight: CGFloat = 30
@@ -236,6 +237,7 @@ final class ConnectToServerWindowController: NSWindowController,
     private let onConnectPeer: (MuxPeerHost) -> Void
     private let onConnectSsh: (String) -> Void
 
+    let searchField = NSSearchField()
     private let listCard = ServerListCardView()
     private let listScrollView = NSScrollView()
     private var listScrollHeightConstraint: NSLayoutConstraint?
@@ -249,6 +251,9 @@ final class ConnectToServerWindowController: NSWindowController,
     private var swarmObserver: NSObjectProtocol?
     private var isReloadingTable = false
     private var userSelectedIdentity: String?
+    private var activeQuery = ""
+    private var allItems: [ServerInstance] = []
+    private var lastActivatedTitle: String?
     private(set) var items: [ServerInstance] = []
     private(set) var renderedPeerTitles: [String] = []
     private(set) var renderedSshTitles: [String] = []
@@ -294,6 +299,14 @@ final class ConnectToServerWindowController: NSWindowController,
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     private func buildContent(in window: NSWindow) {
+        searchField.placeholderString = "Search servers…"
+        searchField.sendsSearchStringImmediately = true
+        searchField.sendsWholeSearchString = false
+        searchField.delegate = self
+        searchField.target = self
+        searchField.action = #selector(searchFieldAction)
+        searchField.widthAnchor.constraint(equalToConstant: Self.panelWidth).isActive = true
+
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("server"))
         column.width = Self.panelWidth
         column.resizingMask = .autoresizingMask
@@ -378,6 +391,7 @@ final class ConnectToServerWindowController: NSWindowController,
         footer.widthAnchor.constraint(equalToConstant: Self.panelWidth).isActive = true
 
         let root = NSStackView(views: [
+            searchField,
             listCard,
             statusLabel,
             addRow,
@@ -392,32 +406,33 @@ final class ConnectToServerWindowController: NSWindowController,
 
     func present() {
         userSelectedIdentity = nil
+        searchField.stringValue = ""
+        activeQuery = ""
         reloadComboItems()
         reloadInstances(preferredIdentity: nil)
         window?.center()
         showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
-        focusListOrCombo()
+        focusSearchField()
         Task { await access.refreshSwarmStatus(refresh: true) }
     }
 
     /// Opens the panel offscreen (unordered) for `--no-activate` E2E tests without disturbing the desktop.
     func openForTesting() {
         userSelectedIdentity = nil
+        lastActivatedTitle = nil
+        searchField.stringValue = ""
+        activeQuery = ""
         reloadComboItems()
         reloadInstances(preferredIdentity: nil)
         window?.contentView?.layoutSubtreeIfNeeded()
-        focusListOrCombo()
+        focusSearchField()
         Task { await access.refreshSwarmStatus(refresh: true) }
     }
 
-    private func focusListOrCombo() {
+    private func focusSearchField() {
         window?.recalculateKeyViewLoop()
-        if !items.isEmpty {
-            window?.makeFirstResponder(tableView)
-        } else {
-            window?.makeFirstResponder(combo)
-        }
+        window?.makeFirstResponder(searchField)
     }
 
     func currentStateForTesting() -> [String: Any] {
@@ -428,6 +443,9 @@ final class ConnectToServerWindowController: NSWindowController,
             "ssh_hosts": renderedSshTitles,
             "items": items.map(\.title),
             "selected": selectedTitle,
+            "search_query": searchField.stringValue,
+            "search_focused": isSearchFocused,
+            "last_activated": lastActivatedTitle ?? "",
             "combo_value": combo.stringValue,
             "status": statusLabel.stringValue,
         ]
@@ -443,6 +461,39 @@ final class ConnectToServerWindowController: NSWindowController,
             if cmp != .orderedSame { return cmp == .orderedAscending }
             return lhs.id < rhs.id
         }
+    }
+
+    static func filterItems(_ all: [ServerInstance], query: String) -> [ServerInstance] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return all }
+        let needle = trimmed.lowercased()
+
+        var prefixMatches: [ServerInstance] = []
+        var substringMatches: [ServerInstance] = []
+        var subsequenceMatches: [ServerInstance] = []
+
+        for item in all {
+            let haystack = item.title.lowercased()
+            if haystack.hasPrefix(needle) {
+                prefixMatches.append(item)
+            } else if haystack.contains(needle) {
+                substringMatches.append(item)
+            } else if isSubsequence(needle, of: haystack) {
+                subsequenceMatches.append(item)
+            }
+        }
+        return prefixMatches + substringMatches + subsequenceMatches
+    }
+
+    private static func isSubsequence(_ needle: String, of haystack: String) -> Bool {
+        var idx = needle.startIndex
+        for ch in haystack {
+            if ch == needle[idx] {
+                idx = needle.index(after: idx)
+                if idx == needle.endIndex { return true }
+            }
+        }
+        return false
     }
 
     private func reloadComboItems() {
@@ -465,19 +516,7 @@ final class ConnectToServerWindowController: NSWindowController,
         nextItems.reserveCapacity(peers.count + sshHosts.count)
         nextItems.append(contentsOf: peers.map { .peer($0) })
         nextItems.append(contentsOf: sshHosts.map { .ssh($0) })
-        items = nextItems
-
-        isReloadingTable = true
-        tableView.reloadData()
-        if !items.isEmpty {
-            let targetRow = desiredIdentity.flatMap { id in items.firstIndex { $0.identity == id } } ?? 0
-            tableView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
-            tableView.scrollRowToVisible(targetRow)
-        }
-        isReloadingTable = false
-
-        let naturalHeight = CGFloat(items.count) * Self.rowHeight
-        listScrollHeightConstraint?.constant = min(max(naturalHeight, Self.minListHeight), Self.maxListHeight)
+        allItems = nextItems
 
         if access.isSwarmEnabled, let err = access.lastSwarmError, peers.isEmpty {
             statusLabel.stringValue = err
@@ -487,10 +526,66 @@ final class ConnectToServerWindowController: NSWindowController,
             statusLabel.isHidden = true
         }
 
+        applyFilter(preferredIdentity: desiredIdentity, resetSelectionToTop: false, resizeWindow: true)
+    }
+
+    private func applyFilter(
+        preferredIdentity: String? = nil,
+        resetSelectionToTop: Bool,
+        resizeWindow: Bool = false
+    ) {
+        let query = searchField.stringValue
+        activeQuery = query
+        items = Self.filterItems(allItems, query: query)
+
+        if resetSelectionToTop {
+            userSelectedIdentity = nil
+        }
+
+        isReloadingTable = true
+        tableView.reloadData()
+        if !items.isEmpty {
+            let targetRow: Int
+            if resetSelectionToTop {
+                targetRow = 0
+            } else {
+                let desired = preferredIdentity ?? userSelectedIdentity
+                targetRow = desired.flatMap { id in items.firstIndex { $0.identity == id } } ?? 0
+            }
+            tableView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+            tableView.scrollRowToVisible(targetRow)
+        }
+        isReloadingTable = false
+
+        if resizeWindow {
+            let naturalHeight = CGFloat(allItems.count) * Self.rowHeight
+            listScrollHeightConstraint?.constant = min(max(naturalHeight, Self.minListHeight), Self.maxListHeight)
+        }
+
         updateButtons()
-        fitWindow()
-        tableView.sizeLastColumnToFit()
-        window?.recalculateKeyViewLoop()
+        if resizeWindow {
+            fitWindow()
+            tableView.sizeLastColumnToFit()
+            window?.recalculateKeyViewLoop()
+        }
+    }
+
+    func setSearchQueryForTesting(_ query: String) {
+        searchField.stringValue = query
+        applyFilter(resetSelectionToTop: true)
+    }
+
+    func sendSearchCommandForTesting(_ command: String) -> Bool {
+        let selector: Selector
+        switch command {
+        case "enter": selector = #selector(NSResponder.insertNewline(_:))
+        case "down": selector = #selector(NSResponder.moveDown(_:))
+        case "up": selector = #selector(NSResponder.moveUp(_:))
+        case "escape": selector = #selector(NSResponder.cancelOperation(_:))
+        default: return false
+        }
+        let editor = (window?.fieldEditor(false, for: searchField) as? NSTextView) ?? NSTextView()
+        return control(searchField, textView: editor, doCommandBy: selector)
     }
 
     private func updateButtons() {
@@ -506,6 +601,7 @@ final class ConnectToServerWindowController: NSWindowController,
     }
 
     private func activateItem(_ item: ServerInstance) {
+        lastActivatedTitle = item.title
         window?.close()
         switch item {
         case .peer(let peer): onConnectPeer(peer)
@@ -526,6 +622,15 @@ final class ConnectToServerWindowController: NSWindowController,
         activateItem(items[row])
     }
 
+    private var isSearchFocused: Bool {
+        guard let responder = window?.firstResponder else { return false }
+        if responder === searchField { return true }
+        if let textView = responder as? NSTextView, textView.delegate as AnyObject === searchField {
+            return true
+        }
+        return false
+    }
+
     private var isComboFocused: Bool {
         guard let responder = window?.firstResponder else { return false }
         if responder === combo { return true }
@@ -533,6 +638,19 @@ final class ConnectToServerWindowController: NSWindowController,
             return true
         }
         return false
+    }
+
+    private func moveSelection(by delta: Int) {
+        guard !items.isEmpty else { return }
+        let current = tableView.selectedRow
+        let next: Int
+        if current < 0 {
+            next = delta >= 0 ? 0 : items.count - 1
+        } else {
+            next = max(0, min(items.count - 1, current + delta))
+        }
+        tableView.selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
+        tableView.scrollRowToVisible(next)
     }
 
     // MARK: - NSTableViewDataSource / NSTableViewDelegate
@@ -558,10 +676,40 @@ final class ConnectToServerWindowController: NSWindowController,
         updateButtons()
     }
 
-    // MARK: - NSComboBoxDelegate
+    // MARK: - NSComboBoxDelegate / NSSearchFieldDelegate
 
     func controlTextDidChange(_ obj: Notification) {
-        updateButtons()
+        if obj.object as AnyObject? === searchField {
+            applyFilter(resetSelectionToTop: true)
+        } else {
+            updateButtons()
+        }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === searchField else { return false }
+        switch commandSelector {
+        case #selector(NSResponder.insertNewline(_:)),
+             #selector(NSResponder.insertLineBreak(_:)):
+            connectSelectedRow()
+            return true
+        case #selector(NSResponder.moveDown(_:)):
+            moveSelection(by: 1)
+            return true
+        case #selector(NSResponder.moveUp(_:)):
+            moveSelection(by: -1)
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            if !searchField.stringValue.isEmpty {
+                searchField.stringValue = ""
+                applyFilter(resetSelectionToTop: true)
+            } else {
+                cancelClicked()
+            }
+            return true
+        default:
+            return false
+        }
     }
 
     func comboBoxSelectionDidChange(_ notification: Notification) {
@@ -574,6 +722,12 @@ final class ConnectToServerWindowController: NSWindowController,
 
     // MARK: - Actions
 
+    @objc private func searchFieldAction() {
+        if searchField.stringValue != activeQuery {
+            applyFilter(resetSelectionToTop: true)
+        }
+    }
+
     @objc private func tableDoubleClicked() {
         let row = tableView.clickedRow
         guard row >= 0, row < items.count else { return }
@@ -585,6 +739,8 @@ final class ConnectToServerWindowController: NSWindowController,
         guard !host.isEmpty else { return }
         let addedIdentity = ServerInstance.ssh(host).identity
         userSelectedIdentity = addedIdentity
+        searchField.stringValue = ""
+        activeQuery = ""
         onAddSshHost(host)
         combo.stringValue = ""
         reloadComboItems()

@@ -187,11 +187,25 @@ extension AppDelegate {
             var state = panel.currentStateForTesting()
             state["ok"] = true
             return state
+        case "search":
+            let panel = ensureConnectPanelController()
+            let query = command["query"] as? String ?? ""
+            panel.setSearchQueryForTesting(query)
+            var state = panel.currentStateForTesting()
+            state["ok"] = true
+            return state
+        case "search_key":
+            let panel = ensureConnectPanelController()
+            let key = command["key"] as? String ?? ""
+            let handled = panel.sendSearchCommandForTesting(key)
+            var state = panel.currentStateForTesting()
+            state["ok"] = handled
+            return state
         case "close":
             connectPanelController?.closeForTesting()
             return ["ok": true]
         default:
-            return ["ok": false, "error": "connect_panel needs op: open, state, close"]
+            return ["ok": false, "error": "connect_panel needs op: open, state, search, search_key, close"]
         }
     }
 

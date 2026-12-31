@@ -3190,6 +3190,25 @@ final class ControlServerTests: XCTestCase {
             ["alpha-box", "Beta-box", "gpu-2", "gpu-10", "ssh-devbox"]
         )
         XCTAssertEqual(multiState["selected"] as? String, "alpha-box")
+        XCTAssertEqual(multiState["search_focused"] as? Bool, true)
+
+        let filtered = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "connect_panel", "op": "search", "query": "gpu"])
+        XCTAssertEqual(filtered["items"] as? [String], ["gpu-2", "gpu-10"])
+        XCTAssertEqual(filtered["selected"] as? String, "gpu-2")
+
+        let movedDown = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "connect_panel", "op": "search_key", "key": "down"])
+        XCTAssertEqual(movedDown["ok"] as? Bool, true)
+        XCTAssertEqual(movedDown["selected"] as? String, "gpu-10")
+
+        // Escape clears non-empty query back to full list and selects top row.
+        let escaped = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "connect_panel", "op": "search_key", "key": "escape"])
+        XCTAssertEqual(escaped["ok"] as? Bool, true)
+        XCTAssertEqual(escaped["search_query"] as? String, "")
+        XCTAssertEqual(
+            escaped["items"] as? [String],
+            ["alpha-box", "Beta-box", "gpu-2", "gpu-10", "ssh-devbox"]
+        )
+        XCTAssertEqual(escaped["selected"] as? String, "alpha-box")
 
         let audit = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "audit", "target": "connect_panel"])
         XCTAssertEqual(audit["ok"] as? Bool, true)
@@ -3233,9 +3252,35 @@ final class ControlServerTests: XCTestCase {
         ])
         XCTAssertEqual(shot["ok"] as? Bool, true)
 
+        // Verify NSSearchField sits above the NSScrollView in the panel layout.
+        func findFrame(_ node: [String: Any], className: String) -> (y: Double, h: Double)? {
+            if (node["class"] as? String) == className,
+               let frame = node["frame"] as? [String: Any],
+               let y = frame["y"] as? Double,
+               let h = frame["h"] as? Double {
+                return (y, h)
+            }
+            for child in (node["children"] as? [[String: Any]]) ?? [] {
+                if let found = findFrame(child, className: className) { return found }
+            }
+            return nil
+        }
+        let searchFrame = try XCTUnwrap(findFrame(treeRoot, className: "NSSearchField"), "NSSearchField missing from connect_panel view tree")
+        let scrollFrame = try XCTUnwrap(findFrame(treeRoot, className: "NSScrollView"), "NSScrollView missing from connect_panel view tree")
+        // `view_tree` reports top-down (y=0 at top) coordinates; search field sits above the list card.
+        XCTAssertLessThan(searchFrame.y + searchFrame.h, scrollFrame.y + 1, "NSSearchField must sit above the server list")
+
         // Live removal of beta-box at epoch 3 (kick).
         try writeRoster(epoch: 3, servers: [(alphaID, "alpha-box")])
         XCTAssertTrue(waitForPeers(["alpha-box"]), "Connect panel should update live when a peer is kicked")
+
+        // Search subsequence + Enter activates top match.
+        let subseq = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "connect_panel", "op": "search", "query": "sdev"])
+        XCTAssertEqual(subseq["items"] as? [String], ["ssh-devbox"])
+        XCTAssertEqual(subseq["selected"] as? String, "ssh-devbox")
+        let entered = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "connect_panel", "op": "search_key", "key": "enter"])
+        XCTAssertEqual(entered["ok"] as? Bool, true)
+        XCTAssertEqual(entered["last_activated"] as? String, "ssh-devbox")
 
         let closed = try Self.sendControl(socketPath: ctrlSock, command: ["cmd": "connect_panel", "op": "close"])
         XCTAssertEqual(closed["ok"] as? Bool, true)
