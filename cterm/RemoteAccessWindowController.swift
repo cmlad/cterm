@@ -13,6 +13,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         controller.isWindowOpen = true
         controller.updatedMemberIDs.removeAll()
         controller.outdatedMemberIDs.removeAll()
+        controller.outdatedMuxVersions.removeAll()
         controller.probedMemberIDs.removeAll()
         controller.relayUpdated = false
         controller.refresh(refreshRemoteStatus: true)
@@ -39,6 +40,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         shared = controller
         controller.updatedMemberIDs.removeAll()
         controller.outdatedMemberIDs.removeAll()
+        controller.outdatedMuxVersions.removeAll()
         controller.probedMemberIDs.removeAll()
         controller.relayUpdated = false
         _ = await controller.access.ensureBundledNetVersion(forceRefresh: true)
@@ -119,6 +121,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private var coloringMemberIDs: Set<String> = []
     private var updatedMemberIDs: Set<String> = []
     private var outdatedMemberIDs: Set<String> = []
+    private var outdatedMuxVersions: [String: String] = [:]
     private var probedMemberIDs: Set<String> = []
     private var versionProbeGeneration: UInt64 = 0
     private var versionProbeTask: Task<Void, Never>?
@@ -424,25 +427,34 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func probeMemberUpdates(forceAll: Bool) {
-        guard access.isSwarmEnabled else { return }
+    private func membersToProbe(forceAll: Bool) -> [(id: String, isLinux: Bool)] {
+        guard access.isSwarmEnabled else { return [] }
         let status = access.latestSwarmStatus
         let selfID = status?.self_id
-        let linuxMemberIDs = (status?.members ?? [])
-            .filter { $0.id != selfID && $0.role != "admin" && $0.serves }
-            .map(\.id)
-        let linuxSet = Set(linuxMemberIDs)
+        let hostingMembers = (status?.members ?? [])
+            .filter { $0.id != selfID && $0.serves }
+        let hostingSet = Set(hostingMembers.map(\.id))
+        let linuxSet = Set(hostingMembers.filter { $0.role != "admin" }.map(\.id))
         outdatedMemberIDs.formIntersection(linuxSet)
-        probedMemberIDs.formIntersection(linuxSet)
+        outdatedMuxVersions = outdatedMuxVersions.filter { hostingSet.contains($0.key) }
+        probedMemberIDs.formIntersection(hostingSet)
 
         if forceAll {
             versionProbeTask?.cancel()
             versionProbeGeneration &+= 1
             probedMemberIDs.removeAll()
         }
-        let toProbe = linuxMemberIDs.filter { !probedMemberIDs.contains($0) }
+        let toProbe = hostingMembers
+            .filter { !probedMemberIDs.contains($0.id) }
+            .map { (id: $0.id, isLinux: $0.role != "admin") }
+        guard !toProbe.isEmpty else { return [] }
+        probedMemberIDs.formUnion(toProbe.map(\.id))
+        return toProbe
+    }
+
+    private func probeMemberUpdates(forceAll: Bool) {
+        let toProbe = membersToProbe(forceAll: forceAll)
         guard !toProbe.isEmpty else { return }
-        probedMemberIDs.formUnion(toProbe)
 
         let gen = versionProbeGeneration
         let task = Task<Void, Never> { @MainActor [weak self] in
@@ -455,54 +467,65 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func probeMemberUpdatesAsync(forceAll: Bool) async {
-        guard access.isSwarmEnabled else { return }
-        let status = access.latestSwarmStatus
-        let selfID = status?.self_id
-        let linuxMemberIDs = (status?.members ?? [])
-            .filter { $0.id != selfID && $0.role != "admin" && $0.serves }
-            .map(\.id)
-        let linuxSet = Set(linuxMemberIDs)
-        outdatedMemberIDs.formIntersection(linuxSet)
-        probedMemberIDs.formIntersection(linuxSet)
-        if forceAll {
-            versionProbeTask?.cancel()
-            versionProbeGeneration &+= 1
-            probedMemberIDs.removeAll()
-        }
-        let toProbe = linuxMemberIDs.filter { !probedMemberIDs.contains($0) }
+        let toProbe = membersToProbe(forceAll: forceAll)
         guard !toProbe.isEmpty else { return }
-        probedMemberIDs.formUnion(toProbe)
         await runMemberUpdateProbes(toProbe, generation: versionProbeGeneration)
     }
 
-    private func runMemberUpdateProbes(_ toProbe: [String], generation gen: UInt64) async {
+    private func runMemberUpdateProbes(_ toProbe: [(id: String, isLinux: Bool)], generation gen: UInt64) async {
         let access = self.access
-        guard let bundled = await access.ensureBundledNetVersion(forceRefresh: true), !bundled.isEmpty else { return }
+        let bundled = await access.ensureBundledNetVersion(forceRefresh: true)
         guard self.versionProbeGeneration == gen, !Task.isCancelled else { return }
-        await withTaskGroup(of: (String, Bool).self) { group in
-            for id in toProbe {
+        await withTaskGroup(of: (String, Bool, String?).self) { group in
+            for target in toProbe {
                 group.addTask {
                     do {
-                        let info = try await access.fetchPeerInfo(peerID: id)
-                        return (id, info.can_upgrade && MuxPeerAdmin.isNetBuildOutdated(info.net_version, comparedTo: bundled))
+                        let info = try await access.fetchPeerInfo(peerID: target.id)
+                        let netNeedsUpdate = target.isLinux
+                            && info.can_upgrade
+                            && (bundled.map { !$0.isEmpty && MuxPeerAdmin.isNetBuildOutdated(info.net_version, comparedTo: $0) } ?? false)
+                        let outdatedMux: String? = if let muxVer = info.mux_version, MuxProtocolVersion.isBuildOutdated(muxVer) {
+                            muxVer
+                        } else {
+                            nil
+                        }
+                        return (target.id, netNeedsUpdate, outdatedMux)
                     } catch {
-                        return (id, RemoteAccess.isAdminUnsupportedError(error))
+                        return (target.id, target.isLinux && RemoteAccess.isAdminUnsupportedError(error), nil)
                     }
                 }
             }
-            for await (id, needsUpdate) in group {
+            for await (id, netNeedsUpdate, outdatedMux) in group {
                 guard self.versionProbeGeneration == gen, !Task.isCancelled else { return }
-                let changed: Bool
-                if needsUpdate {
-                    changed = self.outdatedMemberIDs.insert(id).inserted
+                var changed = false
+                if netNeedsUpdate {
+                    changed = self.outdatedMemberIDs.insert(id).inserted || changed
                 } else {
-                    changed = self.outdatedMemberIDs.remove(id) != nil
+                    changed = (self.outdatedMemberIDs.remove(id) != nil) || changed
+                }
+                if self.outdatedMuxVersions[id] != outdatedMux {
+                    self.outdatedMuxVersions[id] = outdatedMux
+                    changed = true
                 }
                 if changed {
                     self.refreshMembersOnly(probeNewMembers: false)
                 }
             }
         }
+    }
+
+    private func outdatedMuxBuild(for member: SwarmMember, isSelf: Bool) -> String? {
+        if let appDelegate = NSApp.delegate as? AppDelegate {
+            if isSelf {
+                if let local = appDelegate.localSession, local.serverOutdated {
+                    return local.muxClient.serverBuild ?? ""
+                }
+            } else if let session = appDelegate.allSessions.first(where: { $0.muxClient.peerHost?.id == member.id }),
+                      session.serverOutdated {
+                return session.muxClient.serverBuild ?? ""
+            }
+        }
+        return outdatedMuxVersions[member.id]
     }
 
     private func refreshMembersOnly(probeNewMembers: Bool = true) {
@@ -568,6 +591,15 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 selfLabel.textColor = .secondaryLabelColor
                 selfLabel.setContentHuggingPriority(.required, for: .horizontal)
                 titleViews.append(selfLabel)
+            }
+            if let muxBuild = outdatedMuxBuild(for: member, isSelf: isSelf) {
+                let runningDesc = muxBuild.isEmpty ? "an older cterm-mux" : muxBuild
+                let tip = isSelf
+                    ? "This Mac is running \(runningDesc) (this cTerm ships \(MuxProtocolVersion.daemonBuildTag)). Use File › Update Mux Server… to update; that ends local sessions."
+                    : "\(member.label) is running \(runningDesc) (this cTerm ships \(MuxProtocolVersion.daemonBuildTag)). Use File › Update Mux Server on \(member.label); that ends its sessions."
+                let badge = MuxBehindBadgeView(toolTip: tip)
+                badge.identifier = NSUserInterfaceItemIdentifier("mux-behind:\(member.id)")
+                titleViews.append(badge)
             }
             let titleRow = NSStackView(views: titleViews)
             titleRow.orientation = .horizontal
@@ -870,6 +902,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     @objc private func refreshClicked() {
         updatedMemberIDs.removeAll()
         outdatedMemberIDs.removeAll()
+        outdatedMuxVersions.removeAll()
         probedMemberIDs.removeAll()
         relayUpdated = false
         run(refreshButton, status: hostingStatus) { [access] _ in
@@ -1226,6 +1259,71 @@ private final class MenuActionTarget: NSObject {
 
     @objc func invoked() {
         handler()
+    }
+}
+
+private final class MuxBehindBadgeView: NSView {
+    private let icon = NSImageView()
+    private let label = NSTextField(labelWithString: "mux")
+
+    init(toolTip: String) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 4
+        layer?.borderWidth = 0.5
+        self.toolTip = toolTip
+
+        icon.symbolConfiguration = .init(pointSize: 9.5, weight: .medium)
+        icon.contentTintColor = .systemOrange
+        icon.imageScaling = .scaleProportionallyDown
+        icon.image = NSImage(
+            systemSymbolName: "arrow.up.circle",
+            accessibilityDescription: "Mux server update available"
+        )
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        icon.setContentCompressionResistancePriority(.required, for: .horizontal)
+        icon.translatesAutoresizingMaskIntoConstraints = false
+
+        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize - 1, weight: .medium)
+        label.textColor = .systemOrange
+        label.lineBreakMode = .byClipping
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let stack = NSStackView(views: [icon, label])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 3
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            icon.widthAnchor.constraint(equalToConstant: 11),
+            icon.heightAnchor.constraint(equalToConstant: 11),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 1),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1),
+        ])
+        updateLayerColors()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateLayerColors()
+    }
+
+    private func updateLayerColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.15).cgColor
+            layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.4).cgColor
+        }
     }
 }
 

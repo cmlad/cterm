@@ -863,7 +863,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         muxAttachReady && MuxProtocolVersion.isBuildOutdated(muxClient.serverBuild)
     }
 
-    /// Whether `File > Restart Terminal Server on <host>` is supported for this remote session.
+    /// Whether `File > Restart Mux Server on <host>` is supported for this remote session.
     var canRestartRemoteMux: Bool {
         guard muxAttachReady, remoteHost != nil else { return false }
         if muxClient.sshHost != nil { return true }
@@ -944,7 +944,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         var parts: [String] = []
         if serverOutdated {
             parts.append(
-                "\(remoteHost) is running \(muxClient.serverBuild ?? "an older cterm-mux") (this cTerm ships \(MuxProtocolVersion.daemonBuildTag)). Use File > Update Terminal Server on \(remoteHost); that ends its sessions."
+                "\(remoteHost) is running \(muxClient.serverBuild ?? "an older cterm-mux") (this cTerm ships \(MuxProtocolVersion.daemonBuildTag)). Use File > Update Mux Server on \(remoteHost); that ends its sessions."
             )
         }
         if netServerOutdated {

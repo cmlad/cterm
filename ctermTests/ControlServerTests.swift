@@ -3030,6 +3030,170 @@ final class ControlServerTests: XCTestCase {
         XCTAssertEqual(buttons3.count, 3, "Expected legacy relay + outdated + legacy member Update buttons, got: \(buttons3)")
     }
 
+    func testConfigureMeshMuxBehindIndicator() throws {
+        let daemon = try launchIsolatedCliDaemon(tag: "mesh-mux-behind")
+        defer { daemon.stop() }
+        let dir = URL(fileURLWithPath: "/tmp/cterm-mesh-mux-behind-\(daemon.runID)")
+        let state = dir.appendingPathComponent("node").path
+        let sock = dir.appendingPathComponent("control.sock").path
+        let fakeNet = dir.appendingPathComponent("fake-net.sh").path
+        try FileManager.default.createDirectory(
+            atPath: state,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let selfID = "988713ce95c166dd" + String(repeating: "0", count: 48)
+        let currentBoxID = "19141a984e933ec0" + String(repeating: "1", count: 48)
+        let muxBehindBoxID = "29141a984e933ec0" + String(repeating: "2", count: 48)
+        let bothBehindBoxID = "39141a984e933ec0" + String(repeating: "3", count: 48)
+        let macBehindID = "49141a984e933ec0" + String(repeating: "4", count: 48)
+        let offlineBoxID = "59141a984e933ec0" + String(repeating: "5", count: 48)
+        try "stub\n".write(
+            toFile: (state as NSString).appendingPathComponent("swarm.log"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let currentNetVer = "cterm-net 1.10"
+        let oldNetVer = "cterm-net 1.1"
+        let currentMuxVer = MuxProtocolVersion.daemonBuildTag
+        let oldMuxVer = "cterm-mux 1.0"
+
+        let statusObj: [String: Any] = [
+            "enabled": true,
+            "stale": false,
+            "swarm_id": selfID,
+            "epoch": 12,
+            "self_id": selfID,
+            "self_role": "admin",
+            "self_serves": true,
+            "relay_version": currentNetVer,
+            "members": [
+                ["id": currentBoxID, "label": "box-current", "role": "member", "serves": true, "addrs": [] as [String]],
+                ["id": muxBehindBoxID, "label": "box-mux-behind", "role": "member", "serves": true, "addrs": [] as [String]],
+                ["id": bothBehindBoxID, "label": "box-both-behind", "role": "member", "serves": true, "addrs": [] as [String]],
+                ["id": macBehindID, "label": "Studio Mac", "role": "admin", "serves": true, "addrs": [] as [String]],
+                ["id": offlineBoxID, "label": "box-offline", "role": "member", "serves": true, "addrs": [] as [String]],
+                ["id": selfID, "label": "cMBP Work", "role": "admin", "serves": true, "addrs": [] as [String]],
+            ],
+            "servers": [],
+        ]
+        try JSONSerialization.data(withJSONObject: statusObj).write(
+            to: URL(fileURLWithPath: (state as NSString).appendingPathComponent("status.json")),
+            options: .atomic
+        )
+
+        let script = """
+        #!/bin/sh
+        STATE=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --state-dir) STATE="$2"; shift 2 ;;
+            *) break ;;
+          esac
+        done
+        if [ "$1" = "version" ]; then
+          echo "\(currentNetVer)"
+          exit 0
+        fi
+        if [ "$1" = "id" ]; then
+          echo "\(selfID)"
+          exit 0
+        fi
+        if [ "$1" = "swarm" ] && [ "$2" = "status" ]; then
+          cat "$STATE/status.json"
+          exit 0
+        fi
+        if [ "$1" = "swarm" ] && [ "$2" = "watch" ]; then
+          cat "$STATE/status.json"
+          printf '\\n'
+          sleep 60
+          exit 0
+        fi
+        if [ "$1" = "peer-info" ]; then
+          case "$2" in
+            \(currentBoxID))
+              printf '{"os":"linux","arch":"x86_64","net_version":"\(currentNetVer)","mux_version":"\(currentMuxVer)","can_upgrade":true}\\n'
+              exit 0
+              ;;
+            \(muxBehindBoxID))
+              printf '{"os":"linux","arch":"x86_64","net_version":"\(currentNetVer)","mux_version":"\(oldMuxVer)","can_upgrade":true}\\n'
+              exit 0
+              ;;
+            \(bothBehindBoxID))
+              printf '{"os":"linux","arch":"x86_64","net_version":"\(oldNetVer)","mux_version":"\(oldMuxVer)","can_upgrade":true}\\n'
+              exit 0
+              ;;
+            \(macBehindID))
+              printf '{"os":"macos","arch":"arm64","net_version":"\(oldNetVer)","mux_version":"\(oldMuxVer)","can_upgrade":false}\\n'
+              exit 0
+              ;;
+            \(offlineBoxID))
+              echo "cterm-net: timed out dialing peer" >&2
+              exit 3
+              ;;
+          esac
+        fi
+        exit 0
+        """
+        try script.write(toFile: fakeNet, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeNet)
+
+        let env = Self.cliBaseEnvironment(netStateDir: state, netPath: fakeNet)
+        let app = Process()
+        defer { if app.isRunning { app.terminate(); app.waitUntilExit() } }
+        app.executableURL = daemon.appBin
+        app.arguments = ["--mux-socket", daemon.muxSock, "--control-socket", sock, "--no-activate"]
+        app.environment = env
+        try app.run()
+        XCTAssertTrue(Self.waitForFile(sock, timeoutSeconds: 8))
+
+        let probe = try Self.sendControl(socketPath: sock, command: [
+            "cmd": "remote_access", "op": "status", "probe_updates": true,
+        ])
+        XCTAssertEqual(probe["ok"] as? Bool, true, "\(probe)")
+
+        let treeRes = try Self.sendControl(socketPath: sock, command: [
+            "cmd": "view_tree", "target": "remote_access", "max_depth": 12,
+        ])
+        XCTAssertEqual(treeRes["ok"] as? Bool, true, "\(treeRes)")
+
+        var muxBadgeIDs: Set<String> = []
+        var updateButtonIDs: Set<String> = []
+        func walk(_ node: [String: Any]) {
+            if node["hidden"] as? Bool == true { return }
+            let id = node["id"] as? String ?? ""
+            let cls = node["class"] as? String ?? ""
+            let text = node["text"] as? String ?? ""
+            if id.hasPrefix("mux-behind:") {
+                muxBadgeIDs.insert(String(id.dropFirst("mux-behind:".count)))
+            }
+            if cls.contains("NSButton"), text == "Update", !id.isEmpty {
+                updateButtonIDs.insert(id)
+            }
+            for child in (node["children"] as? [[String: Any]] ?? []) {
+                walk(child)
+            }
+        }
+        if let tree = treeRes["tree"] as? [String: Any] { walk(tree) }
+
+        XCTAssertEqual(muxBadgeIDs, [muxBehindBoxID, bothBehindBoxID, macBehindID], "Unexpected mux-behind badges: \(muxBadgeIDs)")
+        XCTAssertEqual(updateButtonIDs, [bothBehindBoxID], "Only Linux peer with outdated cterm-net should show Update button, got: \(updateButtonIDs)")
+
+        let audit = try Self.sendControl(socketPath: sock, command: ["cmd": "audit", "target": "remote_access"])
+        XCTAssertEqual(audit["ok"] as? Bool, true, "\(audit)")
+        XCTAssertEqual(audit["clean"] as? Bool, true, "\(audit)")
+
+        if let shots = env["CTERM_E2E_SHOTS_DIR"] {
+            try FileManager.default.createDirectory(atPath: shots, withIntermediateDirectories: true)
+            let capture = try Self.sendControl(socketPath: sock, command: [
+                "cmd": "screenshot", "target": "remote_access", "path": "\(shots)/mesh-mux-behind.png",
+            ])
+            XCTAssertEqual(capture["ok"] as? Bool, true, "\(capture)")
+        }
+    }
+
     /// Verifies that an open Connect to Server panel on a non-hosting Mac updates live in place
     /// when swarm peers are added and removed, while keeping SSH hosts visible.
     func testConnectToServerLiveSwarmRosterUpdate() throws {
