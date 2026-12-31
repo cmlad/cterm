@@ -94,13 +94,13 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     )
     private let hostingStatus = RemoteAccessWindowController.status()
 
-    // Linux server setup
-    private let linuxHeading = RemoteAccessWindowController.heading("Add a Linux Server")
+    // Linux host setup
+    private let linuxHeading = RemoteAccessWindowController.heading("Add Linux Host to Mesh")
     private let linuxNote = RemoteAccessWindowController.note(
-        "Installs cterm-mux and cterm-net over SSH, admits the server, and starts serving."
+        "Installs cterm-mux and cterm-net over SSH, admits the host, and starts serving."
     )
     private let linuxHostField = NSTextField()
-    private let linuxButton = NSButton(title: "Add Server", target: nil, action: nil)
+    private let linuxButton = NSButton(title: "Add Host", target: nil, action: nil)
     private let linuxStatus = RemoteAccessWindowController.status()
 
     private var pairingCode: String?
