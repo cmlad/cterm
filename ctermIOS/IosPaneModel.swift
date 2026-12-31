@@ -122,13 +122,8 @@ final class IosPaneModel: Identifiable {
     /// or composer placeholder.
     static func cleanedSessionTitle(_ raw: String?) -> String? {
         guard let raw else { return nil }
-        let stripped = String(raw.unicodeScalars.filter { scalar in
-            let v = scalar.value
-            let isPrivateUse = (0xE000...0xF8FF).contains(v)
-                || (0xF0000...0xFFFFD).contains(v)
-                || (0x100000...0x10FFFD).contains(v)
-            return !isPrivateUse && TspPalette.nerdSymbolNames[v] == nil
-        }).trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = TspPalette.strippingPrivateUseGlyphs(raw)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return stripped.isEmpty ? nil : stripped
     }
 

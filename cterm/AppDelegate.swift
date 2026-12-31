@@ -698,8 +698,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 guard granted else { return }
             }
             let content = UNMutableNotificationContent()
-            content.title = title
-            content.body = body
+            content.title = TspPalette.strippingPrivateUseGlyphs(title)
+            content.body = TspPalette.strippingPrivateUseGlyphs(body)
             content.sound = .default
             content.userInfo = ["surfaceID": idString]
             let request = UNNotificationRequest(

@@ -127,7 +127,8 @@ final class MuxWorkspaceSession: MuxClientDelegate {
 
     func formattedWindowTitle(_ title: String, isQuickOmp: Bool = false) -> String {
         let hostLabel = isQuickOmp ? "quick" : (remoteHost ?? "local")
-        return "\(hostLabel) — \(title)"
+        let cleaned = TspPalette.strippingPrivateUseGlyphs(title)
+        return cleaned.isEmpty ? hostLabel : "\(hostLabel) — \(cleaned)"
     }
 
     var hasPendingStructuralCommit: Bool { pendingStructuralCommit != nil || pendingCommitRetry != nil }
@@ -718,7 +719,13 @@ final class MuxWorkspaceSession: MuxClientDelegate {
     }
 
     func postDesktopNotification(title: String, body: String, surfaceID: UUID) {
-        let labeledTitle = remoteHost.map { "[\($0)] \(title)" } ?? title
+        let cleanedTitle = TspPalette.strippingPrivateUseGlyphs(title)
+        let labeledTitle: String
+        if let remoteHost {
+            labeledTitle = cleanedTitle.isEmpty ? "[\(remoteHost)]" : "[\(remoteHost)] \(cleanedTitle)"
+        } else {
+            labeledTitle = cleanedTitle
+        }
         appDelegate.postDesktopNotification(title: labeledTitle, body: body, surfaceID: surfaceID)
     }
 

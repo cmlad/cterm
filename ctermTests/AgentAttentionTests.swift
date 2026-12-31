@@ -134,4 +134,34 @@ final class AgentAttentionTests: XCTestCase {
         )
         XCTAssertEqual(tabBar.subviews.count, 8) // 3 tabs + server label + route/update icons + dimmingView + dropIndicator
     }
+
+    func testStrippingPrivateUseGlyphsForSystemChrome() {
+        // Leading BMP and Plane-15 Nerd Font status icons (e.g. omp window titles / notifications).
+        XCTAssertEqual(
+            TspPalette.strippingPrivateUseGlyphs("\u{F110} LIVE: Check Ableton Live edition requirements"),
+            "LIVE: Check Ableton Live edition requirements"
+        )
+        XCTAssertEqual(
+            TspPalette.strippingPrivateUseGlyphs("\u{F067A} ROAD: Spawn subagents to work on roadmap"),
+            "ROAD: Spawn subagents to work on roadmap"
+        )
+        // Inline PUA icons collapse extra spaces without gluing words together.
+        XCTAssertEqual(
+            TspPalette.strippingPrivateUseGlyphs("omp \u{F0EB} \u{F00C} feature"),
+            "omp feature"
+        )
+        // Variation selectors attached to PUA are stripped; standard emoji variation selectors stay intact.
+        XCTAssertEqual(
+            TspPalette.strippingPrivateUseGlyphs("\u{26A0}\u{FE0F} \u{F110}\u{FE0F} Warning"),
+            "\u{26A0}\u{FE0F} Warning"
+        )
+        // Multiline notification bodies preserve newlines and clean per-line spaces around stripped icons.
+        XCTAssertEqual(
+            TspPalette.strippingPrivateUseGlyphs("\u{F00C} Task 1 \u{F00D}\n\u{F110} Task 2"),
+            "Task 1\nTask 2"
+        )
+        // PUA-only strings reduce to empty; plain strings pass through unchanged.
+        XCTAssertEqual(TspPalette.strippingPrivateUseGlyphs("\u{F110}\u{F067A}"), "")
+        XCTAssertEqual(TspPalette.strippingPrivateUseGlyphs("Plain title"), "Plain title")
+    }
 }

@@ -236,6 +236,56 @@ enum TspPalette {
         0xF12B7: "escape",
     ]
 
+    /// Returns `true` for Unicode Private Use Area scalars (BMP, Plane 15, Plane 16),
+    /// where Nerd Font icon codepoints live.
+    static func isPrivateUseScalar(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        return (0xE000...0xF8FF).contains(v)
+            || (0xF0000...0xFFFFD).contains(v)
+            || (0x100000...0x10FFFD).contains(v)
+    }
+
+    /// Strips Nerd Font / Unicode Private Use Area glyphs for system chrome that cannot use
+    /// cTerm's bundled Nerd Font fallback (macOS Window menu, Notification Center, iOS titles).
+    /// Collapses spaces left behind by removed glyphs while preserving newlines and standard emoji.
+    static func strippingPrivateUseGlyphs(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: isPrivateUseScalar) else {
+            return text
+        }
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+        var justStrippedPUA = false
+
+        for scalar in text.unicodeScalars {
+            if isPrivateUseScalar(scalar) {
+                justStrippedPUA = true
+                continue
+            }
+            if justStrippedPUA && (scalar.value == 0xFE0E || scalar.value == 0xFE0F) {
+                continue
+            }
+            if justStrippedPUA && (scalar == " " || scalar == "\t") {
+                if let last = out.last, last != " ", last != "\t", last != "\n", last != "\r" {
+                    out.append(scalar)
+                }
+                justStrippedPUA = false
+                continue
+            }
+            if justStrippedPUA && (scalar == "\n" || scalar == "\r") {
+                while let last = out.last, last == " " || last == "\t" {
+                    out.removeLast()
+                }
+            }
+            out.append(scalar)
+            justStrippedPUA = false
+        }
+        while let last = out.last, last == " " || last == "\t" {
+            out.removeLast()
+        }
+        return String(out).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+
     /// `bodyFont` at exactly `size`, ignoring `sizeBump` (the composer editor, built outside dock renders).
     static func unscaledBodyFont(size: CGFloat, weight: TspFontWeight = .light) -> TspFont {
         _ = bundledFontsRegistered
