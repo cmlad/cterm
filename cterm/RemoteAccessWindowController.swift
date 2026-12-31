@@ -573,7 +573,6 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             titleRow.orientation = .horizontal
             titleRow.alignment = .centerY
             titleRow.spacing = 6
-            titleRow.setHuggingPriority(.required, for: .vertical)
 
             let metaLabel = NSTextField(
                 labelWithString: "\(roleTag) · \(serveTag) · \(RemoteAccess.fingerprint(member.id))"

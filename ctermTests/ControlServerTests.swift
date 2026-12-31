@@ -2852,11 +2852,7 @@ final class ControlServerTests: XCTestCase {
 
         let audit = try Self.sendControl(socketPath: sock, command: ["cmd": "audit", "target": "remote_access"])
         XCTAssertEqual(audit["ok"] as? Bool, true, "\(audit)")
-        if let issues = audit["issues"] as? [String: Any] {
-            for (kind, list) in issues {
-                XCTAssertEqual((list as? [Any])?.count ?? 0, 0, "audit \(kind): \(list)")
-            }
-        }
+        XCTAssertEqual(audit["clean"] as? Bool, true, "\(audit)")
 
         if let shots = env["CTERM_E2E_SHOTS_DIR"] {
             try FileManager.default.createDirectory(atPath: shots, withIntermediateDirectories: true)

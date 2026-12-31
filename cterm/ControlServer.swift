@@ -572,6 +572,15 @@ enum ViewLayoutAudit {
                                 "\(describe(view)) neededH=\(Int(needed.rounded())) actualH=\(Int(f.size.height.rounded())) text=\"\(trimmed.prefix(30))\""
                             )
                         }
+                    } else if !tf.isEditable, f.size.width > 12 {
+                        let needed = tf.cell?.cellSize(
+                            forBounds: NSRect(x: 0, y: 0, width: 100_000, height: 100_000)
+                        ).height ?? 0
+                        if needed > f.size.height + 3.5 {
+                            clippedTexts.append(
+                                "\(describe(view)) neededH=\(Int(needed.rounded())) actualH=\(Int(f.size.height.rounded())) text=\"\(trimmed.prefix(30))\""
+                            )
+                        }
                     }
                 }
             } else if let tv = view as? NSTextView {
