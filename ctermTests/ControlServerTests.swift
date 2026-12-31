@@ -2987,7 +2987,7 @@ final class ControlServerTests: XCTestCase {
                 if node["hidden"] as? Bool == true { return }
                 let cls = node["class"] as? String ?? ""
                 let text = node["text"] as? String ?? ""
-                if cls.contains("NSButton"), text == "Update" {
+                if cls.contains("NSButton"), text == "Update" || text == "Net Daemon" {
                     found.append((node["id"] as? String, text))
                 }
                 for child in (node["children"] as? [[String: Any]] ?? []) {
@@ -3169,7 +3169,7 @@ final class ControlServerTests: XCTestCase {
             if id.hasPrefix("mux-behind:") {
                 muxBadgeIDs.insert(String(id.dropFirst("mux-behind:".count)))
             }
-            if cls.contains("NSButton"), text == "Update", !id.isEmpty {
+            if cls.contains("NSButton"), text == "Net Daemon", !id.isEmpty {
                 updateButtonIDs.insert(id)
             }
             for child in (node["children"] as? [[String: Any]] ?? []) {

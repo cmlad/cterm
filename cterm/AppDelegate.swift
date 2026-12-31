@@ -371,7 +371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Restart the Mux Server on \(host)?"
+        alert.messageText = "Restart the Mux Daemon on \(host)?"
         alert.informativeText = """
         Running terminals on \(host) stay open while the server restarts to \
         \(MuxProtocolVersion.daemonBuildTag). New tabs and splits will use the updated server. \
@@ -385,7 +385,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             do {
                 try await session.muxClient.restartRemoteDaemon()
             } catch {
-                let alert = NSAlert.forError(error, title: "Could Not Restart the Mux Server on \(host)")
+                let alert = NSAlert.forError(error, title: "Could Not Restart the Mux Daemon on \(host)")
                 alert.runModal()
             }
         }
@@ -398,7 +398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if !noActivate {
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "Restart the Mux Server?"
+            alert.messageText = "Restart the Mux Daemon?"
             alert.informativeText = """
             Running local terminals stay open while the server restarts to \
             \(MuxProtocolVersion.daemonBuildTag). New tabs and splits will use the updated server. \
@@ -417,7 +417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     NSLog("cterm(no-activate): restart server failed: %@", error.localizedDescription)
                     return
                 }
-                let alert = NSAlert.forError(error, title: "Could Not Restart the Mux Server")
+                let alert = NSAlert.forError(error, title: "Could Not Restart the Mux Daemon")
                 alert.runModal()
             }
         }
@@ -430,7 +430,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             if !noActivate {
                 let alert = NSAlert()
                 alert.alertStyle = .warning
-                alert.messageText = "Restart the Net Server on \(host)?"
+                alert.messageText = "Restart the Net Daemon on \(host)?"
                 alert.informativeText = "Active mesh connections to \(host) will briefly disconnect and reconnect while cterm-net updates and restarts. Running terminals on \(host) are not affected."
                 alert.addButton(withTitle: "Restart")
                 alert.addButton(withTitle: "Cancel")
@@ -446,7 +446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                         NSLog("cterm(no-activate): restart net server on %@ failed: %@", host, error.localizedDescription)
                         return
                     }
-                    let alert = NSAlert.forError(error, title: "Could Not Restart the Net Server on \(host)")
+                    let alert = NSAlert.forError(error, title: "Could Not Restart the Net Daemon on \(host)")
                     alert.runModal()
                 }
             }
@@ -456,7 +456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if !noActivate {
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "Restart the Net Server?"
+            alert.messageText = "Restart the Net Daemon?"
             alert.informativeText = "Active remote connections to this Mac and mesh sessions using the local proxy will be disconnected while cterm-net restarts. Local terminals are not affected."
             alert.addButton(withTitle: "Restart")
             alert.addButton(withTitle: "Cancel")
@@ -471,7 +471,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     NSLog("cterm(no-activate): restart net server failed: %@", error.localizedDescription)
                     return
                 }
-                let alert = NSAlert.forError(error, title: "Could Not Restart the Net Server")
+                let alert = NSAlert.forError(error, title: "Could Not Restart the Net Daemon")
                 alert.runModal()
             }
         }
@@ -627,25 +627,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if menuItem.action == #selector(restartServer(_:)) {
             if let session = keyTerminalWindowController?.session, let host = session.remoteHost {
                 menuItem.title = session.serverOutdated
-                    ? "Update Mux Server on \(host)…"
-                    : "Restart Mux Server on \(host)…"
+                    ? "Update Mux Daemon on \(host)…"
+                    : "Restart Mux Daemon on \(host)…"
                 return session.canRestartRemoteMux
             }
             menuItem.title = localSession?.serverOutdated == true
-                ? "Update Mux Server…"
-                : "Restart Mux Server…"
+                ? "Update Mux Daemon…"
+                : "Restart Mux Daemon…"
             return localSession?.muxClient.isDefaultLocal == true
         }
         if menuItem.action == #selector(restartNetServer(_:)) {
             if let session = keyTerminalWindowController?.session, let host = session.remoteHost {
                 menuItem.title = session.netServerOutdated
-                    ? "Update Net Server on \(host)…"
-                    : "Restart Net Server on \(host)…"
+                    ? "Update Net Daemon on \(host)…"
+                    : "Restart Net Daemon on \(host)…"
                 return session.canRestartRemoteNetServer
             }
             menuItem.title = RemoteAccess.shared.isNetServerOutdated
-                ? "Update Net Server…"
-                : "Restart Net Server…"
+                ? "Update Net Daemon…"
+                : "Restart Net Daemon…"
             return RemoteAccess.shared.canRestartNetServer
         }
         guard menuItem.action == #selector(closePaneOrWindow(_:)) else { return true }
@@ -818,15 +818,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let newTabItem = fileMenu.addItem(withTitle: "New Tab", action: #selector(newTab(_:)), keyEquivalent: "t")
         newTabItem.target = self
         fileMenu.addItem(.separator())
-        let connectItem = fileMenu.addItem(withTitle: "Connect to Server…", action: #selector(connectToServer(_:)), keyEquivalent: "k")
+        let connectItem = fileMenu.addItem(withTitle: "Connect to Host…", action: #selector(connectToServer(_:)), keyEquivalent: "k")
         connectItem.keyEquivalentModifierMask = [.command, .shift]
         connectItem.target = self
         let remoteAccessItem = fileMenu.addItem(withTitle: "Configure Mesh…", action: #selector(showRemoteAccess(_:)), keyEquivalent: "")
         remoteAccessItem.target = self
         fileMenu.addItem(.separator())
-        let restartItem = fileMenu.addItem(withTitle: "Restart Mux Server…", action: #selector(restartServer(_:)), keyEquivalent: "")
+        let restartItem = fileMenu.addItem(withTitle: "Restart Mux Daemon…", action: #selector(restartServer(_:)), keyEquivalent: "")
         restartItem.target = self
-        let restartNetItem = fileMenu.addItem(withTitle: "Restart Net Server…", action: #selector(restartNetServer(_:)), keyEquivalent: "")
+        let restartNetItem = fileMenu.addItem(withTitle: "Restart Net Daemon…", action: #selector(restartNetServer(_:)), keyEquivalent: "")
         restartNetItem.target = self
         fileMenu.addItem(.separator())
         let closeItem = fileMenu.addItem(withTitle: "Close Pane", action: #selector(closePaneOrWindow(_:)), keyEquivalent: "w")

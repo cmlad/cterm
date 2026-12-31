@@ -1076,7 +1076,7 @@ final class RemoteAccess {
         do {
             let info = try await fetchPeerInfo(peerID: peer.id)
             guard info.can_upgrade else {
-                throw RemoteAccessError("Restarting the terminal server is not available on \(peer.name); restart it in a local window on \(peer.name) itself.")
+                throw RemoteAccessError("Restarting the mux daemon is not available on \(peer.name); restart it in a local window on \(peer.name) itself.")
             }
             let needsInstall = MuxProtocolVersion.isBuildOutdated(info.mux_version)
             if needsInstall {
@@ -1131,7 +1131,7 @@ final class RemoteAccess {
         do {
             let info = try await fetchPeerInfo(peerID: peer.id)
             guard info.can_upgrade else {
-                throw RemoteAccessError("Restarting the net server is not available on \(peer.name); restart it in a local window on \(peer.name) itself.")
+                throw RemoteAccessError("Restarting the net daemon is not available on \(peer.name); restart it in a local window on \(peer.name) itself.")
             }
             bundledNetVersionGeneration &+= 1
             let gen = bundledNetVersionGeneration

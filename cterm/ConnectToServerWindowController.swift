@@ -215,7 +215,7 @@ private final class ConnectServerPanel: NSPanel {
     }
 }
 
-/// Live-updating `File › Connect to Server…` panel: shows all serving mesh peers and recent SSH
+/// Live-updating `File › Connect to Host…` panel: shows all serving mesh peers and recent SSH
 /// hosts in a unified selectable list (`⌘1–⌘9`), an SSH host dropdown + Add button,
 /// and Cancel / Connect actions.
 @MainActor
@@ -275,7 +275,7 @@ final class ConnectToServerWindowController: NSWindowController,
             backing: .buffered,
             defer: false
         )
-        panel.title = "Connect to Server"
+        panel.title = "Connect to Host"
         panel.isReleasedWhenClosed = false
         super.init(window: panel)
         panel.delegate = self

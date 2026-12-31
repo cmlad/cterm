@@ -595,8 +595,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
             if let muxBuild = outdatedMuxBuild(for: member, isSelf: isSelf) {
                 let runningDesc = muxBuild.isEmpty ? "an older cterm-mux" : muxBuild
                 let tip = isSelf
-                    ? "This Mac is running \(runningDesc) (this cTerm ships \(MuxProtocolVersion.daemonBuildTag)). Use File › Update Mux Server… to update; that ends local sessions."
-                    : "\(member.label) is running \(runningDesc) (this cTerm ships \(MuxProtocolVersion.daemonBuildTag)). Use File › Update Mux Server on \(member.label); that ends its sessions."
+                    ? "This Mac is running \(runningDesc) (this cTerm ships \(MuxProtocolVersion.daemonBuildTag)). Use File › Update Mux Daemon… to update; that ends local sessions."
+                    : "\(member.label) is running \(runningDesc) (this cTerm ships \(MuxProtocolVersion.daemonBuildTag)). Use File › Update Mux Daemon on \(member.label); that ends its sessions."
                 let badge = MuxBehindBadgeView(toolTip: tip)
                 badge.identifier = NSUserInterfaceItemIdentifier("mux-behind:\(member.id)")
                 titleViews.append(badge)
@@ -641,10 +641,17 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                         label.setContentHuggingPriority(.required, for: .horizontal)
                         actionButtons.append(label)
                     } else if isUpdating || outdatedMemberIDs.contains(member.id) {
-                        let update = NSButton(title: isUpdating ? "Updating…" : "Update", target: self, action: #selector(updateMemberNet(_:)))
+                        let update = NSButton(title: isUpdating ? "Updating…" : "Net Daemon", target: self, action: #selector(updateMemberNet(_:)))
                         update.identifier = NSUserInterfaceItemIdentifier(member.id)
                         update.toolTip = "Update cterm-net on \(member.label)"
                         update.controlSize = .small
+                        if !isUpdating {
+                            update.image = NSImage(
+                                systemSymbolName: "arrow.up.circle",
+                                accessibilityDescription: "Update Net Daemon"
+                            )?.withSymbolConfiguration(.init(pointSize: 10.5, weight: .regular))
+                            update.imagePosition = .imageLeading
+                        }
                         update.isEnabled = !isBusy
                         update.setContentHuggingPriority(.required, for: .horizontal)
                         actionButtons.append(update)
@@ -1050,7 +1057,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                     expectedInviterID: req.expectedInviterID,
                     serves: req.serves
                 )
-                return "Joined mesh (epoch \(status.epoch ?? 0)). Open File › Connect to Server… to see all servers."
+                return "Joined mesh (epoch \(status.epoch ?? 0)). Open File › Connect to Host… to see all hosts."
             }
         }
     }
@@ -1181,7 +1188,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let host = linuxHostField.stringValue
         run(linuxButton, status: linuxStatus) { [access] progress in
             let peer = try await access.enableLinuxHost(sshHost: host, onStatus: progress)
-            return "\(peer.name) joined the mesh. Open File › Connect to Server… on any Mac."
+            return "\(peer.name) joined the mesh. Open File › Connect to Host… on any Mac."
         }
     }
 
@@ -1273,8 +1280,8 @@ private final class MuxBehindBadgeView: NSView {
         layer?.borderWidth = 0.5
         self.toolTip = toolTip
 
-        icon.symbolConfiguration = .init(pointSize: 9.5, weight: .medium)
-        icon.contentTintColor = .systemOrange
+        icon.symbolConfiguration = .init(pointSize: 9.5, weight: .regular)
+        icon.contentTintColor = .secondaryLabelColor
         icon.imageScaling = .scaleProportionallyDown
         icon.image = NSImage(
             systemSymbolName: "arrow.up.circle",
@@ -1284,8 +1291,8 @@ private final class MuxBehindBadgeView: NSView {
         icon.setContentCompressionResistancePriority(.required, for: .horizontal)
         icon.translatesAutoresizingMaskIntoConstraints = false
 
-        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize - 1, weight: .medium)
-        label.textColor = .systemOrange
+        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize - 1, weight: .regular)
+        label.textColor = .secondaryLabelColor
         label.lineBreakMode = .byClipping
         label.setContentHuggingPriority(.required, for: .horizontal)
         label.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -1321,8 +1328,8 @@ private final class MuxBehindBadgeView: NSView {
 
     private func updateLayerColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.15).cgColor
-            layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.4).cgColor
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            layer?.borderColor = NSColor.separatorColor.cgColor
         }
     }
 }
