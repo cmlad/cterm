@@ -1176,7 +1176,7 @@ final class UiSnapshotTests: XCTestCase {
     }
 
     func testSnapshotInactiveWindowDimming() throws {
-        XCTAssertEqual(InactiveWindowDimmingView.alpha, 0.33, accuracy: 0.001)
+        XCTAssertEqual(InactiveWindowDimmingView.alpha, 0.72, accuracy: 0.001)
         let probeDim = InactiveWindowDimmingView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
         XCTAssertNil(probeDim.hitTest(NSPoint(x: 50, y: 50)), "Inactive window dimming overlay must pass clicks through")
 
@@ -1205,27 +1205,26 @@ final class UiSnapshotTests: XCTestCase {
             sep.wantsLayer = true
             sep.layer?.backgroundColor = TabBarPalette.contentSeparator(tint: remoteTint)
             root.addSubview(sep)
+            if !isActive {
+                let sepDim = InactiveWindowDimmingView(frame: sep.frame)
+                sepDim.wantsLayer = true
+                root.addSubview(sepDim)
+            }
 
             let body = NSView(frame: NSRect(x: 0, y: 0, width: colW, height: bodyH))
             body.wantsLayer = true
             body.layer?.backgroundColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.09, alpha: 1).cgColor
-            let title = NSTextField(labelWithString: isActive ? "Active window contents (100%)" : "Inactive window contents (dimmed 33%)")
+            let title = NSTextField(labelWithString: isActive ? "Active window contents (100%)" : "Inactive window contents (100% — undimmed)")
             title.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
             title.textColor = .white
             title.frame = NSRect(x: 16, y: 66, width: colW - 32, height: 22)
             body.addSubview(title)
-            let subtitle = NSTextField(labelWithString: "Tab bar and pane area share the same 0.33 black wash.")
+            let subtitle = NSTextField(labelWithString: "Only the header dims (0.72 black wash); panes stay crisp.")
             subtitle.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
             subtitle.textColor = NSColor(white: 0.72, alpha: 1)
             subtitle.frame = NSRect(x: 16, y: 36, width: colW - 32, height: 18)
             body.addSubview(subtitle)
             root.addSubview(body)
-
-            if !isActive {
-                let dim = InactiveWindowDimmingView(frame: NSRect(x: 0, y: 0, width: colW, height: bodyH + 1))
-                dim.wantsLayer = true
-                root.addSubview(dim)
-            }
             return root
         }
 

@@ -275,7 +275,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
     }
     private let windowNumberBadge = WindowNumberBadgeView()
-    /// Dims the window contents and titlebar strip while the window is not key, so the focused window stands out.
+    /// Dims the titlebar strip and top separator while the window is not key (contents stay undimmed).
     private let inactiveWindowDimmingView = InactiveWindowDimmingView()
     /// Lighter outer hairline so dark windows stay separated from other dark backgrounds.
     private let windowBorderView = WindowBorderView(frame: .zero)
@@ -457,7 +457,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
             inactiveWindowDimmingView.topAnchor.constraint(equalTo: rootView.topAnchor),
             inactiveWindowDimmingView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
             inactiveWindowDimmingView.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
-            inactiveWindowDimmingView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+            inactiveWindowDimmingView.bottomAnchor.constraint(equalTo: topSeparator.bottomAnchor),
             windowNumberBadge.centerXAnchor.constraint(equalTo: paneContainerController.view.centerXAnchor),
             windowNumberBadge.centerYAnchor.constraint(equalTo: paneContainerController.view.centerYAnchor),
         ])

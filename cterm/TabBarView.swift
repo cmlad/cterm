@@ -79,7 +79,7 @@ final class TabBarView: NSView {
             applyShortcutHints()
         }
     }
-    /// False while the owning window is not key; dims the tab bar to match the window contents.
+    /// False while the owning window is not key; strongly dims the tab bar while leaving contents undimmed.
     var isWindowActive = true {
         didSet {
             guard isWindowActive != oldValue else { return }
@@ -819,11 +819,11 @@ private final class TabItemView: NSView {
     }
 }
 
-/// Translucent black wash over a non-key window (panes and tab bar). Ignores hits so clicks still
-/// reach (and focus) the controls underneath.
+/// Translucent black wash over the header (tab bar and titlebar strip) of a non-key window.
+/// Ignores hits so clicks still reach (and focus) the controls underneath.
 @MainActor
 final class InactiveWindowDimmingView: NSView {
-    static let alpha: CGFloat = 0.33
+    static let alpha: CGFloat = 0.72
 
     override var wantsUpdateLayer: Bool { true }
 
