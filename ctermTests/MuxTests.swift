@@ -912,6 +912,14 @@ final class MuxTests: XCTestCase {
         XCTAssertTrue(unit.contains("KillMode=process"))
         XCTAssertTrue(unit.contains("WantedBy=default.target"))
 
+        let netUnit = MuxSshRemoteScripts.linuxUserUnit(
+            description: "cterm remote access",
+            command: "cterm-net serve"
+        )
+        XCTAssertTrue(netUnit.contains("ExecStart=%h/.local/bin/cterm-net serve"))
+        XCTAssertTrue(netUnit.contains("KillMode=process"))
+        XCTAssertTrue(netUnit.contains("CPUWeight=500"))
+
         let install = MuxSshRemoteScripts.linuxUserServiceInstallCommand()
         XCTAssertTrue(install.contains("/run/systemd/system"))
         XCTAssertTrue(install.contains("loginctl enable-linger"))
