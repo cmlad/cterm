@@ -1223,7 +1223,7 @@ final class UiSnapshotTests: XCTestCase {
     }
 
     func testSnapshotInactiveWindowDimming() throws {
-        XCTAssertEqual(InactiveWindowDimmingView.alpha, 0.72, accuracy: 0.001)
+        XCTAssertEqual(InactiveWindowDimmingView.alpha, 0.55, accuracy: 0.001)
         let probeDim = InactiveWindowDimmingView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
         XCTAssertNil(probeDim.hitTest(NSPoint(x: 50, y: 50)), "Inactive window dimming overlay must pass clicks through")
 
@@ -1266,7 +1266,7 @@ final class UiSnapshotTests: XCTestCase {
             title.textColor = .white
             title.frame = NSRect(x: 16, y: 66, width: colW - 32, height: 22)
             body.addSubview(title)
-            let subtitle = NSTextField(labelWithString: "Only the header dims (0.72 black wash); panes stay crisp.")
+            let subtitle = NSTextField(labelWithString: "Only the header dims (0.55 black wash); panes stay crisp.")
             subtitle.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
             subtitle.textColor = NSColor(white: 0.72, alpha: 1)
             subtitle.frame = NSRect(x: 16, y: 36, width: colW - 32, height: 18)

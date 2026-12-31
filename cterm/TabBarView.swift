@@ -823,7 +823,7 @@ private final class TabItemView: NSView {
 /// Ignores hits so clicks still reach (and focus) the controls underneath.
 @MainActor
 final class InactiveWindowDimmingView: NSView {
-    static let alpha: CGFloat = 0.72
+    static let alpha: CGFloat = 0.55
 
     override var wantsUpdateLayer: Bool { true }
 
