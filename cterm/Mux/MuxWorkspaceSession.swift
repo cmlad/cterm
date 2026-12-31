@@ -894,11 +894,13 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         }
         if muxClient.peerHost != nil {
             if remotePeerAdminUnsupported { return true }
-            if let info = remotePeerInfo { return info.net_version != bundled }
+            if let info = remotePeerInfo {
+                return MuxPeerAdmin.isNetBuildOutdated(info.net_version, comparedTo: bundled)
+            }
             return false
         }
         if let sshNetVersion = muxClient.remoteSshNetVersion {
-            return sshNetVersion != bundled
+            return MuxPeerAdmin.isNetBuildOutdated(sshNetVersion, comparedTo: bundled)
         }
         return false
     }

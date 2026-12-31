@@ -295,14 +295,14 @@ final class RemoteAccess {
     }
 
     var isNetServerOutdated: Bool {
-        guard canRestartNetServer else { return false }
+        guard canRestartNetServer, activeRestartTask == nil else { return false }
         guard let bundled = bundledNetVersion, !bundled.isEmpty else {
             loadBundledNetVersion()
             return false
         }
         let running = (try? String(contentsOfFile: statePath("serve-ready"), encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return running != bundled
+        return MuxPeerAdmin.isNetBuildOutdated(running, comparedTo: bundled)
     }
 
     var isRelayOutdated: Bool {
@@ -310,7 +310,7 @@ final class RemoteAccess {
               let bundled = bundledNetVersion, !bundled.isEmpty else {
             return false
         }
-        return relayVersion != bundled
+        return MuxPeerAdmin.isNetBuildOutdated(relayVersion, comparedTo: bundled)
     }
 
     func startSwarmWatcher() {
@@ -575,7 +575,7 @@ final class RemoteAccess {
         lastVersionSeen = ready
         let newPid = readServePid()
         let pidChanged = oldPid == nil || newPid != oldPid
-        let versionMatches = expectedVersion == nil || ready == expectedVersion
+        let versionMatches = expectedVersion.map { !MuxPeerAdmin.isNetBuildOutdated(ready, comparedTo: $0) } ?? true
         return pidChanged && versionMatches
     }
 
@@ -741,7 +741,8 @@ final class RemoteAccess {
             }
             try? await Task.sleep(for: .milliseconds(50))
         }
-        if let expected = expectedVersion, let actual = lastVersionSeen, actual != expected {
+        if let expected = expectedVersion, let actual = lastVersionSeen,
+           MuxPeerAdmin.isNetBuildOutdated(actual, comparedTo: expected) {
             throw RemoteAccessError("cterm-net serve restarted with \(actual) instead of \(expected).")
         }
         throw RemoteAccessError("cterm-net serve did not become ready within 10 seconds.")
@@ -1137,7 +1138,7 @@ final class RemoteAccess {
             let localVersion = try await net(["version"])
             applyBundledNetVersion(localVersion, generation: gen)
             let shortVer = Self.shortNetVersion(localVersion)
-            let upgraded = info.net_version != localVersion
+            let upgraded = MuxPeerAdmin.isNetBuildOutdated(info.net_version, comparedTo: localVersion)
             if upgraded {
                 let binary = try Self.resolveLocalLinuxNetBinary(arch: info.arch, resourcesURL: Bundle.main.resourceURL)
                 _ = try await net(["peer-install", peer.id, "net", binary.path])
@@ -1396,7 +1397,7 @@ final class RemoteAccess {
         let gen = bundledNetVersionGeneration
         let localVersion = try await net(["version"])
         applyBundledNetVersion(localVersion, generation: gen)
-        guard lines[4] != localVersion else { return false }
+        guard MuxPeerAdmin.isNetBuildOutdated(lines[4], comparedTo: localVersion) else { return false }
         let binary = try Self.resolveLocalLinuxNetBinary(arch: arch, resourcesURL: Bundle.main.resourceURL)
         onStatus("Installing cterm-net on \(host)…")
         try await Task.detached {

@@ -484,7 +484,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
                 group.addTask {
                     do {
                         let info = try await access.fetchPeerInfo(peerID: id)
-                        return (id, info.can_upgrade && info.net_version != bundled)
+                        return (id, info.can_upgrade && MuxPeerAdmin.isNetBuildOutdated(info.net_version, comparedTo: bundled))
                     } catch {
                         return (id, RemoteAccess.isAdminUnsupportedError(error))
                     }

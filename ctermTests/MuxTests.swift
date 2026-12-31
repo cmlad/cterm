@@ -3666,6 +3666,30 @@ final class MuxTests: XCTestCase {
         XCTAssertTrue(MuxProtocolVersion.isBuildOutdated("cterm-mux 1.9", comparedTo: "cterm-mux 1.19"))
     }
 
+    func testNetBuildTagDirectionalityAndLegacyHashCompatibility() {
+        XCTAssertTrue(MuxPeerAdmin.isNetBuildOutdated(nil, comparedTo: "cterm-net 1.1"))
+        XCTAssertTrue(MuxPeerAdmin.isNetBuildOutdated("", comparedTo: "cterm-net 1.1"))
+        // Legacy hash-based versions are older than any monotonic 1.x build.
+        XCTAssertTrue(MuxPeerAdmin.isNetBuildOutdated("cterm-net 0.1.0 89ba97c9eda8", comparedTo: "cterm-net 1.1"))
+        XCTAssertTrue(MuxPeerAdmin.isNetBuildOutdated("cterm-net 1.1", comparedTo: "cterm-net 1.2"))
+        XCTAssertFalse(MuxPeerAdmin.isNetBuildOutdated("cterm-net 1.2", comparedTo: "cterm-net 1.2"))
+        // Newer remote/local daemon is not outdated relative to an older cTerm process.
+        XCTAssertFalse(MuxPeerAdmin.isNetBuildOutdated("cterm-net 1.3", comparedTo: "cterm-net 1.2"))
+        XCTAssertFalse(MuxPeerAdmin.isNetBuildOutdated("cterm-net 2.0", comparedTo: "cterm-net 1.12"))
+        XCTAssertTrue(MuxPeerAdmin.isNetBuildOutdated("cterm-net 1.9", comparedTo: "cterm-net 1.10"))
+        // Legacy local binary never treats a monotonic 1.x remote as outdated (no downgrade).
+        XCTAssertFalse(MuxPeerAdmin.isNetBuildOutdated("cterm-net 1.1", comparedTo: "cterm-net 0.1.0 89ba97c9eda8"))
+        // Malformed tags are rejected rather than treated as current.
+        XCTAssertNil(MuxPeerAdmin.parseNetBuildTag("cterm-net +2.0"))
+        XCTAssertNil(MuxPeerAdmin.parseNetBuildTag("cterm-net -1.0"))
+        XCTAssertNil(MuxPeerAdmin.parseNetBuildTag("cterm-net 1..2"))
+        XCTAssertNil(MuxPeerAdmin.parseNetBuildTag("cterm-net .1.2"))
+        XCTAssertTrue(MuxPeerAdmin.isNetBuildOutdated("cterm-net +2.0", comparedTo: "cterm-net 1.1"))
+        // Short version formatting works for both monotonic tags and legacy hashes.
+        XCTAssertEqual(MuxPeerAdmin.shortNetVersion("cterm-net 1.2"), "1.2")
+        XCTAssertEqual(MuxPeerAdmin.shortNetVersion("cterm-net 0.1.0 89ba97c9eda8"), "89ba97c9eda8")
+    }
+
     func testAwaitPeerNetRestartVerificationWaitsThroughOutageAndOldVersion() async throws {
         let oldInfo = RemotePeerInfo(os: "linux", arch: "x86_64", net_version: "cterm-net 0.1.0 aaaa", mux_version: "cterm-mux 1.19", can_upgrade: true)
         let newInfo = RemotePeerInfo(os: "linux", arch: "x86_64", net_version: "cterm-net 0.1.0 bbbb", mux_version: "cterm-mux 1.19", can_upgrade: true)

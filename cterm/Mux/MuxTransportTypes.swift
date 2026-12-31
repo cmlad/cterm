@@ -93,6 +93,42 @@ nonisolated enum MuxPeerAdmin {
         return trimmed.split(whereSeparator: \.isWhitespace).last.map(String.init) ?? trimmed
     }
 
+    /// Parses `"cterm-net <major>.<build>"` into `(major, build)`.
+    /// Legacy hash versions like `"cterm-net 0.1.0 89ba97c9eda8"` return `nil`, so
+    /// `isNetBuildOutdated` treats them as older than any monotonic `"cterm-net 1.x"` build.
+    static func parseNetBuildTag(_ tag: String?) -> (major: Int, build: Int)? {
+        guard let tag else { return nil }
+        let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "cterm-net "
+        guard trimmed.hasPrefix(prefix) else { return nil }
+        let rest = trimmed.dropFirst(prefix.count)
+        let parts = rest.split(separator: ".", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              !parts[0].isEmpty, !parts[1].isEmpty,
+              parts[0].allSatisfy({ $0.isASCII && $0.isNumber }),
+              parts[1].allSatisfy({ $0.isASCII && $0.isNumber }),
+              let major = Int(parts[0]),
+              let build = Int(parts[1]) else {
+            return nil
+        }
+        return (major, build)
+    }
+
+    /// Returns `true` when `remoteBuild` is older than `localBuild` (or missing/legacy hash).
+    /// A daemon running a *newer* build than an un-relaunched cTerm process is not outdated.
+    static func isNetBuildOutdated(_ remoteBuild: String?, comparedTo localBuild: String) -> Bool {
+        guard let local = parseNetBuildTag(localBuild) else {
+            // Never downgrade a valid monotonic 1.x daemon to a legacy hash build.
+            if parseNetBuildTag(remoteBuild) != nil { return false }
+            return remoteBuild?.trimmingCharacters(in: .whitespacesAndNewlines)
+                != localBuild.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let remote = parseNetBuildTag(remoteBuild) else {
+            return true
+        }
+        return remote < local
+    }
+
     static func fetchPeerInfoWithRetry(
         retryDelays: [Duration],
         fetchInfo: @Sendable () async throws -> RemotePeerInfo,
@@ -139,7 +175,7 @@ nonisolated enum MuxPeerAdmin {
                 let info = try await fetchInfo()
                 try Task.checkCancellation()
                 if let expected = expectedNetVersion {
-                    if info.net_version == expected {
+                    if !isNetBuildOutdated(info.net_version, comparedTo: expected) {
                         return info
                     }
                     lastSeenVersion = info.net_version

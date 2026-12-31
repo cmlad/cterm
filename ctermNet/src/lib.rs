@@ -15,11 +15,11 @@ pub mod sleep;
 pub mod state;
 pub mod swarm;
 
+/// Monotonic `cterm-net <major>.<build>` tag; `Scripts/ship.sh` bumps `<build>`
+/// whenever `ctermNet/` sources change, matching `MuxProtocolVersion.daemonBuildTag`.
+pub const NET_BUILD_TAG: &str = "cterm-net 1.1";
+
 /// Version string printed by `cterm-net version` and recorded in `serve-ready`.
 pub fn build_version() -> String {
-    format!(
-        "cterm-net {} {}",
-        env!("CARGO_PKG_VERSION"),
-        option_env!("CTERM_NET_BUILD").unwrap_or("dev")
-    )
+    NET_BUILD_TAG.to_string()
 }

@@ -139,8 +139,7 @@ done
 
 export CARGO_TARGET_DIR="$out_dir/target"
 hash="$(source_hash)"
-# `cterm-net version` reports this, so the app can tell a stale remote copy from a current one.
-export CTERM_NET_BUILD="${hash:0:12}"
+net_version="$(grep 'pub const NET_BUILD_TAG: &str = ' "$crate_dir/src/lib.rs" | cut -d'"' -f2)"
 mkdir -p "$out_dir"
 if [[ ! -d "$out_dir/target" && "$common_root" != "$root_dir" && -d "$common_root/.build/net/target" ]]; then
   cp -Rc "$common_root/.build/net/target" "$out_dir/target" 2>/dev/null || true
@@ -169,6 +168,7 @@ if [[ "$has_macos" == 1 ]]; then
   fi
   chmod 755 "$out_dir/$name"
   echo "$source_stamp" >"$out_dir/$name.source"
+  echo "$net_version" >"$out_dir/$name.version"
 fi
 
 if [[ "$has_ios" == 1 ]]; then
@@ -221,6 +221,7 @@ EOF
     cp -f "$CARGO_TARGET_DIR/$target/$cargo_profile/cterm-net" "$out_dir/$name"
     chmod 755 "$out_dir/$name"
     echo "$source_stamp" >"$out_dir/$name.source"
+    echo "$net_version" >"$out_dir/$name.version"
   done
 fi
 

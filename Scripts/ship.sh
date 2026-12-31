@@ -229,6 +229,37 @@ else
   net_is_fresh linux-arm64 || net_targets+=(arm64)
 fi
 if [ "${#net_targets[@]}" -gt 0 ]; then
+  net_lib="ctermNet/src/lib.rs"
+  net_tag="$(grep 'pub const NET_BUILD_TAG: &str = ' "$net_lib" | cut -d'"' -f2)"
+  net_should_bump=0
+  for target in "${net_targets[@]}"; do
+    case "$target" in
+      macos) ver_rel="net/cterm-net-macos.version" ;;
+      x86_64) ver_rel="net/cterm-net-linux-x86_64.version" ;;
+      arm64) ver_rel="net/cterm-net-linux-arm64.version" ;;
+      *) ver_rel="" ;;
+    esac
+    if [ -n "$ver_rel" ]; then
+      net_version_file="$(resolve_build_file "$ver_rel")"
+      if [ -n "$net_tag" ] && [ "$(cat "$net_version_file" 2>/dev/null)" = "$net_tag" ]; then
+        net_should_bump=1
+        break
+      fi
+    fi
+  done
+  if [ "$net_should_bump" = 1 ]; then
+    net_build="${net_tag##*.}"
+    new_net_tag="${net_tag%.*}.$((net_build + 1))"
+    echo "==> Bumping $net_tag → $new_net_tag"
+    sed -i '' "s/\"$net_tag\"/\"$new_net_tag\"/" "$net_lib"
+    git commit -m "chore(net): bump to $new_net_tag" -- "$net_lib"
+    net_hash="$(Scripts/build-net.sh --source-hash)"
+    if [ "$fast" = 1 ]; then
+      net_targets=(macos)
+    else
+      net_targets=(macos x86_64 arm64)
+    fi
+  fi
   net_flags=()
   [ "$universal" = 1 ] && net_flags+=(--universal)
   echo "==> Building cterm-net (${net_targets[*]})"
