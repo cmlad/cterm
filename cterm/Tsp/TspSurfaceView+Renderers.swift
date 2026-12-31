@@ -1968,6 +1968,7 @@ extension TspSurfaceView {
         for effortNode in effortNodes {
             let v = buildEffort(effortNode)
             let chip = attachActionsIfNeeded(v, node: effortNode, surface: surface)
+            chip.identifier = NSUserInterfaceItemIdentifier("tsp:\(effortNode.id)")
             if let tooltip = effortNode.props["title"]?.stringValue, !tooltip.isEmpty {
                 chip.toolTip = tooltip
             }
@@ -2419,8 +2420,8 @@ extension TspSurfaceView {
         return scroll
     }
 
-    /// A kind cterm does not draw (the document keeps it, see `applyAdd`): its children as a column,
-    /// else its `text`/`spans`/`label`/`title`/`alt` as dim text, else nothing.
+    /// Stands in for a kind cterm cannot draw yet, naming it so a new omp block gets noticed while
+    /// still rendering its children or fallback text underneath.
     func buildUnknownKind(
         _ node: TspNode,
         doc: TspDocument,
@@ -2428,23 +2429,36 @@ extension TspSurfaceView {
         sans: Bool,
         nowMs: Double
     ) -> NSView {
+        let header = makeLabel(NSAttributedString(string: "⚠︎ unsupported block: \(node.kind)", attributes: [
+            .font: TspPalette.monoFont(size: 11),
+            .foregroundColor: TspPalette.warning,
+        ]), selectable: true, wraps: false)
+        let stack = NSStackView(views: [header])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
         if !node.children.isEmpty {
-            return buildStack(node, orientation: .vertical, doc: doc, surface: surface, sans: sans, nowMs: nowMs)
+            stack.addArrangedSubview(buildStack(node, orientation: .vertical, doc: doc, surface: surface, sans: sans, nowMs: nowMs))
+        } else if let text = [
+            plainText(of: node),
+            node.props["label"]?.stringValue,
+            node.props["title"]?.stringValue,
+            node.props["alt"]?.stringValue,
+        ].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+            stack.addArrangedSubview(makeLabel(NSAttributedString(string: text, attributes: [
+                .font: TspPalette.bodyFont(sans: sans, size: 12),
+                .foregroundColor: TspPalette.dim,
+            ])))
         }
-        let text = [plainText(of: node), node.props["label"]?.stringValue, node.props["title"]?.stringValue,
-                    node.props["alt"]?.stringValue]
-            .compactMap { $0 }
-            .first { !$0.isEmpty }
-        guard let text else {
-            let nothing = NSView()
-            nothing.translatesAutoresizingMaskIntoConstraints = false
-            nothing.isHidden = true
-            return nothing
-        }
-        return makeLabel(NSAttributedString(string: text, attributes: [
-            .font: TspPalette.bodyFont(sans: sans, size: 12),
-            .foregroundColor: TspPalette.dim,
-        ]))
+        let box = askPadded(stack, NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8))
+        box.wantsLayer = true
+        box.layer?.backgroundColor = TspPalette.warning.withAlphaComponent(0.08).cgColor
+        box.layer?.borderColor = TspPalette.warning.withAlphaComponent(0.45).cgColor
+        box.layer?.borderWidth = 1
+        box.layer?.cornerRadius = 6
+        box.setContentHuggingPriority(.required, for: .horizontal)
+        return box
     }
 
     func buildEmpty(_ node: TspNode, sans: Bool) -> NSView {
@@ -4651,6 +4665,8 @@ extension TspSurfaceView {
                 popover.confirmSelection()
                 return nil
             default:
+                // Any other key (typing, Alt+P opening the model picker) closes the menu first.
+                self.dismissActiveOptionMenu()
                 return event
             }
         }
@@ -5597,6 +5613,8 @@ extension TspSurfaceView {
                 popover.confirmSelection()
                 return nil
             default:
+                // Any other key (typing, Alt+P opening the model picker) closes the menu first.
+                self.dismissActiveOptionMenu()
                 return event
             }
         }

@@ -1,0 +1,126 @@
+{
+  "k": "col",
+  "id": "dock/composer/composer",
+  "c": [
+    {
+      "id": "dock/composer/composer/line",
+      "k": "row",
+      "c": [
+        {
+          "p": {
+            "placeholder": "What are we cooking?",
+            "maxLines": 18,
+            "sendable": true,
+            "text": "",
+            "cursor": 0
+          },
+          "k": "editor",
+          "id": "dock/composer/composer/line/input"
+        }
+      ],
+      "p": {
+        "role": "omp.composer.line",
+        "align": "start",
+        "gap": "sm"
+      }
+    },
+    {
+      "k": "row",
+      "id": "dock/composer/composer/bar",
+      "c": [
+        {
+          "c": [
+            {
+              "k": "effort",
+              "id": "dock/composer/composer/bar/model/effort",
+              "p": {
+                "role": "omp.composer.model.effort",
+                "level": "medium",
+                "title": "Thinking effort: medium  ⇧⇥",
+                "actions": {
+                  "click": "thinking.cycle"
+                },
+                "levels": [
+                  "off",
+                  "auto",
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            },
+            {
+              "p": {
+                "wrap": "none",
+                "spans": [
+                  {
+                    "t": "Opus 5.5",
+                    "s": "statusLineModel"
+                  }
+                ]
+              },
+              "id": "dock/composer/composer/bar/model/name",
+              "k": "text"
+            },
+            {
+              "p": {
+                "name": "chev"
+              },
+              "id": "dock/composer/composer/bar/model/chev",
+              "k": "icon"
+            }
+          ],
+          "k": "row",
+          "id": "dock/composer/composer/bar/model",
+          "p": {
+            "align": "center",
+            "actions": {
+              "click": "status.model"
+            },
+            "title": "Switch model  ⌥P",
+            "role": "omp.composer.model",
+            "gap": "xs"
+          }
+        },
+        {
+          "p": {
+            "transparent": true,
+            "role": "omp.composer.extras",
+            "grow": 1
+          },
+          "k": "status",
+          "id": "dock/composer/composer/bar/extras"
+        },
+        {
+          "k": "kbd",
+          "p": {
+            "keys": [
+              "enter"
+            ],
+            "actions": {
+              "click": "submit"
+            },
+            "role": "omp.composer.send",
+            "title": "Send  ⏎"
+          },
+          "id": "dock/composer/composer/bar/send"
+        }
+      ],
+      "p": {
+        "hostChips": [
+          "place",
+          "git",
+          "pull"
+        ],
+        "role": "omp.composer.bar",
+        "gap": "sm",
+        "align": "center"
+      }
+    }
+  ],
+  "p": {
+    "role": "omp.editor"
+  }
+}

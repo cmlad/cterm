@@ -1137,9 +1137,11 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
         }
         XCTAssertEqual(compactionLabels.count, 1, "Compaction notice must render once (no duplicate bubble)")
 
-        // Deliberate choice: unknown future block kind degrades gracefully to dim text.
-        let futureView = try XCTUnwrap(findView(tspId: "fut", in: view) as? NSTextField)
-        XCTAssertEqual(futureView.stringValue, "Graceful fallback for future omp block kind")
+        // Deliberate choice: unknown future block kind flags itself in place while keeping its fallback text.
+        let futureView = try XCTUnwrap(findView(tspId: "fut", in: view))
+        let futureTexts = findAllViews(ofType: NSTextField.self, in: futureView).map(\.stringValue)
+        XCTAssertTrue(futureTexts.contains("⚠︎ unsupported block: future_unseen_widget_v9"), "Expected unsupported block header in \(futureTexts)")
+        XCTAssertTrue(futureTexts.contains("Graceful fallback for future omp block kind"), "Expected fallback text in \(futureTexts)")
 
         try verifyAndSnapshot("suite_09_tools_thinking_compaction_unknown", view: view, window: window)
     }

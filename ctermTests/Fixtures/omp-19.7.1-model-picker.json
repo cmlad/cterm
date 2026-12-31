@@ -1,0 +1,237 @@
+{
+  "id": "layer/0",
+  "k": "picker",
+  "p": {
+    "icon": "cpu",
+    "noun": "models",
+    "size": "md",
+    "anchor": "composer",
+    "search": "list",
+    "density": "snug",
+    "layout": "rows",
+    "preview": "aside",
+    "placeholder": "Search, @ for roles…",
+    "scopes": [
+      {
+        "id": "provider:anthropic",
+        "label": "Anthropic",
+        "mark": {
+          "text": "An",
+          "seed": "anthropic",
+          "icon": "provider:anthropic"
+        },
+        "count": 21
+      },
+      {
+        "id": "provider:fal-deepseek",
+        "label": "fal-deepseek",
+        "mark": {
+          "text": "FD",
+          "seed": "fal-deepseek",
+          "icon": "provider:fal-deepseek"
+        },
+        "count": 1
+      }
+    ],
+    "scope": "all",
+    "scopeStyle": "rail",
+    "query": "",
+    "cursor": 0,
+    "columns": [
+      {
+        "id": "int",
+        "head": "Int",
+        "format": "num",
+        "priority": 4
+      },
+      {
+        "id": "speed",
+        "head": "t/s",
+        "format": "num",
+        "priority": 3
+      },
+      {
+        "id": "ctx",
+        "head": "Ctx",
+        "format": "num",
+        "priority": 1
+      },
+      {
+        "id": "price",
+        "head": "$/M",
+        "format": "price",
+        "priority": 2
+      }
+    ],
+    "items": [
+      {
+        "id": "anthropic/claude-opus-5-5",
+        "label": "Claude Opus 5.5",
+        "mark": {
+          "text": "An",
+          "seed": "anthropic",
+          "icon": "provider:anthropic"
+        },
+        "mono": true,
+        "facts": {
+          "int": "59",
+          "speed": "94",
+          "ctx": 1000000,
+          "price": "$4·20"
+        },
+        "chips": [
+          {
+            "text": "default",
+            "on": true,
+            "dot": "thinkingMedium"
+          },
+          {
+            "text": "smol",
+            "on": false,
+            "auto": true,
+            "dot": "thinkingMedium"
+          }
+        ],
+        "title": "anthropic/claude-opus-5-5 · In"
+      },
+      {
+        "id": "fal-deepseek/deepseek-ai/deepseek-v4-1-flash",
+        "label": "DeepSeek v4.1 Flash (Fal)",
+        "mark": {
+          "text": "FD",
+          "seed": "fal-deepseek",
+          "icon": "provider:fal-deepseek"
+        },
+        "mono": true,
+        "facts": {
+          "int": "41",
+          "speed": "181",
+          "ctx": 1048576,
+          "price": "$1·10"
+        },
+        "title": "fal-deepseek/deepseek-ai/deeps"
+      },
+      {
+        "id": "google-vertex/gemini-4-neon",
+        "label": "Gemini 4 Neon",
+        "mark": {
+          "text": "GV",
+          "seed": "google-vertex",
+          "icon": "provider:google-vertex"
+        },
+        "mono": true,
+        "facts": {
+          "int": "62",
+          "speed": "74",
+          "ctx": 1048576,
+          "price": "$3·15"
+        },
+        "title": "google-vertex/gemini-4-neon · "
+      }
+    ],
+    "order": [
+      {
+        "group": "recent",
+        "label": "Recent",
+        "count": 18
+      },
+      "anthropic/claude-opus-5-5",
+      "fal-deepseek/deepseek-ai/deepseek-v4-1-flash",
+      "google-vertex/gemini-4-neon"
+    ],
+    "selected": "anthropic/claude-opus-5-5",
+    "current": [
+      "anthropic/claude-opus-5-5"
+    ],
+    "total": 3,
+    "level": {
+      "label": "Thinking",
+      "steps": [
+        {
+          "id": "auto",
+          "label": "Auto"
+        },
+        {
+          "id": "off",
+          "label": "Off"
+        },
+        {
+          "id": "low",
+          "label": "Low"
+        }
+      ],
+      "value": "medium",
+      "detail": "anthropic/claude-opus-5-5",
+      "icon": "brain",
+      "keys": [
+        "left",
+        "right"
+      ]
+    },
+    "actions": [
+      {
+        "id": "task",
+        "label": "Task / Main",
+        "keys": [
+          "alt",
+          "p"
+        ],
+        "on": false,
+        "head": true,
+        "icon": "users"
+      }
+    ]
+  },
+  "c": [
+    {
+      "id": "layer/0/frontier-head",
+      "k": "text",
+      "p": {
+        "text": "Frontier",
+        "role": "omp.picker.title"
+      }
+    },
+    {
+      "id": "layer/0/frontier",
+      "k": "chart",
+      "p": {
+        "kind": "scatter",
+        "frontier": "up-left",
+        "xLog": true,
+        "xUnit": "$",
+        "xLabel": "$/M",
+        "yLabel": "Int",
+        "points": [
+          {
+            "id": "anthropic/claude-opus-5-5",
+            "x": 8,
+            "y": 59.1,
+            "size": 94.11465053762207,
+            "label": "Claude Opus 5.5",
+            "group": "Assigned",
+            "title": "Claude Opus 5.5 · Int 59 · 94 "
+          },
+          {
+            "id": "openai-codex/gpt-6.2-sol",
+            "x": 4,
+            "y": 57.3,
+            "size": 39.38529440844177,
+            "label": "GPT-6.2 Sol",
+            "group": "Assigned",
+            "title": "GPT-6.2 Sol · Int 57 · 39 t/s "
+          },
+          {
+            "id": "openai-codex/gpt-6.1-sol",
+            "x": 4,
+            "y": 54.7,
+            "size": 25.021997226526427,
+            "label": "GPT-6.1 Sol",
+            "group": "GPT",
+            "title": "GPT-6.1 Sol · Int 55 · 25 t/s "
+          }
+        ],
+        "selected": "anthropic/claude-opus-5-5"
+      }
+    }
+  ]
+}
