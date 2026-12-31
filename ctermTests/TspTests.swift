@@ -4338,6 +4338,122 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.dockContainer))
     }
 
+    /// Regression: selecting `Other…` in an `omp.ask.card` adds an `editor` child under the `item`
+    /// node while `omp.ask.card` keeps focus. The embedded editor must mount `nativeEditorBox`, take
+    /// keyboard focus (even when `dock` also rebuilds), accept clicks through the option's
+    /// `TspInteractiveBox`, and release focus when another option is selected. Meanwhile, the
+    /// disabled dock composer must keep its 64pt height and vertical position across option changes.
+    @MainActor
+    func testAskOtherOptionMountsInlineEditorAcceptsClicksAndKeepsDisabledComposerHeight() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col","c":[
+            {"id":"t","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
+              {"id":"t.open","k":"col","p":{"role":"omp.ask.open"},"c":[
+                {"id":"t.q","k":"md","p":{"role":"omp.ask.question","text":"Next step?"}},
+                {"id":"t.opts","k":"list","p":{"role":"omp.ask.options","selected":"t.opts/o0"},"c":[
+                  {"id":"t.opts/o0","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Ship 0.72"}],"tone":"accent"}},
+                  {"id":"t.opts/o1","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Try another alpha"}]}},
+                  {"id":"t.opts/other","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Other…"}]}}
+                ]}
+              ]}
+            ]}
+          ]}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"comp.line","k":"row","p":{"role":"omp.composer.line"},"c":[
+              {"id":"k.input","k":"editor","p":{"text":"","cursor":0}},
+              {"id":"k.mic","k":"button","p":{"role":"omp.composer.dictation","title":"Dictate","actions":{"click":"dictate"}}}
+            ]}
+          ]}],
+          ["focus","t"]
+        ]}
+        """#.utf8))
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: true)
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        window.contentView = view
+        view.isActivePaneProvider = { true }
+        var terminalFocusRequests = 0
+        view.onRequestTerminalFirstResponder = { terminalFocusRequests += 1 }
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+
+        // Disabled dock composer keeps full 64pt height matching the mic+submit action column.
+        let disabledBox0 = try XCTUnwrap(find("tsp:k.input", in: view.dockContainer))
+        let submitBtn0 = try XCTUnwrap(find("tsp:cterm.composer.submit", in: view.dockContainer))
+        let boxRect0 = disabledBox0.convert(disabledBox0.bounds, to: view.dockContainer)
+        let submitRect0 = submitBtn0.convert(submitBtn0.bounds, to: view.dockContainer)
+        XCTAssertEqual(boxRect0.height, 64, accuracy: 0.5, "disabled dock composer must preserve 64pt height")
+        XCTAssertEqual(boxRect0.maxY, submitRect0.maxY, accuracy: 0.5, "disabled composer bottom aligns with submit button")
+
+        // Switching to the second radio option must not change composer height or vertical position.
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":2,"ops":[
+          ["set","t.opts",{"selected":"t.opts/o1"}],
+          ["set","t.opts/o0",{"tone":null}],
+          ["set","t.opts/o1",{"tone":"accent"}]
+        ]}
+        """#.utf8))
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+        let disabledBox1 = try XCTUnwrap(find("tsp:k.input", in: view.dockContainer))
+        let boxRect1 = disabledBox1.convert(disabledBox1.bounds, to: view.dockContainer)
+        XCTAssertEqual(boxRect1.height, 64, accuracy: 0.5, "composer height must not shrink when changing option")
+        XCTAssertEqual(boxRect1.minY, boxRect0.minY, accuracy: 0.5, "composer must not shift vertically when changing option")
+
+        // Selecting Other… adds an embedded editor child under t.opts/other (and also touch dock to
+        // verify rebuildDockContent does not clobber main's native editor focus).
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":3,"ops":[
+          ["set","t.opts",{"selected":"t.opts/other"}],
+          ["set","t.opts/o1",{"tone":null}],
+          ["add","t.opts/other/input","t.opts/other",null,{"id":"t.opts/other/input","k":"editor","p":{"placeholder":"type your own","sendable":false,"maxLines":4,"text":"","cursor":0}}],
+          ["set","k.mic",{"title":"Dictate now"}]
+        ]}
+        """#.utf8))
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(view.isUsingNativeEditor, "Other… editor must activate native editor")
+        XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.mainScrollView), "Other… editor must mount inside ask card")
+        XCTAssertEqual(view.nativeEditorView.activeNodeId, "t.opts/other/input")
+        XCTAssertTrue(window.firstResponder === view.nativeEditorView, "Other… editor must receive keyboard focus")
+
+        // Clicking inside the embedded editor must hit the editor, not be swallowed by the option row box.
+        let otherOptionBox = try XCTUnwrap(find("tsp:t.opts/other", in: view.mainScrollView) as? TspInteractiveBox)
+        let editorCenterInOption = view.nativeEditorBox.convert(
+            NSPoint(x: view.nativeEditorBox.bounds.midX, y: view.nativeEditorBox.bounds.midY),
+            to: otherOptionBox
+        )
+        let hit = otherOptionBox.hitTest(otherOptionBox.convert(editorCenterInOption, to: otherOptionBox.superview))
+        XCTAssertTrue(hit?.isDescendant(of: view.nativeEditorBox) == true, "clicks inside Other… editor must reach the text view, got \(String(describing: hit))")
+
+        // Deselecting Other… removes the embedded editor child and returns focus to the terminal.
+        terminalFocusRequests = 0
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":4,"ops":[
+          ["del","t.opts/other/input"],
+          ["set","t.opts",{"selected":"t.opts/o0"}],
+          ["set","t.opts/o0",{"tone":"accent"}]
+        ]}
+        """#.utf8))
+        view.renderNow()
+        XCTAssertFalse(view.isUsingNativeEditor, "deselecting Other… must release native editor")
+        XCTAssertNil(view.nativeEditorBox.superview, "native editor must unmount when Other… editor is removed")
+        XCTAssertGreaterThan(terminalFocusRequests, 0, "focus must return to terminal for option navigation")
+    }
+
     /// Regression: when an ask card arrives while a tab is occluded, its catch-up render is deferred.
     /// Switching back to that tab calls `focusNativeEditorIfEligible()` before the dock rebuilds; it
     /// must not ping-pong `makeFirstResponder` with the terminal view until stack overflow.

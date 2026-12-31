@@ -1060,6 +1060,53 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertNil(view.nativeEditorBox.superview, "native editor must not be mounted in disabled dock composer")
     }
 
+    /// Inline ask card with `Other…` selected renders its embedded text box inside the option row
+    /// while the disabled dock composer keeps its full 64pt height aligned beside the mic/send buttons.
+    func testSnapshotTspInlineAskCardOtherSelectedAndComposerStable() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:askother","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:askother","s":1,"ops":[
+          ["add","main","s:askother",null,{"id":"main","k":"col","c":[
+            {"id":"t","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
+              {"id":"t.open","k":"col","p":{"role":"omp.ask.open"},"c":[
+                {"id":"t.q","k":"md","p":{"role":"omp.ask.question","text":"Next step?"}},
+                {"id":"t.opts","k":"list","p":{"role":"omp.ask.options","selected":"t.opts/other"},"c":[
+                  {"id":"t.opts/o0","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Ship "},{"t":"0.72","s":"code"}]}},
+                  {"id":"t.opts/o1","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Try another alpha"}]}},
+                  {"id":"t.opts/other","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Other…"}]},"c":[
+                    {"id":"t.opts/other/input","k":"editor","p":{"placeholder":"type your own","sendable":false,"maxLines":4,"text":"","cursor":0}}
+                  ]}
+                ]}
+              ]},
+              {"id":"t.act","k":"row","p":{"role":"omp.actions","gap":"sm","align":"center"},"c":[
+                {"id":"t.act/sp","k":"spacer","p":{"grow":1}},
+                {"id":"t.act/cancel","k":"button","p":{"role":"omp.btn","text":"Cancel","actions":{"click":"cancel"}}},
+                {"id":"t.act/submit","k":"button","p":{"role":"omp.btn","text":"Submit","tone":"accent","actions":{"click":"submit"}}}
+              ]}
+            ]}
+          ]}],
+          ["add","dock","s:askother",null,{"id":"dock","k":"col","c":[
+            {"id":"comp.line","k":"row","p":{"role":"omp.composer.line"},"c":[
+              {"id":"ed","k":"editor","p":{"text":"","cursor":0,"placeholder":"Message omp..."}},
+              {"id":"mic","k":"button","p":{"role":"omp.composer.dictation","title":"Dictate","actions":{"click":"dictate"}}}
+            ]}
+          ]}],
+          ["focus","t"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 680, height: 480, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_inline_ask_other_selected", view: view, window: window)
+        XCTAssertTrue(view.isUsingNativeEditor, "Other… embedded editor must own native editor")
+        XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.mainScrollView), "Other… editor must mount inside ask card")
+    }
+
     /// Clicking a path chip opens the file and leaves the chip in its own colors: the stock
     /// TextKit 2 field editor that takes over on click painted the whole link run system blue.
     func testSnapshotTspClickedPathChipKeepsItsColors() throws {

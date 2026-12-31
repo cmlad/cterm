@@ -2246,6 +2246,11 @@ final class TspSurfaceView: NSView {
             updateMainItemMounting(force: true)
         }
 
+        if !nativeEditorBox.isDescendant(of: self) {
+            nativeEditorBox.removeFromSuperview()
+            isUsingNativeEditor = false
+        }
+
         // 5. Preserve / route keyboard focus reliably across startup, dock rebuilds, pickers, and modals.
         if let askNode = currentActiveAsk {
             let focusInsideAsk = doc.focusedId == askNode.id
@@ -3079,7 +3084,9 @@ final class TspSurfaceView: NSView {
                 agentUi.resetTrayState(preserveFocusCounter: true)
             }
         }
-        isUsingNativeEditor = false
+        if !nativeEditorBox.isDescendant(of: mainScrollView) {
+            isUsingNativeEditor = false
+        }
         lastMountedDockEditorId = nil
         lastRenderedComposerCwd = workingDirectoryProvider?() ?? ""
         lastRenderedComposerSessionName = sessionNameProvider?() ?? ""

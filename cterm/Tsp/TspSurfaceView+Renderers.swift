@@ -1034,6 +1034,7 @@ extension TspSurfaceView {
             inputCol.orientation = .vertical
             inputCol.alignment = .leading
             inputCol.spacing = 4
+            inputCol.setHuggingPriority(.required, for: .vertical)
             inputCol.setContentHuggingPriority(.init(1), for: .horizontal)
             inputCol.setContentCompressionResistancePriority(.init(1), for: .horizontal)
             for child in inputNodes {
@@ -4174,11 +4175,10 @@ extension TspSurfaceView {
             row.addArrangedSubview(escHint)
             box.addSubview(row)
             NSLayoutConstraint.activate([
-                box.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
+                box.heightAnchor.constraint(equalToConstant: 64),
                 row.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
                 row.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
-                row.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
-                row.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8),
+                row.centerYAnchor.constraint(equalTo: box.centerYAnchor),
             ])
             return box
         }

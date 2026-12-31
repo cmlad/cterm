@@ -730,15 +730,32 @@ extension TspSurfaceView {
         } else {
             constraints.append(label.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -10))
         }
+        let visibleChildren = askVisibleChildren(node, doc: doc)
+        let contentAboveChildren: NSView
         if let detailLabel {
             constraints += [
                 detailLabel.leadingAnchor.constraint(equalTo: label.leadingAnchor),
                 detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -10),
                 detailLabel.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 1),
-                detailLabel.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -6),
+            ]
+            contentAboveChildren = detailLabel
+        } else {
+            contentAboveChildren = label
+        }
+        if !visibleChildren.isEmpty {
+            let childStack = askVerticalStack(spacing: 6)
+            for child in visibleChildren {
+                askAppend(buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: 0), node: child, to: childStack)
+            }
+            box.addSubview(childStack)
+            constraints += [
+                childStack.leadingAnchor.constraint(equalTo: label.leadingAnchor),
+                childStack.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
+                childStack.topAnchor.constraint(equalTo: contentAboveChildren.bottomAnchor, constant: 6),
+                childStack.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8),
             ]
         } else {
-            constraints.append(label.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -6))
+            constraints.append(contentAboveChildren.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -6))
         }
         if isHighlighted {
             let edge = NSView()

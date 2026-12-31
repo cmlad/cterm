@@ -774,6 +774,8 @@ final class TspInteractiveBox: NSView {
         var cursor: NSView? = hit
         while let view = cursor, view !== self {
             if view is TspInteractiveBox || view is TspCodeCopyButton
+                || view is NSTextView
+                || (view as? NSScrollView)?.documentView is NSTextView
                 || (view is NSControl && !(view is NSTextField) && !(view is NSImageView)) {
                 return hit
             }
