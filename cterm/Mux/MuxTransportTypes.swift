@@ -45,3 +45,21 @@ nonisolated enum MuxHostValidation {
         return host
     }
 }
+
+nonisolated extension MuxLaunchdSpawnState {
+    /// Returns a human-readable failure reason when `launchctl print` shows that a KeepAlive
+    /// LaunchAgent (such as `com.cmlad.cterm.net`) cannot spawn — including stale ad-hoc LWCR
+    /// constraints (`needs LWCR update` with no running PID) — or `nil` when healthy/starting.
+    static func serveFailureReason(status: Int32, output: String) -> String? {
+        guard status == 0 else { return "launchctl print exited \(status)" }
+        switch parse(output) {
+        case .failed(let reason):
+            return reason
+        case .ran, .pending:
+            if field("pid", in: output) == nil && output.contains("needs LWCR update") {
+                return "needs LWCR update"
+            }
+            return nil
+        }
+    }
+}

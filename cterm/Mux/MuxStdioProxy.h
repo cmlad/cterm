@@ -19,6 +19,15 @@ int cterm_spawn_stdio_proxy(
     pid_t *out_pid
 );
 
+/// Spawns `argv[0]` (an absolute path; `argv` is NULL-terminated) detached in its own process
+/// group with stdin/stdout/stderr redirected to `/dev/null` and macOS TCC/lifecycle
+/// responsibility disclaimed so it survives app exit. On success returns 0 and writes the child's
+/// PID to `*out_pid`; otherwise returns an errno and leaves `*out_pid` at -1.
+int cterm_spawn_detached_argv(
+    const char *const argv[],
+    pid_t *out_pid
+);
+
 /// Reads the TTY window dimensions (rows, columns) for `fd` via `TIOCGWINSZ`.
 /// Returns 0 on success, or an errno if `fd` is not a TTY or `ioctl` fails.
 int cterm_tty_winsize(int fd, uint16_t *out_rows, uint16_t *out_columns);

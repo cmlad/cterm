@@ -79,8 +79,9 @@ final class RemoteAccess {
     var muxSocketPath: String?
     /// Debug builds run `cterm-net serve` as a child: the LaunchAgent label belongs to release.
     private var devServe: Process?
+    private var detachedServeReapers: [pid_t: DispatchSourceProcess] = [:]
     private var offerProcess: Process?
-    private var isRestartingServe = false
+    private var activeRestartTask: Task<Void, Error>?
     private var watcherProcess: Process?
     private var watcherTask: Task<Void, Never>?
 
@@ -445,49 +446,35 @@ final class RemoteAccess {
         #endif
     }
 
+    private func isServeProcessAlive() -> Bool {
+        guard let pid = readServePid(),
+              kill(pid, 0) == 0,
+              Self.isCtermNetProcess(pid: pid) else {
+            return false
+        }
+        let ready = (try? String(contentsOfFile: statePath("serve-ready"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return ready?.isEmpty == false
+    }
+
     #if !CTERM_DEV
     /// Repairs `com.cmlad.cterm.net` on app launch when launchd cannot spawn it (for example after
     /// `ship.sh` replaces the ad-hoc-signed `cterm-net` binary, leaving a stale LWCR CDHash and
     /// `EX_CONFIG` / `spawn failed` retry loop), without disturbing a healthy running daemon.
     private func repairServeIfNotRunning() async {
         guard isSwarmEnabled && hostingEnabled else { return }
+        if isServeProcessAlive() { return }
         let service = SMAppService.agent(plistName: Self.agentPlistName)
         guard service.status == .enabled || service.status == .notRegistered || service.status == .notFound else {
             return
         }
         let target = "gui/\(getuid())/\(Self.agentLabel)"
-        let probe = await Task.detached(priority: .utility) { () -> (status: Int32, output: String)? in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            process.arguments = ["print", target]
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            process.standardInput = FileHandle.nullDevice
-            do {
-                try process.run()
-            } catch {
-                return nil
-            }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+        let probe = await Task.detached(priority: .utility) {
+            Self.runLaunchctl(["print", target])
         }.value
 
         guard let probe else { return }
-        let needsRepair: Bool
-        if probe.status != 0 {
-            needsRepair = true
-        } else {
-            switch MuxLaunchdSpawnState.parse(probe.output) {
-            case .failed:
-                needsRepair = true
-            case .ran, .pending:
-                needsRepair = MuxLaunchdSpawnState.field("pid", in: probe.output) == nil
-                    && probe.output.contains("needs LWCR update")
-            }
-        }
-        guard needsRepair else { return }
+        guard MuxLaunchdSpawnState.serveFailureReason(status: probe.status, output: probe.output) != nil else { return }
         do {
             try await restartServe()
         } catch {
@@ -561,10 +548,66 @@ final class RemoteAccess {
     }
 
     func restartServe() async throws {
-        guard !isRestartingServe else { return }
-        isRestartingServe = true
-        defer { isRestartingServe = false }
+        if let active = activeRestartTask {
+            return try await active.value
+        }
+        let task = Task { @MainActor in
+            try await self.performRestartServe()
+        }
+        activeRestartTask = task
+        defer { activeRestartTask = nil }
+        try await task.value
+    }
 
+    private func isServeReady(
+        readyPath: String,
+        oldPid: pid_t?,
+        expectedVersion: String?,
+        lastVersionSeen: inout String?
+    ) -> Bool {
+        guard let ready = (try? String(contentsOfFile: readyPath, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !ready.isEmpty else {
+            return false
+        }
+        lastVersionSeen = ready
+        let newPid = readServePid()
+        let pidChanged = oldPid == nil || newPid != oldPid
+        let versionMatches = expectedVersion == nil || ready == expectedVersion
+        return pidChanged && versionMatches
+    }
+
+    private func spawnDetachedServe() throws {
+        let argv = [
+            MuxPeerTransport.executablePath(),
+            "--state-dir",
+            MuxPeerTransport.stateDirectory,
+            "serve",
+        ]
+        let cArgs: [UnsafePointer<CChar>?] = argv.map { UnsafePointer(strdup($0)) } + [nil]
+        defer { for arg in cArgs { free(UnsafeMutablePointer(mutating: arg)) } }
+        var child: pid_t = -1
+        let rc = cterm_spawn_detached_argv(cArgs, &child)
+        guard rc == 0 else {
+            throw RemoteAccessError("Could not start cterm-net serve (\(String(cString: strerror(rc)))).")
+        }
+        reapDetachedServe(child)
+    }
+
+    private func reapDetachedServe(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+        detachedServeReapers[pid] = source
+        source.setEventHandler { [weak self, weak source] in
+            var status: Int32 = 0
+            while waitpid(pid, &status, 0) < 0, errno == EINTR {}
+            source?.cancel()
+            self?.detachedServeReapers.removeValue(forKey: pid)
+        }
+        source.resume()
+    }
+
+    private func performRestartServe() async throws {
         let readyPath = statePath("serve-ready")
         let pidPath = statePath("serve.pid")
         let expectedVersion = await ensureBundledNetVersion()
@@ -614,34 +657,85 @@ final class RemoteAccess {
         }
         try? FileManager.default.removeItem(atPath: readyPath)
         try? FileManager.default.removeItem(atPath: pidPath)
-        try service.register()
-        guard service.status == .enabled else {
-            if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-            throw RemoteAccessError("Allow cTerm under System Settings › General › Login Items › Allow in the Background, then turn this on again.")
-        }
-        let kickstart = await Task.detached(priority: .userInitiated) {
-            Self.runLaunchctl(["kickstart", "-k", target])
-        }.value
-        if let kickstart, kickstart.status != 0 {
-            let detail = kickstart.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            NSLog("cterm: launchctl kickstart -k %@ exited %d: %@", target, kickstart.status, detail)
-        }
-        #endif
 
-        let deadline = Date().addingTimeInterval(10.0)
+        var launchdFallbackReason: String?
+        do {
+            try service.register()
+            if service.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+                launchdFallbackReason = "Login Items approval required"
+            } else if service.status != .enabled {
+                launchdFallbackReason = "LaunchAgent status \(service.status.rawValue)"
+            }
+        } catch {
+            launchdFallbackReason = error.localizedDescription
+        }
+
         var lastVersionSeen: String?
-        while Date() < deadline {
-            if let ready = (try? String(contentsOfFile: readyPath, encoding: .utf8))?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !ready.isEmpty {
-                lastVersionSeen = ready
-                let newPid = readServePid()
-                let pidChanged = oldPid == nil || newPid != oldPid
-                let versionMatches = expectedVersion == nil || ready == expectedVersion
-                if pidChanged && versionMatches {
+        if launchdFallbackReason == nil {
+            let kickstart = await Task.detached(priority: .userInitiated) {
+                Self.runLaunchctl(["kickstart", "-k", target])
+            }.value
+            if let kickstart, kickstart.status != 0 {
+                let detail = kickstart.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                NSLog("cterm: launchctl kickstart -k %@ exited %d: %@", target, kickstart.status, detail)
+            }
+
+            let launchdDeadline = Date().addingTimeInterval(1.5)
+            while Date() < launchdDeadline {
+                if isServeReady(
+                    readyPath: readyPath,
+                    oldPid: oldPid,
+                    expectedVersion: expectedVersion,
+                    lastVersionSeen: &lastVersionSeen
+                ) {
                     NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
                     return
                 }
+                if let probe = await Task.detached(priority: .userInitiated, operation: {
+                    Self.runLaunchctl(["print", target])
+                }).value,
+                   let reason = MuxLaunchdSpawnState.serveFailureReason(status: probe.status, output: probe.output) {
+                    launchdFallbackReason = reason
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            if launchdFallbackReason == nil {
+                let finalProbe = await Task.detached(priority: .userInitiated) {
+                    Self.runLaunchctl(["print", target])
+                }.value
+                let hasPid = finalProbe.map { $0.status == 0 && MuxLaunchdSpawnState.field("pid", in: $0.output) != nil } ?? false
+                if !hasPid {
+                    launchdFallbackReason = finalProbe.flatMap {
+                        MuxLaunchdSpawnState.serveFailureReason(status: $0.status, output: $0.output)
+                    } ?? "launchd did not start \(Self.agentLabel)"
+                }
+            }
+        }
+
+        if let reason = launchdFallbackReason {
+            NSLog("cterm: launchd could not start %@ (%@); falling back to detached cterm-net serve", Self.agentLabel, reason)
+            if service.status == .enabled {
+                try? await service.unregister()
+            }
+            try spawnDetachedServe()
+        }
+        #endif
+
+        #if CTERM_DEV
+        var lastVersionSeen: String?
+        #endif
+        let deadline = Date().addingTimeInterval(10.0)
+        while Date() < deadline {
+            if isServeReady(
+                readyPath: readyPath,
+                oldPid: oldPid,
+                expectedVersion: expectedVersion,
+                lastVersionSeen: &lastVersionSeen
+            ) {
+                NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
+                return
             }
             try? await Task.sleep(for: .milliseconds(50))
         }
@@ -683,9 +777,17 @@ final class RemoteAccess {
         }
         devServe = nil
         #else
+        let oldPid = readServePid()
         let service = SMAppService.agent(plistName: Self.agentPlistName)
         if service.status == .enabled { try await service.unregister() }
+        if let stalePid = oldPid {
+            await Task.detached(priority: .userInitiated) {
+                Self.terminateStaleServePid(stalePid)
+            }.value
+        }
         #endif
+        try? FileManager.default.removeItem(atPath: statePath("serve-ready"))
+        try? FileManager.default.removeItem(atPath: statePath("serve.pid"))
     }
 
     // MARK: - Swarm Join Offers (v=2)

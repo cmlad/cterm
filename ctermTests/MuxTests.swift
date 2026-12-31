@@ -853,6 +853,26 @@ final class MuxTests: XCTestCase {
         }
         """
         XCTAssertEqual(MuxLaunchdSpawnState.parse(keepAliveSpawnFailed), .failed("78: EX_CONFIG"))
+        XCTAssertEqual(
+            MuxLaunchdSpawnState.serveFailureReason(status: 0, output: keepAliveSpawnFailed),
+            "78: EX_CONFIG"
+        )
+
+        let lwcrStale = """
+        gui/501/com.cmlad.cterm.net = {
+        \tstate = spawn scheduled
+        \tproperties = partial import | keepalive | runatload | needs LWCR update | has LWCR
+        }
+        """
+        XCTAssertEqual(
+            MuxLaunchdSpawnState.serveFailureReason(status: 0, output: lwcrStale),
+            "needs LWCR update"
+        )
+        XCTAssertEqual(
+            MuxLaunchdSpawnState.serveFailureReason(status: 113, output: ""),
+            "launchctl print exited 113"
+        )
+        XCTAssertNil(MuxLaunchdSpawnState.serveFailureReason(status: 0, output: running))
     }
 
     func testSshConfigParserReadsHostsIncludesAndFiltersWildcards() throws {
