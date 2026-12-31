@@ -942,13 +942,13 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         var parts: [String] = []
         if serverOutdated {
             parts.append(
-                "\(remoteHost) is running \(muxClient.serverBuild ?? "an older cterm-mux") (this cTerm ships \(MuxProtocolVersion.daemonBuildTag)). Use File > Restart Terminal Server on \(remoteHost) to update; that ends its sessions."
+                "\(remoteHost) is running \(muxClient.serverBuild ?? "an older cterm-mux") (this cTerm ships \(MuxProtocolVersion.daemonBuildTag)). Use File > Update Terminal Server on \(remoteHost); that ends its sessions."
             )
         }
         if netServerOutdated {
             let running = remotePeerInfo?.net_version ?? muxClient.remoteSshNetVersion ?? "an older cterm-net"
             parts.append(
-                "\(remoteHost) is running \(running) (this cTerm ships \(RemoteAccess.shared.bundledNetVersion ?? "a newer cterm-net")). Use File > Restart Net Server on \(remoteHost) to update; terminals keep running."
+                "\(remoteHost) is running \(running) (this cTerm ships \(RemoteAccess.shared.bundledNetVersion ?? "a newer cterm-net")). Use File > Update Net Server on \(remoteHost); terminals keep running."
             )
         }
         return (remoteHost, parts.joined(separator: "\n"))

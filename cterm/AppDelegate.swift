@@ -627,24 +627,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if menuItem.action == #selector(restartServer(_:)) {
             if let session = keyTerminalWindowController?.session, let host = session.remoteHost {
                 menuItem.title = session.serverOutdated
-                    ? "Restart Terminal Server on \(host) for Update…"
+                    ? "Update Terminal Server on \(host)…"
                     : "Restart Terminal Server on \(host)…"
                 return session.canRestartRemoteMux
             }
             menuItem.title = localSession?.serverOutdated == true
-                ? "Restart Terminal Server for Update…"
+                ? "Update Terminal Server…"
                 : "Restart Terminal Server…"
             return localSession?.muxClient.isDefaultLocal == true
         }
         if menuItem.action == #selector(restartNetServer(_:)) {
             if let session = keyTerminalWindowController?.session, let host = session.remoteHost {
                 menuItem.title = session.netServerOutdated
-                    ? "Restart Net Server on \(host) for Update…"
+                    ? "Update Net Server on \(host)…"
                     : "Restart Net Server on \(host)…"
                 return session.canRestartRemoteNetServer
             }
             menuItem.title = RemoteAccess.shared.isNetServerOutdated
-                ? "Restart Net Server for Update…"
+                ? "Update Net Server…"
                 : "Restart Net Server…"
             return RemoteAccess.shared.canRestartNetServer
         }
