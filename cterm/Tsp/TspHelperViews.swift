@@ -548,6 +548,16 @@ final class TspMainItemSlot: NSView {
         placeholderHeight.isActive = false
         isContentAttached = true
     }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let hit = super.hitTest(point) { return hit }
+        guard isContentAttached,
+              let hover = content as? TspHoverRevealContainer,
+              (hover.revealedView?.alphaValue ?? 0) > 0.01
+        else { return nil }
+        let local = convert(point, from: superview)
+        return hover.hitTest(local)
+    }
 }
 
 /// Solid-background hover overlay pill that passes clicks through to underlying text while hidden (`alphaValue == 0`).
@@ -601,6 +611,16 @@ final class TspHoverRevealContainer: NSView {
     }
 
     override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let revealed = revealedView, revealed.alphaValue > 0.01 {
+            let local = convert(point, from: superview)
+            if let hit = revealed.hitTest(local) {
+                return hit
+            }
+        }
+        return super.hitTest(point)
+    }
 
     static func suppressForScroll() {
         scrollSuppressUntil = ProcessInfo.processInfo.systemUptime + 0.22
@@ -679,10 +699,23 @@ final class TspHoverRevealContainer: NSView {
             return true
         }
         guard let window, window.isKeyWindow, NSApp.isActive else { return false }
-        guard !visibleRect.isEmpty else { return false }
         let windowPt = window.convertPoint(fromScreen: NSEvent.mouseLocation)
-        let localPt = convert(windowPt, from: nil)
-        return visibleRect.contains(localPt)
+        if !visibleRect.isEmpty {
+            let localPt = convert(windowPt, from: nil)
+            if visibleRect.contains(localPt) {
+                return true
+            }
+        }
+        if isHovered, let revealed = revealedView, revealed.alphaValue > 0.01 {
+            let pillPt = revealed.convert(windowPt, from: nil)
+            if revealed.bounds.contains(pillPt) {
+                if let clip = enclosingScrollView?.contentView {
+                    return clip.bounds.contains(clip.convert(windowPt, from: nil))
+                }
+                return true
+            }
+        }
+        return false
     }
 
     private func setHovered(_ hovered: Bool) {

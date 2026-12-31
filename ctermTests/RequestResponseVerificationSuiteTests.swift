@@ -1203,27 +1203,27 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
         view.renderNow()
         view.layoutSubtreeIfNeeded()
 
-        // 1. Prompt & response hover pills: hidden until hovered, top-right solid-background overlays (gray/black), icons only.
+        // 1. Prompt & response hover bars: hidden until hovered, right-aligned just below each box, icons only.
         let pTools = try XCTUnwrap(findView(tspId: "u1/tools", in: view))
         let rUsage = try XCTUnwrap(findView(tspId: "a1/usage", in: view))
-        let pHover = try XCTUnwrap(TspHoverRevealContainer.findContainer(containing: pTools), "Prompt pill must use hover reveal")
-        let rHover = try XCTUnwrap(TspHoverRevealContainer.findContainer(containing: rUsage), "Response pill must use hover reveal")
-        XCTAssertEqual(pTools.alphaValue, 0, "Prompt hover pill must start hidden")
-        XCTAssertEqual(rUsage.alphaValue, 0, "Response hover pill must start hidden")
+        let pHover = try XCTUnwrap(TspHoverRevealContainer.findContainer(containing: pTools), "Prompt bar must use hover reveal")
+        let rHover = try XCTUnwrap(TspHoverRevealContainer.findContainer(containing: rUsage), "Response bar must use hover reveal")
+        XCTAssertEqual(pTools.alphaValue, 0, "Prompt hover bar must start hidden")
+        XCTAssertEqual(rUsage.alphaValue, 0, "Response hover bar must start hidden")
         pHover.revealedView?.alphaValue = 1
         rHover.revealedView?.alphaValue = 1
 
         let pCopy = try XCTUnwrap(findView(tspId: "u1/tools/copy", in: view))
         let pEdit = try XCTUnwrap(findView(tspId: "u1/tools/edit", in: view))
-        XCTAssertNil(findView(tspId: "u1/tools/time", in: view), "Prompt hover pill must omit timestamp text")
+        XCTAssertNil(findView(tspId: "u1/tools/time", in: view), "Prompt hover bar must omit timestamp text")
         let rCopy = try XCTUnwrap(findView(tspId: "a1/usage/copy", in: view))
-        XCTAssertNil(findView(tspId: "a1/usage/text", in: view), "Response hover pill must omit usage text")
+        XCTAssertNil(findView(tspId: "a1/usage/text", in: view), "Response hover bar must omit usage text")
 
         _ = try XCTUnwrap(findAllViews(ofType: NSImageView.self, in: pCopy).first)
         _ = try XCTUnwrap(findAllViews(ofType: NSImageView.self, in: pEdit).first)
         _ = try XCTUnwrap(findAllViews(ofType: NSImageView.self, in: rCopy).first)
-        XCTAssertEqual(pTools.layer?.backgroundColor, TspPalette.userCardBg.cgColor, "Prompt hover pill must have solid gray background")
-        XCTAssertEqual(rUsage.layer?.backgroundColor, TspPalette.canvasBg.cgColor, "Response hover pill must have solid black background")
+        XCTAssertEqual(pTools.layer?.backgroundColor, NSColor.clear.cgColor, "Prompt hover bar must have transparent background")
+        XCTAssertEqual(rUsage.layer?.backgroundColor, NSColor.clear.cgColor, "Response hover bar must have transparent background")
 
         // 2. Single-line usageless assistant turn maintains balanced top/bottom spacing between prompt cards.
         let u2Card = try XCTUnwrap(findView(tspId: "u2/m", in: view)?.superview?.superview)

@@ -3079,7 +3079,7 @@ final class TspSurfaceView: NSView {
                     }
                 }
                 if role == "omp.user" {
-                    // Action pill overlays the top-right corner; use clean symmetric turn spacing below the card.
+                    // Hover action bar floats inside the existing inter-turn margin below the card without adding height.
                     setSpacingIfChanged(13, after: view)
                 } else if role == "omp.fleet.receipt" {
                     setSpacingIfChanged(8, after: view)

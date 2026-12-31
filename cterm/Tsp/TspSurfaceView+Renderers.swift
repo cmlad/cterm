@@ -38,10 +38,8 @@ extension TspSurfaceView {
         } else if node.role == "omp.composer.effort" {
             content = buildComposerEffort(node, doc: doc, sans: sans)
         } else if node.role == "omp.turn.usage" || node.role == "omp.user.tools" {
-            let bg = node.role == "omp.user.tools" ? TspPalette.userCardBg : TspPalette.canvasBg
             content = buildTurnActionOverlay(
                 node,
-                backgroundColor: bg,
                 copyOnly: node.role == "omp.turn.usage",
                 doc: doc,
                 surface: surface,
@@ -392,7 +390,6 @@ extension TspSurfaceView {
         if let assistantUsageNode,
            let pill = buildTurnActionOverlay(
                assistantUsageNode,
-               backgroundColor: TspPalette.canvasBg,
                copyOnly: true,
                doc: doc,
                surface: surface,
@@ -410,7 +407,7 @@ extension TspSurfaceView {
                 stack.topAnchor.constraint(equalTo: wrapper.topAnchor),
                 stack.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor),
                 pill.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -assistantHPad),
-                pill.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 0),
+                pill.topAnchor.constraint(equalTo: stack.bottomAnchor, constant: -3),
             ])
             return wrapper
         }
@@ -1994,12 +1991,13 @@ extension TspSurfaceView {
         ]), selectable: false, wraps: false)
     }
 
-    /// Hover-revealed top-right action overlay pill for user prompts (`omp.user.tools`: copy + edit)
-    /// and assistant responses (`omp.turn.usage`: copy only). Uses a solid background so it masks
-    /// underlying text cleanly without taking vertical layout space.
+    /// Hover-revealed action bar placed right-aligned just below user prompts (`omp.user.tools`: copy + edit)
+    /// and assistant responses (`omp.turn.usage`: copy only) inside the existing inter-turn margin without
+    /// adding vertical layout height.
     func buildTurnActionOverlay(
         _ node: TspNode,
-        backgroundColor: NSColor,
+        backgroundColor: NSColor = .clear,
+        topInset: CGFloat = 0,
         copyOnly: Bool,
         doc: TspDocument,
         surface: TspSurface,
@@ -2026,7 +2024,9 @@ extension TspSurfaceView {
                 guard isCopy else { continue }
             }
             let itemView: NSView
-            if child.kind == "icon" {
+            let iconName = child.props["name"]?.stringValue ?? child.props["icon"]?.stringValue
+            let buttonText = child.props["label"]?.stringValue ?? child.props["text"]?.stringValue
+            if child.kind == "icon" || (child.kind == "button" && iconName != nil && (buttonText?.isEmpty ?? true)) {
                 let iconView = buildIcon(child, overrideColor: iconColor, pointSize: 11)
                 (iconView as? TspAlignedIconView)?.verticalNudge = 0
                 let pad = FlippedView()
@@ -2034,11 +2034,11 @@ extension TspSurfaceView {
                 pad.addSubview(iconView)
                 let idealW = pad.widthAnchor.constraint(equalToConstant: 18)
                 idealW.priority = .defaultHigh
-                let idealH = pad.heightAnchor.constraint(equalToConstant: 18)
+                let idealH = pad.heightAnchor.constraint(equalToConstant: 13)
                 idealH.priority = .defaultHigh
                 NSLayoutConstraint.activate([
                     pad.widthAnchor.constraint(greaterThanOrEqualToConstant: 18),
-                    pad.heightAnchor.constraint(greaterThanOrEqualToConstant: 18),
+                    pad.heightAnchor.constraint(greaterThanOrEqualToConstant: 13),
                     idealW,
                     idealH,
                     iconView.centerXAnchor.constraint(equalTo: pad.centerXAnchor),
@@ -2049,8 +2049,10 @@ extension TspSurfaceView {
                     iconView.bottomAnchor.constraint(lessThanOrEqualTo: pad.bottomAnchor),
                 ])
                 let attached = attachActionsIfNeeded(pad, node: child, surface: surface)
-                if attached === pad, isCopy {
-                    let fallbackAct = copyOnly ? "copy-answer" : "copy-message"
+                if attached === pad, isCopy || child.kind == "button" {
+                    let fallbackAct = isCopy
+                        ? (copyOnly ? "copy-answer" : "copy-message")
+                        : (child.props["act"]?.stringValue ?? child.props["action"]?.stringValue ?? "click")
                     let box = TspInteractiveBox()
                     box.translatesAutoresizingMaskIntoConstraints = false
                     box.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
@@ -2088,10 +2090,10 @@ extension TspSurfaceView {
         pill.identifier = NSUserInterfaceItemIdentifier("tsp:\(node.id)")
         pill.addSubview(row)
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 4),
-            row.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -4),
-            row.topAnchor.constraint(equalTo: pill.topAnchor, constant: 2),
-            row.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -2),
+            row.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 2),
+            row.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -2),
+            row.topAnchor.constraint(equalTo: pill.topAnchor, constant: topInset),
+            row.bottomAnchor.constraint(equalTo: pill.bottomAnchor),
         ])
         return pill
     }
@@ -2181,7 +2183,7 @@ extension TspSurfaceView {
         if let toolsChild,
            let pill = buildTurnActionOverlay(
                toolsChild,
-               backgroundColor: TspPalette.cardBackground(forTone: tone),
+               topInset: 3,
                copyOnly: false,
                doc: doc,
                surface: surface,
@@ -2198,8 +2200,8 @@ extension TspSurfaceView {
                 container.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
                 container.topAnchor.constraint(equalTo: wrapper.topAnchor),
                 container.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor),
-                pill.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
-                pill.topAnchor.constraint(equalTo: container.topAnchor, constant: 3),
+                pill.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
+                pill.topAnchor.constraint(equalTo: container.bottomAnchor, constant: 0),
             ])
             return wrapper
         }
@@ -3014,7 +3016,7 @@ extension TspSurfaceView {
         pointSize: CGFloat = 11
     ) -> NSView {
         let isFlashedCopy = copiedIconNodeIds.contains(node.id)
-        let name = node.props["name"]?.stringValue ?? ""
+        let name = node.props["name"]?.stringValue ?? node.props["icon"]?.stringValue ?? ""
         let color = isFlashedCopy
             ? TspPalette.success
             : (overrideColor ?? TspPalette.iconTint(forIcon: name, tone: node.props["tone"]?.stringValue))

@@ -2181,9 +2181,9 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertEqual(gapAbove, gapBelow, accuracy: 1.5, "above \(gapAbove) below \(gapBelow)")
     }
 
-    /// Hover-revealed top-right action pills on user prompts (`omp.user.tools`: copy + edit on solid
-    /// gray) and assistant turns (`omp.turn.usage`: copy only on solid black) must stay hidden until
-    /// hovered, overlay the top-right corner without adding vertical height, and omit metadata text.
+    /// Hover-revealed action bars on user prompts (`omp.user.tools`: copy + edit) and assistant turns
+    /// (`omp.turn.usage`: copy only) must stay hidden until hovered, sit right-aligned just below each
+    /// box without changing the inter-turn margin, and omit metadata text.
     func testTurnMetaHoverPanelsAlignment() throws {
         let session = TspSession(role: .authoritative) { _ in }
         session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
@@ -2249,11 +2249,11 @@ final class UiSnapshotTests: XCTestCase {
 
         try renderAndAudit(name: "tsp_turn_meta_hover_panels", view: view, window: window)
 
-        // Prompt hover pill: solid gray background, copy + edit only (no dot/timestamp), overlaid at top-right of card.
+        // Prompt hover bar: transparent background, copy + edit only (no dot/timestamp), right-aligned just below card.
         let promptCopyBox = try XCTUnwrap(find("u1/tools/copy", in: view))
         let promptEditBox = try XCTUnwrap(find("u1/tools/edit", in: view))
-        XCTAssertNil(find("u1/tools/dot", in: view), "Prompt hover pill must omit separator dot")
-        XCTAssertNil(find("u1/tools/time", in: view), "Prompt hover pill must omit timestamp text")
+        XCTAssertNil(find("u1/tools/dot", in: view), "Prompt hover bar must omit separator dot")
+        XCTAssertNil(find("u1/tools/time", in: view), "Prompt hover bar must omit timestamp text")
         let promptBody = try XCTUnwrap(find("u1/m", in: view))
         let promptCard = try XCTUnwrap(promptBody.superview?.superview)
         let promptCopyIcon = try XCTUnwrap(iconImage(in: promptCopyBox))
@@ -2264,26 +2264,32 @@ final class UiSnapshotTests: XCTestCase {
         let pCardRect = winRect(promptCard)
         let pPillRect = winRect(toolsPill)
 
-        XCTAssertEqual(toolsPill.layer?.backgroundColor, TspPalette.userCardBg.cgColor, "Prompt hover pill must have solid gray background")
+        XCTAssertEqual(toolsPill.layer?.backgroundColor, NSColor.clear.cgColor, "Prompt hover bar must have transparent background")
         XCTAssertEqual(pCopyRect.midY, pEditRect.midY, accuracy: 0.5, "Prompt hover icons must share vertical center")
-        XCTAssertGreaterThanOrEqual(pPillRect.minY, pCardRect.minY - 0.5, "Prompt hover pill must overlay inside card vertically")
-        XCTAssertLessThanOrEqual(pPillRect.maxY, pCardRect.maxY + 0.5, "Prompt hover pill must sit at top of card")
-        XCTAssertEqual(pPillRect.maxX, pCardRect.maxX - 4, accuracy: 1.5, "Prompt hover pill must sit at top-right of card")
+        XCTAssertEqual(pPillRect.maxY, pCardRect.minY, accuracy: 1.0, "Prompt hover bar must sit just below card")
+        XCTAssertEqual(pPillRect.maxX, pCardRect.maxX - 8, accuracy: 1.5, "Prompt hover bar must right-align with card")
 
-        // Response hover pill: solid black background, copy only (no dot/stats), overlaid at top-right of response.
+        // Response hover bar: transparent background, copy only (no dot/stats), right-aligned just below response.
         let replyCopyBox = try XCTUnwrap(find("a1/usage/copy", in: view))
-        XCTAssertNil(find("a1/usage/dot", in: view), "Response hover pill must omit separator dot")
-        XCTAssertNil(find("a1/usage/text", in: view), "Response hover pill must omit usage text")
+        XCTAssertNil(find("a1/usage/dot", in: view), "Response hover bar must omit separator dot")
+        XCTAssertNil(find("a1/usage/text", in: view), "Response hover bar must omit usage text")
         let replyBody = try XCTUnwrap(find("a1/m", in: view))
         let replyCopyIcon = try XCTUnwrap(iconImage(in: replyCopyBox))
+        let nextPromptCard = try XCTUnwrap(find("u2/m", in: view)?.superview?.superview)
 
         let rBodyRect = winRect(replyBody)
         let rPillRect = winRect(usagePill)
+        let u2CardRect = winRect(nextPromptCard)
         _ = winRect(replyCopyIcon)
 
-        XCTAssertEqual(usagePill.layer?.backgroundColor, TspPalette.canvasBg.cgColor, "Response hover pill must have solid black background")
-        XCTAssertEqual(rPillRect.maxX, rBodyRect.maxX, accuracy: 2.0, "Response hover pill must align with right edge of response")
-        XCTAssertEqual(rPillRect.maxY, rBodyRect.maxY + 1, accuracy: 2.0, "Response hover pill must sit at top-right of response")
+        XCTAssertEqual(usagePill.layer?.backgroundColor, NSColor.clear.cgColor, "Response hover bar must have transparent background")
+        XCTAssertEqual(rPillRect.maxX, rBodyRect.maxX, accuracy: 2.0, "Response hover bar must align with right edge of response")
+        XCTAssertEqual(rPillRect.maxY, rBodyRect.minY + 3, accuracy: 1.5, "Response hover bar must sit just below response with clearance above next prompt")
+        // Margins to the next element stay symmetric and unchanged (14pt above and below response).
+        let gapPromptToReply = pCardRect.minY - rBodyRect.maxY
+        let gapReplyToNextPrompt = rBodyRect.minY - u2CardRect.maxY
+        XCTAssertEqual(gapPromptToReply, 14, accuracy: 1.5, "Prompt-to-response margin must remain unchanged")
+        XCTAssertEqual(gapReplyToNextPrompt, 14, accuracy: 1.5, "Response-to-next-prompt margin must remain unchanged")
     }
 
     /// Agent reactions and badges (`omp.user.badges`) inside user prompt cards must left-align

@@ -5333,12 +5333,12 @@ f;{"sf":"s:2","s":1,"ops":[
             return nil
         }
 
-        // 1. Copy button hitbox is compact and text metadata (dots/timestamps/stats) is omitted from the hover pills.
+        // 1. Copy button hitbox is compact and text metadata (dots/timestamps/stats) is omitted from the hover bars.
         let copyBox = try XCTUnwrap(findView(id: "tsp:main/2/turn-usage/copy", in: view) as? TspInteractiveBox)
         XCTAssertGreaterThanOrEqual(copyBox.bounds.width, 16)
         XCTAssertLessThanOrEqual(copyBox.bounds.width, 24)
-        XCTAssertGreaterThanOrEqual(copyBox.bounds.height, 16)
-        XCTAssertLessThanOrEqual(copyBox.bounds.height, 22)
+        XCTAssertGreaterThanOrEqual(copyBox.bounds.height, 13)
+        XCTAssertLessThanOrEqual(copyBox.bounds.height, 18)
         XCTAssertNil(findView(id: "tsp:main/2/turn-usage/dot", in: view))
         XCTAssertNil(findView(id: "tsp:main/2/turn-usage/text", in: view))
 
