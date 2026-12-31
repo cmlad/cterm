@@ -90,6 +90,7 @@ final class MuxClient {
     private(set) var serverSupportsMultiClient = false
     private var serverSupportsQueuedInput = false
     private(set) var serverSupportsTspWindow = false
+    private(set) var serverSupportsOmpFork = false
     private(set) var replacedServerInstance = false
     private var token = UUID()
     private var fd: Int32 = -1
@@ -666,6 +667,7 @@ final class MuxClient {
             serverSupportsMultiClient = capabilities?.contains(MuxCapability.multiClient) == true
             serverSupportsQueuedInput = capabilities?.contains(MuxCapability.queuedInput) == true
             serverSupportsTspWindow = capabilities?.contains(MuxCapability.tspWindow) == true
+            serverSupportsOmpFork = capabilities?.contains(MuxCapability.ompFork) == true
             let allowTakeover = allowTakeoverOnNextAttach
             allowTakeoverOnNextAttach = false
             let sameInstance = instance == serverInstance

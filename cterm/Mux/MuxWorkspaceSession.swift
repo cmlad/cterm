@@ -72,7 +72,10 @@ final class MuxWorkspaceSession: MuxClientDelegate {
     var isRebuilding: Bool { isRebuildingWorkspace }
 
     var forkSocketPath: String? {
-        muxClient.isLocalUnixSocket ? appDelegate.forkSocketPath : nil
+        if muxClient.serverSupportsOmpFork {
+            return nil
+        }
+        return muxClient.isLocalUnixSocket ? appDelegate.forkSocketPath : nil
     }
 
     init(

@@ -1378,6 +1378,24 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
         pane.onNotification = { [weak self] _, title, body in
             self?.sendEventToActive(.notification(title: title, body: body))
         }
+        pane.onOmpSessionFileChanged = { [weak self] _, sessionFile in
+            self?.sendEventToActive(.stateUpdate(
+                size: nil,
+                metadata: nil,
+                retainedTitle: nil,
+                atPrompt: nil,
+                awaitingOutputAfterInput: nil,
+                outputSequence: nil,
+                lastOutputAgeMs: nil,
+                hasTspState: nil,
+                tspChatSurfaceInfo: nil,
+                clearChatSurface: nil,
+                retainedMemoryBytes: nil,
+                prePublishOverflowed: nil,
+                ompSessionFile: sessionFile,
+                clearOmpSessionFile: sessionFile == nil ? true : nil
+            ))
+        }
         pane.onNeedsResync = { [weak self] _ in
             self?.sendEventToActive(.needsResync)
         }
@@ -1426,7 +1444,8 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
             hasTspState: pane.hasTspState,
             tspChatSurfaceInfo: makeChatSurfaceInfo(pane),
             retainedMemoryBytes: pane.retainedMemoryUsage(),
-            childPID: pane.childPID
+            childPID: pane.childPID,
+            ompSessionFile: pane.ompSessionFile
         )
     }
 

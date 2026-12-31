@@ -61,6 +61,7 @@ nonisolated struct MuxHolderPaneState: Codable, Equatable, Sendable {
     var tspChatSurfaceInfo: MuxHolderChatSurfaceInfo?
     var retainedMemoryBytes: Int
     var childPID: pid_t?
+    var ompSessionFile: String? = nil
 
     var shouldRetainInViewerOnExit: Bool { keepOpen || retainAfterExit }
 }
@@ -243,7 +244,9 @@ nonisolated enum MuxHolderEvent: Codable, Sendable {
         tspChatSurfaceInfo: MuxHolderChatSurfaceInfo?,
         clearChatSurface: Bool?,
         retainedMemoryBytes: Int?,
-        prePublishOverflowed: Bool?
+        prePublishOverflowed: Bool?,
+        ompSessionFile: String? = nil,
+        clearOmpSessionFile: Bool? = nil
     )
     case promptStart
     case nonEchoOutput(outputSequence: UInt64)

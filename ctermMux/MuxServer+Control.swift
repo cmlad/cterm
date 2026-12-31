@@ -220,7 +220,9 @@ extension MuxServer {
             }
             guard !pendingControlMutations.isEmpty else { break }
             let next = pendingControlMutations.removeFirst()
-            guard let owner = controlClients[next.owner], !owner.closed else { continue }
+            if let ownerID = next.owner {
+                guard let owner = controlClients[ownerID], !owner.closed else { continue }
+            }
             next.work()
         }
     }
@@ -631,6 +633,224 @@ extension MuxServer {
                 }
             }
             return nil
+        }
+    }
+
+    // MARK: - Daemon-Hosted OMP /fork
+
+    func handleOmpForkRequest(
+        _ request: OmpForkRequest,
+        reply: @escaping @Sendable (OmpForkResponse) -> Void
+    ) {
+        guard !shuttingDown else {
+            reply(.error(kind: "failed", message: "cTerm mux is shutting down"))
+            return
+        }
+        let work = { [weak self] in
+            guard let self, !self.shuttingDown else {
+                reply(.error(kind: "failed", message: "cTerm mux is shutting down"))
+                return
+            }
+            self.executeOmpForkRequest(request, reply: reply)
+        }
+        if inFlightTransaction == nil && !deferControlDrain && pendingEphemeralRetirements.isEmpty && pendingControlMutations.isEmpty {
+            work()
+            return
+        }
+        guard pendingControlMutations.count < Self.maxPendingControlMutations else {
+            reply(.error(kind: "busy", message: "cTerm is applying too many workspace changes"))
+            return
+        }
+        pendingControlMutations.append((owner: nil, work: work))
+        if inFlightTransaction == nil && !deferControlDrain {
+            drainPendingControlWork()
+        }
+    }
+
+    private func executeOmpForkRequest(
+        _ request: OmpForkRequest,
+        reply: @escaping @Sendable (OmpForkResponse) -> Void
+    ) {
+        var located: (windowIndex: Int, tabIndex: Int, sourcePaneID: MuxPaneID)?
+        for wIdx in manifest.windows.indices {
+            for tIdx in manifest.windows[wIdx].tabs.indices {
+                if let match = manifest.windows[wIdx].tabs[tIdx].root.paneIDs.first(
+                    where: { $0.ompPaneNumber == request.block }
+                ) {
+                    located = (wIdx, tIdx, match)
+                    break
+                }
+            }
+            if located != nil { break }
+        }
+        guard let located, let sourcePane = panes[located.sourcePaneID] else {
+            reply(.error(kind: "not_found", message: "Pane \(request.block) was not found"))
+            return
+        }
+        guard manifest.windows[located.windowIndex].isQuickOmp != true else {
+            reply(.error(kind: "unsupported", message: "Fork is disabled in the quick omp window"))
+            return
+        }
+        guard viewerSupportsWorkspaceSync() else {
+            reply(.error(kind: "unsupported", message: Self.viewerUnsupportedMessage))
+            return
+        }
+        guard sourcePane.exitedStatus == nil,
+              let sessionFile = sourcePane.ompSessionFile,
+              !sessionFile.isEmpty else {
+            reply(.error(kind: "not_agent", message: "Pane \(request.block) has no active omp session"))
+            return
+        }
+
+        let sourcePaneID = located.sourcePaneID
+        let newPaneID = MuxPaneID()
+        let newTabID = MuxTabID()
+        let axis: MuxSplitAxis = request.direction == "down" ? .stacked : .sideBySide
+        let openInNewTab = request.openInNewTab
+
+        let applyDelta: @Sendable (MuxWorkspaceManifest) -> (manifest: MuxWorkspaceManifest, tabNumber: Int?)? = { base in
+            var next = base
+            for wIdx in next.windows.indices {
+                guard next.windows[wIdx].isQuickOmp != true else { continue }
+                for tIdx in next.windows[wIdx].tabs.indices {
+                    guard next.windows[wIdx].tabs[tIdx].root.paneIDs.contains(sourcePaneID) else { continue }
+                    if openInNewTab {
+                        let insertAt = min(tIdx + 1, next.windows[wIdx].tabs.count)
+                        let newTab = MuxTabManifest(
+                            id: newTabID,
+                            customTitle: nil,
+                            root: .pane(newPaneID),
+                            focusedPaneID: newPaneID,
+                            zoomedPaneID: nil
+                        )
+                        next.windows[wIdx].tabs.insert(newTab, at: insertAt)
+                        next.windows[wIdx].selectedTabID = newTabID
+                        next.activeWindowID = next.windows[wIdx].id
+                        return (next, insertAt + 1)
+                    } else {
+                        let replacement = MuxPaneNode.split(
+                            axis: axis,
+                            firstFraction: 0.5,
+                            first: .pane(sourcePaneID),
+                            second: .pane(newPaneID)
+                        )
+                        next.windows[wIdx].tabs[tIdx].root =
+                            next.windows[wIdx].tabs[tIdx].root.replacing(sourcePaneID, with: replacement)
+                        next.windows[wIdx].tabs[tIdx].focusedPaneID = newPaneID
+                        next.windows[wIdx].tabs[tIdx].zoomedPaneID = nil
+                        next.windows[wIdx].selectedTabID = next.windows[wIdx].tabs[tIdx].id
+                        next.activeWindowID = next.windows[wIdx].id
+                        return (next, nil)
+                    }
+                }
+            }
+            return nil
+        }
+
+        guard let initial = applyDelta(manifest) else {
+            reply(.error(kind: "not_found", message: "Pane \(request.block) was not found"))
+            return
+        }
+        guard manifestFitsProtocolFrame(initial.manifest) else {
+            reply(.error(kind: "failed", message: "workspace manifest would exceed protocol frame limit"))
+            return
+        }
+
+        let launch = MuxPaneLaunch(
+            paneID: newPaneID,
+            inheritWorkingDirectoryFrom: sourcePaneID,
+            initialSize: .initial,
+            forkSocketPath: forkSocketPath
+        )
+        let commit = MuxStructuralCommit(
+            id: UUID(),
+            manifest: initial.manifest,
+            launches: [launch],
+            destroy: []
+        )
+        let initialInput = OmpForkCommand.shellCommand(sessionFile: sessionFile)
+
+        runWorkspaceTransaction(
+            commit: commit,
+            capturePrePublish: false,
+            retainAfterExit: false
+        ) { [weak self] result in
+            guard let self else {
+                reply(.error(kind: "failed", message: "cTerm mux is shutting down"))
+                return
+            }
+            switch result {
+            case .failure(let error):
+                reply(.error(kind: "failed", message: error.localizedDescription))
+            case .success(let stagedPanes):
+                guard let pane = stagedPanes.first else {
+                    reply(.error(kind: "failed", message: "failed to stage forked pane"))
+                    return
+                }
+                guard !self.shuttingDown else {
+                    pane.terminate()
+                    reply(.error(kind: "failed", message: "cTerm mux is shutting down"))
+                    return
+                }
+                guard pane.linkState == .connected else {
+                    pane.terminate()
+                    reply(.error(kind: "failed", message: "forked pane holder disconnected before publish"))
+                    return
+                }
+                guard self.viewerSupportsWorkspaceSync() else {
+                    pane.terminate()
+                    reply(.error(kind: "unsupported", message: Self.viewerUnsupportedMessage))
+                    return
+                }
+                guard let committed = applyDelta(self.manifest),
+                      let validatedPanes = try? MuxManifestValidator.validate(committed.manifest),
+                      validatedPanes == Set(self.panes.keys).union([pane.id]) else {
+                    pane.terminate()
+                    reply(.error(kind: "failed", message: "workspace changed incompatibly while staging forked pane"))
+                    return
+                }
+                guard self.manifestFitsProtocolFrame(committed.manifest) else {
+                    pane.terminate()
+                    reply(.error(kind: "failed", message: "workspace manifest would exceed protocol frame limit"))
+                    return
+                }
+                let nextRevision = self.manifestRevision &+ 1
+                do {
+                    try self.commitDurableState(
+                        manifest: committed.manifest,
+                        revision: nextRevision,
+                        ephemeralPaneIDs: self.activeEphemeralPaneIDs
+                    )
+                } catch {
+                    pane.terminate()
+                    reply(.error(kind: "failed", message: error.localizedDescription))
+                    return
+                }
+                self.installCallbacks(for: pane)
+                self.manifest = committed.manifest
+                self.manifestRevision = nextRevision
+
+                var activeGUIs: [Client] = []
+                for gui in Array(self.guiClients.values) where gui.attached && !gui.closed {
+                    self.send(
+                        .workspaceSync(
+                            manifest: self.manifest,
+                            revision: self.manifestRevision,
+                            requestFocus: true
+                        ),
+                        to: gui
+                    )
+                    gui.pendingPanes.insert(pane.id)
+                    gui.bootstrapQueue.append(pane.id)
+                    activeGUIs.append(gui)
+                }
+                pane.publish()
+                pane.input(Data(initialInput.utf8), queued: true)
+                for gui in activeGUIs where !gui.closed {
+                    self.startNextBootstrap(for: gui)
+                }
+                reply(.ok(block: pane.id.ompPaneNumber, tab: committed.tabNumber))
+            }
         }
     }
 

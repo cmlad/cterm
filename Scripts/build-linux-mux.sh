@@ -52,6 +52,7 @@ mux_swift_sources=(
   ctermMux/MuxWorkspaceTransaction.swift
   cterm/Mux/MuxProtocol.swift
   cterm/Mux/MuxTerminalProfile.swift
+  cterm/OmpForkServer.swift
   cterm/Tsp/TspWire.swift
   cterm/Tsp/TspDocument.swift
   cterm/Tsp/TspSession.swift

@@ -290,8 +290,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
     private var handshakingClients: [Int32: Client] = [:]
     var controlClients: [ObjectIdentifier: Client] = [:]
     var paneSubscribers: [MuxPaneID: Set<ObjectIdentifier>] = [:]
-    var pendingControlMutations: [(owner: ObjectIdentifier, work: () -> Void)] = []
+    var pendingControlMutations: [(owner: ObjectIdentifier?, work: () -> Void)] = []
     var pendingEphemeralRetirements = Set<MuxPaneID>()
+    private var ompForkServer: OmpForkServer?
+    var forkSocketPath: String? { ompForkServer?.socketPath }
     var inFlightTransaction: MuxWorkspaceTransaction?
     /// True while a workspace commit is retiring panes and publishing results; prevents
     /// subscriber backpressure (`closeClient`) from synchronously reentering pending work.
@@ -365,6 +367,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
             for candidate in Array(guiClients.values) { closeClient(candidate) }
             for candidate in Array(controlClients.values) { closeClient(candidate) }
             for candidate in Array(handshakingClients.values) { closeClient(candidate) }
+            ompForkServer?.stop()
+            ompForkServer = nil
             acceptSource?.cancel(); acceptSource = nil
             if listenerFD >= 0 { close(listenerFD); listenerFD = -1 }
             unlink(endpoint.path)
@@ -430,6 +434,25 @@ nonisolated final class MuxServer: @unchecked Sendable {
         acceptSource = source
         source.setEventHandler { [weak self] in self?.acceptReady() }
         source.resume()
+
+        let forkServer = OmpForkServer(
+            socketPath: OmpForkServer.muxSocketPath(for: endpoint)
+        ) { [weak self] request, reply in
+            guard let self else {
+                reply(.error(kind: "failed", message: "cTerm mux is shutting down"))
+                return
+            }
+            self.queue.async {
+                self.handleOmpForkRequest(request, reply: reply)
+            }
+        }
+        do {
+            try forkServer.start()
+            ompForkServer = forkServer
+        } catch {
+            // Non-fatal: mux still serves panes even if the auxiliary fork socket cannot bind.
+            fputs("cterm-mux: OmpForkServer failed to start: \(error.localizedDescription)\n", stderr)
+        }
     }
 
     private func installTimers() {
@@ -739,19 +762,23 @@ nonisolated final class MuxServer: @unchecked Sendable {
             candidate.supportsClipboard = capabilities?.contains(MuxCapability.clipboard) == true
             candidate.supportsQueuedInput = capabilities?.contains(MuxCapability.queuedInput) == true
             candidate.supportsTspWindow = capabilities?.contains(MuxCapability.tspWindow) == true
+            var serverCapabilities = [
+                MuxCapability.control,
+                MuxCapability.workspaceSync,
+                MuxCapability.multiClient,
+                MuxCapability.clipboard,
+                MuxCapability.queuedInput,
+                MuxCapability.tspWindow,
+            ]
+            if ompForkServer != nil {
+                serverCapabilities.append(MuxCapability.ompFork)
+            }
             send(
                 .serverHello(
                     major: MuxProtocolVersion.major,
                     instance: instance,
                     build: MuxProtocolVersion.daemonBuildTag,
-                    capabilities: [
-                        MuxCapability.control,
-                        MuxCapability.workspaceSync,
-                        MuxCapability.multiClient,
-                        MuxCapability.clipboard,
-                        MuxCapability.queuedInput,
-                        MuxCapability.tspWindow,
-                    ]
+                    capabilities: serverCapabilities
                 ),
                 to: candidate
             )
@@ -1358,6 +1385,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
             launch: { [weak self, weak originatingClient] launch, launchCompletion in
                 guard let self else { return nil }
                 var launch = launch
+                if launch.forkSocketPath == nil, let forkSocketPath = self.forkSocketPath {
+                    launch.forkSocketPath = forkSocketPath
+                }
                 if let size = originatingClient?.desiredPaneSizes[launch.paneID]
                     ?? self.guiClients.values.compactMap({ $0.desiredPaneSizes[launch.paneID] }).first {
                     launch.initialSize = size

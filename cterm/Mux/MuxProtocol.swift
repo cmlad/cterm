@@ -46,6 +46,7 @@ nonisolated enum MuxCapability {
     static let clipboard = "clipboard"
     static let queuedInput = "queuedInput"
     static let tspWindow = "tspWindow"
+    static let ompFork = "ompFork"
 }
 
 nonisolated enum MuxLimits {

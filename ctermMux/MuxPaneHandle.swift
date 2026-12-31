@@ -477,6 +477,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
     private(set) var metadata: MuxProcessMetadata
     private(set) var exitedStatus: Int32?
     private(set) var retainedTitle: String
+    private(set) var ompSessionFile: String?
     private(set) var atPrompt: Bool
     private(set) var awaitingOutputAfterInput: Bool
     private(set) var outputSequence: UInt64
@@ -576,6 +577,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
         self.metadata = state.metadata
         self.exitedStatus = state.exitedStatus
         self.retainedTitle = state.retainedTitle
+        self.ompSessionFile = state.ompSessionFile
         self.atPrompt = state.atPrompt
         self.awaitingOutputAfterInput = state.awaitingOutputAfterInput
         self.outputSequence = state.outputSequence
@@ -1569,6 +1571,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
         metadata = state.metadata
         exitedStatus = state.exitedStatus
         retainedTitle = state.retainedTitle
+        ompSessionFile = state.ompSessionFile
         atPrompt = state.atPrompt
         awaitingOutputAfterInput = state.awaitingOutputAfterInput
         outputSequence = state.outputSequence
@@ -1671,7 +1674,9 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
             let newChatInfo,
             let clearChat,
             let newRetainedBytes,
-            let newOverflowed
+            let newOverflowed,
+            let newOmpSessionFile,
+            let clearOmpSessionFile
         ):
             if let newSize { size = newSize }
             if let newMetadata {
@@ -1695,6 +1700,11 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
             }
             if let newRetainedBytes { retainedMemoryBytes = newRetainedBytes }
             if let newOverflowed { prePublishOverflowed = newOverflowed }
+            if clearOmpSessionFile == true {
+                ompSessionFile = nil
+            } else if let newOmpSessionFile {
+                ompSessionFile = newOmpSessionFile
+            }
 
         case .promptStart:
             atPrompt = true
@@ -1714,6 +1724,7 @@ nonisolated final class MuxPaneHandle: @unchecked Sendable {
 
         case .exited(let status, _):
             exitedStatus = status
+            ompSessionFile = nil
             exitEmitted = true
             onExit?(id, status)
 

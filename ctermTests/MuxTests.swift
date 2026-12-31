@@ -3837,4 +3837,186 @@ final class MuxTests: XCTestCase {
         }
     }
 
+    func testDaemonHostedOmpForkSplitsAndOpensTabWithoutGuiForkServer() throws {
+        let (process, socketPath, directory) = try launchIsolatedDaemon()
+        defer {
+            stopIsolatedDaemonClosingPanes(socketPath: socketPath, process: process)
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let (guiFD, initialDecoder, _, _) = try openGuiConnection(
+            socketPath: socketPath,
+            capabilities: [MuxCapability.workspaceSync],
+            awaitAttachReady: true
+        )
+        var guiDec = initialDecoder
+        defer { close(guiFD) }
+
+        // Spawn a pane with `forkSocketPath: nil` (exactly what a remote cTerm GUI sends).
+        let windowID = MuxWindowID()
+        let tabID = MuxTabID()
+        let paneID = MuxPaneID()
+        let manifest = MuxWorkspaceManifest(
+            windows: [
+                MuxWindowManifest(
+                    id: windowID,
+                    frame: MuxRect(x: 0, y: 0, width: 900, height: 600),
+                    tabs: [
+                        MuxTabManifest(
+                            id: tabID,
+                            customTitle: nil,
+                            root: .pane(paneID),
+                            focusedPaneID: paneID,
+                            zoomedPaneID: nil
+                        ),
+                    ],
+                    selectedTabID: tabID
+                ),
+            ],
+            activeWindowID: windowID
+        )
+        let commitID = UUID()
+        let envDumpPath = directory.appendingPathComponent("env.txt").path
+        let fakeSession = directory.appendingPathComponent("session.jsonl").path
+        let encodedSession = Data(fakeSession.utf8).base64EncodedString()
+        let launch = MuxPaneLaunch(
+            paneID: paneID,
+            inheritWorkingDirectoryFrom: nil,
+            initialSize: .initial,
+            forkSocketPath: nil,
+            shellCommand: "printf 'TERM_PROGRAM=%s\\nTERN_PANE_SOCKET=%s\\nTERN_PANE=%s\\n' \"$TERM_PROGRAM\" \"$TERN_PANE_SOCKET\" \"$TERN_PANE\" > '\(envDumpPath)'; printf '\\033]1337;SetUserVar=omp_session_file=\(encodedSession)\\007'; sleep 30"
+        )
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(MuxStructuralCommit(
+            id: commitID,
+            manifest: manifest,
+            launches: [launch],
+            destroy: []
+        ))), fd: guiFD)
+        let commitReplies = try receiveMessages(fd: guiFD, decoder: &guiDec) {
+            if case .structuralResult(let id, _, _, _) = $0 { return id == commitID }
+            return false
+        }
+        guard case .structuralResult(_, _, let commitErr, _) = commitReplies.last else {
+            return XCTFail("expected structuralResult")
+        }
+        XCTAssertNil(commitErr)
+
+        // Wait for the pane to dump its env vars.
+        let deadline = Date().addingTimeInterval(5.0)
+        var envText = ""
+        while Date() < deadline {
+            if let text = try? String(contentsOfFile: envDumpPath, encoding: .utf8),
+               text.contains("TERN_PANE=") {
+                envText = text
+                break
+            }
+            usleep(50_000)
+        }
+        var vars: [String: String] = [:]
+        for line in envText.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 { vars[String(parts[0])] = String(parts[1]) }
+        }
+        XCTAssertEqual(vars["TERM_PROGRAM"], "tern")
+        let forkSock = try XCTUnwrap(vars["TERN_PANE_SOCKET"], "daemon must inject TERN_PANE_SOCKET even when launch.forkSocketPath is nil")
+        XCTAssertFalse(forkSock.isEmpty)
+        let paneNumber = try XCTUnwrap(vars["TERN_PANE"].flatMap(Int.init))
+        XCTAssertEqual(paneNumber, paneID.ompPaneNumber)
+
+        let forkFD = try connectUnixSocket(path: forkSock, timeout: 3.0)
+        defer { close(forkFD) }
+
+        func writeForkFrame(_ obj: [String: Any]) throws {
+            let data = OmpForkWire.encodeFrame(obj)
+            try sendAll(data, fd: forkFD)
+        }
+        func readForkFrame() throws -> [String: Any] {
+            func readExact(_ count: Int) throws -> Data {
+                var out = Data(count: count)
+                var offset = 0
+                while offset < count {
+                    var pfd = pollfd(fd: forkFD, events: Int16(POLLIN), revents: 0)
+                    let pr = poll(&pfd, 1, 5000)
+                    guard pr > 0 else {
+                        throw NSError(domain: "MuxTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for fork socket reply"])
+                    }
+                    let n = out.withUnsafeMutableBytes { raw in
+                        Darwin.recv(forkFD, raw.baseAddress!.advanced(by: offset), count - offset, 0)
+                    }
+                    guard n > 0 else {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(n == 0 ? ECONNRESET : errno))
+                    }
+                    offset += n
+                }
+                return out
+            }
+            let header = try readExact(4)
+            let len = UInt32(header[0]) | (UInt32(header[1]) << 8) | (UInt32(header[2]) << 16) | (UInt32(header[3]) << 24)
+            let payload = try readExact(Int(len))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: payload, options: []) as? [String: Any])
+        }
+
+        // 1. Handshake
+        try writeForkFrame(["hello": [:]])
+        let welcome = try readForkFrame()
+        XCTAssertEqual((welcome["welcome"] as? [String: Any])?["ops"] as? [String], ["fork"])
+
+        // 2. Fork into a split pane (retry briefly while holder forwards OSC 1337 SetUserVar)
+        var splitReply: [String: Any] = [:]
+        var reqID = 1
+        let forkDeadline = Date().addingTimeInterval(3.0)
+        while Date() < forkDeadline {
+            try writeForkFrame(["id": reqID, "fork": ["block": paneNumber]])
+            splitReply = try readForkFrame()
+            XCTAssertEqual(splitReply["id"] as? Int, reqID)
+            if ((splitReply["fork"] as? [String: Any])?["error"] as? [String: Any])?["kind"] as? String == "not_agent" {
+                reqID += 1
+                usleep(50_000)
+                continue
+            }
+            break
+        }
+        let splitOk = try XCTUnwrap((splitReply["fork"] as? [String: Any])?["ok"] as? [String: Any], "got: \(splitReply)")
+        let splitBlock = try XCTUnwrap(splitOk["block"] as? Int)
+        XCTAssertNil(splitOk["tab"])
+
+        let splitSyncMsgs = try receiveMessages(fd: guiFD, decoder: &guiDec) {
+            if case .workspaceSync(let m, _, _) = $0 { return m.paneIDs.count == 2 }
+            return false
+        }
+        guard case .workspaceSync(let splitManifest, _, let splitFocus) = splitSyncMsgs.last(where: {
+            if case .workspaceSync(let m, _, _) = $0 { return m.paneIDs.count == 2 }
+            return false
+        }) else {
+            return XCTFail("expected workspaceSync with 2 panes")
+        }
+        XCTAssertEqual(splitFocus, true)
+        XCTAssertTrue(splitManifest.paneIDs.contains { $0.ompPaneNumber == splitBlock })
+
+        // 3. Fork into a new tab
+        try writeForkFrame(["id": 2, "fork": ["block": paneNumber, "tab": true]])
+        let tabReply = try readForkFrame()
+        XCTAssertEqual(tabReply["id"] as? Int, 2)
+        let tabOk = try XCTUnwrap((tabReply["fork"] as? [String: Any])?["ok"] as? [String: Any], "got: \(tabReply)")
+        XCTAssertNotNil(tabOk["block"] as? Int)
+        XCTAssertEqual(tabOk["tab"] as? Int, 2)
+
+        let tabSyncMsgs = try receiveMessages(fd: guiFD, decoder: &guiDec) {
+            if case .workspaceSync(let m, _, _) = $0 { return m.windows.first?.tabs.count == 2 }
+            return false
+        }
+        XCTAssertTrue(tabSyncMsgs.contains {
+            if case .workspaceSync(let m, _, let focus) = $0 {
+                return m.windows.first?.tabs.count == 2 && focus == true
+            }
+            return false
+        })
+
+        // 4. Error on unknown pane
+        try writeForkFrame(["id": 3, "fork": ["block": 999_999]])
+        let errReply = try readForkFrame()
+        let errBody = try XCTUnwrap((errReply["fork"] as? [String: Any])?["error"] as? [String: Any])
+        XCTAssertEqual(errBody["kind"] as? String, "not_found")
+    }
+
 }

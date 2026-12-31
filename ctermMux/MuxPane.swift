@@ -302,6 +302,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
     /// Latest OSC 1337 SetUserVar per key (e.g. omp's `omp_session_file`), replayed into
     /// checkpoints so a reattached mirror keeps state the program reports only once.
     private var retainedUserVars: [String: String] = [:]
+    private(set) var ompSessionFile: String?
     private var titleOwnerPID: pid_t?
 
     private let queue: DispatchQueue
@@ -341,6 +342,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
     var onClipboardRequest: (@Sendable (MuxClipboardRequest, [Data]) -> Void)?
     var onExit: (@Sendable (MuxPaneID, Int32) -> Void)?
     var onNotification: (@Sendable (MuxPaneID, String, String) -> Void)?
+    var onOmpSessionFileChanged: (@Sendable (MuxPaneID, String?) -> Void)?
     var onRetainedCapacityRequest: ((Int, TspReclaimProtection) -> Bool)?
     var onAvailableRetainedBytes: (() -> Int)?
     var onNeedsResync: (@Sendable (MuxPaneID) -> Void)?
@@ -1182,9 +1184,22 @@ nonisolated final class MuxPane: @unchecked Sendable {
         guard !key.isEmpty else { return }
         if parts.count < 2 || parts[1].isEmpty {
             retainedUserVars.removeValue(forKey: key)
+            if key == "omp_session_file" {
+                updateOmpSessionFile(nil)
+            }
         } else {
             retainedUserVars[key] = "\u{1b}]1337;SetUserVar=\(payload)\u{1b}\\"
+            if key == "omp_session_file",
+               let parsed = OmpUserVar.parse(Data(payload.utf8)) {
+                updateOmpSessionFile(parsed.value.isEmpty ? nil : parsed.value)
+            }
         }
+    }
+
+    private func updateOmpSessionFile(_ next: String?) {
+        guard ompSessionFile != next else { return }
+        ompSessionFile = next
+        onOmpSessionFileChanged?(id, next)
     }
 
     private func programStatusState(_ state: GhosttyProgramStatusState) -> String {
@@ -1482,6 +1497,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
         retainedTitle = ""
         retainedPWD = ""
         retainedUserVars.removeAll()
+        updateOmpSessionFile(nil)
         tspSession.handleFullReset()
     }
 
@@ -1489,6 +1505,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
         atPrompt = true
         // Mirrors clear omp's session file on prompt start; keep the replay consistent.
         retainedUserVars.removeAll()
+        updateOmpSessionFile(nil)
         tspSession.handlePromptStart()
         if published { onPromptStart?(id) }
     }
@@ -1671,6 +1688,8 @@ nonisolated final class MuxPane: @unchecked Sendable {
         processPollTimer?.cancel(); processPollTimer = nil
         #endif
         reapTimer?.cancel(); reapTimer = nil
+        retainedUserVars.removeAll()
+        updateOmpSessionFile(nil)
         tspSession.handleProcessExit()
         if published, reportExitWhenReaped { onExit?(id, status) }
         let reaped = onReaped

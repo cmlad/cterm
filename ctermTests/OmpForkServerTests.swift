@@ -38,6 +38,13 @@ final class OmpForkServerTests: XCTestCase {
         let custom = OmpForkServer.socketPath(for: customEndpoint, isolated: false)
         XCTAssertNotEqual(custom, "/tmp/fork-v1.sock")
         XCTAssertTrue(custom.contains("\(getpid())"))
+
+        let muxDefault = OmpForkServer.muxSocketPath(for: defaultEndpoint)
+        XCTAssertEqual(muxDefault, "/tmp/cterm-stable-dir/mux-fork-v1.sock")
+        XCTAssertNotEqual(muxDefault, stable)
+
+        let muxCustom = OmpForkServer.muxSocketPath(for: customEndpoint)
+        XCTAssertEqual(muxCustom, "/tmp/custom-mux.sock.fork")
     }
 
     func testUnstartedServerStopDoesNotUnlinkExistingSocket() throws {

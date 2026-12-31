@@ -1,5 +1,35 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(Glibc)
+import Glibc
+#endif
+import Dispatch
 import Foundation
+
+#if canImport(Darwin) || canImport(Musl)
+nonisolated private let forkStreamSocketType: Int32 = SOCK_STREAM
+#else
+nonisolated private let forkStreamSocketType: Int32 = Int32(SOCK_STREAM.rawValue)
+#endif
+
+nonisolated private func forkConfigureNoSigPipe(_ fd: Int32) {
+    #if canImport(Darwin)
+    var one: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
+    #endif
+}
+
+nonisolated private func forkSend(_ fd: Int32, _ pointer: UnsafeRawPointer, _ length: Int) -> Int {
+    #if canImport(Darwin)
+    Darwin.send(fd, pointer, length, 0)
+    #elseif canImport(Musl)
+    Musl.send(fd, pointer, length, Int32(MSG_NOSIGNAL))
+    #else
+    Glibc.send(fd, pointer, length, Int32(MSG_NOSIGNAL))
+    #endif
+}
 
 /// Parses iTerm2 `OSC 1337;SetUserVar=<key>=<base64>` payloads.
 nonisolated enum OmpUserVar {
@@ -82,39 +112,91 @@ nonisolated enum OmpForkWire {
         case drop
     }
 
+    private enum JSONValue: Decodable {
+        case bool(Bool)
+        case int(Int)
+        case double(Double)
+        case string(String)
+        case object([String: JSONValue])
+        case array([JSONValue])
+        case null
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() {
+                self = .null
+            } else if let b = try? container.decode(Bool.self) {
+                self = .bool(b)
+            } else if let i = try? container.decode(Int.self) {
+                self = .int(i)
+            } else if let d = try? container.decode(Double.self) {
+                self = .double(d)
+            } else if let s = try? container.decode(String.self) {
+                self = .string(s)
+            } else if let o = try? container.decode([String: JSONValue].self) {
+                self = .object(o)
+            } else if let a = try? container.decode([JSONValue].self) {
+                self = .array(a)
+            } else {
+                throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported JSON value")
+            }
+        }
+
+        var exactInt: Int? {
+            switch self {
+            case .int(let i):
+                return i
+            case .double(let d):
+                return Int(exactly: d)
+            default:
+                return nil
+            }
+        }
+
+        var boolValue: Bool? {
+            if case .bool(let b) = self { return b }
+            return nil
+        }
+
+        var stringValue: String? {
+            if case .string(let s) = self { return s }
+            return nil
+        }
+
+        var objectValue: [String: JSONValue]? {
+            if case .object(let o) = self { return o }
+            return nil
+        }
+    }
+
     static func parseClientFrame(_ payload: Data) -> ParsedMessage {
-        guard let raw = try? JSONSerialization.jsonObject(with: payload, options: []),
-              let dict = raw as? [String: Any] else {
+        guard let decoded = try? JSONDecoder().decode(JSONValue.self, from: payload),
+              let dict = decoded.objectValue else {
             return .drop
         }
         if dict["hello"] != nil {
             return .hello
         }
-        guard let idNum = dict["id"] as? NSNumber,
-              CFGetTypeID(idNum) != CFBooleanGetTypeID(),
-              floor(idNum.doubleValue) == idNum.doubleValue else {
+        guard let id = dict["id"]?.exactInt else {
             // Known ops without an id are malformed; unknown message shapes are skipped.
             if dict["fork"] != nil || dict["browser"] != nil || dict["stencil"] != nil {
                 return .drop
             }
             return .ignore
         }
-        let id = idNum.intValue
-        guard let forkObj = dict["fork"] else {
+        guard let forkVal = dict["fork"] else {
             return .error(id: id, kind: "unsupported", message: "cTerm only supports the fork op")
         }
-        guard let forkDict = forkObj as? [String: Any],
-              let blockNum = forkDict["block"] as? NSNumber,
-              CFGetTypeID(blockNum) != CFBooleanGetTypeID(),
-              floor(blockNum.doubleValue) == blockNum.doubleValue,
-              blockNum.intValue > 0 else {
+        guard let forkDict = forkVal.objectValue,
+              let block = forkDict["block"]?.exactInt,
+              block > 0 else {
             return .error(id: id, kind: "invalid", message: "fork requires a positive integer block id")
         }
-        let openInNewTab = (forkDict["tab"] as? Bool) ?? false
-        let direction = forkDict["dir"] as? String
+        let openInNewTab = forkDict["tab"]?.boolValue ?? false
+        let direction = forkDict["dir"]?.stringValue
         return .fork(OmpForkRequest(
             id: id,
-            block: blockNum.intValue,
+            block: block,
             openInNewTab: openInNewTab,
             direction: direction
         ))
@@ -139,9 +221,9 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
     }
 
     let socketPath: String
-    private static let queueKey = DispatchSpecificKey<UInt8>()
+    private let queueKey = DispatchSpecificKey<UInt8>()
     private let queue: DispatchQueue
-    private let handler: @MainActor @Sendable (OmpForkRequest) -> OmpForkResponse
+    private let asyncHandler: @Sendable (OmpForkRequest, @escaping @Sendable (OmpForkResponse) -> Void) -> Void
     private var listenFD: Int32 = -1
     private var didBindSocket = false
     private var acceptSource: DispatchSourceRead?
@@ -161,13 +243,24 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
 
     init(
         socketPath: String = OmpForkServer.defaultSocketPath(),
-        handler: @escaping @MainActor @Sendable (OmpForkRequest) -> OmpForkResponse
+        asyncHandler: @escaping @Sendable (OmpForkRequest, @escaping @Sendable (OmpForkResponse) -> Void) -> Void
     ) {
         let q = DispatchQueue(label: "com.cmlad.cterm.omp-fork")
-        q.setSpecific(key: Self.queueKey, value: 1)
+        q.setSpecific(key: queueKey, value: 1)
         self.queue = q
         self.socketPath = socketPath
-        self.handler = handler
+        self.asyncHandler = asyncHandler
+    }
+
+    convenience init(
+        socketPath: String = OmpForkServer.defaultSocketPath(),
+        handler: @escaping @MainActor @Sendable (OmpForkRequest) -> OmpForkResponse
+    ) {
+        self.init(socketPath: socketPath) { request, reply in
+            Task { @MainActor in
+                reply(handler(request))
+            }
+        }
     }
 
     deinit {
@@ -195,6 +288,33 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
         #else
         return "/tmp/cterm-fork-\(getuid()).sock"
         #endif
+    }
+
+    /// Fork socket path owned by `cterm-mux` itself (works on both local macOS and remote Linux/macOS hosts).
+    /// Uses `mux-fork-v1.sock` so it never collides with the GUI's legacy `fork-v1.sock`.
+    static func muxSocketPath(for endpoint: MuxEndpoint) -> String {
+        if endpoint.isDefault {
+            let candidate = (endpoint.parentDirectory as NSString).appendingPathComponent("mux-fork-v1.sock")
+            if candidate.utf8.count <= 96 {
+                return candidate
+            }
+            #if CTERM_DEV
+            return "/tmp/cterm-dev-mux-fork-\(getuid()).sock"
+            #else
+            return "/tmp/cterm-mux-fork-\(getuid()).sock"
+            #endif
+        }
+        let candidate = endpoint.path + ".fork"
+        if candidate.utf8.count <= 96 {
+            return candidate
+        }
+        // Stable deterministic fallback so adopted panes keep working across coordinator restarts.
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in endpoint.path.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return String(format: "/tmp/cterm-mux-fork-%u-%016llx.sock", getuid(), hash)
     }
 
     static func ephemeralSocketPath() -> String {
@@ -225,20 +345,43 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
             )
         }
 
-        unlink(socketPath)
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw ServerError.syscallFailed("socket", errno) }
-        Self.configureFD(fd)
-
         withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
             ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dst in
                 for (i, b) in pathBytes.enumerated() { dst[i] = b }
             }
         }
-        let addrLen = socklen_t(MemoryLayout<sa_family_t>.size + pathBytes.count)
+        let pathOffset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path) ?? MemoryLayout<sa_family_t>.size
+        let addrLen = socklen_t(pathOffset + pathBytes.count)
+
+        var existingStat = stat()
+        if lstat(socketPath, &existingStat) == 0 {
+            guard (existingStat.st_mode & S_IFMT) == S_IFSOCK else {
+                throw ServerError.syscallFailed("bind", EEXIST)
+            }
+            let probeFD = socket(AF_UNIX, forkStreamSocketType, 0)
+            if probeFD >= 0 {
+                Self.configureFD(probeFD)
+                let probeResult = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        connect(probeFD, $0, addrLen)
+                    }
+                }
+                let probeErr = errno
+                close(probeFD)
+                if probeResult == 0 || probeErr == EINPROGRESS {
+                    throw ServerError.syscallFailed("bind", EADDRINUSE)
+                }
+            }
+            unlink(socketPath)
+        }
+
+        let fd = socket(AF_UNIX, forkStreamSocketType, 0)
+        guard fd >= 0 else { throw ServerError.syscallFailed("socket", errno) }
+        Self.configureFD(fd)
+
         let bindResult = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, addrLen)
+                bind(fd, $0, addrLen)
             }
         }
         guard bindResult == 0 else {
@@ -291,7 +434,7 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
                 unlink(self.socketPath)
             }
         }
-        if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
             body()
         } else {
             queue.sync(execute: body)
@@ -300,14 +443,13 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
 
     private func acceptPendingClients() {
         while listenFD >= 0 {
-            let clientFD = Darwin.accept(listenFD, nil, nil)
+            let clientFD = accept(listenFD, nil, nil)
             if clientFD < 0 {
                 if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR { break }
                 break
             }
             Self.configureFD(clientFD)
-            var noSigPipe: Int32 = 1
-            _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout.size(ofValue: noSigPipe)))
+            forkConfigureNoSigPipe(clientFD)
 
             let source = DispatchSource.makeReadSource(fileDescriptor: clientFD, queue: queue)
             let conn = ClientConnection(fd: clientFD, readSource: source)
@@ -347,7 +489,7 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
     }
 
     private func drainFrames(for conn: ClientConnection) -> Bool {
-        while conn.buffer.count >= 4 {
+        while !conn.closed && conn.buffer.count >= 4 {
             let len: UInt32 = conn.buffer.withUnsafeBytes { raw in
                 let b0 = UInt32(raw[0])
                 let b1 = UInt32(raw[1]) << 8
@@ -364,12 +506,13 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
             let payload = Data(conn.buffer[(base + 4)..<(base + total)])
             conn.buffer.removeFirst(total)
             if conn.buffer.isEmpty { conn.buffer = Data() }
-            handleFrame(payload, clientFD: conn.fd)
+            handleFrame(payload, conn: conn)
         }
         return true
     }
 
-    private func handleFrame(_ payload: Data, clientFD: Int32) {
+    private func handleFrame(_ payload: Data, conn originalConn: ClientConnection) {
+        let clientFD = originalConn.fd
         switch OmpForkWire.parseClientFrame(payload) {
         case .hello:
             writeAll(OmpForkWire.welcomeFrame(), to: clientFD)
@@ -381,13 +524,14 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
             let reply = OmpForkWire.responseFrame(id: id, response: .error(kind: kind, message: message))
             writeAll(reply, to: clientFD)
         case .fork(let request):
-            let handler = self.handler
-            Task { @MainActor [weak self] in
-                let response = handler(request)
-                guard let self else { return }
+            let handler = self.asyncHandler
+            handler(request) { [weak self, weak originalConn] response in
+                guard let self, let originalConn else { return }
                 let reply = OmpForkWire.responseFrame(id: request.id, response: response)
                 self.queue.async {
-                    guard let conn = self.clients[clientFD], !conn.closed else { return }
+                    guard let current = self.clients[clientFD],
+                          current === originalConn,
+                          !current.closed else { return }
                     self.writeAll(reply, to: clientFD)
                 }
             }
@@ -400,7 +544,7 @@ nonisolated final class OmpForkServer: @unchecked Sendable {
         while offset < data.count {
             let written = data.withUnsafeBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return 0 }
-                return Darwin.send(fd, base.advanced(by: offset), data.count - offset, 0)
+                return forkSend(fd, base.advanced(by: offset), data.count - offset)
             }
             if written > 0 {
                 offset += written
