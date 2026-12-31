@@ -1195,12 +1195,24 @@ pub enum RevokeReason {
 #[derive(Debug, Clone)]
 pub enum LeaseEvent {
     Updated(VerifiedSwarm),
+    /// Emitted when a watch connection after the initial one completes its first verified
+    /// heartbeat (e.g. after system wake, network switch, or relay restart).
+    Reconnected,
     LeaseValid,
     Revoked(RevokeReason),
 }
 
 pub struct LeaseWatcherHandle {
     task: JoinHandle<()>,
+    wake_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl LeaseWatcherHandle {
+    /// Interrupts any active watch socket or reconnect backoff and forces an immediate reconnect
+    /// (for example right after the machine wakes from sleep).
+    pub fn notify_wake(&self) {
+        self.wake_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
 }
 
 impl Drop for LeaseWatcherHandle {
@@ -1219,13 +1231,18 @@ pub fn spawn_lease_watcher(
     on_event: impl Fn(LeaseEvent) + Send + Sync + 'static,
 ) -> LeaseWatcherHandle {
     let on_event = Arc::new(on_event);
+    let (wake_tx, mut wake_rx) = tokio::sync::watch::channel::<u64>(0);
     let task = tokio::spawn(async move {
         let mut lease_expires = initial_lease_start.unwrap_or_else(Instant::now) + lease.ttl;
         let mut lease_expired_emitted = false;
         let mut backoff = Duration::from_millis(100);
         let mut last_published_epoch: u64 = 0;
+        let mut has_connected_once = false;
 
         loop {
+            // Snapshot wake generation before this attempt so a wake that already triggered this
+            // iteration does not cancel the fresh connect attempt.
+            let _ = wake_rx.borrow_and_update();
             // Check local swarm state before connecting and publish any epoch persisted by another process.
             let local = match load_state_swarm(&state) {
                 Ok(Some(v)) => v,
@@ -1284,8 +1301,11 @@ pub fn spawn_lease_watcher(
                 }
             };
 
-            // Connect to watch, racing against the independent monotonic lease deadline.
-            let connect_timeout = lease.ttl.max(Duration::from_secs(5));
+            // Connect to watch, racing against the independent monotonic lease deadline and wake.
+            // Cap per-attempt connect timeout to 5s so a blackholed SYN on a stale IP after wake
+            // or DHCP change fails fast and retries instead of burning the full 30s lease TTL.
+            let connect_timeout = lease.ttl.min(Duration::from_secs(5));
+            let mut woken_during_connect = false;
             let connect_res = {
                 let fut = client.open_watch(local.epoch, connect_timeout);
                 tokio::pin!(fut);
@@ -1294,6 +1314,10 @@ pub fn spawn_lease_watcher(
                         let deadline = tokio::time::Instant::from_std(lease_expires);
                         tokio::select! {
                             res = &mut fut => break res,
+                            _ = wake_rx.changed() => {
+                                woken_during_connect = true;
+                                break Err(ControlError::Transport(anyhow!("interrupted by system wake")));
+                            }
                             _ = tokio::time::sleep_until(deadline) => {
                                 lease_expired_emitted = true;
                                 on_event(LeaseEvent::Revoked(RevokeReason::LeaseExpired(
@@ -1302,7 +1326,13 @@ pub fn spawn_lease_watcher(
                             }
                         }
                     } else {
-                        break fut.await;
+                        tokio::select! {
+                            res = &mut fut => break res,
+                            _ = wake_rx.changed() => {
+                                woken_during_connect = true;
+                                break Err(ControlError::Transport(anyhow!("interrupted by system wake")));
+                            }
+                        }
                     }
                 }
             };
@@ -1316,11 +1346,17 @@ pub fn spawn_lease_watcher(
                     on_event(LeaseEvent::Revoked(RevokeReason::SelfRevoked));
                     return;
                 }
+                Err(_) if woken_during_connect => {
+                    backoff = Duration::from_millis(100);
+                    continue;
+                }
                 Err(_) => {
+                    let mut woken = false;
                     if !lease_expired_emitted {
                         let deadline = tokio::time::Instant::from_std(lease_expires);
                         tokio::select! {
                             _ = tokio::time::sleep(backoff) => {}
+                            _ = wake_rx.changed() => { woken = true; }
                             _ = tokio::time::sleep_until(deadline) => {
                                 lease_expired_emitted = true;
                                 on_event(LeaseEvent::Revoked(RevokeReason::LeaseExpired(
@@ -1329,9 +1365,16 @@ pub fn spawn_lease_watcher(
                             }
                         }
                     } else {
-                        tokio::time::sleep(backoff).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(backoff) => {}
+                            _ = wake_rx.changed() => { woken = true; }
+                        }
                     }
-                    backoff = (backoff * 2).min(Duration::from_secs(2));
+                    backoff = if woken {
+                        Duration::from_millis(100)
+                    } else {
+                        (backoff * 2).min(Duration::from_secs(2))
+                    };
                     continue;
                 }
             };
@@ -1342,7 +1385,12 @@ pub fn spawn_lease_watcher(
             let mut line_buf = Vec::new();
             let mut current = local;
             let mut pending_ping: Option<(String, Instant)> = None;
+            let mut ping_deadline: Option<tokio::time::Instant> = None;
+            let ping_timeout = (lease.ttl / 3)
+                .min(Duration::from_secs(5))
+                .max(Duration::from_millis(50));
             let mut next_ping_at = tokio::time::Instant::now(); // immediate ping to verify tip & renew lease
+            let mut emitted_reconnected = false;
 
             let should_stop = loop {
                 let lease_sleep = async {
@@ -1353,12 +1401,30 @@ pub fn spawn_lease_watcher(
                             .await;
                     }
                 };
+                let ping_sleep = async {
+                    match ping_deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
+                    biased;
                     _ = lease_sleep => {
                         lease_expired_emitted = true;
                         on_event(LeaseEvent::Revoked(RevokeReason::LeaseExpired(
                             "relay control heartbeat lease expired".into()
                         )));
+                        // Drop the stalled TCP socket and reconnect instead of remaining wedged.
+                        break false;
+                    }
+                    _ = wake_rx.changed() => {
+                        // System woke from sleep: drop the pre-sleep socket and reconnect immediately.
+                        break false;
+                    }
+                    _ = ping_sleep => {
+                        // No Pong arrived within ping_timeout: drop half-open socket and reconnect
+                        // before the full lease TTL expires.
+                        break false;
                     }
                     _ = tokio::time::sleep_until(next_ping_at), if pending_ping.is_none() => {
                         let nonce = match random_hex(16) {
@@ -1370,12 +1436,33 @@ pub fn spawn_lease_watcher(
                             Ok(s) => format!("{s}\n"),
                             Err(_) => break false,
                         };
-                        if write_half.write_all(line.as_bytes()).await.is_err()
-                            || write_half.flush().await.is_err()
-                        {
+                        let write_ok = tokio::select! {
+                            biased;
+                            _ = async {
+                                if lease_expired_emitted {
+                                    std::future::pending::<()>().await;
+                                } else {
+                                    tokio::time::sleep_until(tokio::time::Instant::from_std(lease_expires)).await;
+                                }
+                            } => {
+                                lease_expired_emitted = true;
+                                on_event(LeaseEvent::Revoked(RevokeReason::LeaseExpired(
+                                    "relay control heartbeat lease expired during ping write".into()
+                                )));
+                                false
+                            }
+                            _ = wake_rx.changed() => false,
+                            _ = tokio::time::sleep(ping_timeout) => false,
+                            res = async {
+                                write_half.write_all(line.as_bytes()).await?;
+                                write_half.flush().await
+                            } => res.is_ok(),
+                        };
+                        if !write_ok {
                             break false;
                         }
                         pending_ping = Some((nonce, sent_at));
+                        ping_deadline = Some(tokio::time::Instant::now() + ping_timeout);
                         next_ping_at = tokio::time::Instant::now() + lease.heartbeat;
                     }
                     read_res = read_watch_line(&mut reader, &mut line_buf) => {
@@ -1458,8 +1545,24 @@ pub fn spawn_lease_watcher(
                                         // Out of sync or relay lagging behind local disk; do not renew lease.
                                         break false;
                                     }
+                                    if Instant::now() >= sent_at + lease.ttl {
+                                        // Stale Pong arrived after its lease window already elapsed.
+                                        if !lease_expired_emitted {
+                                            lease_expired_emitted = true;
+                                            on_event(LeaseEvent::Revoked(RevokeReason::LeaseExpired(
+                                                "relay control heartbeat pong exceeded lease ttl".into()
+                                            )));
+                                        }
+                                        break false;
+                                    }
+                                    ping_deadline = None;
                                     lease_expires = sent_at + lease.ttl;
                                     lease_expired_emitted = false;
+                                    if has_connected_once && !emitted_reconnected {
+                                        on_event(LeaseEvent::Reconnected);
+                                    }
+                                    has_connected_once = true;
+                                    emitted_reconnected = true;
                                     on_event(LeaseEvent::LeaseValid);
                                 }
                             }
@@ -1472,7 +1575,7 @@ pub fn spawn_lease_watcher(
             }
         }
     });
-    LeaseWatcherHandle { task }
+    LeaseWatcherHandle { task, wake_tx }
 }
 
 // ---------------------------------------------------------------------------
@@ -4021,5 +4124,276 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, 401, "challenge for seq=1 must not apply to replacement seq=2");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lease_watcher_reconnects_after_half_open_blackhole() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let relay_dir = dir.path().join("relay");
+        let ip = "127.0.0.1".parse().unwrap();
+        let ca = relay::root(&relay_dir, ip).unwrap();
+        let tls = relay::server_tls_config(&relay_dir, ip).unwrap();
+        let founder = SecretKey::generate();
+        let member = Arc::new(StateDir::open(dir.path().join("member")).unwrap());
+        let member_id = member.node_key().unwrap().public();
+        let store = Arc::new(server::RelaySwarmStore::open(&relay_dir).unwrap());
+        let (real_addr, _shutdown, _server_task) = server::spawn_control_server(
+            (ip, 0).into(),
+            tls,
+            store.clone(),
+        )
+        .await
+        .unwrap();
+
+        // TCP proxy in front of the real control server that can silently blackhole the first
+        // connection (keeping both TCP halves open without sending FIN/RST, simulating sleep/DHCP
+        // IP change) while allowing subsequent connections to pass through normally.
+        let proxy_listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let blackhole_first = Arc::new(AtomicBool::new(false));
+        let blackhole_notify = Arc::new(tokio::sync::Notify::new());
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let proxy_blackhole = blackhole_first.clone();
+        let proxy_notify = blackhole_notify.clone();
+        let proxy_count = conn_count.clone();
+        let proxy_task = tokio::spawn(async move {
+            // Keep blackholed sockets alive for the duration of the test so the client never sees EOF/RST.
+            let mut held_sockets = Vec::new();
+            while let Ok((mut client, _)) = proxy_listener.accept().await {
+                let idx = proxy_count.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut upstream) = TcpStream::connect(real_addr).await else {
+                    continue;
+                };
+                if idx == 0 {
+                    let bh = proxy_blackhole.clone();
+                    let notify = proxy_notify.clone();
+                    let (mut cr, mut cw) = client.into_split();
+                    let (mut ur, mut uw) = upstream.into_split();
+                    let mut buf_c = [0u8; 4096];
+                    let mut buf_u = [0u8; 4096];
+                    loop {
+                        if bh.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = notify.notified() => break,
+                            n = cr.read(&mut buf_c) => match n {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => { let _ = uw.write_all(&buf_c[..n]).await; }
+                            },
+                            n = ur.read(&mut buf_u) => match n {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => { let _ = cw.write_all(&buf_u[..n]).await; }
+                            },
+                        }
+                    }
+                    // Hold the sockets open without reading/writing so client sees a half-open zombie.
+                    held_sockets.push((cr, cw, ur, uw));
+                } else {
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    });
+                }
+            }
+        });
+
+        let url: RelayUrl = format!("https://127.0.0.1:{}", proxy_addr.port() - 1).parse().unwrap();
+        member.set_relay(&url, &ca).unwrap();
+        let genesis = swarm::create_genesis(
+            &founder,
+            "founder",
+            true,
+            swarm::RelayInfo::from_der(url, &ca),
+            vec![swarm::MemberRecord {
+                id: member_id,
+                label: "member".into(),
+                role: swarm::Role::Member,
+                serves: true,
+            }],
+        )
+        .unwrap();
+        let log_bytes = swarm::serialize_log(&genesis.entries).unwrap();
+        relay::init_swarm(&relay_dir, &log_bytes).unwrap();
+        swarm::install_verified_log(&member, &log_bytes).unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LeaseEvent>();
+        let lease = LeaseConfig {
+            ttl: Duration::from_millis(300),
+            heartbeat: Duration::from_millis(100),
+        };
+        let _handle = spawn_lease_watcher(member.clone(), lease, None, None, move |ev| {
+            let _ = tx.send(ev);
+        });
+
+        // Wait for initial LeaseValid on connection #0.
+        let got_initial = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, LeaseEvent::LeaseValid) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("timed out waiting for initial LeaseValid");
+        assert!(got_initial);
+
+        // Silently blackhole connection #0 without closing TCP.
+        blackhole_first.store(true, Ordering::SeqCst);
+        blackhole_notify.notify_waiters();
+
+        // Watcher must drop the zombie socket via ping_timeout before lease expiry, reconnect
+        // through the proxy, and emit Reconnected + LeaseValid without staying wedged.
+        let recovered = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut saw_reconnected = false;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    LeaseEvent::Reconnected => saw_reconnected = true,
+                    LeaseEvent::LeaseValid if saw_reconnected => return true,
+                    _ => {}
+                }
+            }
+            false
+        })
+        .await;
+        proxy_task.abort();
+        assert!(
+            matches!(recovered, Ok(true)),
+            "lease watcher stayed permanently wedged on half-open TCP socket instead of reconnecting"
+        );
+        assert!(
+            conn_count.load(Ordering::SeqCst) >= 2,
+            "lease watcher must open a new TCP connection after blackhole"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lease_watcher_notify_wake_breaks_half_open_socket_immediately() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let relay_dir = dir.path().join("relay");
+        let ip = "127.0.0.1".parse().unwrap();
+        let ca = relay::root(&relay_dir, ip).unwrap();
+        let tls = relay::server_tls_config(&relay_dir, ip).unwrap();
+        let founder = SecretKey::generate();
+        let member = Arc::new(StateDir::open(dir.path().join("member")).unwrap());
+        let member_id = member.node_key().unwrap().public();
+        let store = Arc::new(server::RelaySwarmStore::open(&relay_dir).unwrap());
+        let (real_addr, _shutdown, _server_task) = server::spawn_control_server(
+            (ip, 0).into(),
+            tls,
+            store.clone(),
+        )
+        .await
+        .unwrap();
+
+        let proxy_listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let blackhole_first = Arc::new(AtomicBool::new(false));
+        let blackhole_notify = Arc::new(tokio::sync::Notify::new());
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let proxy_blackhole = blackhole_first.clone();
+        let proxy_notify = blackhole_notify.clone();
+        let proxy_count = conn_count.clone();
+        let proxy_task = tokio::spawn(async move {
+            let mut held_sockets = Vec::new();
+            while let Ok((mut client, _)) = proxy_listener.accept().await {
+                let idx = proxy_count.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut upstream) = TcpStream::connect(real_addr).await else {
+                    continue;
+                };
+                if idx == 0 {
+                    let bh = proxy_blackhole.clone();
+                    let notify = proxy_notify.clone();
+                    let (mut cr, mut cw) = client.into_split();
+                    let (mut ur, mut uw) = upstream.into_split();
+                    let mut buf_c = [0u8; 4096];
+                    let mut buf_u = [0u8; 4096];
+                    loop {
+                        if bh.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = notify.notified() => break,
+                            n = cr.read(&mut buf_c) => match n {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => { let _ = uw.write_all(&buf_c[..n]).await; }
+                            },
+                            n = ur.read(&mut buf_u) => match n {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => { let _ = cw.write_all(&buf_u[..n]).await; }
+                            },
+                        }
+                    }
+                    held_sockets.push((cr, cw, ur, uw));
+                } else {
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    });
+                }
+            }
+        });
+
+        let url: RelayUrl = format!("https://127.0.0.1:{}", proxy_addr.port() - 1).parse().unwrap();
+        member.set_relay(&url, &ca).unwrap();
+        let genesis = swarm::create_genesis(
+            &founder,
+            "founder",
+            true,
+            swarm::RelayInfo::from_der(url, &ca),
+            vec![swarm::MemberRecord {
+                id: member_id,
+                label: "member".into(),
+                role: swarm::Role::Member,
+                serves: true,
+            }],
+        )
+        .unwrap();
+        let log_bytes = swarm::serialize_log(&genesis.entries).unwrap();
+        relay::init_swarm(&relay_dir, &log_bytes).unwrap();
+        swarm::install_verified_log(&member, &log_bytes).unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LeaseEvent>();
+        // Production-scale 30s TTL / 10s heartbeat: without notify_wake this would wait >=10s.
+        let handle = spawn_lease_watcher(member.clone(), LeaseConfig::default(), None, None, move |ev| {
+            let _ = tx.send(ev);
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, LeaseEvent::LeaseValid) {
+                    return;
+                }
+            }
+            panic!("channel closed");
+        })
+        .await
+        .expect("timed out waiting for initial LeaseValid");
+
+        blackhole_first.store(true, Ordering::SeqCst);
+        blackhole_notify.notify_waiters();
+        handle.notify_wake();
+
+        let reconnected = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut saw_reconnected = false;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    LeaseEvent::Reconnected => saw_reconnected = true,
+                    LeaseEvent::LeaseValid if saw_reconnected => return true,
+                    _ => {}
+                }
+            }
+            false
+        })
+        .await;
+        proxy_task.abort();
+        assert!(
+            matches!(reconnected, Ok(true)),
+            "notify_wake must reconnect immediately without waiting for heartbeat or lease TTL"
+        );
+        assert!(conn_count.load(Ordering::SeqCst) >= 2);
     }
 }

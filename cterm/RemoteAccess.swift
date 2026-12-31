@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Network
 import ServiceManagement
@@ -79,6 +80,7 @@ final class RemoteAccess {
     /// Debug builds run `cterm-net serve` as a child: the LaunchAgent label belongs to release.
     private var devServe: Process?
     private var offerProcess: Process?
+    private var isRestartingServe = false
     private var watcherProcess: Process?
     private var watcherTask: Task<Void, Never>?
 
@@ -505,46 +507,140 @@ final class RemoteAccess {
         devServe = nil
     }
 
+    private nonisolated static func runLaunchctl(_ arguments: [String]) -> (status: Int32, output: String)? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    private nonisolated static func isCtermNetProcess(pid: pid_t) -> Bool {
+        guard pid > 1 else { return false }
+        var buf = [CChar](repeating: 0, count: 4096)
+        let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+        guard len > 0 else { return false }
+        let path = String(cString: buf)
+        return URL(fileURLWithPath: path).lastPathComponent == "cterm-net"
+    }
+
+    private nonisolated static func terminateStaleServePid(_ pid: pid_t) {
+        guard isCtermNetProcess(pid: pid) else { return }
+        _ = kill(pid, SIGTERM)
+        let termDeadline = Date().addingTimeInterval(1.5)
+        while Date() < termDeadline {
+            if kill(pid, 0) != 0 && errno == ESRCH { return }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        guard isCtermNetProcess(pid: pid) else { return }
+        _ = kill(pid, SIGKILL)
+        let killDeadline = Date().addingTimeInterval(0.5)
+        while Date() < killDeadline {
+            if kill(pid, 0) != 0 && errno == ESRCH { return }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+    }
+
+    private func readServePid() -> pid_t? {
+        guard let raw = try? String(contentsOfFile: statePath("serve.pid"), encoding: .utf8),
+              let parsed = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              parsed > 1 else {
+            return nil
+        }
+        return parsed
+    }
+
     func restartServe() async throws {
+        guard !isRestartingServe else { return }
+        isRestartingServe = true
+        defer { isRestartingServe = false }
+
         let readyPath = statePath("serve-ready")
+        let pidPath = statePath("serve.pid")
+        let expectedVersion = await ensureBundledNetVersion()
+        var oldPid = readServePid()
+
         #if CTERM_DEV
         if let running = devServe, running.isRunning {
+            oldPid = running.processIdentifier
             running.terminate()
             await Task.detached { running.waitUntilExit() }.value
         }
         devServe = nil
         try? FileManager.default.removeItem(atPath: readyPath)
+        try? FileManager.default.removeItem(atPath: pidPath)
         try startServe()
         #else
+        let target = "gui/\(getuid())/\(Self.agentLabel)"
+        if oldPid == nil,
+           let probe = await Task.detached(priority: .userInitiated, operation: {
+               Self.runLaunchctl(["print", target])
+           }).value,
+           probe.status == 0,
+           let pidStr = MuxLaunchdSpawnState.field("pid", in: probe.output),
+           let parsed = Int32(pidStr), parsed > 1 {
+            oldPid = parsed
+        }
+
         let service = SMAppService.agent(plistName: Self.agentPlistName)
         if service.status == .enabled {
-            try await service.unregister()
+            try? await service.unregister()
+        }
+        if let stalePid = oldPid {
+            await Task.detached(priority: .userInitiated) {
+                let waitDeadline = Date().addingTimeInterval(0.4)
+                while Date() < waitDeadline {
+                    if kill(stalePid, 0) != 0 && errno == ESRCH { return }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                Self.terminateStaleServePid(stalePid)
+            }.value
         }
         try? FileManager.default.removeItem(atPath: readyPath)
+        try? FileManager.default.removeItem(atPath: pidPath)
         try service.register()
         guard service.status == .enabled else {
             if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
             throw RemoteAccessError("Allow cTerm under System Settings › General › Login Items › Allow in the Background, then turn this on again.")
         }
-        let target = "gui/\(getuid())/\(Self.agentLabel)"
-        await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            process.arguments = ["kickstart", target]
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            try? process.run()
-            process.waitUntilExit()
+        let kickstart = await Task.detached(priority: .userInitiated) {
+            Self.runLaunchctl(["kickstart", "-k", target])
         }.value
+        if let kickstart, kickstart.status != 0 {
+            let detail = kickstart.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            NSLog("cterm: launchctl kickstart -k %@ exited %d: %@", target, kickstart.status, detail)
+        }
         #endif
 
         let deadline = Date().addingTimeInterval(10.0)
+        var lastVersionSeen: String?
         while Date() < deadline {
-            if FileManager.default.fileExists(atPath: readyPath) {
-                return
+            if let ready = (try? String(contentsOfFile: readyPath, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !ready.isEmpty {
+                lastVersionSeen = ready
+                let newPid = readServePid()
+                let pidChanged = oldPid == nil || newPid != oldPid
+                let versionMatches = expectedVersion == nil || ready == expectedVersion
+                if pidChanged && versionMatches {
+                    NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
+                    return
+                }
             }
             try? await Task.sleep(for: .milliseconds(50))
+        }
+        if let expected = expectedVersion, let actual = lastVersionSeen, actual != expected {
+            throw RemoteAccessError("cterm-net serve restarted with \(actual) instead of \(expected).")
         }
         throw RemoteAccessError("cterm-net serve did not become ready within 10 seconds.")
     }

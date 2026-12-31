@@ -4,8 +4,10 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
 use anyhow::{Result, bail};
+use std::sync::Arc;
+
 use iroh::{
-    Endpoint, RelayConfig, RelayMap, RelayMode,
+    Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl,
     endpoint::{BindOpts, presets},
     tls::CaTlsConfig,
 };
@@ -37,6 +39,17 @@ pub enum Relay {
     Off,
 }
 
+/// Builds the pinned `RelayConfig` (with QUIC address discovery) from `state`, if configured.
+pub fn configured_relay(state: &StateDir) -> Result<Option<(RelayUrl, Arc<RelayConfig>)>> {
+    let Some(url) = state.relay()? else {
+        return Ok(None);
+    };
+    let quic_port = url.port_or_known_default().unwrap_or(443);
+    let mut config = RelayConfig::from(url.clone());
+    config.quic = Some(RelayQuicConfig::new(quic_port));
+    Ok(Some((url, Arc::new(config))))
+}
+
 /// Binds this machine's endpoint on an ephemeral UDP port, accepting `alpns`.
 pub async fn bind(state: &StateDir, alpns: &[&[u8]], relay: Relay) -> Result<Endpoint> {
     bind_with_port(state, alpns, relay, None).await
@@ -66,17 +79,14 @@ pub async fn bind_with_port(
 
     match relay {
         Relay::Configured => {
-            let Some(url) = state.relay()? else {
+            let Some((_url, config)) = configured_relay(state)? else {
                 bail!("no relay configured");
             };
             let ca = state
                 .relay_ca()?
                 .ok_or_else(|| anyhow::anyhow!("relay is set but relay-ca.der is missing"))?;
-            let quic_port = url.port_or_known_default().unwrap_or(443);
-            let mut config = RelayConfig::from(url);
-            config.quic = Some(RelayQuicConfig::new(quic_port));
             builder = builder
-                .relay_mode(RelayMode::Custom(RelayMap::from_iter([config])))
+                .relay_mode(RelayMode::Custom(RelayMap::from_iter([(*config).clone()])))
                 .ca_tls_config(CaTlsConfig::custom_roots([CertificateDer::from(ca)]));
         }
         Relay::Off => {

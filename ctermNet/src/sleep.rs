@@ -6,7 +6,7 @@
 
 use std::{
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 
 /// How long to keep the machine awake after the last authorized session disconnects.
@@ -43,9 +43,27 @@ mod platform {
     const K_IORETURN_SUCCESS: IOReturn = 0;
     const ASSERTION_TYPE: &str = "PreventUserIdleSystemSleep";
 
+    type IoConnectT = u32;
+    type IoObjectT = u32;
+    type IoServiceT = u32;
+    type IoNotificationPortRef = *mut c_void;
+    type CfRunLoopRef = *mut c_void;
+    type CfRunLoopSourceRef = *mut c_void;
+    type IoServiceInterestCallback = unsafe extern "C" fn(
+        refcon: *mut c_void,
+        service: IoServiceT,
+        message_type: u32,
+        message_argument: *mut c_void,
+    );
+
+    const K_IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xe000_0270;
+    const K_IO_MESSAGE_SYSTEM_WILL_SLEEP: u32 = 0xe000_0280;
+    const K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON: u32 = 0xe000_0300;
+
     #[link(name = "IOKit", kind = "framework")]
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
+        static kCFRunLoopDefaultMode: CFStringRef;
         fn CFStringCreateWithBytes(
             alloc: CFAllocatorRef,
             bytes: *const u8,
@@ -53,7 +71,17 @@ mod platform {
             encoding: CFStringEncoding,
             is_external_representation: u8,
         ) -> CFStringRef;
+        fn CFRetain(cf: *const c_void) -> *const c_void;
         fn CFRelease(cf: *const c_void);
+        fn CFRunLoopGetCurrent() -> CfRunLoopRef;
+        fn CFRunLoopAddSource(rl: CfRunLoopRef, source: CfRunLoopSourceRef, mode: CFStringRef);
+        fn CFRunLoopRemoveSource(rl: CfRunLoopRef, source: CfRunLoopSourceRef, mode: CFStringRef);
+        fn CFRunLoopRunInMode(
+            mode: CFStringRef,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
+        fn CFRunLoopStop(rl: CfRunLoopRef);
         fn IOPMAssertionCreateWithName(
             assertion_type: CFStringRef,
             assertion_level: IOPMAssertionLevel,
@@ -61,6 +89,151 @@ mod platform {
             assertion_id: *mut IOPMAssertionID,
         ) -> IOReturn;
         fn IOPMAssertionRelease(assertion_id: IOPMAssertionID) -> IOReturn;
+        fn IORegisterForSystemPower(
+            refcon: *mut c_void,
+            the_port_ref: *mut IoNotificationPortRef,
+            callback: IoServiceInterestCallback,
+            notifier: *mut IoObjectT,
+        ) -> IoConnectT;
+        fn IOAllowPowerChange(kernel_port: IoConnectT, notification_id: isize) -> IOReturn;
+        fn IODeregisterForSystemPower(notifier: *mut IoObjectT) -> IOReturn;
+        fn IONotificationPortGetRunLoopSource(notify: IoNotificationPortRef) -> CfRunLoopSourceRef;
+        fn IONotificationPortDestroy(notify: IoNotificationPortRef);
+        fn IOServiceClose(connect: IoConnectT) -> IOReturn;
+    }
+
+    struct WakeContext {
+        root_port: std::sync::atomic::AtomicU32,
+        on_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    }
+
+    unsafe extern "C" fn power_callback(
+        refcon: *mut c_void,
+        _service: IoServiceT,
+        message_type: u32,
+        message_argument: *mut c_void,
+    ) {
+        if refcon.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*(refcon as *const WakeContext) };
+        match message_type {
+            K_IO_MESSAGE_CAN_SYSTEM_SLEEP | K_IO_MESSAGE_SYSTEM_WILL_SLEEP => {
+                let port = ctx.root_port.load(std::sync::atomic::Ordering::Acquire);
+                if port != 0 {
+                    unsafe {
+                        IOAllowPowerChange(port, message_argument as isize);
+                    }
+                }
+            }
+            K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON => {
+                (ctx.on_wake)();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) struct PlatformWakeWatcher {
+        run_loop: usize,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl PlatformWakeWatcher {
+        pub(super) fn start(on_wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Option<usize>>(1);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_stop = std::sync::Arc::clone(&stop);
+            let thread = std::thread::Builder::new()
+                .name("cterm-net-wake".into())
+                .spawn(move || {
+                    let ctx = Box::new(WakeContext {
+                        root_port: std::sync::atomic::AtomicU32::new(0),
+                        on_wake,
+                    });
+                    let mut notify_port: IoNotificationPortRef = ptr::null_mut();
+                    let mut notifier: IoObjectT = 0;
+                    let refcon = (&*ctx as *const WakeContext).cast_mut().cast::<c_void>();
+                    let root_port = unsafe {
+                        IORegisterForSystemPower(
+                            refcon,
+                            &mut notify_port,
+                            power_callback,
+                            &mut notifier,
+                        )
+                    };
+                    if root_port == 0 || notify_port.is_null() {
+                        eprintln!("cterm-net: IORegisterForSystemPower failed");
+                        let _ = tx.send(None);
+                        return;
+                    }
+                    ctx.root_port
+                        .store(root_port, std::sync::atomic::Ordering::Release);
+
+                    let run_loop = unsafe { CFRunLoopGetCurrent() };
+                    let source = unsafe { IONotificationPortGetRunLoopSource(notify_port) };
+                    if source.is_null() {
+                        eprintln!("cterm-net: IONotificationPortGetRunLoopSource returned null");
+                        unsafe {
+                            IODeregisterForSystemPower(&mut notifier);
+                            IONotificationPortDestroy(notify_port);
+                            IOServiceClose(root_port);
+                        }
+                        let _ = tx.send(None);
+                        return;
+                    }
+                    unsafe {
+                        CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode);
+                        CFRetain(run_loop.cast());
+                    }
+                    let _ = tx.send(Some(run_loop as usize));
+
+                    // Loop with a short CFRunLoopRunInMode slice + atomic stop flag so Drop can
+                    // never deadlock even if CFRunLoopStop fires before the first run-loop entry.
+                    while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                        unsafe {
+                            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0);
+                        }
+                    }
+
+                    unsafe {
+                        CFRunLoopRemoveSource(run_loop, source, kCFRunLoopDefaultMode);
+                        IODeregisterForSystemPower(&mut notifier);
+                        IONotificationPortDestroy(notify_port);
+                        IOServiceClose(root_port);
+                    }
+                    drop(ctx);
+                })
+                .ok()?;
+
+            match rx.recv().ok().flatten() {
+                Some(run_loop) => Some(Self {
+                    run_loop,
+                    stop,
+                    thread: Some(thread),
+                }),
+                None => {
+                    let _ = thread.join();
+                    None
+                }
+            }
+        }
+    }
+
+    impl Drop for PlatformWakeWatcher {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if self.run_loop != 0 {
+                let rl = self.run_loop as CfRunLoopRef;
+                unsafe {
+                    CFRunLoopStop(rl);
+                    CFRelease(rl.cast());
+                }
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
     }
 
     struct CfString(CFStringRef);
@@ -131,6 +304,89 @@ mod platform {
         }
 
         fn release(&self, _token: Self::Token) {}
+    }
+
+    pub(super) struct PlatformWakeWatcher;
+
+    impl PlatformWakeWatcher {
+        pub(super) fn start(_on_wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
+            None
+        }
+    }
+}
+
+/// Detects system wake from sleep and invokes a callback so `cterm-net serve` can immediately
+/// drop half-open sockets and reconnect to the relay.
+///
+/// On macOS, listens to IOKit's `kIOMessageSystemHasPoweredOn` notification for immediate wake
+/// detection. On all platforms (including Linux suspend/resume), also runs a lightweight
+/// wall-clock jump detector as a fallback.
+pub struct WakeMonitor {
+    _platform: Option<platform::PlatformWakeWatcher>,
+    wall_task: tokio::task::JoinHandle<()>,
+}
+
+impl WakeMonitor {
+    pub fn start(on_wake: impl Fn() + Send + Sync + 'static) -> Self {
+        // Debounce using BOTH monotonic and wall-clock time: `Instant` pauses during system sleep,
+        // so a brief DarkWake followed by hours of sleep must NOT suppress the real user wake.
+        let last_fired = Arc::new(Mutex::new(None::<(Instant, SystemTime)>));
+        let debounced: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let now_mono = Instant::now();
+            let now_wall = SystemTime::now();
+            let should_fire = {
+                let mut guard = last_fired.lock().expect("wake debounce lock");
+                let recently_fired = guard.is_some_and(|(prev_mono, prev_wall)| {
+                    let mono_recent =
+                        now_mono.saturating_duration_since(prev_mono) < Duration::from_secs(5);
+                    let wall_recent = now_wall
+                        .duration_since(prev_wall)
+                        .is_ok_and(|d| d < Duration::from_secs(5));
+                    mono_recent && wall_recent
+                });
+                if recently_fired {
+                    false
+                } else {
+                    *guard = Some((now_mono, now_wall));
+                    true
+                }
+            };
+            if should_fire {
+                on_wake();
+            }
+        });
+
+        let platform = platform::PlatformWakeWatcher::start(Arc::clone(&debounced));
+        let wall_cb = Arc::clone(&debounced);
+        let wall_task = tokio::spawn(async move {
+            let poll_interval = Duration::from_secs(2);
+            let jump_threshold = Duration::from_secs(10);
+            let mut prev_wall = SystemTime::now();
+            let mut ticker = tokio::time::interval(poll_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // consume immediate first tick
+            loop {
+                ticker.tick().await;
+                let now_wall = SystemTime::now();
+                if let Ok(elapsed) = now_wall.duration_since(prev_wall)
+                    && elapsed > jump_threshold
+                {
+                    wall_cb();
+                }
+                prev_wall = now_wall;
+            }
+        });
+
+        Self {
+            _platform: platform,
+            wall_task,
+        }
+    }
+}
+
+impl Drop for WakeMonitor {
+    fn drop(&mut self) {
+        self.wall_task.abort();
     }
 }
 
@@ -375,5 +631,13 @@ mod tests {
         let token = backend.acquire("cterm-net unit test");
         assert!(token.is_some(), "expected IOPMAssertionCreateWithName to succeed");
         backend.release(token.unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_wake_monitor_starts_and_drops_cleanly() {
+        let monitor = WakeMonitor::start(|| {});
+        assert!(monitor._platform.is_some(), "expected IOKit wake watcher to register on macOS");
+        drop(monitor);
     }
 }

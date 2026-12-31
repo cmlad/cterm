@@ -511,6 +511,7 @@ async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
                         println!("{}", swarm::status_json(&state, &v, false)?);
                         let _ = std::io::stdout().flush();
                     }
+                    LeaseEvent::Reconnected => {}
                     LeaseEvent::LeaseValid => {
                         if emit_on_recovery {
                             emit_on_recovery = false;

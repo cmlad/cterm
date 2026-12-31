@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use iroh::{Endpoint, EndpointId, endpoint::Connection};
+use iroh::{Endpoint, EndpointId, Watcher, endpoint::Connection};
 use tokio::{net::UnixListener, process::Command};
 
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
     },
     dial,
     endpoint::{self, ADMIN_ALPN, MUX_ALPN, Relay},
-    sleep::{DEFAULT_KEEP_AWAKE, SleepInhibitor},
+    sleep::{DEFAULT_KEEP_AWAKE, SleepInhibitor, WakeMonitor},
     state::{StateDir, write_private},
     swarm::{Role, VerifiedSwarm, load_state_swarm},
 };
@@ -119,7 +119,8 @@ impl SessionGate {
         self_serves && peer_allowed && sent_at + ttl > Instant::now()
     }
 
-    /// Returns `true` when the lease transitioned from invalid back to valid.
+    /// Returns `true` when the relay connection should be refreshed (after a watch reconnect or
+    /// recovery from an expired lease).
     fn on_watcher_event(&self, event: LeaseEvent) -> bool {
         let (to_close, recovered): (Vec<(Connection, &'static [u8])>, bool) = {
             let mut g = self.inner.lock().expect("session gate lock");
@@ -156,6 +157,10 @@ impl SessionGate {
                     };
                     (g.active.values().map(|(_, conn)| (conn.clone(), msg)).collect(), false)
                 }
+                LeaseEvent::Reconnected => {
+                    g.lease_valid = true;
+                    (Vec::new(), true)
+                }
                 LeaseEvent::LeaseValid => {
                     let was_invalid = !g.lease_valid;
                     g.lease_valid = true;
@@ -186,6 +191,7 @@ impl Drop for ConnGuard {
 struct DialProxySocketCleanup {
     path: PathBuf,
     ready_path: PathBuf,
+    pid_path: PathBuf,
     ino: u64,
 }
 
@@ -196,6 +202,51 @@ impl Drop for DialProxySocketCleanup {
         {
             let _ = std::fs::remove_file(&self.path);
             let _ = std::fs::remove_file(&self.ready_path);
+            let _ = std::fs::remove_file(&self.pid_path);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BindPortPolicy {
+    /// Ephemeral OS-assigned port (used by tests and `Host::bind`).
+    Ephemeral,
+    /// Explicit port (`Some(p)` where `p != 0`), or default `40002..=40016` range (`None`).
+    Serve(Option<u16>),
+}
+
+async fn bind_host_endpoint(
+    state: &StateDir,
+    relay: Relay,
+    policy: BindPortPolicy,
+) -> Result<Endpoint> {
+    match policy {
+        BindPortPolicy::Ephemeral => endpoint::bind(state, &[MUX_ALPN, ADMIN_ALPN], relay).await,
+        BindPortPolicy::Serve(Some(p)) => {
+            endpoint::bind_with_port(state, &[MUX_ALPN, ADMIN_ALPN], relay, Some(p)).await
+        }
+        BindPortPolicy::Serve(None) => {
+            for candidate in endpoint::DEFAULT_SERVE_PORT_START..=endpoint::DEFAULT_SERVE_PORT_END {
+                if std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, candidate)).is_err() {
+                    continue;
+                }
+                match endpoint::bind_with_port(state, &[MUX_ALPN, ADMIN_ALPN], relay, Some(candidate))
+                    .await
+                {
+                    Ok(ep) => return Ok(ep),
+                    Err(err) => {
+                        // Non-address-in-use errors (e.g. missing relay) should fail immediately.
+                        let addr_in_use = err
+                            .chain()
+                            .filter_map(|e| e.downcast_ref::<std::io::Error>())
+                            .any(|io| io.kind() == std::io::ErrorKind::AddrInUse);
+                        if !addr_in_use {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            endpoint::bind(state, &[MUX_ALPN, ADMIN_ALPN], relay).await
         }
     }
 }
@@ -203,10 +254,14 @@ impl Drop for DialProxySocketCleanup {
 pub struct Host {
     endpoint: Endpoint,
     state: Arc<StateDir>,
+    relay: Relay,
+    port_policy: BindPortPolicy,
     gate: SessionGate,
     lease: LeaseConfig,
     sleep: SleepInhibitor,
-    _watcher: Option<LeaseWatcherHandle>,
+    _watcher: Option<Arc<LeaseWatcherHandle>>,
+    _wake_monitor: Option<WakeMonitor>,
+    rebind_rx: tokio::sync::mpsc::UnboundedReceiver<bool>,
     dial_proxy_listener: Option<UnixListener>,
     _dial_proxy_cleanup: Option<DialProxySocketCleanup>,
 }
@@ -222,48 +277,9 @@ impl Host {
     /// ephemeral), otherwise tries `DEFAULT_SERVE_PORT_START..=DEFAULT_SERVE_PORT_END`
     /// (`40002..=40016`) and falls back to an ephemeral port if all are in use.
     pub async fn bind_with_port(state: Arc<StateDir>, port: Option<u16>) -> Result<Self> {
-        let endpoint = match port {
-            Some(p) => {
-                endpoint::bind_with_port(&state, &[MUX_ALPN, ADMIN_ALPN], Relay::Configured, Some(p))
-                    .await?
-            }
-            None => {
-                let mut bound = None;
-                for candidate in endpoint::DEFAULT_SERVE_PORT_START..=endpoint::DEFAULT_SERVE_PORT_END {
-                    if std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, candidate)).is_err() {
-                        continue;
-                    }
-                    match endpoint::bind_with_port(
-                        &state,
-                        &[MUX_ALPN, ADMIN_ALPN],
-                        Relay::Configured,
-                        Some(candidate),
-                    )
-                    .await
-                    {
-                        Ok(ep) => {
-                            bound = Some(ep);
-                            break;
-                        }
-                        Err(err) => {
-                            // Non-address-in-use errors (e.g. missing relay) should fail immediately.
-                            let addr_in_use = err
-                                .chain()
-                                .filter_map(|e| e.downcast_ref::<std::io::Error>())
-                                .any(|io| io.kind() == std::io::ErrorKind::AddrInUse);
-                            if !addr_in_use {
-                                return Err(err);
-                            }
-                        }
-                    }
-                }
-                match bound {
-                    Some(ep) => ep,
-                    None => endpoint::bind(&state, &[MUX_ALPN, ADMIN_ALPN], Relay::Configured).await?,
-                }
-            }
-        };
-        Self::finish_bind(state, endpoint, LeaseConfig::default())
+        let policy = BindPortPolicy::Serve(port);
+        let endpoint = bind_host_endpoint(&state, Relay::Configured, policy).await?;
+        Self::finish_bind(state, endpoint, Relay::Configured, policy, LeaseConfig::default())
     }
 
     pub async fn bind_with_lease_config(state: Arc<StateDir>, lease: LeaseConfig) -> Result<Self> {
@@ -275,38 +291,65 @@ impl Host {
         relay: Relay,
         lease: LeaseConfig,
     ) -> Result<Self> {
-        let endpoint = endpoint::bind(&state, &[MUX_ALPN, ADMIN_ALPN], relay).await?;
-        Self::finish_bind(state, endpoint, lease)
+        let policy = BindPortPolicy::Ephemeral;
+        let endpoint = bind_host_endpoint(&state, relay, policy).await?;
+        Self::finish_bind(state, endpoint, relay, policy, lease)
     }
 
-    fn finish_bind(state: Arc<StateDir>, endpoint: Endpoint, lease: LeaseConfig) -> Result<Self> {
+    fn finish_bind(
+        state: Arc<StateDir>,
+        endpoint: Endpoint,
+        relay: Relay,
+        port_policy: BindPortPolicy,
+        lease: LeaseConfig,
+    ) -> Result<Self> {
         let self_id = endpoint.id();
 
         let (dial_proxy_listener, dial_proxy_cleanup) = bind_dial_proxy_socket(&state)?;
+        let pid = format!("{}\n", std::process::id());
+        write_private(&state.path("serve.pid"), pid.as_bytes())
+            .context("writing serve.pid marker")?;
         let ready = format!("{}\n", crate::build_version());
         write_private(&state.path("serve-ready"), ready.as_bytes())
             .context("writing serve-ready marker")?;
 
         let initial = load_state_swarm(&state).ok().flatten();
         let gate = SessionGate::new(self_id, initial);
+        let (rebind_tx, rebind_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+
         let gate_cb = gate.clone();
-        let ep_cb = endpoint.clone();
-        let watcher = spawn_lease_watcher(state.clone(), lease, None, None, move |ev| {
-            if gate_cb.on_watcher_event(ev) {
-                let ep = ep_cb.clone();
-                tokio::spawn(async move {
-                    ep.network_change().await;
-                });
-            }
+        let watch_rebind_tx = rebind_tx.clone();
+        let watcher = Arc::new(spawn_lease_watcher(
+            state.clone(),
+            lease,
+            None,
+            None,
+            move |ev| {
+                if gate_cb.on_watcher_event(ev) {
+                    let _ = watch_rebind_tx.send(false);
+                }
+            },
+        ));
+
+        let wake_watcher = Arc::clone(&watcher);
+        let wake_rebind_tx = rebind_tx;
+        let wake_monitor = WakeMonitor::start(move || {
+            eprintln!("cterm-net: system wake detected, reconnecting to relay");
+            wake_watcher.notify_wake();
+            let _ = wake_rebind_tx.send(true);
         });
 
         Ok(Self {
             endpoint,
             state,
+            relay,
+            port_policy,
             gate,
             lease,
             sleep: SleepInhibitor::new(DEFAULT_KEEP_AWAKE),
             _watcher: Some(watcher),
+            _wake_monitor: Some(wake_monitor),
+            rebind_rx,
             dial_proxy_listener: Some(dial_proxy_listener),
             _dial_proxy_cleanup: Some(dial_proxy_cleanup),
         })
@@ -322,16 +365,23 @@ impl Host {
         let gate = self.gate;
         let lease = self.lease;
         let sleep = self.sleep;
+        let relay = self.relay;
+        let port_policy = self.port_policy;
+        let mut rebind_rx = self.rebind_rx;
         let _watcher = self._watcher;
+        let _wake_monitor = self._wake_monitor;
         let _dial_proxy_cleanup = self._dial_proxy_cleanup;
+        let current_endpoint = Arc::new(std::sync::RwLock::new(self.endpoint.clone()));
+        let mut endpoint = self.endpoint;
+        let mut last_rebind: Option<Instant> = None;
         let dial_proxy_task = self.dial_proxy_listener.map(|listener| {
-            let endpoint = self.endpoint.clone();
+            let current_endpoint = Arc::clone(&current_endpoint);
             let state = self.state.clone();
             tokio::spawn(async move {
                 loop {
                     match listener.accept().await {
                         Ok((stream, _)) => {
-                            let ep = endpoint.clone();
+                            let ep = current_endpoint.read().expect("endpoint lock").clone();
                             let st = state.clone();
                             tokio::spawn(dial::serve_dial_proxy_stream(ep, st, lease, stream));
                         }
@@ -343,29 +393,73 @@ impl Host {
                 }
             })
         });
-        while let Some(incoming) = self.endpoint.accept().await {
-            let state = self.state.clone();
-            let mux_exe = mux_exe.clone();
-            let gate = gate.clone();
-            let sleep = sleep.clone();
-            tokio::spawn(async move {
-                let conn = match incoming.accept() {
-                    Ok(accepting) => match accepting.await {
-                        Ok(conn) => conn,
-                        Err(err) => return eprintln!("cterm-net: handshake failed: {err}"),
-                    },
-                    Err(err) => return eprintln!("cterm-net: accept failed: {err}"),
-                };
-                let remote = conn.remote_id();
-                let result = match conn.alpn() {
-                    MUX_ALPN => serve_mux(&state, &gate, &sleep, lease, conn, &mux_exe).await,
-                    ADMIN_ALPN => admin::serve_admin(&state, &gate, lease, conn, &mux_exe).await,
-                    _ => Ok(()),
-                };
-                if let Err(err) = result {
-                    eprintln!("cterm-net: {remote}: {err:#}");
+        loop {
+            tokio::select! {
+                incoming = endpoint.accept() => {
+                    let Some(incoming) = incoming else { break; };
+                    let state = self.state.clone();
+                    let mux_exe = mux_exe.clone();
+                    let gate = gate.clone();
+                    let sleep = sleep.clone();
+                    tokio::spawn(async move {
+                        let conn = match incoming.accept() {
+                            Ok(accepting) => match accepting.await {
+                                Ok(conn) => conn,
+                                Err(err) => return eprintln!("cterm-net: handshake failed: {err}"),
+                            },
+                            Err(err) => return eprintln!("cterm-net: accept failed: {err}"),
+                        };
+                        let remote = conn.remote_id();
+                        let result = match conn.alpn() {
+                            MUX_ALPN => serve_mux(&state, &gate, &sleep, lease, conn, &mux_exe).await,
+                            ADMIN_ALPN => admin::serve_admin(&state, &gate, lease, conn, &mux_exe).await,
+                            _ => Ok(()),
+                        };
+                        if let Err(err) = result {
+                            eprintln!("cterm-net: {remote}: {err:#}");
+                        }
+                    });
                 }
-            });
+                Some(mut force) = rebind_rx.recv() => {
+                    while let Ok(more_force) = rebind_rx.try_recv() {
+                        force |= more_force;
+                    }
+                    if relay == Relay::Off {
+                        endpoint.network_change().await;
+                        continue;
+                    }
+                    if !force {
+                        endpoint.network_change().await;
+                        let connected = endpoint
+                            .home_relay_status()
+                            .get()
+                            .iter()
+                            .any(|s| s.is_connected());
+                        if connected
+                            && last_rebind.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                        {
+                            continue;
+                        }
+                    }
+                    // Close the old endpoint so any half-open :40000 relay TCP socket (which iroh's
+                    // ActiveRelayActor would otherwise retain on the same local IP) is dropped
+                    // immediately, then bind a fresh Endpoint with the same node key.
+                    let old = endpoint.clone();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), old.close()).await;
+                    match bind_host_endpoint(&self.state, relay, port_policy).await {
+                        Ok(new_ep) => {
+                            *current_endpoint.write().expect("endpoint lock") = new_ep.clone();
+                            endpoint = new_ep;
+                            last_rebind = Some(Instant::now());
+                            eprintln!("cterm-net: rebound endpoint to refresh relay connection");
+                        }
+                        Err(err) => {
+                            eprintln!("cterm-net: failed to rebind endpoint after wake: {err:#}");
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if let Some(task) = dial_proxy_task {
             task.abort();
@@ -386,6 +480,7 @@ fn bind_dial_proxy_socket(state: &StateDir) -> Result<(UnixListener, DialProxySo
     let cleanup = DialProxySocketCleanup {
         path: sock_path,
         ready_path: state.path("serve-ready"),
+        pid_path: state.path("serve.pid"),
         ino: meta.ino(),
     };
     Ok((listener, cleanup))
@@ -527,8 +622,10 @@ mod tests {
             "serve must refuse new sessions while watcher lease is expired"
         );
 
-        // Once /watch recovers and emits LeaseValid, admission is restored.
-        gate.on_watcher_event(LeaseEvent::LeaseValid);
+        // Once /watch recovers and emits Reconnected followed by LeaseValid, admission is restored
+        // and only a single reconnect trigger is returned (no duplicate rebind).
+        assert!(gate.on_watcher_event(LeaseEvent::Reconnected));
+        assert!(!gate.on_watcher_event(LeaseEvent::LeaseValid));
         assert!(gate.merge_and_admit(
             swarm,
             peer_key.public(),
