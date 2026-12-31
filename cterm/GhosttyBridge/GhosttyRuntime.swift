@@ -655,7 +655,7 @@ final class GhosttyRuntime {
                     if let pointer = source[index] { available.append(String(cString: pointer)) }
                 }
             }
-            let details = contents.first(where: { $0.mime == "text/plain" })
+            let details = contents.first(where: { baseMIMEType($0.mime) == "text/plain" })
                 .flatMap { String(data: $0.data, encoding: .utf8) }
                 ?? contents.map { "\($0.mime) (\($0.data.count) bytes)" }.joined(separator: "\n")
             let image = contents.lazy.filter { $0.mime.hasPrefix("image/") }.compactMap { NSImage(data: $0.data) }.first
@@ -708,7 +708,7 @@ final class GhosttyRuntime {
                 write()
                 return
             }
-            let details = copied.first(where: { $0.mime == "text/plain" })
+            let details = copied.first(where: { baseMIMEType($0.mime) == "text/plain" })
                 .flatMap { String(data: $0.data, encoding: .utf8) }
                 ?? copied.map { "\($0.mime) (\($0.data.count) bytes)" }.joined(separator: "\n")
             let pending = ClipboardConfirmationRequest(
@@ -748,14 +748,10 @@ final class GhosttyRuntime {
                 Self.requestedData(mime: mime, pasteboard: pasteboard).map { (mime, $0) }
             }
             let available = request.list ? Self.availableMIMETypes(from: pasteboard) : []
-            if values.isEmpty, !request.list {
-                completion([], [], [], .busy)
-            } else {
-                completion(
-                    values.map { .init(mime: $0.0, byteCount: $0.1.count) },
-                    values.map(\.1), available, .success
-                )
-            }
+            completion(
+                values.map { .init(mime: $0.0, byteCount: $0.1.count) },
+                values.map(\.1), available, .success
+            )
         case .write:
             guard payloads.count == request.contents.count else {
                 completion([], [], [], .invalidData)
@@ -793,12 +789,32 @@ final class GhosttyRuntime {
         }
     }
 
+    private static func baseMIMEType(_ mime: String) -> String {
+        mime.prefix(while: { $0 != ";" }).trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    private static func supportsUTF8Charset(_ mime: String) -> Bool {
+        guard let semi = mime.firstIndex(of: ";") else { return true }
+        for param in mime[mime.index(after: semi)...].split(separator: ";") {
+            let parts = param.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2,
+                  parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "charset" else { continue }
+            let charset = parts[1]
+                .trimmingCharacters(in: .whitespaces)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                .lowercased()
+            return charset == "utf-8" || charset == "utf8" || charset == "us-ascii" || charset == "ascii"
+        }
+        return true
+    }
+
     private static func pasteboardType(for mime: String) -> NSPasteboard.PasteboardType {
-        if mime == "text/plain" { return .string }
-        if let type = UTType(mimeType: mime) {
+        let base = baseMIMEType(mime)
+        if base == "text/plain" { return .string }
+        if let type = UTType(mimeType: base) {
             return NSPasteboard.PasteboardType(type.identifier)
         }
-        return NSPasteboard.PasteboardType(mime)
+        return NSPasteboard.PasteboardType(base)
     }
 
     private static func shellEscape(_ value: String) -> String {
@@ -840,8 +856,9 @@ final class GhosttyRuntime {
     }
 
     private static func requestedData(mime: String, pasteboard: NSPasteboard) -> Data? {
-        switch mime {
+        switch baseMIMEType(mime) {
         case "text/plain":
+            guard supportsUTF8Charset(mime) else { return nil }
             return opinionatedString(from: pasteboard).map { Data($0.utf8) }
         case "text/uri-list":
             let urls = fileURLs(from: pasteboard)

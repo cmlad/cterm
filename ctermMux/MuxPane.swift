@@ -69,7 +69,7 @@ nonisolated private func muxPaneWritePty(
 ) {
     guard let userdata, let bytes, count > 0 else { return }
     let box = Unmanaged<MuxPaneCallbackBox>.fromOpaque(userdata).takeUnretainedValue()
-    box.pane?.enqueuePtyWrite(Data(bytes: bytes, count: count))
+    box.pane?.handleTerminalWritePty(Data(bytes: bytes, count: count))
 }
 
 nonisolated private func muxPaneSize(
@@ -328,6 +328,7 @@ nonisolated final class MuxPane: @unchecked Sendable {
     private var closed = false
     private var awaitingContinuationResync = false
     private var clipboardResponseBytes: [UUID: [Int: Data]] = [:]
+    private var completingClipboardRead = false
     private var _pendingClipboardRequests: [UUID: MuxClipboardRequest] = [:]
     private var tspSession: TspSession!
 
@@ -716,6 +717,10 @@ nonisolated final class MuxPane: @unchecked Sendable {
             finishExit()
             return
         }
+    }
+
+    func handleTerminalWritePty(_ data: Data) {
+        enqueuePtyWrite(data, queued: completingClipboardRead)
     }
 
     @discardableResult
@@ -1367,7 +1372,8 @@ nonisolated final class MuxPane: @unchecked Sendable {
 
     func completeClipboard(requestID: UUID, response: MuxClipboardResponse) {
         let payloads = clipboardResponseBytes.removeValue(forKey: requestID) ?? [:]
-        if let pending = pendingClipboardRequest(requestID), pending.kind == .write {
+        guard let pending = pendingClipboardRequest(requestID) else { return }
+        if pending.kind == .write {
             var reply = GhosttyClipboardWriteReply(
                 size: MemoryLayout<GhosttyClipboardWriteReply>.size,
                 result: clipboardWriteResult(response.result),
@@ -1376,9 +1382,17 @@ nonisolated final class MuxPane: @unchecked Sendable {
             _ = ghostty_terminal_clipboard_write_complete(terminal, pending.token, &reply)
             return
         }
-        guard let pending = pendingClipboardRequest(requestID) else { return }
-        let values = response.contents.enumerated().map { index, descriptor in
-            (descriptor.mime, payloads[index] ?? Data())
+        var values: [(String, Data)] = []
+        values.reserveCapacity(response.contents.count)
+        var effectiveResult = response.result
+        for (index, descriptor) in response.contents.enumerated() {
+            let payload = payloads[index] ?? Data()
+            if effectiveResult == .success, payload.count != descriptor.byteCount {
+                effectiveResult = .ioError
+                values.removeAll()
+                break
+            }
+            values.append((descriptor.mime, payload))
         }
         let valueData = values.flatMap { [Data($0.0.utf8), $0.1] }
         let valueAllocations = valueData.map { value -> UnsafeMutablePointer<UInt8> in
@@ -1405,11 +1419,13 @@ nonisolated final class MuxPane: @unchecked Sendable {
         let available = response.available.indices.map { index in
             GhosttyString(ptr: availableAllocations[index], len: availableData[index].count)
         }
+        completingClipboardRead = true
+        defer { completingClipboardRead = false }
         contents.withUnsafeBufferPointer { contents in
             available.withUnsafeBufferPointer { available in
                 var reply = GhosttyClipboardReadReply(
                     size: MemoryLayout<GhosttyClipboardReadReply>.size,
-                    result: clipboardReadResult(response.result),
+                    result: clipboardReadResult(effectiveResult),
                     contents: contents.baseAddress,
                     contents_len: contents.count,
                     available: available.baseAddress,

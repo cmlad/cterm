@@ -3537,4 +3537,122 @@ final class MuxTests: XCTestCase {
         XCTAssertNil(holderProcessCommand(forSocketPath: rollbackHolderSocket), "staged holder must be terminated on rollback")
     }
 
+    func testClipboardReadCompletesOsc5522AndDeliversPayloadToPty() throws {
+        let daemon = try launchIsolatedDaemon()
+        defer {
+            stopIsolatedDaemonClosingPanes(socketPath: daemon.socketPath, process: daemon.process)
+            try? FileManager.default.removeItem(at: daemon.directory)
+        }
+
+        let (guiFD, dec0, _, rev0) = try openMultiClientGui(socketPath: daemon.socketPath, clipboard: true)
+        defer { close(guiFD) }
+        var dec = dec0
+
+        let replyFile = daemon.directory.appendingPathComponent("osc5522_reply.txt").path
+        let scriptPath = daemon.directory.appendingPathComponent("osc5522_read.py").path
+        let py = """
+        import os, select, sys, termios, time
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        raw = termios.tcgetattr(fd)
+        raw[3] &= ~(termios.ECHO | termios.ICANON)
+        termios.tcsetattr(fd, termios.TCSANOW, raw)
+        try:
+            # Wait for trigger byte so GUI client has registered pane focus/visibility.
+            triggered = False
+            trigger_deadline = time.monotonic() + 4.0
+            while time.monotonic() < trigger_deadline:
+                r, _, _ = select.select([fd], [], [], 0.1)
+                if r and b"G" in os.read(fd, 64):
+                    triggered = True
+                    break
+            if not triggered:
+                sys.exit(1)
+            # OSC 5522 read for MIME "text/plain" (base64: dGV4dC9wbGFpbg==)
+            sys.stdout.write("\\x1b]5522;type=read:id=r1;dGV4dC9wbGFpbg==\\x1b\\\\")
+            sys.stdout.flush()
+            buf = b""
+            done_frame = b"type=read:status=DONE:id=r1\\x1b\\\\"
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and done_frame not in buf:
+                r, _, _ = select.select([fd], [], [], 0.1)
+                if r:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+            tmp_file = \(String(reflecting: replyFile)) + ".tmp"
+            with open(tmp_file, "wb") as f:
+                f.write(buf)
+            os.replace(tmp_file, \(String(reflecting: replyFile)))
+        finally:
+            termios.tcsetattr(fd, termios.TCSANOW, old)
+        """
+        try py.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+
+        let paneID = MuxPaneID()
+        try sendAll(try MuxFrameEncoder.control(.structuralCommit(.init(
+            id: UUID(),
+            manifest: manifest(panes: [paneID]),
+            launches: [.init(
+                paneID: paneID,
+                inheritWorkingDirectoryFrom: nil,
+                initialSize: .initial,
+                command: ["/usr/bin/python3", scriptPath]
+            )],
+            destroy: [],
+            baseRevision: rev0
+        ))), fd: guiFD)
+
+        _ = try receiveMessages(fd: guiFD, decoder: &dec) { msg in
+            if case .paneBootstrapEnd(let id, let gen) = msg, id == paneID {
+                try? sendAll(try MuxFrameEncoder.control(.paneBootstrapReady(paneID: id, generation: gen)), fd: guiFD)
+                return true
+            }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.control(.paneVisibility(paneID: paneID, visible: true)), fd: guiFD)
+        try sendAll(try MuxFrameEncoder.control(.paneFocus(paneID: paneID, focused: true)), fd: guiFD)
+        try sendAll(try MuxFrameEncoder.paneBytes(tag: .paneInput, paneID: paneID, bytes: Data("G".utf8)), fd: guiFD)
+
+        var receivedRequest: MuxClipboardRequest?
+        let expectedText = "hello from local clipboard"
+        let expectedPayload = Data(expectedText.utf8)
+
+        _ = try receiveMessages(fd: guiFD, decoder: &dec) { msg in
+            if case .clipboardRequest(let request) = msg, request.paneID == paneID, request.kind == .read {
+                receivedRequest = request
+                try? sendAll(try MuxFrameEncoder.control(.clipboardChunk(.init(
+                    requestID: request.id,
+                    contentIndex: 0,
+                    offset: 0,
+                    final: true,
+                    data: expectedPayload
+                ))), fd: guiFD)
+                try? sendAll(try MuxFrameEncoder.control(.clipboardResponse(.init(
+                    requestID: request.id,
+                    result: .success,
+                    contents: [.init(mime: "text/plain", byteCount: expectedPayload.count)],
+                    available: [],
+                    remember: false
+                ))), fd: guiFD)
+                return true
+            }
+            return false
+        }
+
+        let req = try XCTUnwrap(receivedRequest, "daemon must forward OSC 5522 read as MuxClipboardRequest")
+        XCTAssertEqual(req.mimes, ["text/plain"])
+
+        let deadline = Date().addingTimeInterval(5.0)
+        while Date() < deadline && !FileManager.default.fileExists(atPath: replyFile) {
+            usleep(50_000)
+        }
+        let replyData = try Data(contentsOf: URL(fileURLWithPath: replyFile))
+        let reply = String(decoding: replyData, as: UTF8.self)
+        XCTAssertTrue(reply.contains("type=read:status=OK:id=r1"), "expected OSC 5522 OK packet, got: \(reply)")
+        XCTAssertTrue(reply.contains(expectedPayload.base64EncodedString()), "expected base64 clipboard payload in OSC 5522 DATA packet, got: \(reply)")
+        XCTAssertTrue(reply.contains("type=read:status=DONE:id=r1"), "expected OSC 5522 DONE packet, got: \(reply)")
+    }
+
 }
