@@ -65,13 +65,16 @@ final class TabBarView: NSView {
     private let serverLabel: NSTextField
     private let serverRouteIcon: NSImageView
     private let serverUpdateIcon: NSImageView
-    private static let serverIconSize: CGFloat = 14
-    private static let serverBadgeColor = NSColor(
-        srgbRed: 0x88 / 255.0,
-        green: 0x88 / 255.0,
-        blue: 0x88 / 255.0,
-        alpha: 1.0
-    )
+    private static let serverIconSize: CGFloat = 12
+    private static let serverLabelToIconGap: CGFloat = 3
+    private static let serverIconToIconGap: CGFloat = 3
+    private static let serverTrailingGap: CGFloat = 6
+    private static let serverBadgeColor = NSColor.white.withAlphaComponent(0.58)
+
+    private static func badgeWidth(for icon: NSImageView) -> CGFloat {
+        let fit = ceil(icon.fittingSize.width)
+        return fit > 0 ? min(serverIconSize, fit) : serverIconSize
+    }
     /// Shows each tab's cmd+option+number shortcut next to its close button.
     var showsShortcutHints = false {
         didSet {
@@ -112,16 +115,19 @@ final class TabBarView: NSView {
     var serverRoute: ServerRoute? {
         didSet {
             guard serverRoute != oldValue else { return }
-            let symbol: (name: String, toolTip: String)? = switch serverRoute {
-            case .ssh: ("key.fill", "Connected over SSH")
-            case .relay: ("point.3.filled.connected.trianglepath.dotted", "Connected through the relay")
-            case .direct: ("bolt.horizontal.fill", "Connected directly")
+            let spec: (name: String, pointSize: CGFloat, weight: NSFont.Weight, toolTip: String)? = switch serverRoute {
+            case .ssh: ("key.fill", 9.5, .medium, "Connected over SSH")
+            case .relay: ("point.3.filled.connected.trianglepath.dotted", 10.5, .medium, "Connected through the relay")
+            case .direct: ("bolt.fill", 10.0, .medium, "Connected directly")
             case nil: nil
             }
-            serverRouteIcon.image = symbol.flatMap {
+            serverRouteIcon.symbolConfiguration = spec.map {
+                .init(pointSize: $0.pointSize, weight: $0.weight)
+            }
+            serverRouteIcon.image = spec.flatMap {
                 NSImage(systemSymbolName: $0.name, accessibilityDescription: $0.toolTip)
             }
-            serverRouteIcon.toolTip = symbol?.toolTip
+            serverRouteIcon.toolTip = spec?.toolTip
             updateTabsOrigin()
         }
     }
@@ -143,9 +149,16 @@ final class TabBarView: NSView {
             return
         }
         var width = ceil(serverLabel.fittingSize.width)
-        if !serverRouteIcon.isHidden { width += 4 + Self.serverIconSize }
-        if !serverUpdateIcon.isHidden { width += 4 + Self.serverIconSize }
-        tabsOriginX = Self.leadingPadding + width + 8
+        var hasBadge = false
+        if !serverRouteIcon.isHidden {
+            width += Self.serverLabelToIconGap + Self.badgeWidth(for: serverRouteIcon)
+            hasBadge = true
+        }
+        if !serverUpdateIcon.isHidden {
+            width += (hasBadge ? Self.serverIconToIconGap : Self.serverLabelToIconGap)
+                + Self.badgeWidth(for: serverUpdateIcon)
+        }
+        tabsOriginX = Self.leadingPadding + width + Self.serverTrailingGap
         needsLayout = true
     }
 
@@ -164,12 +177,12 @@ final class TabBarView: NSView {
         serverLabel.lineBreakMode = .byClipping
         serverLabel.isHidden = true
         serverRouteIcon = ServerBadgeImageView()
-        serverRouteIcon.symbolConfiguration = .init(pointSize: 11.5, weight: .semibold)
+        serverRouteIcon.symbolConfiguration = .init(pointSize: 10.5, weight: .medium)
         serverRouteIcon.contentTintColor = Self.serverBadgeColor
         serverRouteIcon.imageScaling = .scaleProportionallyDown
         serverRouteIcon.isHidden = true
         serverUpdateIcon = ServerBadgeImageView()
-        serverUpdateIcon.symbolConfiguration = .init(pointSize: 10.5, weight: .regular)
+        serverUpdateIcon.symbolConfiguration = .init(pointSize: 10.5, weight: .medium)
         serverUpdateIcon.contentTintColor = Self.serverBadgeColor
         serverUpdateIcon.imageScaling = .scaleProportionallyDown
         serverUpdateIcon.image = NSImage(
@@ -307,13 +320,29 @@ final class TabBarView: NSView {
             )
             var cursorX = serverLabel.frame.maxX
             let iconSize = Self.serverIconSize
-            let iconY = floor((bounds.height - iconSize) / 2) - 1
+            let labelInkMidY = serverLabel.frame.midY - TspLabelAlignment.inkCenterDelta(for: serverLabel)
+            let iconY = round(labelInkMidY - iconSize / 2)
+            var hasBadge = false
             if !serverRouteIcon.isHidden {
-                serverRouteIcon.frame = NSRect(x: cursorX + 4, y: iconY, width: iconSize, height: iconSize)
+                let w = Self.badgeWidth(for: serverRouteIcon)
+                serverRouteIcon.frame = NSRect(
+                    x: cursorX + Self.serverLabelToIconGap,
+                    y: iconY,
+                    width: w,
+                    height: iconSize
+                )
                 cursorX = serverRouteIcon.frame.maxX
+                hasBadge = true
             }
             if !serverUpdateIcon.isHidden {
-                serverUpdateIcon.frame = NSRect(x: cursorX + 4, y: iconY, width: iconSize, height: iconSize)
+                let gap = hasBadge ? Self.serverIconToIconGap : Self.serverLabelToIconGap
+                let w = Self.badgeWidth(for: serverUpdateIcon)
+                serverUpdateIcon.frame = NSRect(
+                    x: cursorX + gap,
+                    y: iconY,
+                    width: w,
+                    height: iconSize
+                )
             }
         }
         guard !itemViews.isEmpty else { return }

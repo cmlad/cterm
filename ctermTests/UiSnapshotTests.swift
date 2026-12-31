@@ -1333,6 +1333,39 @@ final class UiSnapshotTests: XCTestCase {
 
             try renderAndAudit(name: "tabbar_remote_tint\(tint)", view: tabBar, window: window)
         }
+
+        // Showcase all route icons with a no-descender host name ("swarmbox") so optical
+        // vertical alignment is audited without descenders masking downward drift.
+        let showcaseRows: [(host: String, route: ServerRoute, needsUpdate: Bool, tint: Int)] = [
+            ("swarmbox", .direct, false, TabBarPalette.tint(forHost: "swarmbox")),
+            ("swarmbox", .relay, false, TabBarPalette.tint(forHost: "swarmbox")),
+            ("swarmbox", .ssh, false, TabBarPalette.tint(forHost: "swarmbox")),
+            ("swarmbox", .direct, true, TabBarPalette.tint(forHost: "swarmbox")),
+            ("gpu-node-04", .direct, true, 4),
+        ]
+        let rowHeight: CGFloat = 28
+        let rowGap: CGFloat = 6
+        let pad: CGFloat = 8
+        let width: CGFloat = 460
+        let totalHeight = pad * 2 + CGFloat(showcaseRows.count) * rowHeight + CGFloat(showcaseRows.count - 1) * rowGap
+        let showcase = NSView(frame: NSRect(x: 0, y: 0, width: width, height: totalHeight))
+        showcase.wantsLayer = true
+        showcase.layer?.backgroundColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.09, alpha: 1).cgColor
+        for (idx, spec) in showcaseRows.enumerated() {
+            let y = totalHeight - pad - CGFloat(idx + 1) * rowHeight - CGFloat(idx) * rowGap
+            let bar = TabBarView(frame: NSRect(x: pad, y: y, width: width - pad * 2, height: rowHeight))
+            bar.serverName = spec.host
+            bar.serverRoute = spec.route
+            bar.serverNeedsUpdate = spec.needsUpdate
+            bar.serverTint = spec.tint
+            bar.update(items: [
+                .init(title: "zsh ~", isSelected: true, isMaximized: false),
+                .init(title: "htop", isSelected: false, isMaximized: false),
+            ], availableWidth: width - pad * 2)
+            showcase.addSubview(bar)
+        }
+        let showcaseWindow = makeOffscreenWindow(width: width, height: totalHeight, contentView: showcase)
+        try renderAndAudit(name: "tabbar_remote_routes_showcase", view: showcase, window: showcaseWindow)
     }
 
     func testSnapshotServerColorPicker() throws {
