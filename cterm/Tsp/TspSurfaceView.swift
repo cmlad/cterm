@@ -1459,8 +1459,11 @@ final class TspSurfaceView: NSView {
         addSubview(layerHost)
 
         let clipView = mainScrollView.contentView
+        // Strictly above yielding dock scroll regions (740) and strictly below NSTextField's
+        // default vertical compression resistance (750) so Auto Layout never crushes dock labels
+        // or tray action pills to 0pt height when the dock hits its cap.
         let dockMaxHeight = dockContainer.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor, multiplier: 0.48)
-        dockMaxHeight.priority = .defaultHigh
+        dockMaxHeight.priority = .init(745)
         let dockMinimizeHeight = dockContainer.heightAnchor.constraint(equalToConstant: 0)
         dockMinimizeHeight.priority = .init(50)
         dockMinimizeHeight.isActive = true
@@ -1468,7 +1471,7 @@ final class TspSurfaceView: NSView {
         dockEmptyHeight.isActive = true
         dockEmptyHeightConstraint = dockEmptyHeight
         let dockAskMaxHeight = dockContainer.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor, multiplier: 0.6)
-        dockAskMaxHeight.priority = .defaultHigh
+        dockAskMaxHeight.priority = .init(745)
         dockMaxHeightConstraint = dockMaxHeight
         dockAskMaxHeightConstraint = dockAskMaxHeight
 
@@ -1911,7 +1914,7 @@ final class TspSurfaceView: NSView {
     ) -> (handled: Bool, heightChanged: Bool) {
         guard isUsingNativeEditor,
               !dockContainer.subviews.isEmpty,
-              nativeEditorBox.superview != nil,
+              nativeEditorBox.isDescendant(of: dockContainer),
               let editorId = lastMountedDockEditorId,
               let editorNode = doc.node(editorId),
               !editorNode.isHidden,
@@ -2188,6 +2191,9 @@ final class TspSurfaceView: NSView {
                     }
                     if editorHeightChanged || abs(dockContainer.frame.height - prevDockHeight) > 0.5 || needsLayout {
                         layoutSubtreeIfNeeded()
+                        if editorHeightChanged, let scroll = askScrollView, nativeEditorBox.isDescendant(of: scroll) {
+                            nativeEditorBox.scrollToVisible(nativeEditorBox.bounds.insetBy(dx: 0, dy: -8))
+                        }
                     }
                 } else {
                     layoutSubtreeIfNeeded()
@@ -3108,7 +3114,7 @@ final class TspSurfaceView: NSView {
             .compactMap { doc.node($0) }
             .filter { $0.kind != "spacer" && $0.role != "omp.editor-gap" && hasVisibleContent($0, in: doc) }
         let holdsAsk = visibleChildren.contains { child in
-            findDescendant(in: doc, root: child) { $0.role == "omp.editor.ask" } != nil
+            findDescendant(in: doc, root: child) { $0.role == "omp.editor.ask" || $0.role == "omp.ask.card" } != nil
         }
         if dockAskMaxHeightConstraint?.isActive != holdsAsk {
             dockMaxHeightConstraint?.isActive = !holdsAsk

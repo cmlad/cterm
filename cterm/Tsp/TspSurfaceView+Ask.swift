@@ -568,7 +568,7 @@ extension TspSurfaceView {
         documentView.addSubview(content)
         scroll.documentView = documentView
         let clip = scroll.contentView
-        // Below the dock's max-height (750) so the cap squeezes this region first, above the floor.
+        // Below the dock's max-height (745) so the cap squeezes this region first, above the floor.
         let fitHeight = scroll.heightAnchor.constraint(equalTo: documentView.heightAnchor)
         fitHeight.priority = .init(740)
         let minVisible = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 64)
@@ -861,12 +861,23 @@ extension TspSurfaceView {
 
     // MARK: Inline ask card
 
+    private func hasAskShellAncestor(_ node: TspNode, in doc: TspDocument) -> Bool {
+        var cursor = node.parentId.flatMap { doc.node($0) }
+        while let current = cursor {
+            if current.role == "omp.editor.ask" { return true }
+            cursor = current.parentId.flatMap { doc.node($0) }
+        }
+        return false
+    }
+
     /// omp's questions at the transcript's end: a washed card, `ask` and the progress heading it, the
     /// open question on a raised face, the others folded, Cancel/Submit under a full-bleed hairline.
     func buildAskCard(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
         let children = askVisibleChildren(node, doc: doc)
         let footer = children.last.flatMap { $0.role == "omp.actions" ? $0 : nil }
+        let scrollMiddleInDock = isBuildingDock && !hasAskShellAncestor(node, in: doc)
         let content = askVerticalStack(spacing: 7)
+        let middleStack = scrollMiddleInDock ? askVerticalStack(spacing: 7) : nil
         for child in children where child.id != footer?.id {
             let built = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
             if child.role == "omp.ask.card.head" {
@@ -887,8 +898,13 @@ extension TspSurfaceView {
                 content.addArrangedSubview(headRow)
                 headRow.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
             } else {
-                askAppend(built, node: child, to: content)
+                askAppend(built, node: child, to: middleStack ?? content)
             }
+        }
+        if let middleStack, !middleStack.arrangedSubviews.isEmpty {
+            let scroll = askScrollRegion(middleStack, nodeId: node.id)
+            content.addArrangedSubview(scroll)
+            scroll.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         }
         let column = askVerticalStack(spacing: 0)
         let body = askPadded(content, NSEdgeInsets(top: 7, left: 10, bottom: footer == nil ? 8 : 7, right: 10))

@@ -260,17 +260,21 @@ struct TspIosTrayView: View {
                             .lineLimit(1)
                     }
                 case "omp.tray.meta":
-                    let text = Self.joinedTrayText(child, in: document)
+                    let text = Self.formattedTrayMeta(child, card: card, in: document)
                     if !text.isEmpty {
                         Text(text)
                             .font(TspIosPalette.bodyFont(size: 10.5))
                             .foregroundStyle(TspIosPalette.dim)
                             .lineLimit(1)
+                            .padding(.top, -2)
+                            .padding(.bottom, 3)
                     }
                 case "omp.tray.acts":
                     trayActionButtonsRow(child)
+                case "omp.tray.effort":
+                    EmptyView()
                 default:
-                    if TspIosNodeView.hasVisibleContent(child, in: document, inDock: true) {
+                    if child.kind != "effort", TspIosNodeView.hasVisibleContent(child, in: document, inDock: true) {
                         TspIosNodeView(
                             nodeID: child.id,
                             subtreeVersion: child.subtreeVersion,
@@ -718,6 +722,66 @@ struct TspIosTrayView: View {
         let tone = btn.props["tone"]?.stringValue
         let disabled = btn.props["disabled"]?.boolValue == true
         return (nodeID: btn.id, label: label, action: act, tone: tone, enabled: !disabled && act != nil)
+    }
+
+    static func isTrayMetaTokenOrCostSegment(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return true }
+        let lower = s.lowercased()
+        if lower.hasPrefix("$") || lower.hasPrefix("~$") {
+            let digits = lower.drop { $0 == "~" || $0 == "$" }
+            if let first = digits.first, first.isNumber { return true }
+        }
+        if lower.hasSuffix(" tok") || lower.hasSuffix(" tokens") || lower.hasSuffix(" token") {
+            return true
+        }
+        return false
+    }
+
+    static func trayCardEffort(metaNode: TspNode, card: TspNode, in doc: TspDocument) -> String? {
+        for candidate in [
+            metaNode.props["effort"]?.stringValue,
+            card.props["effort"]?.stringValue,
+            card.props["thinking"]?.stringValue,
+        ] {
+            if let s = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                return s
+            }
+        }
+        for container in [metaNode, card] {
+            for cid in container.children {
+                guard let child = doc.node(cid), !child.isHidden else { continue }
+                if child.kind == "effort",
+                   let level = child.props["level"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !level.isEmpty {
+                    return level
+                }
+                if child.role == "omp.tray.effort" {
+                    let s = joinedTrayText(child, in: doc).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty { return s }
+                }
+            }
+        }
+        return nil
+    }
+
+    static func formattedTrayMeta(_ metaNode: TspNode, card: TspNode, in doc: TspDocument) -> String {
+        let raw = joinedTrayText(metaNode, in: doc)
+        var kept = raw
+            .components(separatedBy: "·")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !isTrayMetaTokenOrCostSegment($0) }
+        if let effort = trayCardEffort(metaNode: metaNode, card: card, in: doc) {
+            let lowerEffort = effort.lowercased()
+            let alreadyShown = kept.contains { seg in
+                let lower = seg.lowercased()
+                return lower == lowerEffort || lower.hasSuffix(":\(lowerEffort)")
+            }
+            if !alreadyShown {
+                kept.append(effort)
+            }
+        }
+        return kept.joined(separator: " · ")
     }
 
     static func joinedTrayText(_ node: TspNode, in doc: TspDocument) -> String {

@@ -4618,6 +4618,117 @@ f;{"sf":"s:1","s":1,"ops":[
         XCTAssertEqual(view.nativeEditorView.string, "x")
     }
 
+    /// Regression: typing in an `Other…` editor inside a docked `omp.ask.card` alongside `omp.tray`
+    /// must update the editor in place (no dock teardown per keystroke), keep the ask question title
+    /// visible, and never crush the tray card's doing line or action pill under the dock height cap.
+    @MainActor
+    func testDockAskCardOtherTypingUpdatesInPlaceAndNeverCrushesTitleOrTrayCard() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"status","k":"row","p":{"role":"omp.status"},"c":[
+              {"id":"status.t","k":"text","p":{"text":"1m 23s · Working..."}}
+            ]},
+            {"id":"tray","k":"col","p":{"role":"omp.tray"},"c":[
+              {"id":"tray.c1","k":"col","p":{"role":"omp.tray.card","ref":"ReviewServerColor","item":"agent","status":"done","tone":"success"},"c":[
+                {"id":"tray.c1.head","k":"row","p":{"role":"omp.tray.head"},"c":[
+                  {"id":"tray.c1.name","k":"text","p":{"role":"omp.tray.name","text":"ReviewServerColor"}}
+                ]},
+                {"id":"tray.c1.doing","k":"text","p":{"role":"omp.tray.doing","text":"Complete assignment thoroughly: Run..."}},
+                {"id":"tray.c1.meta","k":"text","p":{"role":"omp.tray.meta","text":"google/gemini-4-neon · 91K tok · $0.530"}},
+                {"id":"tray.c1.acts","k":"row","p":{"role":"omp.tray.acts"},"c":[
+                  {"id":"tray.c1.look","k":"button","p":{"label":"Look","actions":{"click":"tray.peek=ReviewServerColor"}}}
+                ]}
+              ]}
+            ]},
+            {"id":"a","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
+              {"id":"a.open","k":"col","p":{"role":"omp.ask.open"},"c":[
+                {"id":"a.q","k":"md","p":{"role":"omp.ask.question","text":"Add `color` to `MemberRecord` in `ctermNet/src/swarm.rs`?"}},
+                {"id":"a.opts","k":"list","p":{"role":"omp.ask.options","selected":"a.opts/other"},"c":[
+                  {"id":"a.opts/o0","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Do it"}]}},
+                  {"id":"a.opts/o1","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Skip"}]}},
+                  {"id":"a.opts/other","k":"item","p":{"role":"omp.ask.other","label":[{"t":"Other…"}],"tone":"accent"},"c":[
+                    {"id":"a.opts/other/input","k":"editor","p":{"text":"how about all remote config","cursor":27,"sendable":false}}
+                  ]}
+                ]}
+              ]}
+            ]},
+            {"id":"k.input","k":"editor","p":{"text":"","cursor":0}}
+          ]}],
+          ["focus","a"]
+        ]}
+        """#.utf8))
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 520), styleMask: [.titled], backing: .buffered, defer: true)
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 520)
+        window.contentView = view
+        view.isActivePaneProvider = { true }
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func findId(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews { if let hit = findId(id, in: sub) { return hit } }
+            return nil
+        }
+
+        func findLabel(containing needle: String, in root: NSView) -> NSTextField? {
+            if let tf = root as? NSTextField, tf.stringValue.contains(needle) { return tf }
+            for sub in root.subviews { if let hit = findLabel(containing: needle, in: sub) { return hit } }
+            return nil
+        }
+
+        func assertDockHealthy(_ step: String) throws {
+            let questionLabel = try XCTUnwrap(findLabel(containing: "MemberRecord", in: view.dockContainer), "\(step): ask question label missing")
+            XCTAssertGreaterThanOrEqual(questionLabel.frame.height, 14, "\(step): ask question title crushed to \(questionLabel.frame.height)pt")
+
+            let doingLabel = try XCTUnwrap(findLabel(containing: "Complete assignment thoroughly", in: view.dockContainer), "\(step): tray doing label missing")
+            XCTAssertGreaterThanOrEqual(doingLabel.frame.height, 11, "\(step): tray doing label crushed to \(doingLabel.frame.height)pt")
+
+            let metaLabel = try XCTUnwrap(findLabel(containing: "google/gemini-4-neon", in: view.dockContainer), "\(step): tray meta label missing")
+            XCTAssertEqual(metaLabel.stringValue, "google/gemini-4-neon", "\(step): tray meta must strip tokens and cost")
+            let lookPill = try XCTUnwrap(findId("tsp:tray.c1.look", in: view.dockContainer), "\(step): tray Look button missing")
+            XCTAssertGreaterThanOrEqual(lookPill.frame.height, 16, "\(step): tray action pill crushed to \(lookPill.frame.height)pt")
+
+            let doingRect = doingLabel.convert(doingLabel.bounds, to: view.dockContainer)
+            let metaRect = metaLabel.convert(metaLabel.bounds, to: view.dockContainer)
+            let lookRect = lookPill.convert(lookPill.bounds, to: view.dockContainer)
+            XCTAssertFalse(metaRect.intersects(lookRect), "\(step): tray action pill overlaps meta label (\(lookRect) vs \(metaRect))")
+            XCTAssertLessThan(metaRect.minY - doingRect.maxY, lookRect.minY - metaRect.maxY, "\(step): model line should sit closer to doing line than action button")
+
+            let audit = ViewLayoutAudit.audit(view.dockContainer)
+            XCTAssertTrue(audit.zeroSizeVisibleTexts.isEmpty, "\(step): zero-size texts: \(audit.zeroSizeVisibleTexts)")
+            XCTAssertTrue(audit.clippedVisibleTexts.isEmpty, "\(step): clipped texts: \(audit.clippedVisibleTexts)")
+            XCTAssertTrue(audit.siblingOverlaps.isEmpty, "\(step): sibling overlaps: \(audit.siblingOverlaps)")
+        }
+
+        try assertDockHealthy("initial")
+        let initialDockStack = try XCTUnwrap(view.dockContainer.subviews.first)
+
+        // Simulate typing characters into the Other… editor and receiving omp echoes.
+        for (idx, suffix) in ["!", "!?", "!? "].enumerated() {
+            let text = "how about all remote config" + suffix
+            session.handleApcPayload(Data(#"f;{"sf":"s:1","s":\#(idx + 2),"ops":[["set","a.opts/other/input",{"text":"\#(text)","cursor":\#(text.utf16.count)}]]}"#.utf8))
+            view.renderNow()
+            view.layoutSubtreeIfNeeded()
+            XCTAssertTrue(view.dockContainer.subviews.first === initialDockStack, "keystroke \(idx + 1) must update ask editor in place without rebuilding dock")
+            try assertDockHealthy("keystroke \(idx + 1)")
+        }
+
+        // When the tray card carries an effort level, it appears on the model line while tokens/cost stay stripped.
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":5,"ops":[["set","tray.c1",{"effort":"high"}]]}"#.utf8))
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+        let metaWithEffort = try XCTUnwrap(findLabel(containing: "google/gemini-4-neon", in: view.dockContainer))
+        XCTAssertEqual(metaWithEffort.stringValue, "google/gemini-4-neon · high")
+    }
+
     @MainActor
     func testCompactionStatusToastCollapsesIntoCompactionLine() throws {
         _ = NSApplication.shared

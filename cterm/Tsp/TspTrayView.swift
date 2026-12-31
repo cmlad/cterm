@@ -495,6 +495,24 @@ extension TspSurfaceView {
 
         let children = card.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
         var renderedHead = false
+        var lastBodyRole: String?
+        var lastBodyView: NSView?
+
+        func appendBodyRow(_ rowView: NSView, role: String?) {
+            if role == "omp.tray.meta",
+               let prev = lastBodyView,
+               lastBodyRole == "omp.tray.doing" || lastBodyRole == "omp.tray.why" {
+                body.setCustomSpacing(1.5, after: prev)
+            } else if role == "omp.tray.acts",
+                      let prev = lastBodyView,
+                      lastBodyRole == "omp.tray.meta" {
+                body.setCustomSpacing(7, after: prev)
+            }
+            body.addArrangedSubview(rowView)
+            rowView.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -18).isActive = true
+            lastBodyRole = role
+            lastBodyView = rowView
+        }
 
         for child in children {
             switch child.role {
@@ -509,8 +527,7 @@ extension TspSurfaceView {
                     sans: sans,
                     nowMs: nowMs
                 )
-                body.addArrangedSubview(headRow)
-                headRow.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -18).isActive = true
+                appendBodyRow(headRow, role: child.role)
 
             case "omp.tray.doing":
                 let text = Self.joinedTrayText(child, in: doc)
@@ -518,8 +535,7 @@ extension TspSurfaceView {
                     let color = descriptor.status == "failed" ? TspPalette.error : TspPalette.muted
                     let label = agentLabel(text, sans: sans, size: 11.5, weight: .regular, color: color, compression: 100)
                     label.lineBreakMode = .byTruncatingTail
-                    body.addArrangedSubview(label)
-                    label.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -18).isActive = true
+                    appendBodyRow(label, role: child.role)
                 }
 
             case "omp.tray.why":
@@ -527,31 +543,32 @@ extension TspSurfaceView {
                 if !text.isEmpty {
                     let label = agentLabel(text, sans: sans, size: 11, weight: .regular, color: TspPalette.warning, compression: 100)
                     label.lineBreakMode = .byTruncatingTail
-                    body.addArrangedSubview(label)
-                    label.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -18).isActive = true
+                    appendBodyRow(label, role: child.role)
                 }
 
             case "omp.tray.meta":
-                let text = Self.joinedTrayText(child, in: doc)
+                let text = Self.formattedTrayMeta(child, card: card, in: doc)
                 if !text.isEmpty {
                     let label = agentLabel(text, sans: sans, size: 10.5, weight: .regular, color: TspPalette.dim, compression: 100)
                     label.lineBreakMode = .byTruncatingTail
-                    body.addArrangedSubview(label)
-                    label.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -18).isActive = true
+                    appendBodyRow(label, role: child.role)
                 }
 
             case "omp.tray.acts":
                 let actsRow = buildTrayActionButtons(child, doc: doc, surface: surface, sans: sans)
                 if !actsRow.arrangedSubviews.isEmpty {
-                    body.addArrangedSubview(actsRow)
-                    actsRow.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -18).isActive = true
+                    appendBodyRow(actsRow, role: child.role)
                 }
 
+            case "omp.tray.effort":
+                // Effort is folded into `omp.tray.meta`.
+                break
+
             default:
+                if child.kind == "effort" { break }
                 if hasVisibleContent(child, in: doc) {
                     let fallback = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
-                    body.addArrangedSubview(fallback)
-                    fallback.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -18).isActive = true
+                    appendBodyRow(fallback, role: child.role)
                 }
             }
         }
@@ -838,7 +855,7 @@ extension TspSurfaceView {
             divider.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
         }
 
-        // Scrollable peek body whose height yields first under `dockMaxHeightConstraint` (750).
+        // Scrollable peek body whose height yields first under `dockMaxHeightConstraint` (745).
         let scroll = TspTrayScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.drawsBackground = false
@@ -1395,6 +1412,66 @@ extension TspSurfaceView {
             }
         }
         return nil
+    }
+
+    static func isTrayMetaTokenOrCostSegment(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return true }
+        let lower = s.lowercased()
+        if lower.hasPrefix("$") || lower.hasPrefix("~$") {
+            let digits = lower.drop { $0 == "~" || $0 == "$" }
+            if let first = digits.first, first.isNumber { return true }
+        }
+        if lower.hasSuffix(" tok") || lower.hasSuffix(" tokens") || lower.hasSuffix(" token") {
+            return true
+        }
+        return false
+    }
+
+    static func trayCardEffort(metaNode: TspNode, card: TspNode, in doc: TspDocument) -> String? {
+        for candidate in [
+            metaNode.props["effort"]?.stringValue,
+            card.props["effort"]?.stringValue,
+            card.props["thinking"]?.stringValue,
+        ] {
+            if let s = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                return s
+            }
+        }
+        for container in [metaNode, card] {
+            for cid in container.children {
+                guard let child = doc.node(cid), !child.isHidden else { continue }
+                if child.kind == "effort",
+                   let level = child.props["level"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !level.isEmpty {
+                    return level
+                }
+                if child.role == "omp.tray.effort" {
+                    let s = joinedTrayText(child, in: doc).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty { return s }
+                }
+            }
+        }
+        return nil
+    }
+
+    static func formattedTrayMeta(_ metaNode: TspNode, card: TspNode, in doc: TspDocument) -> String {
+        let raw = joinedTrayText(metaNode, in: doc)
+        var kept = raw
+            .components(separatedBy: "·")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !isTrayMetaTokenOrCostSegment($0) }
+        if let effort = trayCardEffort(metaNode: metaNode, card: card, in: doc) {
+            let lowerEffort = effort.lowercased()
+            let alreadyShown = kept.contains { seg in
+                let lower = seg.lowercased()
+                return lower == lowerEffort || lower.hasSuffix(":\(lowerEffort)")
+            }
+            if !alreadyShown {
+                kept.append(effort)
+            }
+        }
+        return kept.joined(separator: " · ")
     }
 
     private static func joinedTrayText(_ node: TspNode, in doc: TspDocument) -> String {

@@ -1107,6 +1107,64 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.mainScrollView), "Other… editor must mount inside ask card")
     }
 
+    /// Docked `omp.ask.card` with `Other…` editor below `omp.tray` in a short pane scrolls cleanly
+    /// inside the dock's ask height cap without crushing the question title or tray card pills.
+    func testSnapshotTspDockedAskCardWithTrayAndOther() throws {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:dockask","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:dockask","s":1,"ops":[
+          ["add","main","s:dockask",null,{"id":"main","k":"col","c":[
+            {"id":"m1","k":"md","p":{"text":"Working on `ctermNet/src/swarm.rs`..."}}
+          ]}],
+          ["add","dock","s:dockask",null,{"id":"dock","k":"col","c":[
+            {"id":"st","k":"row","p":{"role":"omp.status"},"c":[
+              {"id":"st.t","k":"text","p":{"text":"1m 23s · Working..."}}
+            ]},
+            {"id":"tray","k":"col","p":{"role":"omp.tray"},"c":[
+              {"id":"tray.c1","k":"col","p":{"role":"omp.tray.card","ref":"ReviewServerColor","item":"agent","status":"done","tone":"success"},"c":[
+                {"id":"tray.c1.head","k":"row","p":{"role":"omp.tray.head"},"c":[
+                  {"id":"tray.c1.name","k":"text","p":{"role":"omp.tray.name","text":"ReviewServerColor"}}
+                ]},
+                {"id":"tray.c1.doing","k":"text","p":{"role":"omp.tray.doing","text":"Complete assignment thoroughly: Run..."}},
+                {"id":"tray.c1.meta","k":"text","p":{"role":"omp.tray.meta","text":"google/gemini-4-neon · 91K tok · $0.530"}},
+                {"id":"tray.c1.acts","k":"row","p":{"role":"omp.tray.acts"},"c":[
+                  {"id":"tray.c1.look","k":"button","p":{"label":"Look","actions":{"click":"tray.peek=ReviewServerColor"}}}
+                ]}
+              ]}
+            ]},
+            {"id":"a","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
+              {"id":"a.open","k":"col","p":{"role":"omp.ask.open"},"c":[
+                {"id":"a.q","k":"md","p":{"role":"omp.ask.question","text":"Add `color` to `MemberRecord` in `ctermNet/src/swarm.rs`?"}},
+                {"id":"a.opts","k":"list","p":{"role":"omp.ask.options","selected":"a.opts/other"},"c":[
+                  {"id":"a.opts/o0","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Do it"}]}},
+                  {"id":"a.opts/o1","k":"item","p":{"role":"omp.ask.option","label":[{"t":"Skip"}]}},
+                  {"id":"a.opts/other","k":"item","p":{"role":"omp.ask.other","label":[{"t":"Other…"}],"tone":"accent"},"c":[
+                    {"id":"a.opts/other/input","k":"editor","p":{"text":"how about all remote config is in the mesh config","cursor":49,"sendable":false}}
+                  ]}
+                ]}
+              ]}
+            ]},
+            {"id":"comp.line","k":"row","p":{"role":"omp.composer.line"},"c":[
+              {"id":"ed","k":"editor","p":{"text":"","cursor":0,"placeholder":"Message omp..."}},
+              {"id":"mic","k":"button","p":{"role":"omp.composer.dictation","title":"Dictate","actions":{"click":"dictate"}}}
+            ]}
+          ]}],
+          ["focus","a"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 780, height: 520, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_docked_ask_card_with_tray_and_other", view: view, window: window)
+        XCTAssertTrue(view.isUsingNativeEditor, "Other… embedded editor must own native editor")
+        XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.dockContainer), "Other… editor must mount inside dock ask card")
+    }
+
     /// Clicking a path chip opens the file and leaves the chip in its own colors: the stock
     /// TextKit 2 field editor that takes over on click painted the whole link run system blue.
     func testSnapshotTspClickedPathChipKeepsItsColors() throws {

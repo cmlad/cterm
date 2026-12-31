@@ -4229,7 +4229,7 @@ extension TspSurfaceView {
             let effectiveNativeFocus = isFocused
                 || (isDockComposer && surface.drawsInline && !modalOverlayActive && !otherNonMainFocused)
             isUsingNativeEditor = effectiveNativeFocus
-            if isDockComposer {
+            if doc.isDescendant(node.id, of: "dock") {
                 lastMountedDockEditorId = node.id
             }
             nativeEditorBox.removeFromSuperview()
