@@ -4,12 +4,6 @@ import Foundation
 import Network
 import ServiceManagement
 
-nonisolated struct RemoteAccessError: LocalizedError {
-    let message: String
-    init(_ message: String) { self.message = message }
-    var errorDescription: String? { message }
-}
-
 nonisolated struct SwarmMember: Codable, Equatable, Sendable {
     let id: String
     let label: String
@@ -48,14 +42,6 @@ nonisolated struct PendingJoin: Codable, Equatable, Sendable {
     let id: String
     let label: String
     let serves: Bool
-}
-
-nonisolated struct RemotePeerInfo: Codable, Equatable, Sendable {
-    let os: String
-    let arch: String
-    let net_version: String
-    let mux_version: String?
-    let can_upgrade: Bool
 }
 
 /// Remote access from this Mac: swarm membership, letting swarm peers in (hosting),
@@ -266,28 +252,42 @@ final class RemoteAccess {
         }
     }
 
+    private var bundledNetVersionGeneration: UInt64 = 0
+
+    private func applyBundledNetVersion(_ version: String, generation: UInt64) {
+        guard generation >= bundledNetVersionGeneration else { return }
+        bundledNetVersionGeneration = generation
+        let changed = bundledNetVersion != version
+        bundledNetVersion = version
+        if changed {
+            NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
+        }
+    }
+
     func loadBundledNetVersion() {
         guard bundledNetVersion == nil, !loadingBundledNetVersion else { return }
         loadingBundledNetVersion = true
+        bundledNetVersionGeneration &+= 1
+        let gen = bundledNetVersionGeneration
         Task { @MainActor [weak self] in
             defer { self?.loadingBundledNetVersion = false }
             guard let self else { return }
             if let version = try? await self.net(["version"]), !version.isEmpty {
-                self.bundledNetVersion = version
-                NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
+                self.applyBundledNetVersion(version, generation: gen)
             }
         }
     }
 
     @discardableResult
-    func ensureBundledNetVersion() async -> String? {
-        if let existing = bundledNetVersion, !existing.isEmpty { return existing }
+    func ensureBundledNetVersion(forceRefresh: Bool = false) async -> String? {
+        if !forceRefresh, let existing = bundledNetVersion, !existing.isEmpty { return existing }
+        bundledNetVersionGeneration &+= 1
+        let gen = bundledNetVersionGeneration
         if let version = try? await net(["version"]), !version.isEmpty {
-            bundledNetVersion = version
-            NotificationCenter.default.post(name: Self.swarmDidChangeNotification, object: self)
+            applyBundledNetVersion(version, generation: gen)
             return version
         }
-        return nil
+        return bundledNetVersion
     }
 
     var canRestartNetServer: Bool {
@@ -612,7 +612,7 @@ final class RemoteAccess {
     private func performRestartServe() async throws {
         let readyPath = statePath("serve-ready")
         let pidPath = statePath("serve.pid")
-        let expectedVersion = await ensureBundledNetVersion()
+        let expectedVersion = await ensureBundledNetVersion(forceRefresh: true)
         var oldPid = readServePid()
 
         #if CTERM_DEV
@@ -1036,13 +1036,17 @@ final class RemoteAccess {
         return info
     }
 
+    /// Queries `peer-info`, retrying transient mesh/restart failures while failing fast when the
+    /// remote `cterm-net` predates `cterm/admin/1`.
+    func fetchPeerInfoWithRetry(peerID: String) async throws -> RemotePeerInfo {
+        try await MuxPeerAdmin.fetchPeerInfoWithRetry(
+            retryDelays: [.seconds(1), .seconds(2)],
+            fetchInfo: { [self] in try await self.fetchPeerInfo(peerID: peerID) }
+        )
+    }
+
     nonisolated static func isAdminUnsupportedError(_ error: Error) -> Bool {
-        let msg = error.localizedDescription.lowercased()
-        return msg.contains("peer doesn't support any known protocol")
-            || msg.contains("handshake failed: error 120")
-            || msg.contains("no_application_protocol")
-            || msg.contains("application protocol")
-            || msg.contains("alpn")
+        MuxPeerAdmin.isAdminUnsupportedError(error)
     }
 
     private nonisolated static func resolveLocalLinuxNetBinary(arch: String, resourcesURL: URL?) throws -> URL {
@@ -1073,7 +1077,8 @@ final class RemoteAccess {
             guard info.can_upgrade else {
                 throw RemoteAccessError("Restarting the terminal server is not available on \(peer.name); restart it in a local window on \(peer.name) itself.")
             }
-            if info.mux_version != MuxProtocolVersion.daemonBuildTag {
+            let needsInstall = MuxProtocolVersion.isBuildOutdated(info.mux_version)
+            if needsInstall {
                 let resourcesURL = Bundle.main.resourceURL
                 let binary = try MuxSshBootstrap.resolveLocalLinuxMuxBinary(
                     host: peer.name,
@@ -1084,6 +1089,14 @@ final class RemoteAccess {
                 _ = try await net(["peer-install", peer.id, "mux", binary.path])
             }
             _ = try await net(["peer-restart", peer.id, "mux"])
+            if needsInstall {
+                let verified = try await fetchPeerInfoWithRetry(peerID: peer.id)
+                if MuxProtocolVersion.isBuildOutdated(verified.mux_version) {
+                    throw RemoteAccessError(
+                        "cterm-mux binary on \(peer.name) still reports \(verified.mux_version ?? "unknown") instead of \(MuxProtocolVersion.daemonBuildTag)."
+                    )
+                }
+            }
         } catch let meshError {
             guard Self.isAdminUnsupportedError(meshError) else {
                 throw meshError
@@ -1106,8 +1119,7 @@ final class RemoteAccess {
     }
 
     private nonisolated static func shortNetVersion(_ version: String) -> String {
-        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.split(whereSeparator: \.isWhitespace).last.map(String.init) ?? trimmed
+        MuxPeerAdmin.shortNetVersion(version)
     }
 
     /// Upgrades (if outdated) and restarts `cterm-net` on a mesh peer.
@@ -1120,7 +1132,10 @@ final class RemoteAccess {
             guard info.can_upgrade else {
                 throw RemoteAccessError("Restarting the net server is not available on \(peer.name); restart it in a local window on \(peer.name) itself.")
             }
+            bundledNetVersionGeneration &+= 1
+            let gen = bundledNetVersionGeneration
             let localVersion = try await net(["version"])
+            applyBundledNetVersion(localVersion, generation: gen)
             let shortVer = Self.shortNetVersion(localVersion)
             let upgraded = info.net_version != localVersion
             if upgraded {
@@ -1128,6 +1143,11 @@ final class RemoteAccess {
                 _ = try await net(["peer-install", peer.id, "net", binary.path])
             }
             _ = try await net(["peer-restart", peer.id, "net"])
+            _ = try await MuxPeerAdmin.awaitPeerNetRestartVerification(
+                peerName: peer.name,
+                expectedNetVersion: upgraded ? localVersion : nil,
+                fetchInfo: { [self] in try await self.fetchPeerInfo(peerID: peer.id) }
+            )
             return upgraded
                 ? "Updated cterm-net on \(peer.name) to \(shortVer)."
                 : "cterm-net on \(peer.name) is already up to date (\(shortVer)); restarted."
@@ -1372,7 +1392,10 @@ final class RemoteAccess {
                 )
             }.value
         }
+        bundledNetVersionGeneration &+= 1
+        let gen = bundledNetVersionGeneration
         let localVersion = try await net(["version"])
+        applyBundledNetVersion(localVersion, generation: gen)
         guard lines[4] != localVersion else { return false }
         let binary = try Self.resolveLocalLinuxNetBinary(arch: arch, resourcesURL: Bundle.main.resourceURL)
         onStatus("Installing cterm-net on \(host)…")

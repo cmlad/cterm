@@ -13,6 +13,30 @@ nonisolated enum MuxProtocolVersion {
     /// change: connecting installs the new binary on remote hosts, and a remote server still running
     /// an older build shows `*`.
     static let daemonBuildTag = "cterm-mux 1.19"
+
+    /// Parses `"cterm-mux <major>.<build>"` into `(major, build)`.
+    static func parseBuildTag(_ tag: String?) -> (major: Int, build: Int)? {
+        guard let tag else { return nil }
+        let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "cterm-mux "
+        guard trimmed.hasPrefix(prefix) else { return nil }
+        let parts = trimmed.dropFirst(prefix.count).split(separator: ".", maxSplits: 2)
+        guard parts.count == 2,
+              let major = Int(parts[0]),
+              let build = Int(parts[1]) else {
+            return nil
+        }
+        return (major, build)
+    }
+
+    /// Returns `true` when `remoteBuild` is older than `localBuild` (or missing/unparseable).
+    /// A remote running a *newer* build than the currently running cTerm process (e.g. after
+    /// `/Applications/cTerm.app` was replaced on disk without relaunching) is not outdated.
+    static func isBuildOutdated(_ remoteBuild: String?, comparedTo localBuild: String = daemonBuildTag) -> Bool {
+        guard let remote = parseBuildTag(remoteBuild) else { return true }
+        guard let local = parseBuildTag(localBuild) else { return remoteBuild != localBuild }
+        return remote < local
+    }
 }
 
 nonisolated enum MuxCapability {

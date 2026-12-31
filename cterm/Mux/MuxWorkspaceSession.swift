@@ -858,9 +858,9 @@ final class MuxWorkspaceSession: MuxClientDelegate {
     private(set) var remotePeerAdminUnsupported = false
     private var peerInfoTask: Task<Void, Never>?
 
-    /// The attached `cterm-mux` runs a different build than this cTerm ships; restarting it updates it.
+    /// The attached `cterm-mux` runs an older build than this cTerm ships; restarting it updates it.
     var serverOutdated: Bool {
-        muxAttachReady && muxClient.serverBuild != MuxProtocolVersion.daemonBuildTag
+        muxAttachReady && MuxProtocolVersion.isBuildOutdated(muxClient.serverBuild)
     }
 
     /// Whether `File > Restart Terminal Server on <host>` is supported for this remote session.
@@ -911,7 +911,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         peerInfoTask?.cancel()
         peerInfoTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            _ = await RemoteAccess.shared.ensureBundledNetVersion()
+            _ = await RemoteAccess.shared.ensureBundledNetVersion(forceRefresh: true)
             guard !Task.isCancelled else { return }
             if let peer = self.muxClient.peerHost {
                 if RemoteAccess.shared.latestSwarmStatus == nil {
@@ -919,7 +919,7 @@ final class MuxWorkspaceSession: MuxClientDelegate {
                     guard !Task.isCancelled else { return }
                 }
                 do {
-                    let info = try await RemoteAccess.shared.fetchPeerInfo(peerID: peer.id)
+                    let info = try await RemoteAccess.shared.fetchPeerInfoWithRetry(peerID: peer.id)
                     guard !Task.isCancelled else { return }
                     self.remotePeerInfo = info
                     self.remotePeerAdminUnsupported = false

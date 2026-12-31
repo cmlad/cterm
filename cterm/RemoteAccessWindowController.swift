@@ -41,7 +41,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         controller.outdatedMemberIDs.removeAll()
         controller.probedMemberIDs.removeAll()
         controller.relayUpdated = false
-        _ = await controller.access.ensureBundledNetVersion()
+        _ = await controller.access.ensureBundledNetVersion(forceRefresh: true)
         await controller.access.refreshSwarmStatus(refresh: true)
         await controller.probeMemberUpdatesAsync(forceAll: true)
         controller.refreshMembersOnly(probeNewMembers: false)
@@ -414,7 +414,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         if willRefreshRemote {
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                _ = await self.access.ensureBundledNetVersion()
+                _ = await self.access.ensureBundledNetVersion(forceRefresh: true)
                 await self.access.refreshSwarmStatus(refresh: true)
                 self.probeMemberUpdates(forceAll: true)
                 if let warning = await self.access.reconcileJoin() {
@@ -477,7 +477,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
 
     private func runMemberUpdateProbes(_ toProbe: [String], generation gen: UInt64) async {
         let access = self.access
-        guard let bundled = await access.ensureBundledNetVersion(), !bundled.isEmpty else { return }
+        guard let bundled = await access.ensureBundledNetVersion(forceRefresh: true), !bundled.isEmpty else { return }
+        guard self.versionProbeGeneration == gen, !Task.isCancelled else { return }
         await withTaskGroup(of: (String, Bool).self) { group in
             for id in toProbe {
                 group.addTask {
@@ -874,7 +875,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         relayUpdated = false
         run(refreshButton, status: hostingStatus) { [access] _ in
             if access.isSwarmEnabled {
-                _ = await access.ensureBundledNetVersion()
+                _ = await access.ensureBundledNetVersion(forceRefresh: true)
                 await access.refreshSwarmStatus(refresh: true)
                 self.probeMemberUpdates(forceAll: true)
                 if let warning = await access.reconcileJoin() {

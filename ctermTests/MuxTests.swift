@@ -3655,4 +3655,154 @@ final class MuxTests: XCTestCase {
         XCTAssertTrue(reply.contains("type=read:status=DONE:id=r1"), "expected OSC 5522 DONE packet, got: \(reply)")
     }
 
+    func testMuxBuildTagDirectionality() {
+        XCTAssertTrue(MuxProtocolVersion.isBuildOutdated(nil, comparedTo: "cterm-mux 1.19"))
+        XCTAssertTrue(MuxProtocolVersion.isBuildOutdated("", comparedTo: "cterm-mux 1.19"))
+        XCTAssertTrue(MuxProtocolVersion.isBuildOutdated("cterm-mux 1.18", comparedTo: "cterm-mux 1.19"))
+        XCTAssertFalse(MuxProtocolVersion.isBuildOutdated("cterm-mux 1.19", comparedTo: "cterm-mux 1.19"))
+        // Remote running a newer build than an un-relaunched cTerm process is not outdated.
+        XCTAssertFalse(MuxProtocolVersion.isBuildOutdated("cterm-mux 1.19", comparedTo: "cterm-mux 1.18"))
+        XCTAssertFalse(MuxProtocolVersion.isBuildOutdated("cterm-mux 2.0", comparedTo: "cterm-mux 1.19"))
+        XCTAssertTrue(MuxProtocolVersion.isBuildOutdated("cterm-mux 1.9", comparedTo: "cterm-mux 1.19"))
+    }
+
+    func testAwaitPeerNetRestartVerificationWaitsThroughOutageAndOldVersion() async throws {
+        let oldInfo = RemotePeerInfo(os: "linux", arch: "x86_64", net_version: "cterm-net 0.1.0 aaaa", mux_version: "cterm-mux 1.19", can_upgrade: true)
+        let newInfo = RemotePeerInfo(os: "linux", arch: "x86_64", net_version: "cterm-net 0.1.0 bbbb", mux_version: "cterm-mux 1.19", can_upgrade: true)
+
+        final class Counter: @unchecked Sendable { var n = 0 }
+        let counter = Counter()
+
+        let verified = try await MuxPeerAdmin.awaitPeerNetRestartVerification(
+            peerName: "devbox",
+            expectedNetVersion: newInfo.net_version,
+            initialDelay: .zero,
+            pollInterval: .zero,
+            maxAttempts: 5,
+            fetchInfo: {
+                counter.n += 1
+                switch counter.n {
+                case 1: return oldInfo // old process before systemd stops it
+                case 2: throw RemoteAccessError("connection refused") // restarting gap
+                default: return newInfo // new process online
+                }
+            },
+            sleep: { _ in }
+        )
+
+        XCTAssertEqual(verified, newInfo)
+        XCTAssertEqual(counter.n, 3)
+    }
+
+    func testAwaitPeerNetRestartVerificationFailsWhenVersionStaysOld() async {
+        let oldInfo = RemotePeerInfo(os: "linux", arch: "x86_64", net_version: "cterm-net 0.1.0 aaaa", mux_version: "cterm-mux 1.19", can_upgrade: true)
+
+        do {
+            _ = try await MuxPeerAdmin.awaitPeerNetRestartVerification(
+                peerName: "devbox",
+                expectedNetVersion: "cterm-net 0.1.0 bbbb",
+                initialDelay: .zero,
+                pollInterval: .zero,
+                maxAttempts: 3,
+                fetchInfo: { oldInfo },
+                sleep: { _ in }
+            )
+            XCTFail("expected version mismatch error")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("still reports aaaa instead of bbbb"), "got: \(error.localizedDescription)")
+        }
+    }
+
+    func testAwaitPeerNetRestartVerificationReportsOfflineWhenDaemonDiesAfterInitialOldProbe() async {
+        let oldInfo = RemotePeerInfo(os: "linux", arch: "x86_64", net_version: "cterm-net 0.1.0 aaaa", mux_version: "cterm-mux 1.19", can_upgrade: true)
+        final class Counter: @unchecked Sendable { var n = 0 }
+        let counter = Counter()
+
+        do {
+            _ = try await MuxPeerAdmin.awaitPeerNetRestartVerification(
+                peerName: "devbox",
+                expectedNetVersion: "cterm-net 0.1.0 bbbb",
+                initialDelay: .zero,
+                pollInterval: .zero,
+                maxAttempts: 3,
+                fetchInfo: {
+                    counter.n += 1
+                    if counter.n == 1 { return oldInfo }
+                    throw RemoteAccessError("connection refused")
+                },
+                sleep: { _ in }
+            )
+            XCTFail("expected offline error")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("did not come back online"), "got: \(error.localizedDescription)")
+            XCTAssertTrue(error.localizedDescription.contains("connection refused"), "got: \(error.localizedDescription)")
+        }
+    }
+
+    func testAwaitPeerNetRestartVerificationStopsAtWallClockDeadline() async {
+        final class FakeClock: @unchecked Sendable {
+            var current = ContinuousClock.Instant.now
+            var probes = 0
+        }
+        let clock = FakeClock()
+
+        do {
+            _ = try await MuxPeerAdmin.awaitPeerNetRestartVerification(
+                peerName: "devbox",
+                expectedNetVersion: "cterm-net 0.1.0 bbbb",
+                initialDelay: .zero,
+                pollInterval: .zero,
+                maxAttempts: 20,
+                timeout: .seconds(25),
+                now: { clock.current },
+                fetchInfo: {
+                    clock.probes += 1
+                    clock.current = clock.current.advanced(by: .seconds(15))
+                    throw RemoteAccessError("timed out")
+                },
+                sleep: { _ in }
+            )
+            XCTFail("expected timeout error")
+        } catch {
+            XCTAssertEqual(clock.probes, 2, "should stop once 25s wall-clock deadline elapses instead of running all 20 attempts")
+            XCTAssertTrue(error.localizedDescription.contains("did not come back online"), "got: \(error.localizedDescription)")
+        }
+    }
+
+    func testFetchPeerInfoWithRetryRetriesTransientAndFailsFastOnAdminUnsupported() async throws {
+        let okInfo = RemotePeerInfo(os: "linux", arch: "x86_64", net_version: "cterm-net 0.1.0 bbbb", mux_version: "cterm-mux 1.19", can_upgrade: true)
+        final class Counter: @unchecked Sendable { var n = 0 }
+
+        let transient = Counter()
+        let result = try await MuxPeerAdmin.fetchPeerInfoWithRetry(
+            retryDelays: [.zero, .zero],
+            fetchInfo: {
+                transient.n += 1
+                if transient.n < 3 {
+                    throw RemoteAccessError("timed out")
+                }
+                return okInfo
+            },
+            sleep: { _ in }
+        )
+        XCTAssertEqual(result, okInfo)
+        XCTAssertEqual(transient.n, 3)
+
+        let unsupported = Counter()
+        do {
+            _ = try await MuxPeerAdmin.fetchPeerInfoWithRetry(
+                retryDelays: [.zero, .zero],
+                fetchInfo: {
+                    unsupported.n += 1
+                    throw RemoteAccessError("peer doesn't support any known protocol")
+                },
+                sleep: { _ in }
+            )
+            XCTFail("expected unsupported error")
+        } catch {
+            XCTAssertTrue(MuxPeerAdmin.isAdminUnsupportedError(error))
+            XCTAssertEqual(unsupported.n, 1, "must not retry when remote predates cterm/admin/1")
+        }
+    }
+
 }

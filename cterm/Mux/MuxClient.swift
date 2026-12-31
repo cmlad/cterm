@@ -337,11 +337,11 @@ final class MuxClient {
         switch transport {
         case .peer(let host):
             try await RemoteAccess.shared.upgradeAndRestartPeerNet(host)
+            guard !intentionallyDisconnected, state != .displaced else { return }
             intentionallyDisconnected = true
             disconnectTransport()
             state = .disconnected
             delegate?.muxClientTransportClosed(self)
-            try? await Task.sleep(for: .milliseconds(400))
             intentionallyDisconnected = false
             retryConnect()
         case .ssh(let host):

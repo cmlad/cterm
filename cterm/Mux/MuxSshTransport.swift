@@ -46,7 +46,7 @@ nonisolated enum MuxSshBootstrap {
             let rawNetVersion = lines.count >= 5 ? lines[4] : ""
             let remoteNetVersion = (rawNetVersion.isEmpty || rawNetVersion == "none") ? nil : rawNetVersion
 
-            if remoteVersion != MuxProtocolVersion.daemonBuildTag {
+            if MuxProtocolVersion.isBuildOutdated(remoteVersion) {
                 let localBinaryURL = try resolveLocalBinary(
                     host: host,
                     remoteOS: remoteOS,
@@ -106,7 +106,7 @@ nonisolated enum MuxSshBootstrap {
         resourcesURL: URL?,
         onStatus: @escaping @Sendable (String) -> Void
     ) throws {
-        if remoteVersion != MuxProtocolVersion.daemonBuildTag {
+        if MuxProtocolVersion.isBuildOutdated(remoteVersion) {
             let localBinaryURL = try resolveLocalBinary(
                 host: host,
                 remoteOS: "Linux",

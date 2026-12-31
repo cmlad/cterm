@@ -63,3 +63,107 @@ nonisolated extension MuxLaunchdSpawnState {
         }
     }
 }
+
+nonisolated struct RemoteAccessError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+nonisolated struct RemotePeerInfo: Codable, Equatable, Sendable {
+    let os: String
+    let arch: String
+    let net_version: String
+    let mux_version: String?
+    let can_upgrade: Bool
+}
+
+nonisolated enum MuxPeerAdmin {
+    static func isAdminUnsupportedError(_ error: Error) -> Bool {
+        let msg = error.localizedDescription.lowercased()
+        return msg.contains("peer doesn't support any known protocol")
+            || msg.contains("handshake failed: error 120")
+            || msg.contains("no_application_protocol")
+            || msg.contains("application protocol")
+            || msg.contains("alpn")
+    }
+
+    static func shortNetVersion(_ version: String) -> String {
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.split(whereSeparator: \.isWhitespace).last.map(String.init) ?? trimmed
+    }
+
+    static func fetchPeerInfoWithRetry(
+        retryDelays: [Duration],
+        fetchInfo: @Sendable () async throws -> RemotePeerInfo,
+        sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async throws -> RemotePeerInfo {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            do {
+                return try await fetchInfo()
+            } catch {
+                if error is CancellationError || isAdminUnsupportedError(error) || attempt >= retryDelays.count {
+                    throw error
+                }
+                let delay = retryDelays[attempt]
+                attempt += 1
+                try await sleep(delay)
+            }
+        }
+    }
+
+    /// Polls `peer-info` after `peer-restart net` until the remote `cterm-net.service` has
+    /// restarted and (when upgrading) reports `expectedNetVersion`.
+    @discardableResult
+    static func awaitPeerNetRestartVerification(
+        peerName: String,
+        expectedNetVersion: String?,
+        initialDelay: Duration = .milliseconds(500),
+        pollInterval: Duration = .milliseconds(500),
+        maxAttempts: Int = 20,
+        timeout: Duration = .seconds(25),
+        now: @Sendable () -> ContinuousClock.Instant = { .now },
+        fetchInfo: @Sendable () async throws -> RemotePeerInfo,
+        sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async throws -> RemotePeerInfo {
+        let deadline = now() + timeout
+        try await sleep(initialDelay)
+        var lastSeenVersion: String?
+        var lastError: Error?
+        let attempts = max(1, maxAttempts)
+        for attempt in 0..<attempts {
+            try Task.checkCancellation()
+            do {
+                let info = try await fetchInfo()
+                try Task.checkCancellation()
+                if let expected = expectedNetVersion {
+                    if info.net_version == expected {
+                        return info
+                    }
+                    lastSeenVersion = info.net_version
+                    lastError = nil
+                } else {
+                    return info
+                }
+            } catch {
+                if error is CancellationError { throw error }
+                lastSeenVersion = nil
+                lastError = error
+            }
+            if attempt + 1 < attempts {
+                if now() >= deadline { break }
+                try await sleep(pollInterval)
+                if now() >= deadline { break }
+            }
+        }
+        if let expected = expectedNetVersion, let seen = lastSeenVersion {
+            throw RemoteAccessError(
+                "cterm-net on \(peerName) restarted, but still reports \(shortNetVersion(seen)) instead of \(shortNetVersion(expected))."
+            )
+        }
+        let detail = lastError?.localizedDescription ?? "timed out"
+        throw RemoteAccessError("cterm-net on \(peerName) did not come back online after restart: \(detail)")
+    }
+}
