@@ -81,7 +81,7 @@ final class MuxTests: XCTestCase {
             frames.append(contentsOf: try decoder.append(Data([byte])))
         }
         XCTAssertEqual(frames.count, 1)
-        guard case .serverHello(let major, _, let build, _) = try MuxFrameEncoder.decodeControl(frames[0].payload) else {
+        guard case .serverHello(let major, _, let build, _, _) = try MuxFrameEncoder.decodeControl(frames[0].payload) else {
             return XCTFail("wrong decoded message")
         }
         XCTAssertEqual(major, 1)
@@ -91,7 +91,7 @@ final class MuxTests: XCTestCase {
     func testServerHelloFromDaemonWithoutBuildDecodes() throws {
         let instance = UUID()
         let json = #"{"serverHello":{"major":1,"instance":"\#(instance.uuidString)"}}"#
-        guard case .serverHello(let major, let decodedInstance, let build, let capabilities) =
+        guard case .serverHello(let major, let decodedInstance, let build, let capabilities, let serverTint) =
                 try MuxFrameEncoder.decodeControl(Data(json.utf8)) else {
             return XCTFail("wrong decoded message")
         }
@@ -99,6 +99,7 @@ final class MuxTests: XCTestCase {
         XCTAssertEqual(decodedInstance, instance)
         XCTAssertNil(build)
         XCTAssertNil(capabilities)
+        XCTAssertNil(serverTint)
     }
 
     func testOversizedFrameRejectedBeforePayload() throws {
@@ -422,7 +423,7 @@ final class MuxTests: XCTestCase {
             return false
         }
         XCTAssertTrue(helloMessages.contains {
-            if case .serverHello(let major, _, _, _) = $0 { return major == MuxProtocolVersion.major }
+            if case .serverHello(let major, _, _, _, _) = $0 { return major == MuxProtocolVersion.major }
             return false
         })
 
@@ -1898,7 +1899,7 @@ final class MuxTests: XCTestCase {
             return false
         }
         XCTAssertTrue(hello.contains {
-            if case .serverHello(_, _, _, let serverCaps) = $0 {
+            if case .serverHello(_, _, _, let serverCaps, _) = $0 {
                 return serverCaps?.contains(MuxCapability.multiClient) == true
             }
             return false
@@ -2715,7 +2716,7 @@ final class MuxTests: XCTestCase {
         var instance1: UUID?
         var build1: String?
         for msg in hello1 {
-            if case .serverHello(_, let inst, let b, _) = msg {
+            if case .serverHello(_, let inst, let b, _, _) = msg {
                 instance1 = inst
                 build1 = b
             }
@@ -2860,7 +2861,7 @@ final class MuxTests: XCTestCase {
         var instance2: UUID?
         var build2: String?
         for msg in hello2 {
-            if case .serverHello(_, let inst, let b, _) = msg {
+            if case .serverHello(_, let inst, let b, _, _) = msg {
                 instance2 = inst
                 build2 = b
             }
@@ -3535,5 +3536,137 @@ final class MuxTests: XCTestCase {
             usleep(50_000)
         }
         XCTAssertNil(holderProcessCommand(forSocketPath: rollbackHolderSocket), "staged holder must be terminated on rollback")
+    }
+
+    func testServerColorParsingAndDefaults() throws {
+        XCTAssertEqual(MuxServerColor.tintCount, 16)
+        XCTAssertNotEqual(
+            MuxServerColor.defaultTint(forHost: "swarmbox"),
+            MuxServerColor.defaultTint(forHost: "cmbp work"),
+            "swarmbox and cmbp work must not collide in the 16-tint space"
+        )
+        XCTAssertEqual(
+            MuxServerColor.defaultTint(forHost: "SwarmBox"),
+            MuxServerColor.defaultTint(forHost: "swarmbox")
+        )
+        XCTAssertEqual(MuxServerColor.normalizedTint(-1), 15)
+        XCTAssertEqual(MuxServerColor.normalizedTint(16), 0)
+        XCTAssertEqual(MuxServerColor.canonicalHostname("cmbp-work.local\n"), "cmbp-work")
+
+        // Config file parsing
+        XCTAssertEqual(MuxServerColor.parse("11\n"), 11)
+        XCTAssertEqual(MuxServerColor.parse("# comment\n  teal  # favorite\n"), 8)
+        XCTAssertEqual(MuxServerColor.parse("90deg"), 4)
+        XCTAssertEqual(MuxServerColor.parse("180°"), 8)
+        XCTAssertEqual(MuxServerColor.parse("-90deg"), 12)
+        XCTAssertNil(MuxServerColor.parse("nandeg"))
+        XCTAssertNil(MuxServerColor.parse("inf°"))
+        let hugeDeg = try XCTUnwrap(MuxServerColor.parse("1e30deg"))
+        XCTAssertTrue((0..<MuxServerColor.tintCount).contains(hugeDeg))
+        XCTAssertEqual(MuxServerColor.parse("#521010"), 0)
+        XCTAssertNil(MuxServerColor.parse("auto"))
+        XCTAssertNil(MuxServerColor.parse("default\n"))
+        XCTAssertNil(MuxServerColor.parse("   \n// empty\n"))
+
+        // Endpoint config paths: isolated --socket stays beside socket; default uses XDG / ~/.config.
+        let isolated = MuxEndpoint(socketPath: "/tmp/test-color.sock", isDefault: false)
+        XCTAssertEqual(isolated.colorConfigPath, "/tmp/test-color.sock.color")
+        let defaultEp = MuxEndpoint(socketPath: "/Users/test/Library/Application Support/cterm/mux-v1.sock", isDefault: true)
+        XCTAssertEqual(
+            defaultEp.colorConfigPath(environment: [:], homeDirectory: "/Users/test"),
+            "/Users/test/.config/cterm/server-color"
+        )
+        XCTAssertEqual(
+            defaultEp.colorConfigPath(environment: ["XDG_CONFIG_HOME": "/tmp/xdg"], homeDirectory: "/Users/test"),
+            "/tmp/xdg/cterm/server-color"
+        )
+    }
+
+    func testServerColorBroadcastAndPersistence() throws {
+        let (process, socketPath, dir) = try launchIsolatedDaemon()
+        defer {
+            stopIsolatedDaemonClosingPanes(socketPath: socketPath, process: process)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let endpoint = MuxEndpoint(socketPath: socketPath, isDefault: false)
+
+        func connectGui(token: UUID, kind: MuxAttachKind) throws -> (fd: Int32, decoder: TestMuxReceiver, serverTint: Int?) {
+            let fd = try connectUnixSocket(path: socketPath, timeout: 2)
+            var dec = TestMuxReceiver()
+            let caps = [MuxCapability.workspaceSync, MuxCapability.multiClient, MuxCapability.serverColor]
+            try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major, capabilities: caps)), fd: fd)
+            let hello = try receiveMessages(fd: fd, decoder: &dec) {
+                if case .serverHello = $0 { return true }
+                return false
+            }
+            var initialTint: Int?
+            var hasCap = false
+            for msg in hello {
+                if case .serverHello(_, _, _, let serverCaps, let tint) = msg {
+                    hasCap = serverCaps?.contains(MuxCapability.serverColor) == true
+                    initialTint = tint
+                }
+            }
+            XCTAssertTrue(hasCap, "serverHello must advertise serverColor capability")
+            try sendAll(try MuxFrameEncoder.control(.attach(kind: kind, token: token)), fd: fd)
+            _ = try receiveMessages(fd: fd, decoder: &dec) {
+                if case .attachReady = $0 { return true }
+                return false
+            }
+            return (fd, dec, initialTint)
+        }
+
+        let defaultTint = MuxServerColor.defaultTint(forHost: MuxServerColor.canonicalHostname())
+        var c1 = try connectGui(token: UUID(), kind: .newOrReplace)
+        defer { close(c1.fd) }
+        XCTAssertEqual(c1.serverTint, defaultTint)
+
+        var c2 = try connectGui(token: UUID(), kind: .newOrReplace)
+        defer { close(c2.fd) }
+        XCTAssertEqual(c2.serverTint, defaultTint)
+
+        // Client 1 sets tint to 11 -> persisted to disk and broadcast to both clients.
+        try sendAll(try MuxFrameEncoder.control(.setServerTint(11)), fd: c1.fd)
+        let u1 = try receiveMessages(fd: c1.fd, decoder: &c1.decoder) {
+            if case .serverTintUpdated = $0 { return true }
+            return false
+        }
+        let u2 = try receiveMessages(fd: c2.fd, decoder: &c2.decoder) {
+            if case .serverTintUpdated = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(u1.contains { if case .serverTintUpdated(11) = $0 { return true }; return false })
+        XCTAssertTrue(u2.contains { if case .serverTintUpdated(11) = $0 { return true }; return false })
+        XCTAssertEqual(MuxServerColor.loadConfiguredTint(at: endpoint.colorConfigPath), 11)
+
+        // New client sees persisted tint in serverHello.
+        let c3 = try connectGui(token: UUID(), kind: .newOrReplace)
+        close(c3.fd)
+        XCTAssertEqual(c3.serverTint, 11)
+
+        // Client 1 resets to default (nil) -> deletes config file and broadcasts hostname default.
+        try sendAll(try MuxFrameEncoder.control(.setServerTint(nil)), fd: c1.fd)
+        let r1 = try receiveMessages(fd: c1.fd, decoder: &c1.decoder) {
+            if case .serverTintUpdated = $0 { return true }
+            return false
+        }
+        let r2 = try receiveMessages(fd: c2.fd, decoder: &c2.decoder) {
+            if case .serverTintUpdated = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(r1.contains { if case .serverTintUpdated(let t) = $0 { return t == defaultTint }; return false })
+        XCTAssertTrue(r2.contains { if case .serverTintUpdated(let t) = $0 { return t == defaultTint }; return false })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: endpoint.colorConfigPath))
+
+        // Manual disk edit is picked up on next clientHello and broadcast to connected clients.
+        try "teal\n".write(toFile: endpoint.colorConfigPath, atomically: true, encoding: .utf8)
+        let c4 = try connectGui(token: UUID(), kind: .newOrReplace)
+        close(c4.fd)
+        XCTAssertEqual(c4.serverTint, 8)
+        let d1 = try receiveMessages(fd: c1.fd, decoder: &c1.decoder) {
+            if case .serverTintUpdated = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(d1.contains { if case .serverTintUpdated(8) = $0 { return true }; return false })
     }
 }

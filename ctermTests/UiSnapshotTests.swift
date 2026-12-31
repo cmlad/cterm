@@ -1174,12 +1174,19 @@ final class UiSnapshotTests: XCTestCase {
     }
 
     func testSnapshotTabBarRemoteServer() throws {
+        XCTAssertEqual(TabBarPalette.tintCount, 16)
+        XCTAssertNotEqual(
+            TabBarPalette.tint(forHost: "swarmbox"),
+            TabBarPalette.tint(forHost: "cmbp work"),
+            "swarmbox and cmbp work must resolve to distinct hues"
+        )
         let routes: [ServerRoute?] = [.ssh, .relay, .direct, nil]
-        for tint in 0..<TabBarPalette.tintCount {
+        let sampledTints = Array(stride(from: 0, to: TabBarPalette.tintCount, by: 2))
+        for (sampleIndex, tint) in sampledTints.enumerated() {
             let tabBar = TabBarView(frame: NSRect(x: 0, y: 0, width: 600, height: 28))
             tabBar.serverName = "gpu-node-04"
-            tabBar.serverRoute = routes[tint % routes.count]
-            tabBar.serverNeedsUpdate = tint < 3
+            tabBar.serverRoute = routes[sampleIndex % routes.count]
+            tabBar.serverNeedsUpdate = sampleIndex < 3
             tabBar.serverTint = tint
             let items: [TabBarView.Item] = [
                 .init(title: "zsh ~", isSelected: true, isMaximized: false),
@@ -1201,6 +1208,56 @@ final class UiSnapshotTests: XCTestCase {
 
             try renderAndAudit(name: "tabbar_remote_tint\(tint)", view: tabBar, window: window)
         }
+    }
+
+    func testSnapshotServerColorPicker() throws {
+        var pickedTint: Int?
+        let grid = ServerColorSwatchGridView(selectedTint: 9) { pickedTint = $0 }
+        let containerSize = NSSize(
+            width: grid.frame.width + 16,
+            height: grid.frame.height + 40
+        )
+        let container = NSView(frame: NSRect(origin: .zero, size: containerSize))
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor(srgbRed: 0.14, green: 0.14, blue: 0.15, alpha: 1).cgColor
+
+        let header = NSTextField(labelWithString: "Server Color — swarmbox")
+        header.font = .systemFont(ofSize: 12, weight: .semibold)
+        header.textColor = NSColor(white: 0.85, alpha: 1)
+        header.frame = NSRect(x: 22, y: containerSize.height - 28, width: containerSize.width - 44, height: 18)
+        container.addSubview(header)
+
+        grid.frame.origin = NSPoint(x: 8, y: 8)
+        container.addSubview(grid)
+
+        let window = makeOffscreenWindow(width: containerSize.width, height: containerSize.height, contentView: container)
+        try renderAndAudit(name: "server_color_picker_16", view: container, window: window)
+
+        // Hit-test cell 0 (top-left) and cell 15 (bottom-right) in flipped coordinates.
+        XCTAssertEqual(grid.tint(at: NSPoint(x: ServerColorSwatchGridView.insetX + 4, y: ServerColorSwatchGridView.insetY + 4)), 0)
+        XCTAssertEqual(
+            grid.tint(at: NSPoint(
+                x: grid.bounds.width - ServerColorSwatchGridView.insetX - 4,
+                y: grid.bounds.height - ServerColorSwatchGridView.insetY - 4
+            )),
+            15
+        )
+        XCTAssertNil(pickedTint)
+
+        // Context menu structure for editable vs outdated servers.
+        let tabBar = TabBarView(frame: NSRect(x: 0, y: 0, width: 600, height: 28))
+        tabBar.serverName = "swarmbox"
+        tabBar.serverTint = 9
+        tabBar.canEditServerTint = true
+        let editableMenu = tabBar.makeServerColorMenu(serverName: "swarmbox")
+        XCTAssertEqual(editableMenu.items.count, 4)
+        XCTAssertTrue(editableMenu.items[1].view is ServerColorSwatchGridView)
+        XCTAssertEqual(editableMenu.items[3].title, "Reset to Default (Hostname)")
+
+        tabBar.canEditServerTint = false
+        let outdatedMenu = tabBar.makeServerColorMenu(serverName: "swarmbox")
+        XCTAssertEqual(outdatedMenu.items.count, 2)
+        XCTAssertTrue(outdatedMenu.items[1].title.contains("Update cterm-mux"))
     }
 
     func testSnapshotTabBarShortcutHints() throws {

@@ -247,13 +247,14 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         tabBarView.serverToolTip = serverLabel?.toolTip
         tabBarView.serverRoute = session.muxClient.route
         tabBarView.serverNeedsUpdate = session.anyServerOutdated
+        tabBarView.canEditServerTint = session.canEditServerTint
         applyServerTint()
         refreshTabBar()
     }
 
     /// Tints the tab bar and title strip (behind and between tabs) with the remote host's color.
     private func applyServerTint() {
-        let tint = session.remoteHost.map(TabBarPalette.tint(forHost:))
+        let tint = session.effectiveServerTint
         tabBarView.serverTint = tint
         rootViewController.view.layer?.backgroundColor = TabBarPalette.barBackground(tint: tint)
         topSeparator.layer?.backgroundColor = TabBarPalette.contentSeparator(tint: tint)
@@ -361,7 +362,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         tabBarView.serverToolTip = serverLabel?.toolTip
         tabBarView.serverRoute = session.muxClient.route
         tabBarView.serverNeedsUpdate = session.anyServerOutdated
-        tabBarView.serverTint = session.remoteHost.map(TabBarPalette.tint(forHost:))
+        tabBarView.canEditServerTint = session.canEditServerTint
+        tabBarView.serverTint = session.effectiveServerTint
         self.tabBarView = tabBarView
         self.tabBarAccessory = TabBarAccessoryViewController(tabBarView: tabBarView)
 
@@ -501,6 +503,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
         for button in quickOmpButtons {
             button.target = self
+        }
+        tabBarView.onSelectServerTint = { [weak self] tint in
+            self?.session.setRemoteServerTint(tint)
         }
         tabBarView.onSelectTab = { [weak self] index in
             self?.selectTab(at: index)

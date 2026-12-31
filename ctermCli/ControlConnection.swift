@@ -480,7 +480,7 @@ nonisolated final class ControlConnection {
         // real DialError before the CLI times out the handshake.
         let helloTimeoutMs: Int = if case .peer = resolvedHost { 25_000 } else { 20_000 }
         let hello = try nextControlMessage(timeoutMs: helloTimeoutMs)
-        guard case .serverHello(let major, _, let build, let capabilities) = hello else {
+        guard case .serverHello(let major, _, let build, let capabilities, _) = hello else {
             if case .attachRejected(let err) = hello {
                 throw ControlConnectionError.protocolError(err.message)
             }

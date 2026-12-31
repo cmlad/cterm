@@ -184,6 +184,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
         var supportsClipboard = false
         var supportsQueuedInput = false
         var supportsTspWindow = false
+        var supportsServerColor = false
         var decoder = MuxFrameDecoder()
         var readSource: DispatchSourceRead?
         var writeSource: DispatchSourceWrite?
@@ -268,6 +269,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
     private let holderPaths: MuxHolderPaths
     private let queue = DispatchQueue(label: "com.cmlad.cterm.mux.server")
     private var instance = UUID()
+    private var currentServerTint: Int
     private var lockFD: Int32 = -1
     private var listenerFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
@@ -315,6 +317,42 @@ nonisolated final class MuxServer: @unchecked Sendable {
         self.programVersion = programVersion
         self.executablePath = executablePath
         self.holderPaths = MuxHolderPaths(endpointPath: endpoint.path)
+        self.currentServerTint = Self.resolveServerTint(configPath: endpoint.colorConfigPath)
+    }
+
+    private static func resolveServerTint(configPath: String) -> Int {
+        MuxServerColor.loadConfiguredTint(at: configPath)
+            ?? MuxServerColor.defaultTint(forHost: MuxServerColor.canonicalHostname())
+    }
+
+    private func broadcastServerTint(_ tint: Int) {
+        for gui in Array(guiClients.values) where gui.attached && !gui.closed && gui.supportsServerColor {
+            send(.serverTintUpdated(tint), to: gui)
+        }
+    }
+
+    private func refreshServerTintFromDisk() {
+        let resolved = Self.resolveServerTint(configPath: endpoint.colorConfigPath)
+        if resolved != currentServerTint {
+            currentServerTint = resolved
+            broadcastServerTint(resolved)
+        }
+    }
+
+    private func handleSetServerTint(_ requestedTint: Int?, from candidate: Client) {
+        do {
+            try MuxServerColor.saveConfiguredTint(requestedTint, to: endpoint.colorConfigPath)
+        } catch {
+            send(.error(MuxErrorPayload(
+                code: "serverColorPersist",
+                message: "Could not save server color: \(error.localizedDescription)"
+            )), to: candidate)
+            return
+        }
+        let resolved = requestedTint.map(MuxServerColor.normalizedTint)
+            ?? MuxServerColor.defaultTint(forHost: MuxServerColor.canonicalHostname())
+        currentServerTint = resolved
+        broadcastServerTint(resolved)
     }
 
     var activeEphemeralPaneIDs: Set<MuxPaneID> {
@@ -739,6 +777,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
             candidate.supportsClipboard = capabilities?.contains(MuxCapability.clipboard) == true
             candidate.supportsQueuedInput = capabilities?.contains(MuxCapability.queuedInput) == true
             candidate.supportsTspWindow = capabilities?.contains(MuxCapability.tspWindow) == true
+            candidate.supportsServerColor = capabilities?.contains(MuxCapability.serverColor) == true
+            refreshServerTintFromDisk()
             send(
                 .serverHello(
                     major: MuxProtocolVersion.major,
@@ -751,7 +791,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
                         MuxCapability.clipboard,
                         MuxCapability.queuedInput,
                         MuxCapability.tspWindow,
-                    ]
+                        MuxCapability.serverColor,
+                    ],
+                    serverTint: currentServerTint
                 ),
                 to: candidate
             )
@@ -857,6 +899,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
                   owner.clientKey == ObjectIdentifier(candidate) else { return }
             clipboardOwners.removeValue(forKey: response.requestID)
             panes[owner.paneID]?.completeClipboard(requestID: response.requestID, response: response)
+        case .setServerTint(let requestedTint):
+            handleSetServerTint(requestedTint, from: candidate)
         default: break
         }
     }

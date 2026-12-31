@@ -22,6 +22,194 @@ nonisolated enum MuxCapability {
     static let clipboard = "clipboard"
     static let queuedInput = "queuedInput"
     static let tspWindow = "tspWindow"
+    static let serverColor = "serverColor"
+}
+
+/// Server-owned title-bar tint (`0..<tintCount` OKLCH hues) shared between `cterm-mux` and clients.
+/// Each server defaults to a stable hash of its own canonical hostname and can be overridden via
+/// `~/.config/cterm/server-color` (or live from any attached cTerm client).
+nonisolated enum MuxServerColor {
+    static let tintCount = 16
+
+    /// Base OKLCH hue angle (radians) of tint 0 (`#521010` red).
+    static let baseHueRadians: Double = {
+        let (_, a, b) = oklab(fromLinear: (srgbToLinear(0x52), srgbToLinear(0x10), srgbToLinear(0x10)))
+        return atan2(b, a)
+    }()
+
+    static func normalizedTint(_ raw: Int) -> Int {
+        ((raw % tintCount) + tintCount) % tintCount
+    }
+
+    /// Stable across launches and platforms (64-bit FNV-1a + MurmurHash3 fmix64 avalanche).
+    static func defaultTint(forHost host: String) -> Int {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in host.lowercased().utf8 {
+            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+        }
+        hash ^= hash >> 33
+        hash &*= 0xff51_afd7_ed55_8ccd
+        hash ^= hash >> 33
+        hash &*= 0xc4ce_b9fe_1a85_ec53
+        hash ^= hash >> 33
+        return Int(hash % UInt64(tintCount))
+    }
+
+    /// Canonical short hostname for this server (lowercased, stripping trailing `.local`).
+    static func canonicalHostname(_ raw: String = ProcessInfo.processInfo.hostName) -> String {
+        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if name.hasSuffix(".local") {
+            name.removeLast(".local".count)
+        }
+        return name
+    }
+
+    static func rotationRadians(forTint tint: Int) -> Double {
+        Double(normalizedTint(tint)) * 2.0 * .pi / Double(tintCount)
+    }
+
+    static func namedTint(_ name: String) -> Int? {
+        switch name.lowercased() {
+        case "red", "crimson": 0
+        case "coral", "vermilion": 1
+        case "orange": 2
+        case "amber", "ochre": 3
+        case "yellow", "gold": 4
+        case "lime", "olive": 5
+        case "green", "forest": 6
+        case "emerald", "jade": 7
+        case "teal": 8
+        case "cyan", "aqua": 9
+        case "sky", "cerulean": 10
+        case "blue", "cobalt": 11
+        case "indigo": 12
+        case "violet", "purple": 13
+        case "magenta", "fuchsia", "plum": 14
+        case "rose", "pink": 15
+        default: nil
+        }
+    }
+
+    /// Parses a `server-color` config file value:
+    /// - `auto` / `default` / empty → `nil` (use hostname hash)
+    /// - integer `0`–`15` → normalized tint
+    /// - named color (`red`, `orange`, `teal`, `blue`, `purple`, …)
+    /// - angle (`90deg`, `180°`) → nearest tint rotation from base red
+    /// - hex `#RRGGBB` → nearest of the 16 OKLCH hues
+    static func parse(_ raw: String) -> Int? {
+        let lines = raw.components(separatedBy: .newlines)
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("//") || trimmed.hasPrefix("# ") || trimmed == "#" {
+                continue
+            }
+            // Strip inline `# comment` (only when preceded by whitespace so `#RRGGBB` stays intact).
+            let token: String
+            if let commentRange = trimmed.range(of: " #") {
+                token = trimmed[..<commentRange.lowerBound].trimmingCharacters(in: .whitespaces)
+            } else {
+                token = trimmed
+            }
+            if token.isEmpty { continue }
+            let lower = token.lowercased()
+            if lower == "auto" || lower == "default" || lower == "none" {
+                return nil
+            }
+            if let intVal = Int(lower) {
+                return normalizedTint(intVal)
+            }
+            if let named = namedTint(lower) {
+                return named
+            }
+            if lower.hasSuffix("deg") || lower.hasSuffix("°") {
+                let numStr = lower.hasSuffix("deg") ? String(lower.dropLast(3)) : String(lower.dropLast(1))
+                if let deg = Double(numStr.trimmingCharacters(in: .whitespaces)), deg.isFinite {
+                    let wrapped = deg.truncatingRemainder(dividingBy: 360.0)
+                    let step = Int(round(wrapped / 360.0 * Double(tintCount)))
+                    return normalizedTint(step)
+                }
+            }
+            if lower.hasPrefix("#"), lower.count == 7,
+               let rgb = UInt32(lower.dropFirst(), radix: 16) {
+                let r = Int((rgb >> 16) & 0xff)
+                let g = Int((rgb >> 8) & 0xff)
+                let b = Int(rgb & 0xff)
+                return nearestTint(forSrgb: (r, g, b))
+            }
+            return nil
+        }
+        return nil
+    }
+
+    /// Maps any sRGB color to the nearest of the 64 OKLCH hue tints.
+    static func nearestTint(forSrgb srgb: (Int, Int, Int)) -> Int {
+        let (_, a, b) = oklab(fromLinear: (srgbToLinear(srgb.0), srgbToLinear(srgb.1), srgbToLinear(srgb.2)))
+        var delta = atan2(b, a) - baseHueRadians
+        while delta < 0 { delta += 2.0 * .pi }
+        while delta >= 2.0 * .pi { delta -= 2.0 * .pi }
+        let step = Int(round(delta / (2.0 * .pi) * Double(tintCount)))
+        return normalizedTint(step)
+    }
+
+    static func loadConfiguredTint(at path: String) -> Int? {
+        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        return parse(raw)
+    }
+
+    static func saveConfiguredTint(_ tint: Int?, to path: String) throws {
+        let fm = FileManager.default
+        if let tint {
+            let parent = (path as NSString).deletingLastPathComponent
+            if !fm.fileExists(atPath: parent) {
+                try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
+            }
+            let normalized = normalizedTint(tint)
+            let content = "\(normalized)\n"
+            let tmp = path + ".tmp.\(UUID().uuidString)"
+            try content.write(toFile: tmp, atomically: false, encoding: .utf8)
+            if rename(tmp, path) != 0 {
+                let err = errno
+                try? fm.removeItem(atPath: tmp)
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+            }
+        } else {
+            if fm.fileExists(atPath: path) {
+                try fm.removeItem(atPath: path)
+            }
+        }
+    }
+
+    static func srgbToLinear(_ component: Int) -> Double {
+        let c = Double(component) / 255.0
+        return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    static func linearToSrgb(_ c: Double) -> Double {
+        let clamped = min(max(c, 0), 1)
+        return clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * pow(clamped, 1.0 / 2.4) - 0.055
+    }
+
+    static func oklab(fromLinear rgb: (Double, Double, Double)) -> (Double, Double, Double) {
+        let l = cbrt(0.4122214708 * rgb.0 + 0.5363325363 * rgb.1 + 0.0514459929 * rgb.2)
+        let m = cbrt(0.2119034982 * rgb.0 + 0.6806995451 * rgb.1 + 0.1073969566 * rgb.2)
+        let s = cbrt(0.0883024619 * rgb.0 + 0.2817188376 * rgb.1 + 0.6299787005 * rgb.2)
+        return (
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+        )
+    }
+
+    static func linearRGB(fromOklab lab: (Double, Double, Double)) -> (Double, Double, Double) {
+        let l = pow(lab.0 + 0.3963377774 * lab.1 + 0.2158037573 * lab.2, 3)
+        let m = pow(lab.0 - 0.1055613458 * lab.1 - 0.0638541728 * lab.2, 3)
+        let s = pow(lab.0 - 0.0894841775 * lab.1 - 1.2914855480 * lab.2, 3)
+        return (
+            +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+        )
+    }
 }
 
 nonisolated enum MuxLimits {
@@ -129,6 +317,26 @@ nonisolated struct MuxEndpoint: Equatable, Sendable {
     var parentDirectory: String { (socketPath as NSString).deletingLastPathComponent }
     var lockPath: String { socketPath + ".lock" }
     var statePath: String { socketPath + ".state.json" }
+
+    /// Path to the server's optional color override file. Isolated `--socket` endpoints keep their
+    /// config beside the socket so tests never touch `~/.config/cterm/server-color`.
+    var colorConfigPath: String {
+        colorConfigPath(
+            environment: ProcessInfo.processInfo.environment,
+            homeDirectory: Self.defaultHomeDirectory
+        )
+    }
+
+    func colorConfigPath(
+        environment: [String: String],
+        homeDirectory: String
+    ) -> String {
+        guard isDefault else { return socketPath + ".color" }
+        if let xdg = environment["XDG_CONFIG_HOME"], !xdg.isEmpty {
+            return (xdg as NSString).appendingPathComponent("cterm/server-color")
+        }
+        return (homeDirectory as NSString).appendingPathComponent(".config/cterm/server-color")
+    }
 
     private static var defaultHomeDirectory: String {
         #if os(iOS)
@@ -636,7 +844,18 @@ nonisolated struct MuxErrorPayload: Codable, Equatable, Sendable {
 nonisolated enum MuxMessage: Codable, Sendable {
     case clientHello(major: Int, capabilities: [String]? = nil)
     /// `build` is the running daemon's `daemonBuildTag`; daemons older than this field send none.
-    case serverHello(major: Int, instance: UUID, build: String?, capabilities: [String]? = nil)
+    /// `serverTint` is the server's canonical tint (`0..<MuxServerColor.tintCount`); older daemons send none.
+    case serverHello(
+        major: Int,
+        instance: UUID,
+        build: String?,
+        capabilities: [String]? = nil,
+        serverTint: Int? = nil
+    )
+    /// GUI client asks the server to persist a new tint (`0..<64`) or reset to hostname default (`nil`).
+    case setServerTint(Int?)
+    /// Server broadcasts its updated canonical tint to all connected clients supporting `serverColor`.
+    case serverTintUpdated(Int)
     case attach(kind: MuxAttachKind, token: UUID)
     case attachManifest(MuxWorkspaceManifest, revision: UInt64? = nil)
     case attachReady
