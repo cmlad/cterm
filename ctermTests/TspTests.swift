@@ -591,10 +591,12 @@ final class TspTests: XCTestCase {
             return nil
         }
 
-        // 1. Non-selectable model label must pass hitTest through to its interactive box parent.
+        // 1. Non-selectable model label must pass hitTest through to its enclosing interactive box.
         let modelLabel = try XCTUnwrap(findModelLabel(view))
         XCTAssertNil(modelLabel.hitTest(NSPoint(x: 4, y: 4)))
-        let interactiveParent = try XCTUnwrap(modelLabel.superview)
+        var cursor: NSView? = modelLabel.superview
+        while let v = cursor, !(v is TspInteractiveBox) { cursor = v.superview }
+        let interactiveParent = try XCTUnwrap(cursor as? TspInteractiveBox)
         let hit = view.hitTest(view.convert(NSPoint(x: interactiveParent.bounds.midX, y: interactiveParent.bounds.midY), from: interactiveParent))
         XCTAssertTrue(hit === interactiveParent)
         emitted.removeAll()
@@ -1552,11 +1554,15 @@ final class TspTests: XCTestCase {
         XCTAssertFalse(session.acceptSelectedAutocomplete())
         XCTAssertTrue(sentPayloads.isEmpty)
 
-        // Caret-anchored `@` mention picker (`kind == "picker"`) must NOT intercept Enter with Tab
-        // (Tab cycles mention scopes in omp; Enter completes inline).
+        // Caret-anchored `@` mention picker (`kind == "picker"`) completes inline via `ev:activate`
+        // (without sending raw Tab to the PTY, since Tab cycles mention scopes in omp).
+        mirrorInteractions.removeAll()
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":5,"ops":[["del","complete"],["add","mention","layer",null,{"id":"mention","k":"picker","p":{"role":"omp.mention-picker","modal":false,"anchor":{"caret":"ed"},"selected":"file:cterm/","items":[{"id":"file:cterm/","label":"cterm/","icon":"folder"}]}}]]}"#.utf8))
-        XCTAssertFalse(session.acceptSelectedAutocomplete())
+        XCTAssertTrue(session.acceptSelectedAutocomplete())
         XCTAssertTrue(sentPayloads.isEmpty)
+        XCTAssertEqual(mirrorInteractions.count, 1)
+        let mentionActivate = String(decoding: mirrorInteractions[0], as: UTF8.self)
+        XCTAssertTrue(mentionActivate.contains(#""ev":"activate""#) && mentionActivate.contains(#""item":"file:cterm/""#))
 
         // Once the overlay closes, Return forwards normally to submit.
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":6,"ops":[["del","mention"]]}"#.utf8))
@@ -3674,8 +3680,8 @@ f;{"sf":"s:2","s":1,"ops":[
         XCTAssertEqual(typoFg, normalFg, "Typo word foreground color must match normal editor text")
 
         let underlineStyle = storage.attribute(.underlineStyle, at: 7, effectiveRange: nil) as? Int
-        let expectedStyle = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDash.rawValue
-        XCTAssertEqual(underlineStyle, expectedStyle, "Typo must use dashed underline style")
+        let expectedStyle = TspPalette.typoUnderlineStyle
+        XCTAssertEqual(underlineStyle, expectedStyle, "Typo must use TspPalette.typoUnderlineStyle")
 
         let underlineColor = try XCTUnwrap((storage.attribute(.underlineColor, at: 7, effectiveRange: nil) as? NSColor)?.usingColorSpace(.sRGB))
         XCTAssertGreaterThan(underlineColor.redComponent, underlineColor.blueComponent, "Typo underline should be warm light orange")

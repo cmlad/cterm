@@ -1298,10 +1298,10 @@ final class UiSnapshotTests: XCTestCase {
             NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
         }
-        NSApp.postEvent(ev(.leftMouseUp, pt), atStart: false)
         label.mouseDown(with: ev(.leftMouseDown, pt))
+        label.mouseUp(with: ev(.leftMouseUp, pt))
         XCTAssertEqual(opened.map(\.lastPathComponent), ["TspSurfaceView+Ask.md"])
-        XCTAssertNotNil(label.currentEditor(), "the click hands the label to its field editor")
+        XCTAssertNil(label.currentEditor(), "single-click opens link via transcript selection path without activating a field editor")
         view.layoutSubtreeIfNeeded()
         try renderAndAudit(name: "tsp_path_chip_clicked", view: view, window: window)
 

@@ -973,6 +973,7 @@ extension TspSurfaceView {
         outer.orientation = .vertical
         outer.alignment = .leading
         outer.spacing = 3
+        outer.setHuggingPriority(.required, for: .vertical)
         outer.setClippingResistancePriority(.init(1), for: .horizontal)
         outer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
@@ -983,6 +984,7 @@ extension TspSurfaceView {
             topRow.alignment = .centerY
             topRow.spacing = 10
             topRow.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+            topRow.setHuggingPriority(.init(740), for: .vertical)
             topRow.setClippingResistancePriority(.init(240), for: .horizontal)
             topRow.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
@@ -1023,6 +1025,7 @@ extension TspSurfaceView {
             inputRow.orientation = .horizontal
             inputRow.alignment = .bottom
             inputRow.spacing = 5
+            inputRow.setHuggingPriority(.required, for: .vertical)
             inputRow.setClippingResistancePriority(.init(1), for: .horizontal)
             inputRow.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
@@ -1313,6 +1316,7 @@ extension TspSurfaceView {
         col.orientation = .vertical
         col.alignment = .centerX
         col.spacing = 4
+        col.setHuggingPriority(.required, for: .vertical)
         col.setHuggingPriority(.required, for: .horizontal)
         col.setContentCompressionResistancePriority(.required, for: .horizontal)
         col.addArrangedSubview(micButton)
@@ -1948,6 +1952,7 @@ extension TspSurfaceView {
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 6
+        row.setHuggingPriority(.init(740), for: .vertical)
 
         let children = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
         let textNodes = children.filter { $0.kind == "text" }
