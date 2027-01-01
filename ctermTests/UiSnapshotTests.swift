@@ -590,8 +590,9 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tsp_model_picker_roles_scope", view: view, window: window)
     }
 
-    /// `Alt+P` compact session model picker: `preview: "aside"` Frontier chart, `p.level` thinking
-    /// selector bar, `head: true` Task/Main action, provider scope chips with "All", and role chips.
+    /// `Alt+P` compact session model picker: full-width list (omitting the `preview: "aside"`
+    /// Frontier chart), `p.level` thinking selector bar, `head: true` Task/Main action, provider
+    /// scope chips with "All", provider labels on rows, and role chips.
     func testSnapshotTspAltPModelPicker() throws {
         var sentPayloads: [String] = []
         let session = TspSession(role: .authoritative) { data in
@@ -682,6 +683,49 @@ final class UiSnapshotTests: XCTestCase {
             return nil
         }
         let highStep = try XCTUnwrap(findInteractiveBox(withLabel: "High", in: view), "Level bar 'High' pill must be mounted")
+
+        // Model rows must display their provider name (resolved from scopes/mark) alongside the model name.
+        func collectTableLabels(in root: NSView) -> [String] {
+            if let table = root as? NSTableView {
+                var out: [String] = []
+                func walk(_ v: NSView) {
+                    if let tf = v as? NSTextField, !tf.isHidden, !tf.stringValue.isEmpty {
+                        out.append(tf.stringValue)
+                    }
+                    for sub in v.subviews { walk(sub) }
+                }
+                walk(table)
+                return out
+            }
+            return root.subviews.flatMap { collectTableLabels(in: $0) }
+        }
+        let rowLabels = collectTableLabels(in: view)
+        XCTAssertTrue(
+            rowLabels.contains { $0.contains("Gemini 4 Neon") && $0.contains("Google Vertex AI") },
+            "Model row must show provider 'Google Vertex AI' alongside 'Gemini 4 Neon', got: \(rowLabels)"
+        )
+        XCTAssertTrue(
+            rowLabels.contains { $0.contains("GPT-6.2 Sol") && $0.contains("OpenAI Codex") },
+            "Model row must show provider 'OpenAI Codex' alongside 'GPT-6.2 Sol', got: \(rowLabels)"
+        )
+
+        // Thinking level pills at the bottom must have comfortable bottom padding (not flush with modal edge).
+        func findPicker(in root: NSView) -> TspPickerView? {
+            if let p = root as? TspPickerView { return p }
+            for sub in root.subviews {
+                if let hit = findPicker(in: sub) { return hit }
+            }
+            return nil
+        }
+        let picker = try XCTUnwrap(findPicker(in: view), "TspPickerView must be mounted")
+        let highRectInPicker = highStep.convert(highStep.bounds, to: picker)
+        let bottomPad = picker.bounds.maxY - highRectInPicker.maxY
+        XCTAssertGreaterThanOrEqual(
+            bottomPad,
+            7,
+            "Thinking level pills must have >= 7pt bottom padding from modal edge, got \(bottomPad)pt (pill=\(highRectInPicker), picker=\(picker.bounds))"
+        )
+
         let levelClickEvent = try XCTUnwrap(NSEvent.mouseEvent(
             with: .leftMouseUp,
             location: .zero,

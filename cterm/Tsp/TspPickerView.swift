@@ -265,8 +265,11 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private var stripIsInputMode = false
     private var stripConstraints: [NSLayoutConstraint] = []
 
+    private var providerLabelsBySeed: [String: String] = [:]
+
     // Thinking level bar (`p.level` in `Alt+P`)
     private let levelDivider = NSView()
+    private let levelContainer = FlippedView()
     private let levelBar = NSStackView()
     private let levelIconView = NSImageView()
     private let levelTitleLabel = NSTextField(labelWithString: "")
@@ -702,15 +705,19 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         rebuildStripLayout(isInputMode: false)
 
         // MARK: Thinking Level Bar (`p.level` in `Alt+P`)
+        levelContainer.translatesAutoresizingMaskIntoConstraints = false
+        levelContainer.setContentHuggingPriority(.required, for: .vertical)
+        levelContainer.setContentCompressionResistancePriority(.required, for: .vertical)
+        levelContainer.isHidden = true
+        levelDivider.isHidden = true
+
         levelBar.translatesAutoresizingMaskIntoConstraints = false
         levelBar.orientation = .horizontal
         levelBar.alignment = .centerY
         levelBar.spacing = 8
-        levelBar.edgeInsets = NSEdgeInsets(top: 5, left: 12, bottom: 5, right: 12)
         levelBar.setClippingResistancePriority(.init(1), for: .horizontal)
         levelBar.setContentHuggingPriority(.required, for: .vertical)
-        levelBar.isHidden = true
-        levelDivider.isHidden = true
+        levelBar.setContentCompressionResistancePriority(.required, for: .vertical)
 
         levelIconView.translatesAutoresizingMaskIntoConstraints = false
         levelIconView.imageScaling = .scaleProportionallyDown
@@ -726,6 +733,8 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         levelStepsRow.alignment = .centerY
         levelStepsRow.spacing = 4
         levelStepsRow.setContentHuggingPriority(.required, for: .horizontal)
+        levelStepsRow.setContentHuggingPriority(.required, for: .vertical)
+        levelStepsRow.setContentCompressionResistancePriority(.required, for: .vertical)
 
         let levelSpacer = NSView()
         levelSpacer.translatesAutoresizingMaskIntoConstraints = false
@@ -742,6 +751,14 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         levelBar.addArrangedSubview(levelSpacer)
         levelBar.addArrangedSubview(levelKeysLabel)
 
+        levelContainer.addSubview(levelBar)
+        NSLayoutConstraint.activate([
+            levelBar.leadingAnchor.constraint(equalTo: levelContainer.leadingAnchor, constant: 12),
+            levelBar.trailingAnchor.constraint(equalTo: levelContainer.trailingAnchor, constant: -12),
+            levelBar.topAnchor.constraint(equalTo: levelContainer.topAnchor, constant: 8),
+            levelBar.bottomAnchor.constraint(equalTo: levelContainer.bottomAnchor, constant: -8),
+        ])
+
         // MARK: Wrapping Footer Action Bar
         footerContainer.translatesAutoresizingMaskIntoConstraints = false
         footerContainer.setContentHuggingPriority(.required, for: .vertical)
@@ -753,7 +770,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         addSubview(stripDivider)
         addSubview(stripContainer)
         addSubview(levelDivider)
-        addSubview(levelBar)
+        addSubview(levelContainer)
         addSubview(bottomDivider)
         addSubview(footerContainer)
         rebuildBodyLayout(showScopes: false, showSidePreview: false)
@@ -972,7 +989,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         stripDivider.isHidden = !showStrip
         stripContainer.isHidden = !showStrip
         levelDivider.isHidden = !showLevel
-        levelBar.isHidden = !showLevel
+        levelContainer.isHidden = !showLevel
         bottomDivider.isHidden = !showFooter
         footerContainer.isHidden = !showFooter
 
@@ -1005,12 +1022,12 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
         if showLevel {
             cs.append(contentsOf: [
-                levelBar.leadingAnchor.constraint(equalTo: leadingAnchor),
-                levelBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-                levelBar.bottomAnchor.constraint(equalTo: lowerTopAnchor),
+                levelContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
+                levelContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
+                levelContainer.bottomAnchor.constraint(equalTo: lowerTopAnchor),
                 levelDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
                 levelDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
-                levelDivider.bottomAnchor.constraint(equalTo: levelBar.topAnchor),
+                levelDivider.bottomAnchor.constraint(equalTo: levelContainer.topAnchor),
             ])
             lowerTopAnchor = levelDivider.topAnchor
         }
@@ -1126,7 +1143,9 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         titleRow.isHidden = newIsCaret && title.isEmpty && subtitlePlain.isEmpty && headActions.isEmpty
 
         let previewProp = node.props["preview"]?.stringValue
-        let hasPreviewProp = (previewProp == "side" || previewProp == "aside")
+        // Only show the side preview pane for full `preview: "side"` pickers;
+        // omit the compact `preview: "aside"` Frontier chart so the model list gets full width.
+        let hasPreviewProp = (previewProp == "side")
 
         // No `query` (as opposed to an empty one): nothing to search, the head is the question.
         isQuestion = !newIsCaret && !newIsScreen && node.props["query"] == nil
@@ -1228,6 +1247,21 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         // 2. Scopes sidebar vs Tabs/Scope horizontal chips
         let tabItems = node.props["tabs"]?.arrayValue ?? []
         let scopeItems = node.props["scopes"]?.arrayValue ?? []
+        var newProviderLabels: [String: String] = [:]
+        for scope in scopeItems {
+            guard let label = scope["label"]?.stringValue, !label.isEmpty else { continue }
+            if let seed = scope["mark"]?["seed"]?.stringValue, !seed.isEmpty {
+                newProviderLabels[seed] = label
+            }
+            if let idStr = scope["id"]?.stringValue, idStr.hasPrefix("provider:") {
+                let key = String(idStr.dropFirst("provider:".count))
+                if !key.isEmpty {
+                    newProviderLabels[key] = label
+                }
+            }
+        }
+        let providerLabelsChanged = (newProviderLabels != providerLabelsBySeed)
+        providerLabelsBySeed = newProviderLabels
         let newScopeId = node.props["scope"]?.stringValue
         let hasGroupedScopes = scopeItems.contains { $0["group"] != nil }
         wantsScopesSidebar = !scopeItems.isEmpty
@@ -1517,7 +1551,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             rebuildRootLayout(showStrip: showStrip, showLevel: showLevel, showFooter: showFooter)
         }
 
-        // 7. Side preview pane (`preview: "side"` or `"aside"`)
+        // 7. Side preview pane (`preview: "side"`)
         let previewChildren = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
         wantsSidePreview = hasPreviewProp && !previewChildren.isEmpty
         let effScopes = wantsScopesSidebar && (bounds.width <= 1 || bounds.width >= 580)
@@ -1588,6 +1622,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             || (lastSans != sans)
             || snugChanged
             || rowInsetChanged
+            || providerLabelsChanged
 
         let wasWindowed = (windowTotalSize != nil)
         let savedScrollOrigin = tableScroll.contentView.bounds.origin
@@ -2137,6 +2172,21 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             let idStr = itemId.stringValue
             let isCurrent = idStr.map { currentIds.contains($0) } ?? false
             let hits = idStr.flatMap { hitsByItemId[$0] } ?? []
+            let providerLabel: String? = {
+                let rawLabel = item["label"]?.stringValue ?? ""
+                // Full `/model` rows already embed `Provider/model` in `label`.
+                guard !rawLabel.contains("/") else { return nil }
+                if let seed = item["mark"]?["seed"]?.stringValue, !seed.isEmpty {
+                    return providerLabelsBySeed[seed] ?? seed
+                }
+                if let idStr, let slash = idStr.firstIndex(of: "/") {
+                    let prefix = String(idStr[..<slash])
+                    if let mapped = providerLabelsBySeed[prefix] {
+                        return mapped
+                    }
+                }
+                return nil
+            }()
             cell.configure(
                 item: item,
                 columnDefs: columnDefs,
@@ -2147,6 +2197,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 isHovered: row == hoveredRow,
                 isCurrent: isCurrent,
                 hits: hits,
+                providerLabel: providerLabel,
                 snug: isSnug,
                 insetX: rowInsetX
             )
@@ -2901,6 +2952,7 @@ private final class TspPickerRowCell: NSView {
         isHovered: Bool = false,
         isCurrent: Bool,
         hits: [(Int, Int)],
+        providerLabel: String? = nil,
         snug: Bool = false,
         insetX: CGFloat = 12
     ) {
@@ -2959,6 +3011,12 @@ private final class TspPickerRowCell: NSView {
         let plainLabelText = item["label"]?.stringValue ?? item.stringValue ?? ""
 
         func appendSuffixes(to attr: NSMutableAttributedString) {
+            if let providerLabel, !providerLabel.isEmpty {
+                attr.append(NSAttributedString(string: "  \(providerLabel)", attributes: [
+                    .font: TspPalette.bodyFont(sans: sans, size: 11),
+                    .foregroundColor: TspPalette.dim,
+                ]))
+            }
             if isRoleTable && !detailText.isEmpty
                 && detailText.caseInsensitiveCompare(plainLabelText) != .orderedSame {
                 attr.append(NSAttributedString(string: "  \(detailText)", attributes: [
