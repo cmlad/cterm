@@ -110,9 +110,13 @@ final class TspJsonView: NSView {
         for row in rows {
             let text = NSMutableAttributedString()
             for (piece, style) in row.spans {
-                text.append(NSAttributedString(string: piece, attributes: [
+                let run = NSMutableAttributedString(string: piece, attributes: [
                     .font: font, .foregroundColor: Self.color(style),
-                ]))
+                ])
+                if style == .string {
+                    TspTextFormatter.applyDetectedURLs(to: run)
+                }
+                text.append(run)
             }
             let label = makeLabel(text, row.toggle == nil)
             let indent = CGFloat(row.depth) * 14

@@ -2519,10 +2519,12 @@ extension TspSurfaceView {
             )
         } else {
             let text = node.props["text"]?.stringValue ?? ""
-            attr = NSAttributedString(string: text, attributes: [
+            let plain = NSMutableAttributedString(string: text, attributes: [
                 .font: TspPalette.bodyFont(sans: sans, size: inComposerBar ? Self.composerFooterFontSize : (isBuildingDock ? 13 : 12)),
                 .foregroundColor: toneColor,
             ])
+            TspTextFormatter.applyDetectedURLs(to: plain, color: TspPalette.hyperlink)
+            attr = plain
         }
         let isSingleLineRole = node.role == "omp.working.sep"
             || node.role == "omp.working.label"
@@ -2910,7 +2912,9 @@ extension TspSurfaceView {
     static func tableCellString(_ value: TspValue, sans: Bool, size: CGFloat, mono: Bool) -> NSAttributedString {
         let font = mono ? TspPalette.monoFont(size: size - 0.5) : TspPalette.bodyFont(sans: sans, size: size)
         func plain(_ text: String, color: NSColor = TspPalette.fg) -> NSAttributedString {
-            NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+            let out = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+            TspTextFormatter.applyDetectedURLs(to: out, color: TspPalette.hyperlink)
+            return out
         }
         func spans(_ list: [TspValue], color: NSColor = TspPalette.fg) -> NSAttributedString {
             let out = NSMutableAttributedString()

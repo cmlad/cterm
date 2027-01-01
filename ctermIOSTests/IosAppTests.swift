@@ -1398,9 +1398,28 @@ final class IosAppTests: XCTestCase {
         XCTAssertEqual(TspIosPalette.normalizeCurrencyGlyphs("\u{F155}"), "$")
         XCTAssertEqual(TspIosPalette.normalizeCurrencyGlyphs("$1.74"), "$1.74")
 
-        // Shared syntax highlighter works on iOS.
-        let highlighted = TspIosPalette.highlightedCode("let x = 42 // hello", lang: "swift")
-        XCTAssertEqual(String(highlighted.characters), "let x = 42 // hello")
+        // Shared syntax highlighter works on iOS and linkifies bare URLs in code blocks.
+        let highlighted = TspIosPalette.highlightedCode("let url = \"https://example.com/a\" // www.swift.org", lang: "swift")
+        XCTAssertEqual(String(highlighted.characters), "let url = \"https://example.com/a\" // www.swift.org")
+        let codeLinks = highlighted.runs.compactMap { run -> (String, String)? in
+            guard let url = run.link else { return nil }
+            return (String(highlighted[run.range].characters), url.absoluteString)
+        }
+        XCTAssertEqual(codeLinks.map(\.0), ["https://example.com/a", "www.swift.org"])
+        XCTAssertEqual(codeLinks.map(\.1), ["https://example.com/a", "http://www.swift.org"])
+
+        // Bare URLs in plain text, inline code, and markdown table cells are linkified on iOS.
+        let linkified = TspIosPalette.linkifiedAttributedString("see https://fal.ai/models and [https://example.org/p]")
+        let textLinks = linkified.runs.compactMap { run -> String? in run.link?.absoluteString }
+        XCTAssertEqual(textLinks, ["https://fal.ai/models", "https://example.org/p"])
+
+        let inlineCodeAttr = TspTextFormatter.inlineMarkdown("run `curl https://api.fal.ai/v1` now", sans: true, size: 13, weight: .regular, color: TspPalette.fg)
+        var inlineCodeLinks: [String] = []
+        inlineCodeAttr.enumerateAttribute(.link, in: NSRange(location: 0, length: inlineCodeAttr.length)) { value, _, _ in
+            if let s = value as? String { inlineCodeLinks.append(s) }
+            else if let u = value as? URL { inlineCodeLinks.append(u.absoluteString) }
+        }
+        XCTAssertEqual(inlineCodeLinks, ["https://api.fal.ai/v1"])
 
         // Bundled Symbols Nerd Font Mono must resolve BMP & Plane-15 PUA glyphs on iOS (never LastResort).
         func resolvedPostScriptName(_ ch: String, _ font: UIFont) -> String {

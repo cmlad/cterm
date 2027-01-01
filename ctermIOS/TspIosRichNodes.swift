@@ -1631,7 +1631,11 @@ struct TspIosJsonTreeView: View {
             case .literal: TspIosPalette.warning
             case .punct: TspIosPalette.muted
             }
-            out = out + Text(piece).font(font).foregroundStyle(color)
+            if style == .string {
+                out = out + TspIosPalette.linkifiedText(piece, font: font, color: color, preserveColor: true)
+            } else {
+                out = out + Text(piece).font(font).foregroundStyle(color)
+            }
         }
         return out
     }
@@ -2103,7 +2107,10 @@ struct TspIosRecapView: View {
         if !recapText.isEmpty {
             let display = recapText.lowercased().hasPrefix("recap:") ? recapText : "Recap: \(recapText)"
             let attr = TspTextFormatter.inlineMarkdown(display, sans: true, size: 12.5, weight: .regular, color: TspPalette.dim)
-            TspIosAttributedText(attributedString: attr)
+            TspIosAttributedText(attributedString: attr) { url, _ in
+                UIApplication.shared.open(url)
+                return true
+            }
                 .padding(.vertical, 3)
         }
     }

@@ -808,12 +808,16 @@ extension TspSurfaceView {
         _ lines: [String],
         language: TspSyntaxLanguage?,
         font: NSFont,
-        color: NSColor
+        color: NSColor,
+        detectURLs: Bool = true
     ) -> [NSAttributedString] {
         let joined = lines.joined(separator: "\n")
         let full = NSMutableAttributedString(string: joined, attributes: [.font: font, .foregroundColor: color])
         if let language {
             TspSyntaxHighlighter.apply(TspSyntaxHighlighter.spans(for: joined, language: language), to: full)
+        }
+        if detectURLs {
+            TspTextFormatter.applyDetectedURLs(to: full)
         }
         var out: [NSAttributedString] = []
         out.reserveCapacity(lines.count)
@@ -1117,8 +1121,8 @@ extension TspSurfaceView {
                 if line.kind != .add { oldLines.append(line.text) }
                 if line.kind != .del { newLines.append(line.text) }
             }
-            let oldTexts = highlightedLines(oldLines, language: language, font: font, color: TspPalette.fg)
-            let newTexts = highlightedLines(newLines, language: language, font: font, color: TspPalette.fg)
+            let oldTexts = highlightedLines(oldLines, language: language, font: font, color: TspPalette.fg, detectURLs: false)
+            let newTexts = highlightedLines(newLines, language: language, font: font, color: TspPalette.fg, detectURLs: false)
             var oi = 0, ni = 0
             var out: [NSAttributedString] = []
             out.reserveCapacity(hunk.lines.count)

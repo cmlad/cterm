@@ -1175,6 +1175,7 @@ struct TspIosSelectableTextSheetView: UIViewRepresentable {
         tv.isEditable = false
         tv.isSelectable = true
         tv.isScrollEnabled = true
+        tv.dataDetectorTypes = [.link]
         tv.backgroundColor = TspPalette.canvasBg
         tv.textColor = TspPalette.fg
         tv.font = TspPalette.unscaledBodyFont(size: 14, weight: .regular)

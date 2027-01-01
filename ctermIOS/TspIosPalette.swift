@@ -124,6 +124,61 @@ enum TspIosPalette {
             .replacingOccurrences(of: "\u{F155}", with: "$")
     }
 
+    /// Applies `.link` attributes for every unlinked bare URL in `attributed`.
+    static func applyDetectedURLs(
+        to attributed: inout AttributedString,
+        preserveColor: Bool = false
+    ) {
+        let plain = String(attributed.characters)
+        let matches = TspTextFormatter.detectedURLs(in: plain)
+        guard !matches.isEmpty else { return }
+        for match in matches {
+            let startOffset = plain.distance(from: plain.startIndex, to: match.range.lowerBound)
+            let length = plain.distance(from: match.range.lowerBound, to: match.range.upperBound)
+            let lower = attributed.characters.index(attributed.startIndex, offsetBy: startOffset)
+            let upper = attributed.characters.index(lower, offsetBy: length)
+            let subrange = lower..<upper
+            if attributed[subrange].runs.contains(where: { $0.link != nil }) { continue }
+            attributed[subrange].link = match.url
+            if preserveColor {
+                attributed[subrange].underlineStyle = .single
+            } else {
+                attributed[subrange].foregroundColor = link
+            }
+        }
+    }
+
+    /// Returns an `AttributedString` with bare URLs annotated as `.link` runs.
+    static func linkifiedAttributedString(
+        _ text: String,
+        preserveColor: Bool = false
+    ) -> AttributedString {
+        var attributed = AttributedString(text)
+        applyDetectedURLs(to: &attributed, preserveColor: preserveColor)
+        return attributed
+    }
+
+    /// Renders `text` with any bare URLs (`http://`, `https://`, `file://`, `www.`) converted into
+    /// clickable SwiftUI `AttributedString` link runs.
+    static func linkifiedText(
+        _ text: String,
+        font: Font,
+        color: Color,
+        strikethrough: Bool = false,
+        preserveColor: Bool = false
+    ) -> Text {
+        let matches = TspTextFormatter.detectedURLs(in: text)
+        if matches.isEmpty {
+            var t = Text(text).font(font).foregroundStyle(color)
+            if strikethrough { t = t.strikethrough(true, color: color) }
+            return t
+        }
+        let attributed = linkifiedAttributedString(text, preserveColor: preserveColor)
+        var t = Text(attributed).font(font).foregroundStyle(color)
+        if strikethrough { t = t.strikethrough(true, color: color) }
+        return t
+    }
+
     /// Renders text while translating Nerd Font PUA currency glyphs (`U+F067A` → struck-through
     /// `$amount`, `U+F155` → `$`) and replacing `TspPalette.nerdSymbolNames` with native SF Symbols
     /// so omp icons never appear as `[?]` tofu boxes on iOS.
@@ -135,16 +190,12 @@ enum TspIosPalette {
         let runs = TspTextFormatter.currencyRuns(from: raw)
         let hasNerd = raw.unicodeScalars.contains(where: { TspPalette.nerdSymbolNames[$0.value] != nil })
         if runs.count == 1, !runs[0].strikethrough, !hasNerd {
-            return Text(runs[0].text).font(font).foregroundStyle(color)
+            return linkifiedText(runs[0].text, font: font, color: color)
         }
         var result = Text("")
         for run in runs {
             let styled: (String) -> Text = { segment in
-                var t = Text(segment).font(font).foregroundStyle(color)
-                if run.strikethrough {
-                    t = t.strikethrough(true, color: color)
-                }
-                return t
+                linkifiedText(segment, font: font, color: color, strikethrough: run.strikethrough)
             }
             guard hasNerd else {
                 result = result + styled(run.text)
@@ -218,7 +269,15 @@ enum TspIosPalette {
             if isIcon && hasContent && !rendered.hasPrefix(" ") {
                 rendered = " " + rendered
             }
-            var piece = richText(rendered, font: font, color: fgColor)
+            var piece: Text
+            if let href = obj["href"]?.stringValue, !href.isEmpty, let url = URL(string: href) {
+                var linked = AttributedString(rendered)
+                linked.link = url
+                linked.foregroundColor = (fgColor == baseColor) ? link : fgColor
+                piece = Text(linked).font(font)
+            } else {
+                piece = richText(rendered, font: font, color: fgColor)
+            }
             if isStrike {
                 piece = piece.strikethrough(true, color: fgColor)
             }
@@ -253,11 +312,12 @@ enum TspIosPalette {
                     attributed[run.range].foregroundColor = link
                 }
             }
+            applyDetectedURLs(to: &attributed)
             return Text(attributed)
                 .font(baseFont)
                 .foregroundStyle(color)
         }
-        return Text(raw).font(baseFont).foregroundStyle(color)
+        return linkifiedText(raw, font: baseFont, color: color)
     }
 
     private final class HighlightBox: NSObject {
@@ -300,6 +360,7 @@ enum TspIosPalette {
             let spans = TspSyntaxHighlighter.spans(for: codeText, language: language)
             TspSyntaxHighlighter.apply(spans, to: attr)
         }
+        TspTextFormatter.applyDetectedURLs(to: attr, underline: true)
         let built = AttributedString(attr)
         if let key {
             highlightCache.setObject(HighlightBox(built), forKey: key, cost: max(1, codeText.utf8.count))

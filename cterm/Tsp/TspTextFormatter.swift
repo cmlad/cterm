@@ -90,6 +90,7 @@ enum TspTextFormatter {
                 iconColor: explicitIconColor
             ))
         }
+        applyDetectedURLs(to: out, color: TspPalette.hyperlink)
         return out
     }
 
@@ -960,7 +961,7 @@ enum TspTextFormatter {
                         plainStart = i
                         continue
                     }
-                    out.append(Self.attributedStringReplacingAttachmentGlyphs(
+                    let codeAttr = NSMutableAttributedString(attributedString: Self.attributedStringReplacingAttachmentGlyphs(
                         code,
                         attributes: [
                             .font: codeFont,
@@ -970,6 +971,8 @@ enum TspTextFormatter {
                         font: codeFont,
                         iconColor: TspPalette.code
                     ))
+                    applyDetectedURLs(to: codeAttr, color: TspPalette.hyperlink, useMarkdownContext: true)
+                    out.append(codeAttr)
                     i = text.index(after: close)
                     plainStart = i
                     continue
@@ -1066,14 +1069,27 @@ enum TspTextFormatter {
         return out
     }
 
-    /// A link written in prose at `start`: an angle autolink (`<https://…>`, `<a@b.co>`) or a GFM bare
-    /// URL (`http://`, `https://`, `file://`, `www.`) after a left boundary (start, whitespace, `*`,
-    /// `_`, `~`, `(`), trimmed of trailing punctuation, an unbalanced `)` and an entity-like `&name;`.
-    static func autolink(in text: String, at start: String.Index) -> (text: String, href: String, end: String.Index)? {
+    struct DetectedURL {
+        let range: Range<String.Index>
+        let nsRange: NSRange
+        let text: String
+        let href: String
+        let url: URL
+    }
+
+    /// A link written in prose or code at `start`: an angle autolink (`<https://…>`, `<a@b.co>`) or a
+    /// bare URL (`http://`, `https://`, `file://`, `www.`) after a non-alphanumeric left boundary,
+    /// stopping at whitespace/quotes/angle-brackets and trimmed of trailing punctuation, unbalanced
+    /// `)`/`]`/`}`, and an entity-like `&name;`.
+    static func autolink(
+        in text: String,
+        at start: String.Index,
+        allowAngle: Bool = true
+    ) -> (text: String, href: String, end: String.Index)? {
         let u = text.utf8
         switch u[start] {
         case UInt8(ascii: "<"):
-            return angleAutolink(in: text, at: start)
+            return allowAngle ? angleAutolink(in: text, at: start) : nil
         case UInt8(ascii: "h"), UInt8(ascii: "H"), UInt8(ascii: "f"), UInt8(ascii: "F"),
              UInt8(ascii: "w"), UInt8(ascii: "W"):
             break
@@ -1096,16 +1112,29 @@ enum TspTextFormatter {
         else { return nil }
         if start > text.startIndex {
             let prev = text[text.index(before: start)]
-            guard prev.isWhitespace || prev == "*" || prev == "_" || prev == "~" || prev == "(" else { return nil }
+            if prev.isLetter || prev.isNumber { return nil }
+            if www && (prev == "." || prev == "/" || prev == "-" || prev == "_") { return nil }
         }
-        // Up to whitespace, `<` or a mark placeholder (U+100000 and above).
-        let stop = text.unicodeScalars[start...].firstIndex {
-            $0.properties.isWhitespace || $0 == "<" || $0.value >= 0x100000
+        // Up to whitespace, quotes/backticks, angle brackets, control chars, or a mark placeholder (U+100000+).
+        let stop = text.unicodeScalars[start...].firstIndex { s in
+            s.properties.isWhitespace
+                || s == "<" || s == ">" || s == "\"" || s == "'" || s == "`"
+                || s.value <= 0x20 || s.value == 0x7F || s.value >= 0x100000
         } ?? text.endIndex
         let bytes = Array(u[start..<stop])
-        var opens = 0, closes = 0
+        var openParens = 0, closeParens = 0
+        var openBrackets = 0, closeBrackets = 0
+        var openBraces = 0, closeBraces = 0
         for c in bytes {
-            if c == UInt8(ascii: "(") { opens += 1 } else if c == UInt8(ascii: ")") { closes += 1 }
+            switch c {
+            case UInt8(ascii: "("): openParens += 1
+            case UInt8(ascii: ")"): closeParens += 1
+            case UInt8(ascii: "["): openBrackets += 1
+            case UInt8(ascii: "]"): closeBrackets += 1
+            case UInt8(ascii: "{"): openBraces += 1
+            case UInt8(ascii: "}"): closeBraces += 1
+            default: break
+            }
         }
         var end = bytes.count
         trim: while end > schemeLength {
@@ -1117,18 +1146,132 @@ enum TspTextFormatter {
                 }
                 end = amp < end - 1 && amp > 0 && bytes[amp - 1] == UInt8(ascii: "&") ? amp - 1 : end - 1
             case UInt8(ascii: "."), UInt8(ascii: ","), UInt8(ascii: ":"), UInt8(ascii: "!"), UInt8(ascii: "?"),
-                 UInt8(ascii: "*"), UInt8(ascii: "_"), UInt8(ascii: "~"):
+                 UInt8(ascii: "*"), UInt8(ascii: "_"), UInt8(ascii: "~"), UInt8(ascii: "\\"):
                 end -= 1
-            case UInt8(ascii: ")") where closes > opens:
-                closes -= 1
+            case UInt8(ascii: ")") where closeParens > openParens:
+                closeParens -= 1
+                end -= 1
+            case UInt8(ascii: "]") where closeBrackets > openBrackets:
+                closeBrackets -= 1
+                end -= 1
+            case UInt8(ascii: "}") where closeBraces > openBraces:
+                closeBraces -= 1
                 end -= 1
             default:
                 break trim
             }
         }
         guard end > schemeLength else { return nil }
+        if www {
+            // Require a domain dot after `www.` (e.g. `www.x.dev`, not bare `www.foo`).
+            var hostEnd = schemeLength
+            while hostEnd < end {
+                let c = bytes[hostEnd]
+                if c == UInt8(ascii: "/") || c == UInt8(ascii: "?") || c == UInt8(ascii: "#") { break }
+                hostEnd += 1
+            }
+            guard let dot = bytes[schemeLength..<hostEnd].firstIndex(of: UInt8(ascii: ".")),
+                  dot > schemeLength, dot + 1 < hostEnd else { return nil }
+        } else if !hasPrefix("file://") {
+            let firstHost = bytes[schemeLength]
+            guard isAsciiLetter(firstHost) || (firstHost >= 48 && firstHost <= 57) || firstHost == UInt8(ascii: "[")
+            else { return nil }
+        }
         let link = String(decoding: bytes[..<end], as: UTF8.self)
         return (link, www ? "http://" + link : link, u.index(start, offsetBy: end))
+    }
+
+    /// Scans `text` for bare URLs (`http://`, `https://`, `file://`, `www.`).
+    static func detectedURLs(in text: String) -> [DetectedURL] {
+        let u = text.utf8
+        guard u.count >= 8 else { return [] }
+        // Fast bailout: skip scanning when neither `://` nor `www.` can exist.
+        var mightHaveURL = false
+        var scan = u.startIndex
+        let uEnd = u.endIndex
+        while scan < uEnd {
+            let b = u[scan]
+            if b == UInt8(ascii: ":") {
+                let n1 = u.index(after: scan)
+                if n1 < uEnd, u[n1] == UInt8(ascii: "/") {
+                    let n2 = u.index(after: n1)
+                    if n2 < uEnd, u[n2] == UInt8(ascii: "/") {
+                        mightHaveURL = true
+                        break
+                    }
+                }
+            } else if b == UInt8(ascii: "w") || b == UInt8(ascii: "W") {
+                let n1 = u.index(after: scan)
+                if n1 < uEnd, (u[n1] == UInt8(ascii: "w") || u[n1] == UInt8(ascii: "W")) {
+                    let n2 = u.index(after: n1)
+                    if n2 < uEnd, (u[n2] == UInt8(ascii: "w") || u[n2] == UInt8(ascii: "W")) {
+                        let n3 = u.index(after: n2)
+                        if n3 < uEnd, u[n3] == UInt8(ascii: ".") {
+                            mightHaveURL = true
+                            break
+                        }
+                    }
+                }
+            }
+            scan = u.index(after: scan)
+        }
+        guard mightHaveURL else { return [] }
+
+        var results: [DetectedURL] = []
+        var i = text.startIndex
+        let end = text.endIndex
+        while i < end {
+            let b = u[i]
+            if b == UInt8(ascii: "h") || b == UInt8(ascii: "H")
+                || b == UInt8(ascii: "f") || b == UInt8(ascii: "F")
+                || b == UInt8(ascii: "w") || b == UInt8(ascii: "W"),
+               let match = autolink(in: text, at: i, allowAngle: false),
+               let url = URL(string: match.href) {
+                let range = i..<match.end
+                results.append(DetectedURL(
+                    range: range,
+                    nsRange: NSRange(range, in: text),
+                    text: match.text,
+                    href: match.href,
+                    url: url
+                ))
+                i = match.end
+                continue
+            }
+            i = text.index(after: i)
+        }
+        return results
+    }
+
+    /// Annotates unlinked bare URLs in `attr` with `.link` and `.tspHoverUnderline` (and optional color/underline).
+    static func applyDetectedURLs(
+        to attr: NSMutableAttributedString,
+        color: TspColor? = nil,
+        underline: Bool = false,
+        useMarkdownContext: Bool = false
+    ) {
+        let matches = detectedURLs(in: attr.string)
+        guard !matches.isEmpty else { return }
+        for match in matches {
+            guard NSMaxRange(match.nsRange) <= attr.length else { continue }
+            var alreadyLinked = false
+            attr.enumerateAttribute(.link, in: match.nsRange, options: []) { value, _, stop in
+                if value != nil {
+                    alreadyLinked = true
+                    stop.pointee = true
+                }
+            }
+            guard !alreadyLinked else { continue }
+            let linkValue: Any = useMarkdownContext ? markdownContext.linkTarget(for: match.href) : match.url
+            attr.addAttribute(.link, value: linkValue, range: match.nsRange)
+            attr.addAttribute(.tspHoverUnderline, value: match.href, range: match.nsRange)
+            if let color {
+                attr.addAttribute(.foregroundColor, value: color, range: match.nsRange)
+            }
+            if underline {
+                attr.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: match.nsRange)
+            }
+        }
     }
 
     /// `<scheme:…>` (`http`, `https`, `mailto`, `file`) or `<local@domain>` at `start`.

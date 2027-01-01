@@ -816,9 +816,43 @@ final class TspMarkdownTests: XCTestCase {
         XCTAssertEqual(links("<https://a.io/x> <me@a.io> <javascript:alert(1)> <a b>"),
                        ["https://a.io/x": "https://a.io/x", "me@a.io": "mailto:me@a.io"])
         XCTAssertEqual(links("xhttps://a.io ftp://a.io https:// `https://a.io` [doc](https://d.io)"),
-                       ["doc": "https://d.io"])
+                       ["https://a.io": "https://a.io", "doc": "https://d.io"])
+        // Inline code with surrounding command text, quotes, brackets, and tables all linkify bare URLs.
+        XCTAssertEqual(links("run `curl https://api.example.com/v1/users?limit=10` and `\"https://b.io/x\"`"), [
+            "https://api.example.com/v1/users?limit=10": "https://api.example.com/v1/users?limit=10",
+            "https://b.io/x": "https://b.io/x",
+        ])
+        XCTAssertEqual(links("quoted \"https://q.io/a\", bracket [https://b.io/c], key=https://k.io/d"), [
+            "https://q.io/a": "https://q.io/a",
+            "https://b.io/c": "https://b.io/c",
+            "https://k.io/d": "https://k.io/d",
+        ])
         let bold = TspTextFormatter.inlineMarkdown("**see https://a.io**", sans: true, size: 13, weight: .regular, color: .white)
         XCTAssertEqual(bold.string, "see https://a.io")
+
+        // Code blocks, spans, ANSI output, and data table cells linkify bare URLs without false positives.
+        let codeLines = TspSurfaceView.highlightedLines(
+            ["let url = \"https://example.com/docs\" // see www.swift.org/download", "let x = self.www.foo"],
+            language: .swift,
+            font: TspPalette.monoFont(size: 12),
+            color: TspPalette.fg
+        )
+        var codeLinks: [String: String] = [:]
+        for line in codeLines {
+            line.enumerateAttribute(.link, in: NSRange(location: 0, length: line.length)) { value, range, _ in
+                if let url = value as? URL {
+                    codeLinks[(line.string as NSString).substring(with: range)] = url.absoluteString
+                }
+            }
+        }
+        XCTAssertEqual(codeLinks, [
+            "https://example.com/docs": "https://example.com/docs",
+            "www.swift.org/download": "http://www.swift.org/download",
+        ])
+
+        let cell = TspSurfaceView.tableCellString(.string("https://linear.app/issue/ABC-1"), sans: true, size: 13, mono: false)
+        let cellLink = cell.attribute(.link, at: 0, effectiveRange: nil) as? URL
+        XCTAssertEqual(cellLink?.absoluteString, "https://linear.app/issue/ABC-1")
     }
 
     func testFileLocationsInProseNeedASeparatorOrPositionAndAnExtension() {
