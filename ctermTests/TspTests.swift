@@ -5528,6 +5528,115 @@ f;{"sf":"s:2","s":1,"ops":[
         XCTAssertEqual(pb.string(forType: .string), "Second block reply.")
     }
 
+    /// Moving the pointer diagonally from a hovered user prompt or assistant turn across the margin
+    /// below the box toward the right-aligned copy/edit icons must keep the hover bar revealed, and
+    /// clicking any pixel of the revealed pill (including its bottom edge overlapping the next turn)
+    /// must hit the action button instead of the turn below.
+    @MainActor
+    func testTurnHoverPillSurvivesCorridorAndOverlapHitTest() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","chat":true,"font":"sans","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col","c":[
+            {"id":"main/u1","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"main/u1/m","k":"md","p":{"text":"User prompt message to copy or edit"}},
+              {"id":"main/u1/tools","k":"row","p":{"role":"omp.user.tools"},"c":[
+                {"id":"main/u1/tools/copy","k":"icon","p":{"name":"copy","actions":{"click":"copy-message"}}},
+                {"id":"main/u1/tools/edit","k":"icon","p":{"name":"edit","actions":{"click":"edit-message"}}}
+              ]}
+            ]},
+            {"id":"main/a1","k":"col","p":{"role":"omp.assistant"},"c":[
+              {"id":"main/a1/m","k":"md","p":{"text":"Assistant reply body directly below the user prompt."}},
+              {"id":"main/a1/usage","k":"row","p":{"role":"omp.turn.usage"},"c":[
+                {"id":"main/a1/usage/copy","k":"icon","p":{"name":"copy","actions":{"click":"copy-answer"}}}
+              ]}
+            ]},
+            {"id":"main/u2","k":"card","p":{"role":"omp.user","tone":"user"},"c":[
+              {"id":"main/u2/m","k":"md","p":{"text":"Second user prompt below assistant reply."}}
+            ]}
+          ]}]
+        ]}
+        """#.utf8))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 700, height: 420),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TspSurfaceView(session: session)
+        window.contentView = view
+        view.frame = NSRect(x: 0, y: 0, width: 700, height: 420)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func findView(id rawId: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == rawId { return root }
+            for sub in root.subviews {
+                if let found = findView(id: rawId, in: sub) { return found }
+            }
+            return nil
+        }
+
+        let userCopyBox = try XCTUnwrap(findView(id: "tsp:main/u1/tools/copy", in: view) as? TspInteractiveBox)
+        let userPill = try XCTUnwrap(findView(id: "tsp:main/u1/tools", in: view))
+        let userHover = try XCTUnwrap(TspHoverRevealContainer.findContainer(containing: userCopyBox))
+
+        let replyCopyBox = try XCTUnwrap(findView(id: "tsp:main/a1/usage/copy", in: view) as? TspInteractiveBox)
+        let replyPill = try XCTUnwrap(findView(id: "tsp:main/a1/usage", in: view))
+        let replyHover = try XCTUnwrap(TspHoverRevealContainer.findContainer(containing: replyCopyBox))
+
+        defer { TspHoverRevealContainer.clearSimulatedHover() }
+
+        // 1. User prompt: moving diagonally below the card (left of the pill) keeps the pill revealed.
+        TspHoverRevealContainer.revealForTesting(userHover)
+        XCTAssertEqual(userPill.alphaValue, 1)
+
+        let userHoverWin = userHover.convert(userHover.bounds, to: nil)
+        let userPillWin = userPill.convert(userPill.bounds, to: nil)
+        // Point in the empty corridor below the card's left half, aligned vertically with the pill.
+        let userCorridorPt = NSPoint(x: userHoverWin.minX + 60, y: userPillWin.midY)
+        XCTAssertLessThan(userCorridorPt.x, userPillWin.minX, "Test point must be to the left of the pill")
+        view.updatePointerHover(atWindowPoint: userCorridorPt)
+        XCTAssertTrue(TspHoverRevealContainer.currentHovered === userHover, "Hover must survive moving through corridor below user prompt card")
+        XCTAssertEqual(userPill.alphaValue, 1, "User prompt copy/edit icons must remain visible while moving toward them")
+
+        // 2. Clicking the bottom edge of the user prompt copy icon (which overlaps the next turn's top edge)
+        //    must still hit the copy button, not the assistant turn below.
+        let userCopyWin = userCopyBox.convert(userCopyBox.bounds, to: nil)
+        let userCopyBottomPt = NSPoint(x: userCopyWin.midX, y: userCopyWin.minY + 1.5)
+        let bottomHit = view.hitTest(view.convert(userCopyBottomPt, from: nil))
+        XCTAssertTrue(bottomHit === userCopyBox, "Bottom edge of user prompt copy button must hit copyBox, got \(String(describing: bottomHit))")
+
+        // 3. Briefly stepping outside the corridor and returning before the grace period expires keeps it revealed.
+        let farBelowPt = NSPoint(x: userHoverWin.midX, y: userPillWin.minY - 40)
+        view.updatePointerHover(atWindowPoint: farBelowPt)
+        XCTAssertEqual(userPill.alphaValue, 1, "Brief overshoot outside hover zone must not hide icons immediately")
+        view.updatePointerHover(atWindowPoint: NSPoint(x: userCopyWin.midX, y: userCopyWin.midY))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.32))
+        XCTAssertEqual(userPill.alphaValue, 1, "Returning to the icon within grace period must cancel pending hide")
+
+        // 4. Staying outside the hover zone hides the pill after the grace period.
+        XCTAssertFalse(userHover.containsInActiveHoverZone(windowPoint: farBelowPt), "farBelowPt \(farBelowPt) should be outside zone \(userHover.activeHoverZoneRect()) (userHoverWin=\(userHoverWin), userPillWin=\(userPillWin))")
+        view.updatePointerHover(atWindowPoint: farBelowPt)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        XCTAssertEqual(userPill.alphaValue, 0, "Staying outside hover zone must hide icons after grace period (currentHovered=\(String(describing: TspHoverRevealContainer.currentHovered)))")
+
+        // 5. Assistant turn: moving through the corridor below the response keeps the copy icon revealed.
+        TspHoverRevealContainer.revealForTesting(replyHover)
+        XCTAssertEqual(replyPill.alphaValue, 1)
+        let replyHoverWin = replyHover.convert(replyHover.bounds, to: nil)
+        let replyPillWin = replyPill.convert(replyPill.bounds, to: nil)
+        let replyCorridorPt = NSPoint(x: replyHoverWin.minX + 60, y: replyPillWin.midY)
+        XCTAssertLessThan(replyCorridorPt.x, replyPillWin.minX, "Test point must be to the left of the assistant pill")
+        view.updatePointerHover(atWindowPoint: replyCorridorPt)
+        XCTAssertTrue(TspHoverRevealContainer.currentHovered === replyHover, "Hover must survive moving through corridor below assistant turn")
+        XCTAssertEqual(replyPill.alphaValue, 1, "Assistant copy icon must remain visible while moving toward it")
+    }
+
     /// Dragging across multiple markdown blocks, tables, and separate response blocks selects and copies
     /// the combined text across all spanned labels.
     @MainActor

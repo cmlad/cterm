@@ -573,11 +573,14 @@ final class TspHoverRevealContainer: NSView {
     private static weak var activeHovered: TspHoverRevealContainer?
     private static weak var pendingHover: TspHoverRevealContainer?
     private static var pendingTimer: Timer?
+    private static var hideTimer: Timer?
     private static var watchdogTimer: Timer?
     private static var resignObservers: [NSObjectProtocol] = []
     private static var scrollSuppressUntil: TimeInterval = 0
     private static var isSimulatedHoverActive = false
     private static let hoverDelaySeconds: TimeInterval = 0.5
+    private static let hideDelaySeconds: TimeInterval = 0.25
+    private static let pillHoverPadding: CGFloat = 6
 
     weak var revealedView: NSView?
     private(set) var isHovered = false
@@ -588,6 +591,7 @@ final class TspHoverRevealContainer: NSView {
     @discardableResult
     static func simulateHover(on target: TspHoverRevealContainer) -> Bool {
         cancelPendingHover()
+        cancelPendingHide()
         isSimulatedHoverActive = true
         target.setHovered(true)
         return target.isHovered
@@ -596,7 +600,16 @@ final class TspHoverRevealContainer: NSView {
     static func clearSimulatedHover() {
         isSimulatedHoverActive = false
         cancelPendingHover()
+        cancelPendingHide()
         activeHovered?.setHovered(false)
+    }
+
+    /// Reveals `target` without locking `isSimulatedHoverActive`, so unit tests can exercise real pointer hover transitions.
+    static func revealForTesting(_ target: TspHoverRevealContainer) {
+        isSimulatedHoverActive = false
+        cancelPendingHover()
+        cancelPendingHide()
+        target.setHovered(true)
     }
 
     static func findContainer(containing view: NSView) -> TspHoverRevealContainer? {
@@ -625,6 +638,7 @@ final class TspHoverRevealContainer: NSView {
     static func suppressForScroll() {
         scrollSuppressUntil = ProcessInfo.processInfo.systemUptime + 0.22
         cancelPendingHover()
+        cancelPendingHide()
         activeHovered?.setHovered(false)
     }
 
@@ -633,6 +647,22 @@ final class TspHoverRevealContainer: NSView {
         pendingTimer?.invalidate()
         pendingTimer = nil
         pendingHover = nil
+    }
+
+    private static func cancelPendingHide() {
+        hideTimer?.invalidate()
+        hideTimer = nil
+    }
+
+    private static func scheduleHoverHide(for target: TspHoverRevealContainer) {
+        guard hideTimer == nil else { return }
+        hideTimer = Timer.scheduledTimer(withTimeInterval: hideDelaySeconds, repeats: false) { [weak target] _ in
+            MainActor.assumeIsolated {
+                hideTimer = nil
+                guard let target, activeHovered === target else { return }
+                target.setHovered(false)
+            }
+        }
     }
 
     private func scheduleHoverReveal() {
@@ -656,6 +686,9 @@ final class TspHoverRevealContainer: NSView {
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil {
             Self.cancelPendingHover(for: self)
+            if Self.activeHovered === self {
+                Self.cancelPendingHide()
+            }
             if isHovered {
                 setHovered(false)
             }
@@ -663,17 +696,52 @@ final class TspHoverRevealContainer: NSView {
         super.viewWillMove(toWindow: newWindow)
     }
 
+    /// Bounding rect in local coordinates covering the hovered box, its revealed pill,
+    /// and the corridor between them when the pill floats outside `bounds`.
+    func activeHoverZoneRect() -> NSRect {
+        let baseRect = visibleRect.isEmpty ? bounds : bounds.intersection(visibleRect)
+        guard !baseRect.isNull, !baseRect.isEmpty else { return .zero }
+        guard let revealed = revealedView, revealed.alphaValue > 0.01 else {
+            return baseRect
+        }
+        let pillRect = convert(revealed.bounds, from: revealed)
+        if !baseRect.contains(pillRect) {
+            return baseRect.union(pillRect.insetBy(dx: -Self.pillHoverPadding, dy: -Self.pillHoverPadding))
+        }
+        return baseRect
+    }
+
+    func containsInActiveHoverZone(windowPoint: NSPoint) -> Bool {
+        guard window != nil else { return false }
+        if let clip = enclosingScrollView?.contentView {
+            let clipPt = clip.convert(windowPoint, from: nil)
+            if !clip.bounds.contains(clipPt) {
+                return false
+            }
+        }
+        let localPt = convert(windowPoint, from: nil)
+        return activeHoverZoneRect().contains(localPt)
+    }
+
     /// Centralized hover dispatch driven by `TspSurfaceView`'s single shared tracking area
     /// (avoids registering hundreds of per-turn WindowServer `NSTrackingArea`s).
-    static func handlePointerHover(container: TspHoverRevealContainer?) {
+    static func handlePointerHover(container: TspHoverRevealContainer?, windowPoint: NSPoint? = nil) {
         guard !isSimulatedHoverActive else { return }
         guard ProcessInfo.processInfo.systemUptime >= scrollSuppressUntil else {
             cancelPendingHover()
+            cancelPendingHide()
             activeHovered?.setHovered(false)
             return
         }
-        if let active = activeHovered, active !== container {
-            active.setHovered(false)
+        if let active = activeHovered {
+            let insideActive = (active === container)
+                || (windowPoint.map { active.containsInActiveHoverZone(windowPoint: $0) } ?? false)
+            if insideActive {
+                cancelPendingHide()
+                cancelPendingHover()
+                return
+            }
+            scheduleHoverHide(for: active)
         }
         guard let container else {
             cancelPendingHover()
@@ -690,6 +758,7 @@ final class TspHoverRevealContainer: NSView {
             cancelPendingHover(for: pending)
         }
         if let active = activeHovered, active.isDescendant(of: rootView) {
+            cancelPendingHide()
             active.setHovered(false)
         }
     }
@@ -700,18 +769,13 @@ final class TspHoverRevealContainer: NSView {
         }
         guard let window, window.isKeyWindow, NSApp.isActive else { return false }
         let windowPt = window.convertPoint(fromScreen: NSEvent.mouseLocation)
-        if !visibleRect.isEmpty {
-            let localPt = convert(windowPt, from: nil)
-            if visibleRect.contains(localPt) {
-                return true
-            }
+        if isHovered {
+            return containsInActiveHoverZone(windowPoint: windowPt)
         }
-        if isHovered, let revealed = revealedView, revealed.alphaValue > 0.01 {
-            let pillPt = revealed.convert(windowPt, from: nil)
-            if revealed.bounds.contains(pillPt) {
-                if let clip = enclosingScrollView?.contentView {
-                    return clip.bounds.contains(clip.convert(windowPt, from: nil))
-                }
+        let clipped = visibleRect.isEmpty ? bounds : bounds.intersection(visibleRect)
+        if !clipped.isNull, !clipped.isEmpty {
+            let localPt = convert(windowPt, from: nil)
+            if clipped.contains(localPt) {
                 return true
             }
         }
@@ -720,12 +784,16 @@ final class TspHoverRevealContainer: NSView {
 
     private func setHovered(_ hovered: Bool) {
         if hovered {
+            Self.cancelPendingHide()
             if let prev = Self.activeHovered, prev !== self {
                 prev.setHovered(false)
             }
             Self.activeHovered = self
-            Self.installWatchdogIfNeeded()
+            if window?.isKeyWindow == true && NSApp.isActive {
+                Self.installWatchdogIfNeeded()
+            }
         } else if Self.activeHovered === self {
+            Self.cancelPendingHide()
             Self.activeHovered = nil
             Self.removeWatchdog()
         }
@@ -744,9 +812,19 @@ final class TspHoverRevealContainer: NSView {
                     removeWatchdog()
                     return
                 }
-                if ProcessInfo.processInfo.systemUptime < scrollSuppressUntil
-                    || !active.isPointerInsideVisibleRect() {
+                guard ProcessInfo.processInfo.systemUptime >= scrollSuppressUntil,
+                      let window = active.window, window.isKeyWindow, NSApp.isActive else {
+                    cancelPendingHide()
                     active.setHovered(false)
+                    return
+                }
+                if !active.isPointerInsideVisibleRect() {
+                    if !window.frame.contains(NSEvent.mouseLocation) {
+                        cancelPendingHide()
+                        active.setHovered(false)
+                    } else {
+                        scheduleHoverHide(for: active)
+                    }
                 }
             }
         }
@@ -758,6 +836,7 @@ final class TspHoverRevealContainer: NSView {
         ) { _ in
             MainActor.assumeIsolated {
                 cancelPendingHover()
+                cancelPendingHide()
                 activeHovered?.setHovered(false)
             }
         }
@@ -768,6 +847,7 @@ final class TspHoverRevealContainer: NSView {
         ) { _ in
             MainActor.assumeIsolated {
                 cancelPendingHover()
+                cancelPendingHide()
                 activeHovered?.setHovered(false)
             }
         }

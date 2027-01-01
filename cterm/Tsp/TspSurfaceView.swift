@@ -1114,13 +1114,34 @@ final class TspSurfaceView: NSView {
         cursor.set()
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        guard let hit,
+              activeOptionMenu == nil,
+              hit.isDescendant(of: mainScrollView),
+              let active = TspHoverRevealContainer.currentHovered,
+              active.isDescendant(of: mainScrollView),
+              let revealed = active.revealedView,
+              revealed.alphaValue > 0.01,
+              let revealedSuper = revealed.superview
+        else { return hit }
+        let localPt = convert(point, from: superview)
+        let clip = mainScrollView.contentView
+        guard clip.bounds.contains(clip.convert(localPt, from: self)) else { return hit }
+        let ptInRevealedSuper = revealedSuper.convert(localPt, from: self)
+        if let pillHit = revealed.hitTest(ptInRevealedSuper) {
+            return pillHit
+        }
+        return hit
+    }
+
     func updatePointerHover(atWindowPoint windowPoint: NSPoint) {
         let localPt = convert(windowPoint, from: nil)
         guard bounds.contains(localPt) else {
             clearHoverState()
             return
         }
-        let hit = hitTest(localPt)
+        let hit = hitTest(superview?.convert(windowPoint, from: nil) ?? localPt)
         var copyButton: TspCodeCopyButton?
         var hoverContainer: TspHoverRevealContainer?
         var clickableBox: TspInteractiveBox?
@@ -1158,7 +1179,7 @@ final class TspSurfaceView: NSView {
             copyButton?.setPointerHovered(true)
             hoveredCopyButton = copyButton
         }
-        TspHoverRevealContainer.handlePointerHover(container: hoverContainer)
+        TspHoverRevealContainer.handlePointerHover(container: hoverContainer, windowPoint: windowPoint)
         if hoveredScrollTable !== scrollTable {
             hoveredScrollTable?.isPointerInside = false
             scrollTable?.isPointerInside = true
