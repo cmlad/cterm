@@ -1262,7 +1262,7 @@ final class UiSnapshotTests: XCTestCase {
 
         let view = TspSurfaceView(session: session)
         view.isActivePaneProvider = { true }
-        let window = makeOffscreenWindow(width: 780, height: 520, contentView: view)
+        let window = makeOffscreenWindow(width: 780, height: 820, contentView: view)
         view.renderNow()
         try renderAndAudit(name: "tsp_docked_ask_card_with_tray_and_other", view: view, window: window)
         XCTAssertTrue(view.isUsingNativeEditor, "Other… embedded editor must own native editor")

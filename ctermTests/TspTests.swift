@@ -614,11 +614,11 @@ final class TspTests: XCTestCase {
         interactiveParent.mouseDown(with: click)
         XCTAssertTrue(emitted.contains { $0.contains(#""act":"status.model""#) && $0.contains(#""id":"bar/model""#) }, "Expected status.model action event, got: \(emitted)")
 
-        // 2. Blurring editor (focus -> null) keeps nativeEditorBox mounted with identical 64pt height (no fallback swap/jump).
+        // 2. Blurring editor (focus -> null) keeps nativeEditorBox mounted with identical 3-line height (no fallback swap/jump).
         let editorBefore = try XCTUnwrap(findEditor(view))
         let boxBefore = try XCTUnwrap(editorBefore.enclosingScrollView?.superview)
         let heightBefore = boxBefore.frame.height
-        XCTAssertEqual(heightBefore, 64, accuracy: 0.5)
+        XCTAssertEqual(heightBefore, view.nativeEditorMinHeight, accuracy: 0.5)
 
         session.handleApcPayload(Data(#"f;{"sf":"s:1","s":2,"ops":[["focus",null]]}"#.utf8))
         view.renderNow()
@@ -627,6 +627,114 @@ final class TspTests: XCTestCase {
         let boxAfter = try XCTUnwrap(editorAfter.enclosingScrollView?.superview)
         XCTAssertTrue(editorAfter === editorBefore, "Dock editor should keep nativeEditorView mounted on blur")
         XCTAssertEqual(boxAfter.frame.height, heightBefore, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testComposerEditorFitsThreeLinesAutoGrowsToFiveAndScrollsPastFive() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col"}],
+          ["add","layer","s:1",null,{"id":"layer","k":"col"}],
+          ["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}],
+          ["focus","ed"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        var seq = 1
+        func setEditorText(_ text: String) {
+            seq += 1
+            let encoded = try! String(data: JSONSerialization.data(withJSONObject: text, options: .fragmentsAllowed), encoding: .utf8)!
+            let payload = #"f;{"sf":"s:1","s":\#(seq),"ops":[["set","ed",{"text":\#(encoded),"cursor":\#(text.utf16.count)}]]}"#
+            session.handleApcPayload(Data(payload.utf8))
+            view.renderNow()
+            view.layoutSubtreeIfNeeded()
+        }
+
+        func usedContentHeight() -> CGFloat {
+            guard let lm = view.nativeEditorView.layoutManager,
+                  let tc = view.nativeEditorView.textContainer else { return 0 }
+            lm.ensureLayout(for: tc)
+            return lm.usedRect(for: tc).height + view.nativeEditorView.textContainerInset.height * 2
+        }
+
+        let h0 = view.nativeEditorBox.frame.height
+
+        setEditorText("line 1")
+        let h1 = view.nativeEditorBox.frame.height
+        XCTAssertEqual(h1, h0, accuracy: 0.5, "1 line should keep default 3-line height")
+        XCTAssertLessThanOrEqual(usedContentHeight(), h1 + 0.5)
+
+        setEditorText("line 1\nline 2")
+        let h2 = view.nativeEditorBox.frame.height
+        XCTAssertEqual(h2, h0, accuracy: 0.5, "2 lines should keep default 3-line height")
+        XCTAssertLessThanOrEqual(usedContentHeight(), h2 + 0.5)
+
+        setEditorText("line 1\nline 2\nline 3")
+        let h3 = view.nativeEditorBox.frame.height
+        let used3 = usedContentHeight()
+        XCTAssertEqual(h3, h0, accuracy: 0.5, "3 lines must fit inside the default 3-line height without growing (h0=\(h0), h3=\(h3), used3=\(used3))")
+        XCTAssertLessThanOrEqual(used3, h3 + 0.5, "3 lines must fit without scrolling (used3=\(used3), h3=\(h3))")
+        XCTAssertEqual(view.nativeEditorScroll.contentView.bounds.origin.y, 0, accuracy: 0.5)
+
+        // Trailing newline creating an empty 3rd line must also fit without growing or scrolling.
+        setEditorText("line 1\nline 2\n")
+        XCTAssertEqual(view.nativeEditorBox.frame.height, h0, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(usedContentHeight(), view.nativeEditorBox.frame.height + 0.5)
+
+        setEditorText("line 1\nline 2\nline 3\nline 4")
+        let h4 = view.nativeEditorBox.frame.height
+        let used4 = usedContentHeight()
+        XCTAssertGreaterThan(h4, h3 + 10, "4 lines should auto-grow above 3-line height (h3=\(h3), h4=\(h4))")
+        XCTAssertLessThanOrEqual(used4, h4 + 0.5, "4 lines must fit without scrolling (used4=\(used4), h4=\(h4))")
+        XCTAssertEqual(view.nativeEditorScroll.contentView.bounds.origin.y, 0, accuracy: 0.5)
+
+        setEditorText("line 1\nline 2\nline 3\nline 4\nline 5")
+        let h5 = view.nativeEditorBox.frame.height
+        let used5 = usedContentHeight()
+        XCTAssertGreaterThan(h5, h4 + 10, "5 lines should auto-grow above 4-line height (h4=\(h4), h5=\(h5))")
+        XCTAssertLessThanOrEqual(used5, h5 + 0.5, "5 lines must fit without scrolling (used5=\(used5), h5=\(h5))")
+        XCTAssertEqual(view.nativeEditorScroll.contentView.bounds.origin.y, 0, accuracy: 0.5)
+
+        setEditorText("line 1\nline 2\nline 3\nline 4\nline 5\nline 6")
+        let h6 = view.nativeEditorBox.frame.height
+        let used6 = usedContentHeight()
+        XCTAssertEqual(h6, h5, accuracy: 0.5, "6 lines must stay capped at 5-line height (h5=\(h5), h6=\(h6), used6=\(used6))")
+        XCTAssertGreaterThan(used6, h6 + 1, "6 lines must exceed 5-line viewport and scroll (used6=\(used6), h6=\(h6))")
+
+        // Shrinking back to 3 lines returns to default height with scroll reset to top.
+        setEditorText("line 1\nline 2\nline 3")
+        XCTAssertEqual(view.nativeEditorBox.frame.height, h0, accuracy: 0.5)
+        XCTAssertEqual(view.nativeEditorScroll.contentView.bounds.origin.y, 0, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(view.nativeEditorView.frame.height, view.nativeEditorScroll.contentSize.height + 0.5)
+
+        // Local typing via didChangeText() follows the exact same 3 -> 5 -> scroll rules.
+        setEditorText("")
+        view.nativeEditorView.insertText("a\nb\nc", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertEqual(view.nativeEditorBox.frame.height, h0, accuracy: 0.5)
+        XCTAssertEqual(view.nativeEditorScroll.contentView.bounds.origin.y, 0, accuracy: 0.5)
+
+        view.nativeEditorView.insertText("\nd", replacementRange: NSRange(location: (view.nativeEditorView.string as NSString).length, length: 0))
+        XCTAssertEqual(view.nativeEditorBox.frame.height, h4, accuracy: 0.5)
+        XCTAssertEqual(view.nativeEditorScroll.contentView.bounds.origin.y, 0, accuracy: 0.5)
+
+        view.nativeEditorView.insertText("\ne", replacementRange: NSRange(location: (view.nativeEditorView.string as NSString).length, length: 0))
+        XCTAssertEqual(view.nativeEditorBox.frame.height, h5, accuracy: 0.5)
+        XCTAssertEqual(view.nativeEditorScroll.contentView.bounds.origin.y, 0, accuracy: 0.5)
+
+        view.nativeEditorView.insertText("\nf", replacementRange: NSRange(location: (view.nativeEditorView.string as NSString).length, length: 0))
+        XCTAssertEqual(view.nativeEditorBox.frame.height, h5, accuracy: 0.5)
+        XCTAssertGreaterThan(view.nativeEditorView.frame.height, view.nativeEditorScroll.contentSize.height + 1)
     }
 
     @MainActor
@@ -4764,12 +4872,12 @@ f;{"sf":"s:2","s":1,"ops":[
             return nil
         }
 
-        // Disabled dock composer keeps full 64pt height matching the mic+submit action column.
+        // Disabled dock composer keeps full 3-line height matching the mic+submit action column.
         let disabledBox0 = try XCTUnwrap(find("tsp:k.input", in: view.dockContainer))
         let submitBtn0 = try XCTUnwrap(find("tsp:cterm.composer.submit", in: view.dockContainer))
         let boxRect0 = disabledBox0.convert(disabledBox0.bounds, to: view.dockContainer)
         let submitRect0 = submitBtn0.convert(submitBtn0.bounds, to: view.dockContainer)
-        XCTAssertEqual(boxRect0.height, 64, accuracy: 0.5, "disabled dock composer must preserve 64pt height")
+        XCTAssertEqual(boxRect0.height, view.nativeEditorMinHeight, accuracy: 0.5, "disabled dock composer must preserve 3-line height")
         XCTAssertEqual(boxRect0.maxY, submitRect0.maxY, accuracy: 0.5, "disabled composer bottom aligns with submit button")
 
         // Switching to the second radio option must not change composer height or vertical position.
@@ -4784,7 +4892,7 @@ f;{"sf":"s:2","s":1,"ops":[
         view.layoutSubtreeIfNeeded()
         let disabledBox1 = try XCTUnwrap(find("tsp:k.input", in: view.dockContainer))
         let boxRect1 = disabledBox1.convert(disabledBox1.bounds, to: view.dockContainer)
-        XCTAssertEqual(boxRect1.height, 64, accuracy: 0.5, "composer height must not shrink when changing option")
+        XCTAssertEqual(boxRect1.height, view.nativeEditorMinHeight, accuracy: 0.5, "composer height must not shrink when changing option")
         XCTAssertEqual(boxRect1.minY, boxRect0.minY, accuracy: 0.5, "composer must not shift vertically when changing option")
 
         // Selecting Other… adds an embedded editor child under t.opts/other (and also touch dock to

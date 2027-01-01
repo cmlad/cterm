@@ -215,13 +215,43 @@ final class TspSurfaceView: NSView {
         lastDockSubtreeVersion = 0
         scheduleRender()
     }
+    static let nativeEditorMinLines = 3
+    static let nativeEditorMaxLines = 5
+    static let nativeEditorVerticalInset: CGFloat = 7
+    static let nativeEditorLineSpacing: CGFloat = 3
+
     let nativeEditorBox = FlippedView()
     let nativeEditorScroll = NSScrollView()
     let nativeEditorView: TspEditorTextView = {
         let editor = TspEditorTextView(usingTextLayoutManager: false)
-        editor.frame = NSRect(x: 0, y: 0, width: 400, height: 64)
+        let minH = TspSurfaceView.editorBoxHeight(forLineCount: TspSurfaceView.nativeEditorMinLines, layoutManager: editor.layoutManager)
+        editor.frame = NSRect(x: 0, y: 0, width: 400, height: minH)
         return editor
     }()
+
+    static func editorBoxHeight(forLineCount lines: Int, layoutManager: NSLayoutManager? = nil) -> CGFloat {
+        let n = max(1, lines)
+        let font = TspPalette.unscaledBodyFont(size: 14)
+        let lineHeight: CGFloat
+        if let lm = layoutManager {
+            lineHeight = lm.defaultLineHeight(for: font)
+        } else {
+            lineHeight = ceil(font.ascender - font.descender + font.leading)
+        }
+        return ceil(CGFloat(n) * lineHeight + CGFloat(n - 1) * nativeEditorLineSpacing + nativeEditorVerticalInset * 2)
+    }
+
+    var nativeEditorMinHeight: CGFloat {
+        Self.editorBoxHeight(forLineCount: Self.nativeEditorMinLines, layoutManager: nativeEditorView.layoutManager)
+    }
+
+    var nativeEditorMaxHeight: CGFloat {
+        Self.editorBoxHeight(forLineCount: Self.nativeEditorMaxLines, layoutManager: nativeEditorView.layoutManager)
+    }
+
+    var nativeEditorActionButtonHeight: CGFloat {
+        floor((nativeEditorMinHeight - 4) / 2)
+    }
 
     let nativeEditorPlaceholder = NSTextField(labelWithString: "")
     var nativeEditorHeightConstraint: NSLayoutConstraint?
@@ -1255,10 +1285,11 @@ final class TspSurfaceView: NSView {
             .backgroundColor: TspPalette.editorSelectionBg,
             .foregroundColor: NSColor(srgbRed: 0.96, green: 0.96, blue: 0.96, alpha: 1),
         ]
-        nativeEditorView.textContainerInset = NSSize(width: 8, height: 7)
+        let minHeight = nativeEditorMinHeight
+        nativeEditorView.textContainerInset = NSSize(width: 8, height: Self.nativeEditorVerticalInset)
         nativeEditorView.isVerticallyResizable = true
         nativeEditorView.isHorizontallyResizable = false
-        nativeEditorView.minSize = NSSize(width: 0, height: 64)
+        nativeEditorView.minSize = NSSize(width: 0, height: minHeight)
         nativeEditorView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         nativeEditorView.autoresizingMask = [.width]
         nativeEditorView.textContainer?.lineFragmentPadding = 0
@@ -1347,6 +1378,7 @@ final class TspSurfaceView: NSView {
             let savedOrigin = self.mainScrollView.contentView.bounds.origin
             if self.updateNativeEditorHeightAndPlaceholder() {
                 self.layoutSubtreeIfNeeded()
+                self.normalizeNativeEditorScrollAndFrame()
                 if wasNearBottom {
                     self.scrollMainToBottom()
                 } else {
@@ -1401,7 +1433,7 @@ final class TspSurfaceView: NSView {
         nativeEditorBox.addSubview(nativeEditorScroll)
         nativeEditorBox.addSubview(nativeEditorPlaceholder)
 
-        let heightConstraint = nativeEditorBox.heightAnchor.constraint(equalToConstant: 64)
+        let heightConstraint = nativeEditorBox.heightAnchor.constraint(equalToConstant: minHeight)
         nativeEditorHeightConstraint = heightConstraint
 
         NSLayoutConstraint.activate([
@@ -1416,6 +1448,18 @@ final class TspSurfaceView: NSView {
         ])
     }
 
+    private func measuredNativeEditorContentHeight() -> CGFloat? {
+        guard !nativeEditorView.string.isEmpty,
+              let lm = nativeEditorView.layoutManager,
+              let tc = nativeEditorView.textContainer,
+              nativeEditorView.bounds.width >= 40,
+              tc.containerSize.width >= 40 else {
+            return nil
+        }
+        lm.ensureLayout(for: tc)
+        return ceil(lm.usedRect(for: tc).height + nativeEditorView.textContainerInset.height * 2)
+    }
+
     func normalizeNativeEditorScrollAndFrame() {
         if nativeEditorScroll.automaticallyAdjustsContentInsets {
             nativeEditorScroll.automaticallyAdjustsContentInsets = false
@@ -1427,11 +1471,18 @@ final class TspSurfaceView: NSView {
         let contentSize = nativeEditorScroll.contentSize
         if contentSize.width > 1 {
             var frame = nativeEditorView.frame
-            let targetHeight = max(contentSize.height, frame.size.height)
-            if frame.origin != .zero || abs(frame.size.width - contentSize.width) > 0.5 || abs(frame.size.height - targetHeight) > 0.5 {
+            let contentHeight: CGFloat
+            if nativeEditorView.string.isEmpty {
+                contentHeight = contentSize.height
+            } else if let measured = measuredNativeEditorContentHeight() {
+                contentHeight = max(contentSize.height, measured)
+            } else {
+                contentHeight = max(contentSize.height, frame.size.height)
+            }
+            if frame.origin != .zero || abs(frame.size.width - contentSize.width) > 0.5 || abs(frame.size.height - contentHeight) > 0.5 {
                 frame.origin = .zero
                 frame.size.width = contentSize.width
-                frame.size.height = targetHeight
+                frame.size.height = contentHeight
                 nativeEditorView.frame = frame
             }
         }
@@ -1447,24 +1498,21 @@ final class TspSurfaceView: NSView {
     @discardableResult
     func updateNativeEditorHeightAndPlaceholder() -> Bool {
         normalizeNativeEditorScrollAndFrame()
+        let minHeight = nativeEditorMinHeight
+        let maxHeight = nativeEditorMaxHeight
         let isEmpty = nativeEditorView.string.isEmpty
         nativeEditorPlaceholder.isHidden = !isEmpty || nativeEditorView.hasMarkedText() || !nativeEditorView.ghostText.isEmpty
         if isEmpty {
-            if nativeEditorHeightConstraint?.constant != 64 {
-                nativeEditorHeightConstraint?.constant = 64
+            if nativeEditorHeightConstraint?.constant != minHeight {
+                nativeEditorHeightConstraint?.constant = minHeight
                 return true
             }
             return false
         }
-        guard let lm = nativeEditorView.layoutManager,
-              let tc = nativeEditorView.textContainer,
-              nativeEditorView.bounds.width >= 40,
-              tc.containerSize.width >= 40 else {
+        guard let usedHeight = measuredNativeEditorContentHeight() else {
             return false
         }
-        lm.ensureLayout(for: tc)
-        let usedHeight = lm.usedRect(for: tc).height + nativeEditorView.textContainerInset.height * 2
-        let clamped = max(64, min(176, ceil(usedHeight)))
+        let clamped = max(minHeight, min(maxHeight, usedHeight))
         if nativeEditorHeightConstraint?.constant != clamped {
             nativeEditorHeightConstraint?.constant = clamped
             return true

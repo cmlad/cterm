@@ -1144,7 +1144,7 @@ extension TspSurfaceView {
         box.addSubview(iconView)
         NSLayoutConstraint.activate([
             box.widthAnchor.constraint(equalToConstant: 36),
-            box.heightAnchor.constraint(equalToConstant: 30),
+            box.heightAnchor.constraint(equalToConstant: nativeEditorActionButtonHeight),
             iconView.centerXAnchor.constraint(equalTo: box.centerXAnchor),
             iconView.centerYAnchor.constraint(equalTo: box.centerYAnchor),
         ])
@@ -1315,7 +1315,7 @@ extension TspSurfaceView {
         return pill
     }
 
-    /// Stacks the microphone button (top) and submit button (bottom) to match the 64pt composer height.
+    /// Stacks the microphone button (top) and submit button (bottom) to match the 3-line composer height.
     private func buildComposerActionColumn(micButton: NSView) -> NSView {
         let col = NSStackView()
         col.translatesAutoresizingMaskIntoConstraints = false
@@ -1347,7 +1347,7 @@ extension TspSurfaceView {
         submitBox.addSubview(sendIcon)
         NSLayoutConstraint.activate([
             submitBox.widthAnchor.constraint(equalToConstant: 36),
-            submitBox.heightAnchor.constraint(equalToConstant: 30),
+            submitBox.heightAnchor.constraint(equalToConstant: nativeEditorActionButtonHeight),
             sendIcon.centerXAnchor.constraint(equalTo: submitBox.centerXAnchor),
             sendIcon.centerYAnchor.constraint(equalTo: submitBox.centerYAnchor),
         ])
@@ -1373,7 +1373,7 @@ extension TspSurfaceView {
         box.addSubview(iconView)
         NSLayoutConstraint.activate([
             box.widthAnchor.constraint(equalToConstant: 36),
-            box.heightAnchor.constraint(equalToConstant: 30),
+            box.heightAnchor.constraint(equalToConstant: nativeEditorActionButtonHeight),
             iconView.centerXAnchor.constraint(equalTo: box.centerXAnchor),
             iconView.centerYAnchor.constraint(equalTo: box.centerYAnchor),
         ])
@@ -4255,7 +4255,7 @@ extension TspSurfaceView {
             row.addArrangedSubview(escHint)
             box.addSubview(row)
             NSLayoutConstraint.activate([
-                box.heightAnchor.constraint(equalToConstant: 64),
+                box.heightAnchor.constraint(equalToConstant: nativeEditorMinHeight),
                 row.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
                 row.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
                 row.centerYAnchor.constraint(equalTo: box.centerYAnchor),
@@ -4406,7 +4406,7 @@ extension TspSurfaceView {
                 label.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -8),
                 label.topAnchor.constraint(equalTo: box.topAnchor, constant: 7),
                 label.bottomAnchor.constraint(lessThanOrEqualTo: box.bottomAnchor, constant: -7),
-                box.heightAnchor.constraint(equalToConstant: 64),
+                box.heightAnchor.constraint(equalToConstant: nativeEditorMinHeight),
             ])
             if isFocused {
                 focusedEditorView = box
@@ -4422,7 +4422,7 @@ extension TspSurfaceView {
                 label.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -8),
                 label.topAnchor.constraint(equalTo: box.topAnchor, constant: 7),
                 label.bottomAnchor.constraint(lessThanOrEqualTo: box.bottomAnchor, constant: -7),
-                box.heightAnchor.constraint(equalToConstant: 64),
+                box.heightAnchor.constraint(equalToConstant: nativeEditorMinHeight),
             ])
             if isFocused {
                 focusedEditorView = box
