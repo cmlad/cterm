@@ -336,15 +336,22 @@ final class TspFlowView: NSView {
         var measuredHeight: CGFloat = 0
     }
 
+    enum VerticalAlignment {
+        case top
+        case center
+    }
+
     let hSpacing: CGFloat
     let vSpacing: CGFloat
+    let verticalAlignment: VerticalAlignment
     private var items: [Item] = []
     private var lastLayoutWidth: CGFloat = 0
     private var computedHeight: CGFloat = 0
 
-    init(hSpacing: CGFloat = 10, vSpacing: CGFloat = 4) {
+    init(hSpacing: CGFloat = 10, vSpacing: CGFloat = 4, verticalAlignment: VerticalAlignment = .center) {
         self.hSpacing = hSpacing
         self.vSpacing = vSpacing
+        self.verticalAlignment = verticalAlignment
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         setContentHuggingPriority(.required, for: .vertical)
@@ -425,7 +432,11 @@ final class TspFlowView: NSView {
             guard !line.isEmpty else { return }
             if applyFrames {
                 for entry in line {
-                    let iy = y + floor((lineHeight - entry.height) / 2)
+                    let iy: CGFloat
+                    switch verticalAlignment {
+                    case .top: iy = y
+                    case .center: iy = y + floor((lineHeight - entry.height) / 2)
+                    }
                     entry.view.frame = NSRect(x: entry.x, y: iy, width: entry.width, height: entry.height)
                     entry.view.layoutSubtreeIfNeeded()
                 }

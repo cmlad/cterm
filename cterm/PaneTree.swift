@@ -805,7 +805,6 @@ final class PaneTree<Leaf: NSView> {
         let searchBar: SearchBarView
         let progressBar: ProgressBarView
         let scroller: PaneScrollerView
-        let dictationHud: RawDictationHudView
         private(set) var tspOverlay: NSView?
         private let searchBarTrailingConstraint: NSLayoutConstraint
         private var currentAttentionState: AgentAttentionState?
@@ -913,11 +912,6 @@ final class PaneTree<Leaf: NSView> {
             search.isHidden = true
             container.addSubview(search)
 
-            let hud = RawDictationHudView()
-            hud.translatesAutoresizingMaskIntoConstraints = false
-            hud.isHidden = true
-            container.addSubview(hud)
-
             let searchTrailing = search.trailingAnchor.constraint(
                 equalTo: container.trailingAnchor,
                 constant: -8
@@ -954,10 +948,6 @@ final class PaneTree<Leaf: NSView> {
                 searchTrailing,
                 search.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
                 search.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 8),
-                hud.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
-                hud.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -10),
-                hud.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 10),
-                hud.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
             ])
             dimmingView = overlay
             maximizedBadge = badge
@@ -966,7 +956,6 @@ final class PaneTree<Leaf: NSView> {
             searchBar = search
             progressBar = progress
             scroller = scrollerView
-            dictationHud = hud
             searchBarTrailingConstraint = searchTrailing
             super.init(viewController: controller)
             searchBar.onVisibilityChanged = { [weak self] in
@@ -1748,14 +1737,6 @@ final class PaneTree<Leaf: NSView> {
         leafNode(for: leaf)?.searchBar
     }
 
-    func dictationHud(for leaf: Leaf) -> RawDictationHudView? {
-        leafNode(for: leaf)?.dictationHud
-    }
-
-    func setDictationState(_ state: TspDictationUiState, for leaf: Leaf) {
-        leafNode(for: leaf)?.dictationHud.update(state: state)
-    }
-
     func installTspOverlay(_ overlay: NSView, for leaf: Leaf) {
         leafNode(for: leaf)?.installTspOverlay(overlay)
     }
@@ -1824,243 +1805,4 @@ final class PaneTree<Leaf: NSView> {
     }
 }
 
-/// Compact bottom-right dictation HUD pill for raw terminal panes (shells, vim, claude, SSH).
-@MainActor
-final class RawDictationHudView: NSView {
-    var onStop: (() -> Void)?
-    var onCancel: (() -> Void)?
 
-    private let outerStack = NSStackView()
-    private let headerRow = NSStackView()
-    private let waveView = TspDictationWaveView()
-    private let clockLabel = NSTextField(labelWithString: "0:00")
-    private let statusLabel = NSTextField(labelWithString: "")
-    private let stopButton = NSButton(title: "Stop", target: nil, action: nil)
-    private let cancelButton = NSButton(title: "×", target: nil, action: nil)
-    private let previewLabel = NSTextField(wrappingLabelWithString: "")
-
-    private var currentState: TspDictationUiState = .idle
-    private var clockTimer: Timer?
-    private var lastDownloadPercent: Int?
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        identifier = NSUserInterfaceItemIdentifier("pane.dictation.hud")
-        wantsLayer = true
-        layer?.backgroundColor = NSColor(srgbRed: 0x1E / 255.0, green: 0x1E / 255.0, blue: 0x1E / 255.0, alpha: 0.94).cgColor
-        layer?.borderColor = NSColor(srgbRed: 0x4A / 255.0, green: 0x4A / 255.0, blue: 0x4A / 255.0, alpha: 1.0).cgColor
-        layer?.borderWidth = 1
-        layer?.cornerRadius = 8
-        layer?.zPosition = 2
-
-        outerStack.translatesAutoresizingMaskIntoConstraints = false
-        outerStack.orientation = .vertical
-        outerStack.alignment = .leading
-        outerStack.spacing = 5
-        outerStack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 8)
-        addSubview(outerStack)
-        NSLayoutConstraint.activate([
-            outerStack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            outerStack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            outerStack.topAnchor.constraint(equalTo: topAnchor),
-            outerStack.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-
-        headerRow.translatesAutoresizingMaskIntoConstraints = false
-        headerRow.orientation = .horizontal
-        headerRow.alignment = .centerY
-        headerRow.spacing = 7
-
-        waveView.translatesAutoresizingMaskIntoConstraints = false
-        waveView.tintColor = TspPalette.error
-        waveView.setContentHuggingPriority(.required, for: .horizontal)
-        waveView.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        clockLabel.translatesAutoresizingMaskIntoConstraints = false
-        clockLabel.font = TspPalette.digitFont(size: 11.5, weight: .medium)
-        clockLabel.textColor = TspPalette.error
-        clockLabel.setContentHuggingPriority(.required, for: .horizontal)
-        clockLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        statusLabel.textColor = NSColor(srgbRed: 0xD4 / 255.0, green: 0xD4 / 255.0, blue: 0xD4 / 255.0, alpha: 1.0)
-        statusLabel.lineBreakMode = .byTruncatingTail
-        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        stopButton.translatesAutoresizingMaskIntoConstraints = false
-        stopButton.bezelStyle = .inline
-        stopButton.isBordered = false
-        stopButton.wantsLayer = true
-        stopButton.layer?.backgroundColor = TspPalette.error.withAlphaComponent(0.18).cgColor
-        stopButton.layer?.cornerRadius = 4
-        stopButton.attributedTitle = NSAttributedString(string: " Stop ", attributes: [
-            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
-            .foregroundColor: TspPalette.error,
-        ])
-        stopButton.target = self
-        stopButton.action = #selector(stopClicked)
-        stopButton.setContentHuggingPriority(.required, for: .horizontal)
-        stopButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        cancelButton.translatesAutoresizingMaskIntoConstraints = false
-        cancelButton.bezelStyle = .inline
-        cancelButton.isBordered = false
-        cancelButton.attributedTitle = NSAttributedString(string: "×", attributes: [
-            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: NSColor(srgbRed: 0x9E / 255.0, green: 0x9E / 255.0, blue: 0x9E / 255.0, alpha: 1.0),
-        ])
-        cancelButton.toolTip = "Cancel dictation (Esc)"
-        cancelButton.target = self
-        cancelButton.action = #selector(cancelClicked)
-        cancelButton.setContentHuggingPriority(.required, for: .horizontal)
-        cancelButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        headerRow.addArrangedSubview(waveView)
-        headerRow.addArrangedSubview(clockLabel)
-        headerRow.addArrangedSubview(statusLabel)
-        headerRow.addArrangedSubview(stopButton)
-        headerRow.addArrangedSubview(cancelButton)
-
-        previewLabel.translatesAutoresizingMaskIntoConstraints = false
-        previewLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
-        previewLabel.textColor = NSColor(srgbRed: 0xEE / 255.0, green: 0xEE / 255.0, blue: 0xEE / 255.0, alpha: 1.0)
-        previewLabel.maximumNumberOfLines = 2
-        previewLabel.usesSingleLineMode = false
-        previewLabel.lineBreakMode = .byWordWrapping
-        previewLabel.cell?.wraps = true
-        previewLabel.cell?.truncatesLastVisibleLine = true
-        previewLabel.preferredMaxLayoutWidth = 380
-        previewLabel.isHidden = true
-        previewLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        outerStack.addArrangedSubview(headerRow)
-        outerStack.addArrangedSubview(previewLabel)
-
-        NSLayoutConstraint.activate([
-            stopButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 18),
-            cancelButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 16),
-            cancelButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 18),
-            previewLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 400),
-        ])
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
-
-    isolated deinit {
-        clockTimer?.invalidate()
-    }
-
-    override func removeFromSuperview() {
-        stopClockTimer()
-        super.removeFromSuperview()
-    }
-
-    @objc private func stopClicked() {
-        onStop?()
-    }
-
-    @objc private func cancelClicked() {
-        onCancel?()
-    }
-
-    func update(state: TspDictationUiState) {
-        currentState = state
-        switch state {
-        case .idle:
-            lastDownloadPercent = nil
-            isHidden = true
-            stopClockTimer()
-            previewLabel.stringValue = ""
-            previewLabel.isHidden = true
-
-        case .downloading(let progress):
-            let pct = Int((max(0, min(1, progress)) * 100).rounded())
-            if !isHidden, lastDownloadPercent == pct, !statusLabel.isHidden {
-                return
-            }
-            lastDownloadPercent = pct
-            if isHidden { isHidden = false }
-            stopClockTimer()
-            if !waveView.isHidden { waveView.isHidden = true }
-            if !clockLabel.isHidden { clockLabel.isHidden = true }
-            statusLabel.textColor = NSColor(srgbRed: 0xD4 / 255.0, green: 0xD4 / 255.0, blue: 0xD4 / 255.0, alpha: 1.0)
-            statusLabel.stringValue = "Downloading \(pct)%"
-            if statusLabel.isHidden { statusLabel.isHidden = false }
-            if !stopButton.isHidden { stopButton.isHidden = true }
-            if cancelButton.isHidden { cancelButton.isHidden = false }
-            if !previewLabel.stringValue.isEmpty { previewLabel.stringValue = "" }
-            if !previewLabel.isHidden { previewLabel.isHidden = true }
-
-        case .starting:
-            lastDownloadPercent = nil
-            isHidden = true
-            stopClockTimer()
-
-        case .recording(let level, let startedAt, let preview):
-            lastDownloadPercent = nil
-            if isHidden { isHidden = false }
-            if waveView.isHidden { waveView.isHidden = false }
-            waveView.level = level
-            if clockLabel.isHidden { clockLabel.isHidden = false }
-            updateClock(startedAtUptime: startedAt)
-            if !statusLabel.isHidden { statusLabel.isHidden = true }
-            if stopButton.isHidden { stopButton.isHidden = false }
-            if cancelButton.isHidden { cancelButton.isHidden = false }
-            let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                if !previewLabel.stringValue.isEmpty { previewLabel.stringValue = "" }
-                if !previewLabel.isHidden { previewLabel.isHidden = true }
-            } else {
-                if previewLabel.stringValue != trimmed { previewLabel.stringValue = trimmed }
-                if previewLabel.isHidden { previewLabel.isHidden = false }
-            }
-            startClockTimerIfNeeded()
-
-        case .finalizing:
-            lastDownloadPercent = nil
-            stopClockTimer()
-            waveView.level = 0
-
-        case .error(let message):
-            lastDownloadPercent = nil
-            isHidden = false
-            stopClockTimer()
-            waveView.isHidden = true
-            clockLabel.isHidden = true
-            statusLabel.textColor = TspPalette.error
-            statusLabel.stringValue = message
-            statusLabel.isHidden = false
-            stopButton.isHidden = true
-            cancelButton.isHidden = true
-            previewLabel.stringValue = ""
-            previewLabel.isHidden = true
-        }
-    }
-
-    private func updateClock(startedAtUptime: TimeInterval) {
-        let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - startedAtUptime) * 1000.0)
-        let formatted = TspTextFormatter.formatDuration(elapsedMs, clock: true)
-        if clockLabel.stringValue != formatted {
-            clockLabel.stringValue = formatted
-        }
-    }
-
-    private func startClockTimerIfNeeded() {
-        guard clockTimer == nil else { return }
-        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, case .recording(_, let startedAt, _) = self.currentState else { return }
-                self.updateClock(startedAtUptime: startedAt)
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        clockTimer = timer
-    }
-
-    private func stopClockTimer() {
-        clockTimer?.invalidate()
-        clockTimer = nil
-    }
-}

@@ -4872,13 +4872,12 @@ f;{"sf":"s:2","s":1,"ops":[
             return nil
         }
 
-        // Disabled dock composer keeps full 3-line height matching the mic+submit action column.
+        // Disabled dock composer keeps full 3-line height and mounts no mic or submit buttons.
         let disabledBox0 = try XCTUnwrap(find("tsp:k.input", in: view.dockContainer))
-        let submitBtn0 = try XCTUnwrap(find("tsp:cterm.composer.submit", in: view.dockContainer))
+        XCTAssertNil(find("tsp:cterm.composer.submit", in: view.dockContainer))
+        XCTAssertNil(find("tsp:k.mic", in: view.dockContainer))
         let boxRect0 = disabledBox0.convert(disabledBox0.bounds, to: view.dockContainer)
-        let submitRect0 = submitBtn0.convert(submitBtn0.bounds, to: view.dockContainer)
         XCTAssertEqual(boxRect0.height, view.nativeEditorMinHeight, accuracy: 0.5, "disabled dock composer must preserve 3-line height")
-        XCTAssertEqual(boxRect0.maxY, submitRect0.maxY, accuracy: 0.5, "disabled composer bottom aligns with submit button")
 
         // Switching to the second radio option must not change composer height or vertical position.
         session.handleApcPayload(Data(#"""

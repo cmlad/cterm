@@ -94,20 +94,9 @@ final class TspEditorTextView: NSTextView {
     var onEdit: ((_ sf: String, _ id: String, _ from: Int, _ to: Int, _ text: String, _ cursor: Int, _ len: Int) -> Void)?
     var onUndo: ((_ sf: String, _ id: String) -> Void)?
     var onHold: ((_ sf: String, _ id: String, _ key: String, _ on: Bool) -> Void)?
-    var nativeSpaceHoldEnabled: Bool = false {
-        didSet {
-            if !nativeSpaceHoldEnabled, activeHold?.isNativeSpace == true {
-                releaseActiveHold()
-            }
-        }
-    }
-    var onNativeSpaceHoldStart: ((_ surfaceId: String, _ nodeId: String) -> UInt64?)?
-    var onNativeSpaceHoldEnd: ((_ token: UInt64) -> Void)?
-    var onSettleDictationBeforeSubmit: (() -> Void)?
-    var onDictationAnchorInvalidated: ((_ sessionID: UInt64) -> Void)?
     var holdKeys: [String] = [] {
         didSet {
-            if let held = activeHold, !held.isNativeSpace, !holdKeys.contains(held.keyName) {
+            if let held = activeHold, !holdKeys.contains(held.keyName) {
                 releaseActiveHold()
             }
         }
@@ -169,23 +158,10 @@ final class TspEditorTextView: NSTextView {
         let surfaceId: String
         let nodeId: String
         let keyName: String
-        let isNativeSpace: Bool
-        var nativeHoldToken: UInt64?
         var timer: DispatchWorkItem?
         var insertedRange: NSRange?
     }
     private var activeHold: ActiveHold?
-    private struct DictationAnchor {
-        let sessionID: UInt64
-        var startUtf16: Int
-        var partialLen: Int
-        var hasCommittedSegment: Bool
-        /// Original selected text replaced by the first provisional partial (restored on Cancel or empty final).
-        var replacedSelectionText: String?
-    }
-    private var dictationAnchor: DictationAnchor?
-    private var isApplyingDictationEdit = false
-    var hasActiveDictationAnchor: Bool { dictationAnchor != nil }
     /// True while `TspSurfaceView` transiently detaches and re-mounts the native editor box during a dock rebuild.
     var isReparenting = false
 
@@ -244,10 +220,6 @@ final class TspEditorTextView: NSTextView {
         activeHold = nil
         if let timer = held.timer {
             timer.cancel()
-        } else if held.isNativeSpace {
-            if let token = held.nativeHoldToken {
-                onNativeSpaceHoldEnd?(token)
-            }
         } else {
             let sf = held.surfaceId
             let id = held.nodeId
@@ -258,200 +230,8 @@ final class TspEditorTextView: NSTextView {
         }
     }
 
-    private static func normalizeDictationText(_ raw: String) -> String {
-        raw.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
-    }
-
-    private func needsLeadingSpace(at utf16Index: Int) -> Bool {
-        guard utf16Index > 0 else { return false }
-        let ns = string as NSString
-        guard utf16Index <= ns.length else { return false }
-        let prev = ns.character(at: utf16Index - 1)
-        if let scalar = UnicodeScalar(prev), CharacterSet.whitespacesAndNewlines.contains(scalar) {
-            return false
-        }
-        return true
-    }
-
-    private func invalidateDictationAnchorAndNotify() {
-        guard let anchor = dictationAnchor else { return }
-        dictationAnchor = nil
-        onDictationAnchorInvalidated?(anchor.sessionID)
-    }
-
-    func applyDictationPartial(sessionID: UInt64, text: String) {
-        applyDictationReplacement(sessionID: sessionID, text: text, isFinal: false)
-    }
-
-    func commitDictationFinal(sessionID: UInt64, text: String) {
-        applyDictationReplacement(sessionID: sessionID, text: text, isFinal: true)
-    }
-
-    private func applyDictationReplacement(sessionID: UInt64, text: String, isFinal: Bool) {
-        let normalized = Self.normalizeDictationText(text)
-        let ns = string as NSString
-        let nsLen = ns.length
-
-        var anchor: DictationAnchor
-        if let existing = dictationAnchor, existing.sessionID == sessionID {
-            anchor = existing
-        } else {
-            guard !normalized.isEmpty else { return }
-            let sel = selectedRange()
-            let start = max(0, min(nsLen, sel.location))
-            let len = max(0, min(nsLen - start, sel.length))
-            let savedSelection = (!isFinal && len > 0) ? ns.substring(with: NSRange(location: start, length: len)) : nil
-            anchor = DictationAnchor(
-                sessionID: sessionID,
-                startUtf16: start,
-                partialLen: len,
-                hasCommittedSegment: false,
-                replacedSelectionText: savedSelection
-            )
-        }
-
-        let start = max(0, min(nsLen, anchor.startUtf16))
-        let replaceLen = max(0, min(nsLen - start, anchor.partialLen))
-        let range = NSRange(location: start, length: replaceLen)
-
-        if normalized.isEmpty {
-            guard replaceLen > 0 || anchor.replacedSelectionText != nil else {
-                if isFinal {
-                    anchor.partialLen = 0
-                    dictationAnchor = anchor
-                }
-                return
-            }
-            let restore = anchor.replacedSelectionText ?? ""
-            let restoreLen = (restore as NSString).length
-            isApplyingDictationEdit = true
-            defer { isApplyingDictationEdit = false }
-            if shouldChangeText(in: range, replacementString: restore) {
-                replaceDictationText(in: range, with: restore)
-                if anchor.replacedSelectionText != nil {
-                    setSelectedRange(NSRange(location: start, length: restoreLen))
-                    didChangeText()
-                    dictationAnchor = nil
-                } else {
-                    setSelectedRange(NSRange(location: start, length: 0))
-                    didChangeText()
-                    anchor.startUtf16 = start
-                    anchor.partialLen = 0
-                    dictationAnchor = anchor
-                }
-            }
-            return
-        }
-
-        let prefix = needsLeadingSpace(at: start) ? " " : ""
-        let inserted = prefix + normalized
-        let insertedLen = (inserted as NSString).length
-
-        isApplyingDictationEdit = true
-        defer { isApplyingDictationEdit = false }
-        if shouldChangeText(in: range, replacementString: inserted) {
-            replaceDictationText(in: range, with: inserted)
-            let newEnd = start + insertedLen
-            let caretRange = NSRange(location: newEnd, length: 0)
-            setSelectedRange(caretRange)
-            didChangeText()
-            scrollRangeToVisible(caretRange)
-            if isFinal {
-                anchor.startUtf16 = newEnd
-                anchor.partialLen = 0
-                anchor.hasCommittedSegment = true
-                anchor.replacedSelectionText = nil
-            } else {
-                anchor.startUtf16 = start
-                anchor.partialLen = insertedLen
-            }
-            dictationAnchor = anchor
-        }
-    }
-
-    func settleDictationAnchor(discardPartial: Bool) {
-        guard let anchor = dictationAnchor else { return }
-        dictationAnchor = nil
-        guard discardPartial, (anchor.partialLen > 0 || anchor.replacedSelectionText != nil) else { return }
-        let nsLen = (string as NSString).length
-        let start = max(0, min(nsLen, anchor.startUtf16))
-        let len = max(0, min(nsLen - start, anchor.partialLen))
-        let restore = anchor.replacedSelectionText ?? ""
-        guard len > 0 || !restore.isEmpty else { return }
-        let range = NSRange(location: start, length: len)
-        isApplyingDictationEdit = true
-        defer { isApplyingDictationEdit = false }
-        if shouldChangeText(in: range, replacementString: restore) {
-            replaceDictationText(in: range, with: restore)
-            if anchor.replacedSelectionText != nil {
-                setSelectedRange(NSRange(location: start, length: (restore as NSString).length))
-            } else {
-                setSelectedRange(NSRange(location: start, length: 0))
-            }
-            didChangeText()
-        }
-    }
-
-    private func replaceDictationText(in range: NSRange, with text: String) {
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: TspPalette.unscaledBodyFont(size: 14),
-            .foregroundColor: TspPalette.fg,
-            .paragraphStyle: TspPalette.bodyParagraphStyle(lineSpacing: 3),
-        ]
-        textStorage?.replaceCharacters(in: range, with: NSAttributedString(string: text, attributes: attrs))
-        typingAttributes = attrs
-    }
-
-    /// Submits the composer as if the user pressed Return (settling active dictation and waiting for edit acks).
-    func submitFromButton() {
-        if let held = activeHold, held.isNativeSpace {
-            held.timer?.cancel()
-            activeHold = nil
-        } else {
-            releaseActiveHold()
-        }
-        settleDictationAnchor(discardPartial: false)
-        onSettleDictationBeforeSubmit?()
-        let event = NSEvent.keyEvent(
-            with: .keyDown,
-            location: .zero,
-            modifierFlags: [],
-            timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: window?.windowNumber ?? 0,
-            context: nil,
-            characters: "\r",
-            charactersIgnoringModifiers: "\r",
-            isARepeat: false,
-            keyCode: 36
-        )
-        whenEditsAcknowledged { [weak self] in
-            guard let self else { return }
-            if self.allowBareExitCommand,
-               self.hasCaretAnchoredOverlay?() != true,
-               self.string.trimmingCharacters(in: .whitespacesAndNewlines) == "exit",
-               let sf = self.activeSurfaceId,
-               let id = self.activeNodeId {
-                let beforeLen = (self.string as NSString).length
-                self.onEdit?(sf, id, 0, beforeLen, "/exit", 5, beforeLen)
-            }
-            if self.hasCaretAnchoredOverlay?() != true,
-               !self.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                self.onSubmit?()
-            }
-            if let event {
-                self.forwardKey(event)
-            }
-        }
-    }
-
-    func clearDictationAnchor(sessionID: UInt64?, discardPartial: Bool) {
-        if let sessionID, dictationAnchor?.sessionID != sessionID { return }
-        settleDictationAnchor(discardPartial: discardPartial)
-    }
-
     func resetForNewSurface() {
         releaseActiveHold()
-        invalidateDictationAnchorAndNotify()
         isSyncingFromProgram = true
         defer { isSyncingFromProgram = false }
         activeSurfaceId = nil
@@ -486,7 +266,6 @@ final class TspEditorTextView: NSTextView {
     /// the reloaded dock editor mounts.
     func prepareForSurfaceReload(sameSurface: Bool) {
         releaseActiveHold()
-        invalidateDictationAnchorAndNotify()
         isSyncingFromProgram = true
         defer { isSyncingFromProgram = false }
         preservedReloadDraft = PreservedReloadDraft(sameSurface: sameSurface)
@@ -667,10 +446,6 @@ final class TspEditorTextView: NSTextView {
 
         if !textChanged && !cursorChanged && !localDecorChanged && !localGhostChanged {
             return
-        }
-
-        if nodeChanged || programClearedEditor || textChanged {
-            invalidateDictationAnchorAndNotify()
         }
 
         isSyncingFromProgram = true
@@ -978,9 +753,6 @@ final class TspEditorTextView: NSTextView {
         }
         guard !isSyncingFromProgram else {
             return true
-        }
-        if !isApplyingLocalEdit && !isApplyingDictationEdit && dictationAnchor != nil {
-            invalidateDictationAnchorAndNotify()
         }
         // Never allow attributed-only (`replacementString == nil`) local mutations to desync
         // `nativeEditorView` from `omp`'s authoritative buffer without emitting `ev:edit`.
@@ -1336,12 +1108,6 @@ final class TspEditorTextView: NSTextView {
         affinity: NSSelectionAffinity,
         stillSelecting stillSelectingFlag: Bool
     ) {
-        if !isSyncingFromProgram && !isApplyingLocalEdit && !isApplyingDictationEdit && dictationAnchor != nil {
-            let prev = selectedRange()
-            if prev != charRange {
-                invalidateDictationAnchorAndNotify()
-            }
-        }
         if charRange.length == 0 {
             selectionAnchor = nil
         } else if let existing = selectionAnchor,
@@ -1623,14 +1389,7 @@ final class TspEditorTextView: NSTextView {
         if mods.isEmpty && (event.keyCode == 0x24 || event.keyCode == 0x4C) {
             let overlayOpen = (hasCaretAnchoredOverlay?() == true)
             if !overlayOpen {
-                if let held = activeHold, held.isNativeSpace {
-                    held.timer?.cancel()
-                    activeHold = nil
-                } else {
-                    releaseActiveHold()
-                }
-                settleDictationAnchor(discardPartial: false)
-                onSettleDictationBeforeSubmit?()
+                releaseActiveHold()
             }
             // Submit (or accept autocomplete) only once omp holds every typed character.
             whenEditsAcknowledged { [weak self] in
@@ -1639,14 +1398,7 @@ final class TspEditorTextView: NSTextView {
                     return
                 }
                 if overlayOpen {
-                    if let held = activeHold, held.isNativeSpace {
-                        held.timer?.cancel()
-                        activeHold = nil
-                    } else {
-                        releaseActiveHold()
-                    }
-                    settleDictationAnchor(discardPartial: false)
-                    onSettleDictationBeforeSubmit?()
+                    releaseActiveHold()
                 }
                 if allowBareExitCommand,
                    hasCaretAnchoredOverlay?() != true,
@@ -1673,47 +1425,6 @@ final class TspEditorTextView: NSTextView {
                 return
             }
             releaseActiveHold()
-        } else if !event.isARepeat,
-                  !hasMarkedText(),
-                  nativeSpaceHoldEnabled,
-                  event.charactersIgnoringModifiers == ",",
-                  mods.isEmpty,
-                  selectedRange().length == 0,
-                  let sf = activeSurfaceId,
-                  let id = activeNodeId {
-            startedHoldPreLen = (string as NSString).length
-            startedHoldPreSel = selectedRange()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, var current = self.activeHold, current.timer != nil else { return }
-                current.timer = nil
-                let rangeToDelete = current.insertedRange
-                current.insertedRange = nil
-                self.activeHold = current
-                if let r = rangeToDelete,
-                   self.selectedRange() == NSRange(location: NSMaxRange(r), length: 0),
-                   NSMaxRange(r) <= (self.string as NSString).length,
-                   self.shouldChangeText(in: r, replacementString: "") {
-                    self.replaceCharacters(in: r, with: "")
-                    self.didChangeText()
-                }
-                let holdSf = current.surfaceId
-                let holdId = current.nodeId
-                current.nativeHoldToken = self.onNativeSpaceHoldStart?(holdSf, holdId)
-                if self.activeHold?.keyCode == current.keyCode, self.activeHold?.isNativeSpace == true {
-                    self.activeHold = current
-                }
-            }
-            activeHold = ActiveHold(
-                keyCode: event.keyCode,
-                surfaceId: sf,
-                nodeId: id,
-                keyName: ",",
-                isNativeSpace: true,
-                nativeHoldToken: nil,
-                timer: work,
-                insertedRange: nil
-            )
-            DispatchQueue.main.asyncAfter(deadline: .now() + holdDurationSeconds, execute: work)
         } else if !event.isARepeat,
                   !hasMarkedText(),
                   let sf = activeSurfaceId,
@@ -1746,8 +1457,6 @@ final class TspEditorTextView: NSTextView {
                 surfaceId: sf,
                 nodeId: id,
                 keyName: matchedName,
-                isNativeSpace: false,
-                nativeHoldToken: nil,
                 timer: work,
                 insertedRange: nil
             )

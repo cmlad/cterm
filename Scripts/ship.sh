@@ -254,7 +254,7 @@ sync_stage() {
 sync_stage
 stage_secs=$((SECONDS - stage_start))
 
-# Ensure GhosttyKit and sherpa-onnx are fresh (rarely stale; fast hash check).
+# Ensure GhosttyKit is fresh (rarely stale; fast hash check).
 ghostty_source="$STAGE/Vendor/ghostty/macos/ghostty.source"
 if [ "$(cat "$ghostty_source" 2>/dev/null || true)" != "$("$STAGE/Scripts/build-ghostty.sh" --source-hash)" ]; then
   echo "==> Building GhosttyKit"
@@ -263,18 +263,6 @@ if [ "$(cat "$ghostty_source" 2>/dev/null || true)" != "$("$STAGE/Scripts/build-
     echo "GhosttyKit build failed; full log: $LOG_DIR/ship-ghostty.log" >&2
     exit 1
   }
-fi
-
-if [ "$build_macos" = 1 ]; then
-  sherpa_source="$STAGE/Vendor/sherpa-onnx/macos/sherpa-onnx.source"
-  if [ "$(cat "$sherpa_source" 2>/dev/null || true)" != "$("$STAGE/Scripts/build-sherpa-onnx.sh" --source-hash)" ]; then
-    echo "==> Staging sherpa-onnx"
-    "$STAGE/Scripts/build-sherpa-onnx.sh" >"$LOG_DIR/ship-sherpa-onnx.log" 2>&1 || {
-      tail -20 "$LOG_DIR/ship-sherpa-onnx.log" >&2
-      echo "sherpa-onnx staging failed; full log: $LOG_DIR/ship-sherpa-onnx.log" >&2
-      exit 1
-    }
-  fi
 fi
 
 # Determine path-aware pre-ship test suites.

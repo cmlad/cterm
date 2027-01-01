@@ -449,8 +449,6 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
         let view = TspSurfaceView(session: session)
         view.isActivePaneProvider = { true }
         view.workingDirectoryProvider = { "~/src/cterm" }
-        view.nativeDictationEnabled = true
-        view.applyNativeDictationState(.idle)
         let window = makeOffscreenWindow(width: 820, height: 420, contentView: view)
         view.renderNow()
 
@@ -475,37 +473,25 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
             "Image attachment chip must render the actual image preview, not the fallback photo symbol"
         )
 
-        // Deliberate choice: paste attachment chip must NOT collapse to a tiny narrow column.
+        // Deliberate choice: paste attachment chip must NOT collapse to a tiny narrow column,
+        // and composer attachment/paste tiles top-align with each other.
         let pasteChip = try XCTUnwrap(findView(tspId: "chip1", in: view))
         XCTAssertGreaterThanOrEqual(
             pasteChip.frame.width, 300,
             "Composer paste chip must stay wide (half/full width), not collapse narrowly: \(pasteChip.frame)"
         )
+        let imageChipRect = imageChip.convert(imageChip.bounds, to: nil)
+        let pasteChipRect = pasteChip.convert(pasteChip.bounds, to: nil)
+        XCTAssertEqual(
+            imageChipRect.maxY, pasteChipRect.maxY, accuracy: 0.5,
+            "Composer attachment/paste tiles must be top-aligned (image maxY=\(imageChipRect.maxY), paste maxY=\(pasteChipRect.maxY))"
+        )
 
-        // Deliberate choice: mic & submit buttons sit cleanly stacked with matching size and equal gap to editor.
-        let micBox = try XCTUnwrap(view.nativeDictationMicBox)
-        let submitBox = try XCTUnwrap(findView(tspId: "cterm.composer.submit", in: view))
-        let micRect = micBox.convert(micBox.bounds, to: nil)
-        let submitRect = submitBox.convert(submitBox.bounds, to: nil)
+        // Composer takes full width with neither a dictation mic button nor a submit button column.
+        XCTAssertNil(findView(tspId: "cterm.dictation.mic", in: view), "Mic button must not be mounted")
+        XCTAssertNil(findView(tspId: "cterm.composer.submit", in: view), "Submit button must not be mounted")
         let editorBox = try XCTUnwrap(view.nativeEditorView.enclosingScrollView?.superview)
-        let editorRect = editorBox.convert(editorBox.bounds, to: nil)
-        XCTAssertEqual(micRect.width, submitRect.width, accuracy: 0.5, "Mic and Submit buttons must share width")
-        XCTAssertEqual(micRect.height, submitRect.height, accuracy: 0.5, "Mic and Submit buttons must share height")
-        XCTAssertGreaterThanOrEqual(micRect.width, 32, "Action buttons must remain easy to hit")
-        XCTAssertGreaterThanOrEqual(micRect.height, 26, "Action buttons must remain easy to hit")
-        // Window coordinates are bottom-left (+Y is up): mic sits above submit.
-        let verticalGapBetweenButtons = micRect.minY - submitRect.maxY
-        let horizontalGapToEditor = micRect.minX - editorRect.maxX
-        XCTAssertGreaterThanOrEqual(verticalGapBetweenButtons, 2.0, "Mic and Submit must have clean vertical separation")
-        XCTAssertEqual(horizontalGapToEditor, verticalGapBetweenButtons, accuracy: 3.0, "Gap between action column and editor must match Mic/Submit gap")
-
-        // Dictation recording must NOT cause the composer box to jump vertically!
-        let editorYBefore = editorRect.origin.y
-        view.applyNativeDictationState(.recording(level: 0.65, startedAtUptime: ProcessInfo.processInfo.systemUptime - 8, partialPreview: ""))
-        view.layoutSubtreeIfNeeded()
-        let editorYAfter = editorBox.convert(editorBox.bounds, to: nil).origin.y
-        XCTAssertEqual(editorYBefore, editorYAfter, accuracy: 0.5, "Starting dictation must not jump the composer box")
-        try verifyAndSnapshot("suite_02_request_composer_recording", view: view, window: window)
+        XCTAssertGreaterThanOrEqual(editorBox.frame.width, 760, "Composer editor must span full width without action column")
 
         // Secret paste overlay: single masked token with dimmed `…` separators, never split into 3 spaced words.
         let secretSession = makeSession(surfaceId: "s:sec", title: "Secret Paste")
