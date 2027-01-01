@@ -182,7 +182,8 @@ final class TspDocument {
     private(set) var totalEstimatedBytes: Int = 0
     private(set) var focusedId: String?
     private(set) var suspended: Bool = false
-    /// Node IDs whose role is `omp.ask.card` or `omp.editor.ask` for O(1) `activeAskNode` fast-exit.
+    /// Node IDs matching `isInlinePromptRole` (`omp.ask.card`, `omp.editor.ask`, `omp.overlay.*`)
+    /// for O(1) `activeAskNode` fast-exit.
     private(set) var askCardNodeIds: Set<String> = []
     var pendingReveal: (id: String, align: String)?
     var pendingScroll: (id: String, amount: String)?
@@ -721,8 +722,11 @@ final class TspDocument {
         pendingScroll = state.pendingScroll
     }
 
-    private static func isAskRole(_ role: String?) -> Bool {
-        role == "omp.ask.card" || role == "omp.editor.ask"
+    static func isInlinePromptRole(_ role: String?) -> Bool {
+        guard let role else { return false }
+        return role == "omp.ask.card"
+            || role == "omp.editor.ask"
+            || role.hasPrefix("omp.overlay.")
     }
 
     private func subtree(_ id: String) -> [String] {
@@ -952,7 +956,7 @@ final class TspDocument {
                 nowMs: nowMs
             )
             nodes[spec.id] = node
-            if Self.isAskRole(node.role) {
+            if Self.isInlinePromptRole(node.role) {
                 askCardNodeIds.insert(spec.id)
             }
             totalEstimatedBytes += node.estimatedBytes
@@ -1014,7 +1018,7 @@ final class TspDocument {
             }
         }
         if patch["role"] != nil {
-            if Self.isAskRole(node.role) {
+            if Self.isInlinePromptRole(node.role) {
                 askCardNodeIds.insert(id)
             } else {
                 askCardNodeIds.remove(id)

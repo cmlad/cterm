@@ -2411,8 +2411,14 @@ final class TspSurfaceView: NSView {
         }
         let modalOverlayActive = session.hasModalLayerOverlay
         let nativeEditorDisabledForAsk = isNativeEditorDisabledForAsk(in: doc)
+        let focusMovedOffNativeEditor: Bool = {
+            guard let fid = doc.focusedId, doc.node(fid) != nil else { return false }
+            guard let activeId = nativeEditorView.activeNodeId else { return false }
+            return keyboardEditorId(forFocus: fid, in: doc) != activeId
+        }()
         let userActivelyEditingInline = !modalOverlayActive
             && !nativeEditorDisabledForAsk
+            && !focusMovedOffNativeEditor
             && surface.drawsInline
             && nativeEditorBox.superview != nil
             && (preFirstResponder === nativeEditorView || window?.firstResponder === nativeEditorView)
@@ -3277,7 +3283,7 @@ final class TspSurfaceView: NSView {
             .compactMap { doc.node($0) }
             .filter { $0.kind != "spacer" && $0.role != "omp.editor-gap" && hasVisibleContent($0, in: doc) }
         let holdsAsk = visibleChildren.contains { child in
-            findDescendant(in: doc, root: child) { $0.role == "omp.editor.ask" || $0.role == "omp.ask.card" } != nil
+            findDescendant(in: doc, root: child) { TspDocument.isInlinePromptRole($0.role) } != nil
         }
         if dockAskMaxHeightConstraint?.isActive != holdsAsk {
             dockMaxHeightConstraint?.isActive = !holdsAsk

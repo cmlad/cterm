@@ -201,7 +201,8 @@ extension TspSurfaceView {
 
     // MARK: Active ask & cancel
 
-    /// Returns the active visible ask container (`omp.editor.ask` or `omp.ask.card`), if any.
+    /// Returns the active visible inline prompt container (`omp.editor.ask`, `omp.ask.card`, or
+    /// `omp.overlay.*` mounted in `dock` / `main`), if any.
     func activeAskNode(in doc: TspDocument) -> TspNode? {
         guard !doc.askCardNodeIds.isEmpty else { return nil }
         func lastMatch(under root: TspNode, matching pred: (TspNode) -> Bool) -> TspNode? {
@@ -211,6 +212,7 @@ extension TspSurfaceView {
                 if current.isHidden { continue }
                 if pred(current) {
                     match = current
+                    continue
                 }
                 for cid in current.children {
                     if let child = doc.node(cid) {
@@ -221,21 +223,21 @@ extension TspSurfaceView {
             return match
         }
         if let dock = doc.dockNode,
-           let found = lastMatch(under: dock, matching: { $0.role == "omp.editor.ask" || $0.role == "omp.ask.card" }) {
+           let found = lastMatch(under: dock, matching: { TspDocument.isInlinePromptRole($0.role) }) {
             return found
         }
         if let main = doc.mainNode,
-           let found = lastMatch(under: main, matching: { $0.role == "omp.ask.card" }) {
+           let found = lastMatch(under: main, matching: { TspDocument.isInlinePromptRole($0.role) }) {
             return found
         }
         return nil
     }
 
-    /// True when `node` is an ask container or sits inside one.
+    /// True when `node` is an inline prompt container or sits inside one.
     func isInsideAsk(_ node: TspNode, in doc: TspDocument) -> Bool {
         var cursor: TspNode? = node
         while let current = cursor {
-            if current.role == "omp.ask.card" || current.role == "omp.editor.ask" {
+            if TspDocument.isInlinePromptRole(current.role) {
                 return true
             }
             cursor = current.parentId.flatMap { doc.node($0) }

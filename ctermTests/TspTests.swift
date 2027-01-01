@@ -4571,6 +4571,142 @@ f;{"sf":"s:2","s":1,"ops":[
         XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.dockContainer))
     }
 
+    /// Regression: inline `omp.overlay.hook-select` / `omp.overlay.hook-confirm` dialogs (e.g.
+    /// omp's `cfg://` setting-change approval prompt mounted in `dock` or `main` alongside the
+    /// dock composer) must follow the standard ask path: disable the dock composer, release native
+    /// editor focus to the terminal so Up/Down/Enter reach omp, support `esc Cancel`, and re-enable
+    /// the composer on dismiss. An embedded `input` inside `omp.overlay.hook-input` / `hook-select`
+    /// must still mount `nativeEditorBox` while the dock composer stays disabled.
+    @MainActor
+    func testInlineHookSelectDialogDisablesComposerShiftsFocusAndSupportsEmbeddedInput() throws {
+        _ = NSApplication.shared
+        var writes: [Data] = []
+        let session = TspSession(role: .authoritative) { writes.append($0) }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"k.input","k":"editor","p":{"text":"","cursor":0}}
+          ]}],
+          ["focus","k.input"]
+        ]}
+        """#.utf8))
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: true)
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        window.contentView = view
+        view.isActivePaneProvider = { true }
+        var terminalFocusRequests = 0
+        view.onRequestTerminalFirstResponder = { terminalFocusRequests += 1 }
+        view.renderNow()
+        XCTAssertTrue(view.isUsingNativeEditor, "composer owns native editor before dialog appears")
+        XCTAssertTrue(window.firstResponder === view.nativeEditorView)
+
+        // 1. Mount `omp.overlay.hook-select` in `dock` above the composer (the `cfg://` setting approval shape).
+        writes.removeAll()
+        terminalFocusRequests = 0
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":2,"ops":[
+          ["add","o","dock","k.input",{"id":"o","k":"col","p":{"role":"omp.overlay.hook-select"},"c":[
+            {"id":"o/head","k":"col","p":{"role":"omp.hook-select.head","gap":"xs"},"c":[
+              {"id":"o/title","k":"text","p":{"role":"omp.hook-select.title","spans":[{"t":"Allow setting change?"}]}}
+            ]},
+            {"id":"o/list","k":"list","p":{"role":"omp.hook-select.options","selected":"o/list/1","max":{"lines":6}},"c":[
+              {"id":"o/list/0","k":"item","p":{"label":[{"t":"Always for this session"}]}},
+              {"id":"o/list/1","k":"item","p":{"label":[{"t":"Allow once"}]}},
+              {"id":"o/list/2","k":"item","p":{"label":[{"t":"Deny"}]}}
+            ]}
+          ]}]
+        ]}
+        """#.utf8))
+        view.renderNow()
+
+        XCTAssertFalse(view.isUsingNativeEditor, "dock composer must be disabled while hook-select is open")
+        XCTAssertNil(view.nativeEditorBox.superview, "native editor must not stay mounted in disabled composer")
+        XCTAssertGreaterThan(terminalFocusRequests, 0, "focus must shift away from composer to terminal so Up/Down/Enter work")
+        let focusWrites = writes.map { String(decoding: $0, as: UTF8.self) }
+        XCTAssertTrue(focusWrites.contains { $0.contains(#""ev":"focus""#) && $0.contains(#""id":"o""#) },
+                      "cterm must shift omp focus to the hook-select dialog: \(focusWrites)")
+
+        // Clicking `esc Cancel` sends Escape to PTY.
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        let escHint = try XCTUnwrap(find("tsp:ask.esc.cancel", in: view) as? TspInteractiveBox)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        writes.removeAll()
+        escHint.onClick?(click)
+        XCTAssertTrue(writes.contains(Data([0x1B])), "clicking esc Cancel sends Escape to PTY")
+
+        // Dismissing re-enables the dock composer and restores native editor focus.
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":3,"ops":[["del","o"],["focus","k.input"]]}"#.utf8))
+        view.renderNow()
+        XCTAssertTrue(view.isUsingNativeEditor, "dock composer re-enables once hook-select is dismissed")
+        XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.dockContainer))
+
+        // 2. Same check when `omp.overlay.hook-confirm` is mounted in `main`.
+        writes.removeAll()
+        terminalFocusRequests = 0
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":4,"ops":[
+          ["add","c","main",null,{"id":"c","k":"col","p":{"role":"omp.overlay.hook-confirm"},"c":[
+            {"id":"c/list","k":"list","p":{"role":"omp.hook-select.options","selected":"c/list/0","max":{"lines":6}},"c":[
+              {"id":"c/list/0","k":"item","p":{"label":[{"t":"Allow once"}]}},
+              {"id":"c/list/1","k":"item","p":{"label":[{"t":"Deny"}]}}
+            ]}
+          ]}]
+        ]}
+        """#.utf8))
+        view.renderNow()
+        XCTAssertFalse(view.isUsingNativeEditor, "dock composer must be disabled while hook-confirm is in main")
+        XCTAssertNil(view.nativeEditorBox.superview)
+        XCTAssertGreaterThan(terminalFocusRequests, 0)
+
+        // 3. `omp.overlay.hook-input` with an embedded input inside `dock`: embedded input mounts
+        // `nativeEditorBox` when focused, while the dock composer remains disabled.
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":5,"ops":[
+          ["del","c"],
+          ["add","hi","dock","k.input",{"id":"hi","k":"col","p":{"role":"omp.overlay.hook-input"},"c":[
+            {"id":"hi/field","k":"input","p":{"text":"","cursor":0,"placeholder":"Value"}}
+          ]}],
+          ["focus","hi"]
+        ]}
+        """#.utf8))
+        view.renderNow()
+        XCTAssertTrue(view.isUsingNativeEditor, "embedded input inside hook-input takes native editor")
+        XCTAssertEqual(view.nativeEditorView.activeNodeId, "hi/field")
+        XCTAssertNotNil(find("tsp:ask.esc.cancel", in: view), "dock composer remains disabled alongside hook-input")
+
+        // 4. Generic non-overlay focused list in `dock` must not have focus stolen back by `userActivelyEditingInline`.
+        session.handleApcPayload(Data(#"f;{"sf":"s:1","s":6,"ops":[["del","hi"],["focus","k.input"]]}"#.utf8))
+        view.renderNow()
+        XCTAssertTrue(view.isUsingNativeEditor)
+        XCTAssertTrue(window.firstResponder === view.nativeEditorView)
+
+        terminalFocusRequests = 0
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":7,"ops":[
+          ["add","gen","dock","k.input",{"id":"gen","k":"list","p":{"selected":"gen/0","max":{"lines":6}},"c":[
+            {"id":"gen/0","k":"item","p":{"label":[{"t":"Yes"}]}},
+            {"id":"gen/1","k":"item","p":{"label":[{"t":"No"}]}}
+          ]}],
+          ["focus","gen"]
+        ]}
+        """#.utf8))
+        view.renderNow()
+        XCTAssertFalse(view.isUsingNativeEditor, "explicit focus on a non-editor node must release native editor")
+        XCTAssertGreaterThan(terminalFocusRequests, 0)
+    }
+
     /// Regression: selecting `Other…` in an `omp.ask.card` adds an `editor` child under the `item`
     /// node while `omp.ask.card` keeps focus. The embedded editor must mount `nativeEditorBox`, take
     /// keyboard focus (even when `dock` also rebuilds), accept clicks through the option's
