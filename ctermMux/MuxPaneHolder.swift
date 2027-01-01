@@ -897,8 +897,12 @@ nonisolated final class MuxPaneHolder: @unchecked Sendable {
                     // be delivered; terminate the unpublished pane immediately so it never orphans.
                     self.pane = stagedPane
                     if self.terminating {
-                        stagedPane.onReaped = { [weak self] in self?.finishExit() }
-                        stagedPane.terminate()
+                        if stagedPane.exitedStatus != nil {
+                            self.finishExit()
+                        } else {
+                            stagedPane.onReaped = { [weak self] in self?.finishExit() }
+                            stagedPane.terminate()
+                        }
                     } else {
                         self.beginTermination()
                     }

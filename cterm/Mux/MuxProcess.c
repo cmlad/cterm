@@ -579,9 +579,12 @@ int cterm_pty_echo_enabled(int master_fd, bool *out_echo) {
 }
 
 int cterm_pty_wait(pid_t pid, int32_t *out_status, bool *out_exited) {
-    if (!out_status || !out_exited) return EINVAL;
+    if (pid <= 0 || !out_status || !out_exited) return EINVAL;
     int status = 0;
-    pid_t result = waitpid(pid, &status, WNOHANG);
+    pid_t result;
+    do {
+        result = waitpid(pid, &status, WNOHANG);
+    } while (result < 0 && errno == EINTR);
     if (result < 0) return errno;
     if (result == 0) { *out_exited = false; return 0; }
     *out_exited = true;

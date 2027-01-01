@@ -317,9 +317,8 @@ nonisolated final class MuxPane: @unchecked Sendable {
     private var statusSource: DispatchSourceRead?
     #if canImport(Darwin)
     private var processSource: DispatchSourceProcess?
-    #else
-    private var processPollTimer: DispatchSourceTimer?
     #endif
+    private var processPollTimer: DispatchSourceTimer?
     private var reapTimer: DispatchSourceTimer?
     private var reapKeepAlive: MuxPane?
     private var reportExitWhenReaped = false
@@ -1619,10 +1618,9 @@ nonisolated final class MuxPane: @unchecked Sendable {
 
     private var isReaping: Bool {
         #if canImport(Darwin)
-        processSource != nil
-        #else
-        processPollTimer != nil
+        if processSource != nil { return true }
         #endif
+        return processPollTimer != nil
     }
 
     private func finishExit() {
@@ -1650,17 +1648,21 @@ nonisolated final class MuxPane: @unchecked Sendable {
             }
             source.resume()
         }
-        #else
+        #endif
         if processPollTimer == nil {
             let timer = DispatchSource.makeTimerSource(queue: queue)
             processPollTimer = timer
-            timer.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25))
+            #if canImport(Darwin)
+            let interval: DispatchTimeInterval = .milliseconds(50)
+            #else
+            let interval: DispatchTimeInterval = .milliseconds(25)
+            #endif
+            timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(10))
             timer.setEventHandler { [weak self] in
                 _ = self?.reapChildIfReady()
             }
             timer.resume()
         }
-        #endif
         if forceAfterDelay, reapTimer == nil {
             let timer = DispatchSource.makeTimerSource(queue: queue)
             reapTimer = timer
@@ -1680,13 +1682,16 @@ nonisolated final class MuxPane: @unchecked Sendable {
         var status: Int32 = 0
         var exited = false
         let result = cterm_pty_wait(childPID, &status, &exited)
-        guard result == 0, exited else { return false }
+        if result == ECHILD {
+            status = -1
+        } else {
+            guard result == 0, exited else { return false }
+        }
         exitedStatus = status
         #if canImport(Darwin)
         processSource?.cancel(); processSource = nil
-        #else
-        processPollTimer?.cancel(); processPollTimer = nil
         #endif
+        processPollTimer?.cancel(); processPollTimer = nil
         reapTimer?.cancel(); reapTimer = nil
         retainedUserVars.removeAll()
         updateOmpSessionFile(nil)
