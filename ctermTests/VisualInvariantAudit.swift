@@ -37,10 +37,11 @@ enum VisualInvariantAudit {
         _ root: NSView,
         name: String,
         scales: [CGFloat] = [2.0, 1.0],
+        preRendered2x: NSBitmapImageRep? = nil,
         file: StaticString = #filePath,
         line: UInt = #line
     ) {
-        let report = run(root, scales: scales)
+        let report = run(root, scales: scales, preRendered2x: preRendered2x)
         XCTAssertTrue(
             report.rowInkMisalignments.isEmpty,
             "[\(name)] row vertical ink misalignments (\(report.rowInkMisalignments.count)): \(report.rowInkMisalignments.prefix(8).joined(separator: "; "))",
@@ -79,7 +80,11 @@ enum VisualInvariantAudit {
         )
     }
 
-    static func run(_ root: NSView, scales: [CGFloat] = [2.0, 1.0]) -> Report {
+    static func run(
+        _ root: NSView,
+        scales: [CGFloat] = [2.0, 1.0],
+        preRendered2x: NSBitmapImageRep? = nil
+    ) -> Report {
         root.layoutSubtreeIfNeeded()
         var report = Report()
         guard root.bounds.width >= 1, root.bounds.height >= 1 else { return report }
@@ -95,7 +100,8 @@ enum VisualInvariantAudit {
 
         // Passes 1 & 2a: Pixel ink alignment at each requested display scale (2x Retina & 1x non-Retina).
         for scale in scales {
-            guard let rep = renderBitmap(of: root, scale: scale) else { continue }
+            let rep: NSBitmapImageRep? = (scale == 2.0 ? preRendered2x : nil) ?? renderBitmap(of: root, scale: scale)
+            guard let rep else { continue }
             let tolerance: CGFloat = scale >= 2.0 ? 1.5 : 1.75
             let pillBoxTolerance: CGFloat = scale >= 2.0 ? 1.25 : 1.5
             auditHorizontalRowInkAlignment(in: root, rep: rep, scale: scale, tolerance: tolerance, report: &report)
@@ -152,24 +158,36 @@ enum VisualInvariantAudit {
         let y1 = min(ph - 1, Int(floor(botPt * scale)) - 1)
         guard x0 <= x1, y0 <= y1 else { return nil }
 
-        func lum(_ px: Int, _ py: Int) -> CGFloat {
-            guard let c = rep.colorAt(x: px, y: py) else { return 0 }
-            return max(c.redComponent, max(c.greenComponent, c.blueComponent))
+        guard rep.bitsPerSample == 8, let base = rep.bitmapData else { return nil }
+        let spp = rep.samplesPerPixel
+        let bpr = rep.bytesPerRow
+        @inline(__always)
+        func lumByte(_ px: Int, _ py: Int) -> UInt8 {
+            let p = base + py * bpr + px * spp
+            return max(p[0], max(p[1], p[2]))
         }
-        let bg = min(
-            min(lum(x0, y0), lum(x1, y0)),
-            min(lum(x0, y1), lum(x1, y1))
+        let bgByte = min(
+            min(lumByte(x0, y0), lumByte(x1, y0)),
+            min(lumByte(x0, y1), lumByte(x1, y1))
         )
-        let thresh = bg + deltaThreshold
+        let threshVal = Double(bgByte) + Double(deltaThreshold) * 255.0
+        let threshByte: UInt8 = threshVal >= 255.0 ? 255 : UInt8(threshVal)
 
         var minY = ph
         var maxY = -1
         for py in y0...y1 {
+            let row = base + py * bpr
+            var rowHasInk = false
             for px in x0...x1 {
-                if lum(px, py) > thresh {
-                    if py < minY { minY = py }
-                    if py > maxY { maxY = py }
+                let p = row + px * spp
+                if max(p[0], max(p[1], p[2])) > threshByte {
+                    rowHasInk = true
+                    break
                 }
+            }
+            if rowHasInk {
+                if py < minY { minY = py }
+                if py > maxY { maxY = py }
             }
         }
         guard maxY >= minY else { return nil }
@@ -213,14 +231,18 @@ enum VisualInvariantAudit {
         rep.size = b.size
         view.cacheDisplay(in: b, to: rep)
 
+        guard rep.bitsPerSample == 8, rep.samplesPerPixel >= 4, let base = rep.bitmapData else { return nil }
+        let spp = rep.samplesPerPixel
+        let bpr = rep.bytesPerRow
         var minY = ph
         var maxY = -1
         for y in 0..<ph {
+            let row = base + y * bpr
             var rowHasInk = false
             for x in 0..<pw {
                 // Isolated icon bitmaps have alpha == 0 background, so subtle tracks (e.g. 0.11 alpha ring track)
                 // still contribute to the icon's true geometric center.
-                if let c = rep.colorAt(x: x, y: y), c.alphaComponent >= 0.05 {
+                if row[x * spp + 3] >= 13 {
                     rowHasInk = true
                     break
                 }
@@ -460,11 +482,15 @@ enum VisualInvariantAudit {
         var colMaxY = [Int](repeating: -1, count: pw)
         // Skip 2px outer border ring where stroke may live.
         let inset = 4
-        guard pw > inset * 2, ph > inset * 2 else { return nil }
-        for px in inset..<(pw - inset) {
-            for py in inset..<(ph - inset) {
-                guard let c = rep.colorAt(x: px, y: py) else { continue }
-                if c.alphaComponent > 0.45 {
+        guard pw > inset * 2, ph > inset * 2,
+              rep.bitsPerSample == 8, rep.samplesPerPixel >= 4,
+              let base = rep.bitmapData else { return nil }
+        let spp = rep.samplesPerPixel
+        let bpr = rep.bytesPerRow
+        for py in inset..<(ph - inset) {
+            let row = base + py * bpr
+            for px in inset..<(pw - inset) {
+                if row[px * spp + 3] > 114 {
                     colHasInk[px] = true
                     if py < colMinY[px] { colMinY[px] = py }
                     if py > colMaxY[px] { colMaxY[px] = py }

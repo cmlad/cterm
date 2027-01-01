@@ -361,12 +361,10 @@ enum ViewSnapshotter {
         }
     }
 
-    @discardableResult
-    static func renderView(
+    static func captureBitmap(
         _ view: NSView,
-        to url: URL,
         scale: CGFloat = 2.0
-    ) throws -> (width: Int, height: Int) {
+    ) throws -> NSBitmapImageRep {
         view.layoutSubtreeIfNeeded()
         let bounds = view.bounds
         guard bounds.width > 0, bounds.height > 0 else {
@@ -417,7 +415,14 @@ enum ViewSnapshotter {
             for host in temporarilyHidden { host.isHidden = false }
         }
         view.cacheDisplay(in: bounds, to: rep)
+        return rep
+    }
 
+    @discardableResult
+    static func writeBitmap(
+        _ rep: NSBitmapImageRep,
+        to url: URL
+    ) throws -> (width: Int, height: Int) {
         guard let png = rep.representation(using: .png, properties: [:]) else {
             throw SnapshotError.pngEncodingFailed
         }
@@ -426,7 +431,17 @@ enum ViewSnapshotter {
             withIntermediateDirectories: true
         )
         try png.write(to: url, options: .atomic)
-        return (pixelWidth, pixelHeight)
+        return (rep.pixelsWide, rep.pixelsHigh)
+    }
+
+    @discardableResult
+    static func renderView(
+        _ view: NSView,
+        to url: URL,
+        scale: CGFloat = 2.0
+    ) throws -> (width: Int, height: Int) {
+        let rep = try captureBitmap(view, scale: scale)
+        return try writeBitmap(rep, to: url)
     }
 
     @discardableResult

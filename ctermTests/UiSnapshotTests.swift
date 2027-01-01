@@ -87,10 +87,11 @@ final class UiSnapshotTests: XCTestCase {
             file: file,
             line: line
         )
-        VisualInvariantAudit.audit(view, name: name, file: file, line: line)
+        let rep2x = try ViewSnapshotter.captureBitmap(view, scale: 2.0)
+        VisualInvariantAudit.audit(view, name: name, preRendered2x: rep2x, file: file, line: line)
 
         let outURL = Self.snapshotDirectory.appendingPathComponent("\(name).png")
-        let dims = try ViewSnapshotter.renderView(view, to: outURL, scale: 2.0)
+        let dims = try ViewSnapshotter.writeBitmap(rep2x, to: outURL)
         XCTAssertGreaterThan(dims.width, 0, file: file, line: line)
         XCTAssertGreaterThan(dims.height, 0, file: file, line: line)
         XCTAssertTrue(FileManager.default.fileExists(atPath: outURL.path), file: file, line: line)
@@ -3898,22 +3899,30 @@ final class UiSnapshotTests: XCTestCase {
         func measureInkPadding(of card: NSView) throws -> (topPx: Int, bottomPx: Int) {
             let rep = try XCTUnwrap(card.bitmapImageRepForCachingDisplay(in: card.bounds))
             card.cacheDisplay(in: card.bounds, to: rep)
+            let base = try XCTUnwrap(rep.bitmapData)
+            let spp = rep.samplesPerPixel
+            let bpr = rep.bytesPerRow
+            let w = rep.pixelsWide
+            let h = rep.pixelsHigh
             var firstInkRow: Int?
             var lastInkRow: Int?
-            for y in 0..<rep.pixelsHigh {
-                var rowMax: CGFloat = 0
-                for x in 0..<rep.pixelsWide {
-                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
-                    let lum = (c.redComponent + c.greenComponent + c.blueComponent) / 3
-                    if lum > rowMax { rowMax = lum }
+            for y in 0..<h {
+                let row = base + y * bpr
+                var rowHit = false
+                for x in 0..<w {
+                    let p = row + x * spp
+                    if Int(p[0]) + Int(p[1]) + Int(p[2]) > 268 {
+                        rowHit = true
+                        break
+                    }
                 }
-                if rowMax > 0.35 {
+                if rowHit {
                     if firstInkRow == nil { firstInkRow = y }
                     lastInkRow = y
                 }
             }
             let topPx = try XCTUnwrap(firstInkRow, "expected text ink in prompt card")
-            let bottomPx = rep.pixelsHigh - 1 - (try XCTUnwrap(lastInkRow))
+            let bottomPx = h - 1 - (try XCTUnwrap(lastInkRow))
             return (topPx, bottomPx)
         }
 
@@ -4575,7 +4584,10 @@ enum ClickShiftProbe {
 
     /// Runs scheduled renders and layout passes the way the live run loop would.
     static func settle(_ view: TspSurfaceView) {
-        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.004))
+        if view.isRenderScheduled {
+            view.renderNow()
+        }
         view.layoutSubtreeIfNeeded()
     }
 
@@ -4622,7 +4634,7 @@ enum ClickShiftProbe {
                 var pressLines: [Double]?
                 var pressScroll = scrollBefore
                 // Measure while the button is held: AppKit's tracking loop runs in `.eventTracking`.
-                let timer = Timer(timeInterval: 0.02, repeats: false) { _ in
+                let timer = Timer(timeInterval: 0.005, repeats: false) { _ in
                     MainActor.assumeIsolated {
                         pressLines = inkLines(label)
                         pressScroll = clip.bounds.origin

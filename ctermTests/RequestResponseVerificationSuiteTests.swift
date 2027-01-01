@@ -208,13 +208,7 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
         )
     }
 
-    /// Counts non-black foreground ink pixels in a rendered view (catches blank/missing charts, SVGs, or body text).
-    private func countInkPixels(in view: NSView, threshold: UInt8 = 32) -> (inkPixels: Int, minY: Int?, maxY: Int?) {
-        guard view.bounds.width >= 1, view.bounds.height >= 1,
-              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
-            return (0, nil, nil)
-        }
-        view.cacheDisplay(in: view.bounds, to: rep)
+    private func countInkPixels(in rep: NSBitmapImageRep, threshold: UInt8 = 32) -> (inkPixels: Int, minY: Int?, maxY: Int?) {
         guard rep.bitsPerSample == 8, let base = rep.bitmapData else { return (0, nil, nil) }
         let spp = rep.samplesPerPixel
         let bpr = rep.bytesPerRow
@@ -235,6 +229,16 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
             }
         }
         return (count, firstY, lastY)
+    }
+
+    /// Counts non-black foreground ink pixels in a rendered view (catches blank/missing charts, SVGs, or body text).
+    private func countInkPixels(in view: NSView, threshold: UInt8 = 32) -> (inkPixels: Int, minY: Int?, maxY: Int?) {
+        guard view.bounds.width >= 1, view.bounds.height >= 1,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+            return (0, nil, nil)
+        }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        return countInkPixels(in: rep, threshold: threshold)
     }
 
     /// Full invariant pass: layout audit + CoreText glyph/tofu audit + non-blank check + 2x Retina snapshot.
@@ -258,16 +262,17 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
         XCTAssertTrue(audit.siblingOverlaps.isEmpty, "[\(name)] sibling overlaps: \(audit.siblingOverlaps)", file: file, line: line)
         XCTAssertTrue(audit.singleLineMultilineVoids.isEmpty, "[\(name)] single-line newline voids: \(audit.singleLineMultilineVoids)", file: file, line: line)
 
-        VisualInvariantAudit.audit(view, name: name, file: file, line: line)
+        let rep2x = try ViewSnapshotter.captureBitmap(view, scale: 2.0)
+        VisualInvariantAudit.audit(view, name: name, preRendered2x: rep2x, file: file, line: line)
         auditGlyphCoverage(in: view, name: name, file: file, line: line)
 
         if requireInk {
-            let ink = countInkPixels(in: view)
+            let ink = countInkPixels(in: rep2x)
             XCTAssertGreaterThan(ink.inkPixels, 25, "[\(name)] rendered surface looks blank (ink=\(ink.inkPixels))", file: file, line: line)
         }
 
         let outURL = Self.snapshotDirectory.appendingPathComponent("\(name).png")
-        let dims = try ViewSnapshotter.renderView(view, to: outURL, scale: 2.0)
+        let dims = try ViewSnapshotter.writeBitmap(rep2x, to: outURL)
         XCTAssertGreaterThan(dims.width, 0, file: file, line: line)
         XCTAssertGreaterThan(dims.height, 0, file: file, line: line)
         XCTAssertTrue(FileManager.default.fileExists(atPath: outURL.path), file: file, line: line)
