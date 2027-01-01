@@ -280,6 +280,12 @@ nonisolated struct WaitOutcome {
     let paneExitStatus: Int32?
 }
 
+nonisolated struct FileTransferResult {
+    let localPath: String
+    let remotePath: String
+    let bytes: UInt64
+}
+
 nonisolated final class ControlConnection {
     private let resolvedHost: ResolvedHost
     private var sockFD: Int32 = -1
@@ -293,6 +299,7 @@ nonisolated final class ControlConnection {
     private let maxStderrBytes = 8192
 
     private(set) var serverBuild: String?
+    private(set) var serverCapabilities: Set<String> = []
 
     init(
         host: ResolvedHost,
@@ -492,7 +499,8 @@ nonisolated final class ControlConnection {
             )
         }
         serverBuild = build
-        guard capabilities?.contains(MuxCapability.control) == true else {
+        serverCapabilities = Set(capabilities ?? [])
+        guard serverCapabilities.contains(MuxCapability.control) else {
             let versionDesc = build ?? "an older cterm-mux"
             switch resolvedHost {
             case .peer(let host):
@@ -887,6 +895,8 @@ nonisolated final class ControlConnection {
         case .controlOk(let id, _): id
         case .controlReadScreenResult(let id, _, _, _, _, _, _): id
         case .controlSubscribeResult(let id, _, _, _, _, _, _): id
+        case .controlFileTransferReady(let id, _, _, _, _, _, _): id
+        case .controlFileUploadResult(let id, _, _): id
         case .controlError(let id, _): id
         default: nil
         }
@@ -1614,5 +1624,501 @@ nonisolated final class ControlConnection {
             }
             _ = try pollForInput(timeoutMs: waitMs)
         }
+    }
+
+    // MARK: - File Transfers
+
+    private func requireFileTransferCapability() throws {
+        guard serverCapabilities.contains(MuxCapability.fileTransfer) else {
+            let versionDesc = serverBuild ?? "an older cterm-mux"
+            switch resolvedHost {
+            case .peer(let host):
+                throw ControlConnectionError.daemonUnsupported(
+                    "\(host.name) is running \(versionDesc), which does not support file transfers. Update and restart cterm-mux on \(host.name) itself."
+                )
+            case .ssh(let host):
+                throw ControlConnectionError.daemonUnsupported(
+                    "\(host) is running \(versionDesc), which does not support file transfers. Restart the server on \(host) (File > Restart Server or 'cterm-mux stop')."
+                )
+            case .local:
+                throw ControlConnectionError.daemonUnsupported(
+                    "Local cterm-mux is running \(versionDesc), which does not support file transfers. Restart it via File > Restart Server or 'cterm-mux stop'."
+                )
+            }
+        }
+    }
+
+    private static func writeAllLocalFile(_ fd: Int32, _ data: Data) throws {
+        guard !data.isEmpty else { return }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < data.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
+                if n > 0 {
+                    offset += n
+                    continue
+                }
+                if n < 0, errno == EINTR { continue }
+                throw ControlConnectionError.io(errno != 0 ? errno : EIO)
+            }
+        }
+    }
+
+    func uploadFile(
+        localPath rawLocalPath: String,
+        remotePath: String,
+        overwrite: Bool = true,
+        timeoutSeconds: Double? = nil
+    ) throws -> FileTransferResult {
+        try requireFileTransferCapability()
+
+        guard !rawLocalPath.isEmpty, !rawLocalPath.utf8.contains(0) else {
+            throw ControlConnectionError.protocolError("Invalid local path.")
+        }
+        let expandedLocal = (rawLocalPath as NSString).expandingTildeInPath
+        let fd = Darwin.open(expandedLocal, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            throw ControlConnectionError.protocolError(
+                "Cannot open local file '\(rawLocalPath)': \(String(cString: strerror(errno)))"
+            )
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            throw ControlConnectionError.io(errno)
+        }
+        let fileType = st.st_mode & S_IFMT
+        if fileType == S_IFDIR {
+            throw ControlConnectionError.protocolError("Local path is a directory: \(rawLocalPath)")
+        }
+        guard fileType == S_IFREG else {
+            throw ControlConnectionError.protocolError("Local path is not a regular file: \(rawLocalPath)")
+        }
+
+        let size = UInt64(max(0, st.st_size))
+        let mode = UInt16(st.st_mode & 0o777)
+        let sourceName = (expandedLocal as NSString).lastPathComponent
+        let transferID = UUID()
+        let beginReqID = UUID()
+        let overallDeadlineNs = timeoutSeconds.map { cliDeadlineNs(afterSeconds: $0) }
+        let sigPipe = SignalPipe()
+
+        func remainingDeadline(defaultMs: Int = 30_000) throws -> UInt64 {
+            let now = cliMonotonicNowNs()
+            if let overallDeadlineNs {
+                if now >= overallDeadlineNs {
+                    throw ControlConnectionError.timeout("File upload timed out.")
+                }
+                return overallDeadlineNs
+            }
+            return cliDeadlineNs(afterMilliseconds: defaultMs)
+        }
+
+        let beginFrame = try MuxFrameEncoder.control(.controlFileUploadBegin(
+            requestID: beginReqID,
+            transferID: transferID,
+            path: remotePath,
+            sourceName: sourceName,
+            size: size,
+            mode: mode,
+            overwrite: overwrite
+        ))
+        try writeAll(beginFrame, deadlineNs: try remainingDeadline(), sigPipe: sigPipe)
+        let readyMsg = try awaitReply(
+            requestID: beginReqID,
+            deadlineNs: try remainingDeadline(),
+            sigPipe: sigPipe
+        )
+        guard case .controlFileTransferReady(
+            _,
+            let readyTransferID,
+            let resolvedRemotePath,
+            _,
+            _,
+            let serverChunkSize,
+            let serverWindowBytes
+        ) = readyMsg, readyTransferID == transferID else {
+            throw ControlConnectionError.protocolError("Unexpected reply to controlFileUploadBegin.")
+        }
+
+        let chunkSize = max(1, min(serverChunkSize, MuxLimits.fileChunkBytes))
+        let windowBytes = UInt64(max(chunkSize, serverWindowBytes))
+        let writeQueue = NonBlockingSocketWriteQueue()
+        var readBuffer = [UInt8](repeating: 0, count: chunkSize)
+        var sentBytes: UInt64 = 0
+        var ackedBytes: UInt64 = 0
+        var transferActive = true
+        let stallTimeoutNs: UInt64 = 60_000_000_000
+        var lastProgressNs = cliMonotonicNowNs()
+
+        defer {
+            if transferActive,
+               writeQueue.pendingBytes == 0,
+               !writeQueue.broken,
+               !eofReached {
+                if let cancelFrame = try? MuxFrameEncoder.control(.controlFileTransferCancel(transferID: transferID)) {
+                    try? writeAll(cancelFrame, timeoutMs: 1_000)
+                }
+            }
+        }
+
+        while ackedBytes < size || sentBytes < size || writeQueue.pendingBytes > 0 {
+            if let sig = sigPipe?.drainSignal() {
+                throw ControlConnectionError.interrupted(sig)
+            }
+
+            var madeProgress = false
+            var deferred: [MuxMessage] = []
+            while !pendingControlMessages.isEmpty {
+                let msg = pendingControlMessages.removeFirst()
+                switch msg {
+                case .controlFileChunkAck(let id, let received) where id == transferID:
+                    guard received <= sentBytes else {
+                        throw ControlConnectionError.protocolError(
+                            "Server acknowledged \(received) bytes, exceeding \(sentBytes) bytes sent."
+                        )
+                    }
+                    if received > ackedBytes {
+                        ackedBytes = received
+                        madeProgress = true
+                    }
+                case .controlFileTransferFailed(let id, let err) where id == transferID:
+                    transferActive = false
+                    throw ControlConnectionError.serverError(code: err.code, message: err.message)
+                default:
+                    deferred.append(msg)
+                }
+            }
+            if !deferred.isEmpty {
+                pendingControlMessages.insert(contentsOf: deferred, at: 0)
+            }
+
+            if sentBytes < size,
+               writeQueue.pendingBytes == 0,
+               sentBytes - ackedBytes < windowBytes {
+                let remaining = size - sentBytes
+                let toRead = Int(min(UInt64(chunkSize), remaining))
+                var bytesRead = 0
+                while true {
+                    let n = Darwin.read(fd, &readBuffer, toRead)
+                    if n >= 0 {
+                        bytesRead = n
+                        break
+                    }
+                    if errno == EINTR { continue }
+                    throw ControlConnectionError.io(errno)
+                }
+                guard bytesRead > 0 else {
+                    throw ControlConnectionError.protocolError(
+                        "Unexpected EOF reading local file '\(rawLocalPath)' (file may have been modified during upload)."
+                    )
+                }
+                let frame = try MuxFrameEncoder.fileChunk(
+                    transferID: transferID,
+                    offset: sentBytes,
+                    bytes: Data(readBuffer.prefix(bytesRead))
+                )
+                writeQueue.append(frame)
+                writeQueue.flushOnce(fd: sockFD)
+                sentBytes += UInt64(bytesRead)
+                lastProgressNs = cliMonotonicNowNs()
+                continue
+            }
+
+            if madeProgress {
+                lastProgressNs = cliMonotonicNowNs()
+                continue
+            }
+
+            if writeQueue.broken || eofReached {
+                throw ControlConnectionError.disconnected(formattedDisconnectReason())
+            }
+
+            let now = cliMonotonicNowNs()
+            let stepDeadline = overallDeadlineNs ?? (lastProgressNs &+ stallTimeoutNs)
+            if now >= stepDeadline {
+                throw ControlConnectionError.timeout("File upload timed out.")
+            }
+            let prevPending = writeQueue.pendingBytes
+            let waitMs = Int32(min(UInt64(Int32.max), (stepDeadline - now) / 1_000_000 + 1))
+            let polled = try pollControlEvents(
+                watchSocket: true,
+                socketWriteQueue: writeQueue,
+                sigPipe: sigPipe,
+                timeoutMs: waitMs
+            )
+            if let sig = polled.signal {
+                throw ControlConnectionError.interrupted(sig)
+            }
+            if writeQueue.pendingBytes < prevPending {
+                lastProgressNs = cliMonotonicNowNs()
+            }
+        }
+
+        let finishReqID = UUID()
+        let finishFrame = try MuxFrameEncoder.control(.controlFileUploadFinish(
+            requestID: finishReqID,
+            transferID: transferID
+        ))
+        try writeAll(finishFrame, deadlineNs: try remainingDeadline(), sigPipe: sigPipe)
+        let finishReply = try awaitReply(
+            requestID: finishReqID,
+            deadlineNs: try remainingDeadline(),
+            sigPipe: sigPipe
+        )
+        transferActive = false
+        guard case .controlFileUploadResult(_, let finalRemotePath, let bytesWritten) = finishReply else {
+            throw ControlConnectionError.protocolError("Unexpected reply to controlFileUploadFinish.")
+        }
+        return FileTransferResult(
+            localPath: expandedLocal,
+            remotePath: finalRemotePath.isEmpty ? resolvedRemotePath : finalRemotePath,
+            bytes: bytesWritten
+        )
+    }
+
+    func downloadFile(
+        remotePath: String,
+        localPath rawLocalPath: String?,
+        overwrite: Bool = true,
+        timeoutSeconds: Double? = nil
+    ) throws -> FileTransferResult {
+        try requireFileTransferCapability()
+
+        if let rawLocalPath {
+            guard !rawLocalPath.isEmpty, !rawLocalPath.utf8.contains(0) else {
+                throw ControlConnectionError.protocolError("Invalid local path.")
+            }
+            let expanded = (rawLocalPath as NSString).expandingTildeInPath
+            var preStat = stat()
+            let isDirTarget = rawLocalPath.hasSuffix("/")
+                || (stat(expanded, &preStat) == 0 && (preStat.st_mode & S_IFMT) == S_IFDIR)
+            if !isDirTarget && !overwrite {
+                var existing = stat()
+                if lstat(expanded, &existing) == 0 {
+                    throw ControlConnectionError.protocolError("Local file already exists: \(expanded)")
+                }
+            }
+        }
+
+        let transferID = UUID()
+        let beginReqID = UUID()
+        let overallDeadlineNs = timeoutSeconds.map { cliDeadlineNs(afterSeconds: $0) }
+        let sigPipe = SignalPipe()
+
+        func remainingDeadline(defaultMs: Int = 60_000) throws -> UInt64 {
+            let now = cliMonotonicNowNs()
+            if let overallDeadlineNs {
+                if now >= overallDeadlineNs {
+                    throw ControlConnectionError.timeout("File download timed out.")
+                }
+                return overallDeadlineNs
+            }
+            return cliDeadlineNs(afterMilliseconds: defaultMs)
+        }
+
+        let beginFrame = try MuxFrameEncoder.control(.controlFileDownloadBegin(
+            requestID: beginReqID,
+            transferID: transferID,
+            path: remotePath
+        ))
+        try writeAll(beginFrame, deadlineNs: try remainingDeadline(defaultMs: 30_000), sigPipe: sigPipe)
+        let readyMsg = try awaitReply(
+            requestID: beginReqID,
+            deadlineNs: try remainingDeadline(defaultMs: 30_000),
+            sigPipe: sigPipe
+        )
+        guard case .controlFileTransferReady(
+            _,
+            let readyTransferID,
+            let resolvedRemotePath,
+            let expectedSize,
+            let remoteMode,
+            _,
+            _
+        ) = readyMsg, readyTransferID == transferID else {
+            throw ControlConnectionError.protocolError("Unexpected reply to controlFileDownloadBegin.")
+        }
+
+        var transferActive = true
+        defer {
+            if transferActive {
+                if let cancelFrame = try? MuxFrameEncoder.control(.controlFileTransferCancel(transferID: transferID)) {
+                    try? writeAll(cancelFrame, timeoutMs: 1_000)
+                }
+            }
+        }
+
+        let remoteBasename = (resolvedRemotePath as NSString).lastPathComponent
+        let destPath: String
+        if let rawLocalPath {
+            var expanded = (rawLocalPath as NSString).expandingTildeInPath
+            while expanded.count > 1 && expanded.hasSuffix("/") {
+                expanded.removeLast()
+            }
+            var st = stat()
+            if rawLocalPath.hasSuffix("/") || (stat(expanded, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR) {
+                destPath = (expanded as NSString).appendingPathComponent(remoteBasename)
+            } else {
+                destPath = expanded
+            }
+        } else {
+            destPath = (FileManager.default.currentDirectoryPath as NSString)
+                .appendingPathComponent(remoteBasename)
+        }
+
+        var destStat = stat()
+        if stat(destPath, &destStat) == 0, (destStat.st_mode & S_IFMT) == S_IFDIR {
+            throw ControlConnectionError.protocolError("Local destination is a directory: \(destPath)")
+        }
+        if !overwrite {
+            var existing = stat()
+            if lstat(destPath, &existing) == 0 {
+                throw ControlConnectionError.protocolError("Local file already exists: \(destPath)")
+            }
+        }
+
+        let rawParent = (destPath as NSString).deletingLastPathComponent
+        let parentDir = rawParent.isEmpty ? "." : rawParent
+        let tempPath = (parentDir as NSString).appendingPathComponent(".cterm-download-\(transferID.uuidString).tmp")
+        var tempFD = Darwin.open(tempPath, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, mode_t(0o600))
+        guard tempFD >= 0 else {
+            throw ControlConnectionError.protocolError(
+                "Cannot create local file '\(destPath)': \(String(cString: strerror(errno)))"
+            )
+        }
+        var keepTemp = false
+        defer {
+            if tempFD >= 0 {
+                _ = Darwin.close(tempFD)
+                tempFD = -1
+            }
+            if !keepTemp {
+                _ = Darwin.unlink(tempPath)
+            }
+        }
+
+        var receivedBytes: UInt64 = 0
+        var completed = false
+        let stallTimeoutNs: UInt64 = 60_000_000_000
+        var lastProgressNs = cliMonotonicNowNs()
+
+        while !completed {
+            if let sig = sigPipe?.drainSignal() {
+                throw ControlConnectionError.interrupted(sig)
+            }
+
+            if !pendingStreamFrames.isEmpty {
+                var remainingFrames: [MuxFrame] = []
+                for frame in pendingStreamFrames {
+                    if frame.tag == MuxFrameTag.fileChunk.rawValue {
+                        let (id, offset, bytes) = try MuxFrameEncoder.decodeFileChunk(frame.payload)
+                        if id == transferID {
+                            guard offset == receivedBytes,
+                                  UInt64(bytes.count) <= expectedSize - receivedBytes else {
+                                throw ControlConnectionError.protocolError(
+                                    "Out-of-order or oversized file chunk (offset \(offset), expected \(receivedBytes))."
+                                )
+                            }
+                            try Self.writeAllLocalFile(tempFD, bytes)
+                            receivedBytes += UInt64(bytes.count)
+                            lastProgressNs = cliMonotonicNowNs()
+                            let ackFrame = try MuxFrameEncoder.control(.controlFileChunkAck(
+                                transferID: transferID,
+                                receivedBytes: receivedBytes
+                            ))
+                            try writeAll(ackFrame, deadlineNs: try remainingDeadline(), sigPipe: sigPipe)
+                        }
+                        // Never retain mismatched fileChunk frames unboundedly.
+                        continue
+                    }
+                    remainingFrames.append(frame)
+                }
+                pendingStreamFrames = remainingFrames
+            }
+
+            var deferred: [MuxMessage] = []
+            while !pendingControlMessages.isEmpty {
+                let msg = pendingControlMessages.removeFirst()
+                switch msg {
+                case .controlFileDownloadComplete(let id, let bytesSent) where id == transferID:
+                    transferActive = false
+                    guard receivedBytes == bytesSent, receivedBytes == expectedSize else {
+                        throw ControlConnectionError.protocolError(
+                            "Download incomplete: expected \(expectedSize) bytes, received \(receivedBytes)."
+                        )
+                    }
+                    completed = true
+                case .controlFileTransferFailed(let id, let err) where id == transferID:
+                    transferActive = false
+                    throw ControlConnectionError.serverError(code: err.code, message: err.message)
+                default:
+                    deferred.append(msg)
+                }
+            }
+            if !deferred.isEmpty {
+                pendingControlMessages.insert(contentsOf: deferred, at: 0)
+            }
+
+            if completed { break }
+            if eofReached {
+                throw ControlConnectionError.disconnected(formattedDisconnectReason())
+            }
+
+            let now = cliMonotonicNowNs()
+            let stepDeadline = overallDeadlineNs ?? (lastProgressNs &+ stallTimeoutNs)
+            if now >= stepDeadline {
+                throw ControlConnectionError.timeout("File download timed out.")
+            }
+            let waitMs = Int32(min(UInt64(Int32.max), (stepDeadline - now) / 1_000_000 + 1))
+            let polled = try pollControlEvents(watchSocket: true, sigPipe: sigPipe, timeoutMs: waitMs)
+            if let sig = polled.signal {
+                throw ControlConnectionError.interrupted(sig)
+            }
+        }
+
+        if let remoteMode {
+            _ = fchmod(tempFD, mode_t(remoteMode & 0o777))
+        }
+        let closeFD = tempFD
+        tempFD = -1
+        if Darwin.close(closeFD) != 0 {
+            throw ControlConnectionError.io(errno)
+        }
+
+        if overwrite {
+            if Darwin.rename(tempPath, destPath) != 0 {
+                throw ControlConnectionError.io(errno)
+            }
+        } else {
+            if Darwin.link(tempPath, destPath) == 0 {
+                _ = Darwin.unlink(tempPath)
+            } else {
+                let err = errno
+                if err == EEXIST {
+                    throw ControlConnectionError.protocolError("Local file already exists: \(destPath)")
+                }
+                if err == EXDEV || err == EPERM || err == ENOTSUP || err == ENOSYS || err == EOPNOTSUPP {
+                    if renamex_np(tempPath, destPath, UInt32(RENAME_EXCL)) != 0 {
+                        let renameErr = errno
+                        if renameErr == EEXIST {
+                            throw ControlConnectionError.protocolError("Local file already exists: \(destPath)")
+                        }
+                        throw ControlConnectionError.io(renameErr)
+                    }
+                } else {
+                    throw ControlConnectionError.io(err)
+                }
+            }
+        }
+        keepTemp = true
+
+        return FileTransferResult(
+            localPath: destPath,
+            remotePath: resolvedRemotePath,
+            bytes: receivedBytes
+        )
     }
 }

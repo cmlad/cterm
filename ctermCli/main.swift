@@ -43,6 +43,8 @@ private func subcommandHelp(_ command: String) -> String {
     case "focus": "Usage: cterm focus <PANE> [--json]"
     case "tab": "Usage: cterm tab rename [TAB] <TITLE> [--json]"
     case "close": "Usage: cterm close <PANE...> | --tab <TAB> [--json]"
+    case "upload": "Usage: cterm upload <LOCAL> <REMOTE> [-n|--no-clobber] [--timeout SEC] [--json]"
+    case "download": "Usage: cterm download <REMOTE> [LOCAL] [-n|--no-clobber] [--timeout SEC] [--json]"
     case "skill": "Usage: cterm skill <print|setup|remove> [--dir PATH]"
     default: mainUsage
     }
@@ -74,6 +76,8 @@ Commands:
   focus <PANE> [--json]
   tab rename [TAB] <TITLE> [--json]
   close <PANE...> | --tab <TAB> [--json]
+  upload <LOCAL> <REMOTE> [-n|--no-clobber] [--timeout SEC] [--json]
+  download <REMOTE> [LOCAL] [-n|--no-clobber] [--timeout SEC] [--json]
   skill <print|setup|remove> [--dir PATH]
 """
 
@@ -1010,6 +1014,137 @@ private func runClose(conn: ControlConnection, args: [String]) throws -> Int32 {
     return 0
 }
 
+private struct FileTransferResultJSON: Encodable {
+    let ok: Bool
+    let localPath: String
+    let remotePath: String
+    let bytes: UInt64
+}
+
+private func runUpload(conn: ControlConnection, args: [String]) throws -> Int32 {
+    var overwrite = true
+    var timeout: Double?
+    var json = false
+    var positionals: [String] = []
+    var endOfOptions = false
+
+    var i = 0
+    while i < args.count {
+        let arg = args[i]
+        if endOfOptions {
+            positionals.append(arg)
+            i += 1
+            continue
+        }
+        switch arg {
+        case "-h", "--help":
+            throw usageHelpError("upload")
+        case "-n", "--no-clobber":
+            overwrite = false
+            i += 1
+        case "--timeout":
+            guard i + 1 < args.count else { throw CliUsageError.message("--timeout requires seconds") }
+            timeout = try parsePositiveTimeout(args[i + 1])
+            i += 2
+        case "--json":
+            json = true
+            i += 1
+        case "--":
+            endOfOptions = true
+            i += 1
+        default:
+            if arg.hasPrefix("-") {
+                throw CliUsageError.message("Unknown option for upload: \(arg)")
+            }
+            positionals.append(arg)
+            i += 1
+        }
+    }
+
+    guard positionals.count == 2 else {
+        throw CliUsageError.message(subcommandHelp("upload"))
+    }
+    let result = try conn.uploadFile(
+        localPath: positionals[0],
+        remotePath: positionals[1],
+        overwrite: overwrite,
+        timeoutSeconds: timeout
+    )
+    if json {
+        try printJSON(FileTransferResultJSON(
+            ok: true,
+            localPath: result.localPath,
+            remotePath: result.remotePath,
+            bytes: result.bytes
+        ))
+    } else {
+        printStdout("Uploaded \(result.bytes) bytes -> \(result.remotePath)\n")
+    }
+    return 0
+}
+
+private func runDownload(conn: ControlConnection, args: [String]) throws -> Int32 {
+    var overwrite = true
+    var timeout: Double?
+    var json = false
+    var positionals: [String] = []
+    var endOfOptions = false
+
+    var i = 0
+    while i < args.count {
+        let arg = args[i]
+        if endOfOptions {
+            positionals.append(arg)
+            i += 1
+            continue
+        }
+        switch arg {
+        case "-h", "--help":
+            throw usageHelpError("download")
+        case "-n", "--no-clobber":
+            overwrite = false
+            i += 1
+        case "--timeout":
+            guard i + 1 < args.count else { throw CliUsageError.message("--timeout requires seconds") }
+            timeout = try parsePositiveTimeout(args[i + 1])
+            i += 2
+        case "--json":
+            json = true
+            i += 1
+        case "--":
+            endOfOptions = true
+            i += 1
+        default:
+            if arg.hasPrefix("-") {
+                throw CliUsageError.message("Unknown option for download: \(arg)")
+            }
+            positionals.append(arg)
+            i += 1
+        }
+    }
+
+    guard positionals.count == 1 || positionals.count == 2 else {
+        throw CliUsageError.message(subcommandHelp("download"))
+    }
+    let result = try conn.downloadFile(
+        remotePath: positionals[0],
+        localPath: positionals.count == 2 ? positionals[1] : nil,
+        overwrite: overwrite,
+        timeoutSeconds: timeout
+    )
+    if json {
+        try printJSON(FileTransferResultJSON(
+            ok: true,
+            localPath: result.localPath,
+            remotePath: result.remotePath,
+            bytes: result.bytes
+        ))
+    } else {
+        printStdout("Downloaded \(result.bytes) bytes -> \(result.localPath)\n")
+    }
+    return 0
+}
+
 private func runSkill(args: [String]) throws -> Int32 {
     guard let sub = args.first else {
         throw CliUsageError.message(subcommandHelp("skill"))
@@ -1098,7 +1233,7 @@ private func runCLI() -> Int32 {
                     return try runHosts(args: subArgs)
                 case "skill":
                     return try runSkill(args: subArgs)
-                case "ls", "run", "new", "split", "attach", "send", "read", "wait", "focus", "tab", "close":
+                case "ls", "run", "new", "split", "attach", "send", "read", "wait", "focus", "tab", "close", "upload", "download":
                     if subArgs.first == "-h" || subArgs.first == "--help" {
                         printStdout(subcommandHelp(command) + "\n")
                         return 0
@@ -1118,6 +1253,8 @@ private func runCLI() -> Int32 {
                     case "focus": return try runFocus(conn: conn, args: subArgs)
                     case "tab": return try runTab(conn: conn, args: subArgs)
                     case "close": return try runClose(conn: conn, args: subArgs)
+                    case "upload": return try runUpload(conn: conn, args: subArgs)
+                    case "download": return try runDownload(conn: conn, args: subArgs)
                     default: return 1
                     }
                 default:

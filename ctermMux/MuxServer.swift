@@ -224,6 +224,15 @@ nonisolated final class MuxServer: @unchecked Sendable {
         var visiblePanes = Set<MuxPaneID>()
         var desiredPaneSizes: [MuxPaneID: MuxPaneSize] = [:]
         var lazyTspStates: [MuxPaneID: LazyTspPaneState] = [:]
+        var activeFileUploads: [UUID: ActiveFileUpload] = [:]
+        var activeFileDownloads: [UUID: ActiveFileDownload] = [:]
+
+        func discardFileTransfers() {
+            for upload in activeFileUploads.values { upload.abort() }
+            activeFileUploads.removeAll()
+            for download in activeFileDownloads.values { download.closeFile() }
+            activeFileDownloads.removeAll()
+        }
 
         func lazyTspState(for paneID: MuxPaneID) -> LazyTspPaneState {
             if let state = lazyTspStates[paneID] { return state }
@@ -746,6 +755,12 @@ nonisolated final class MuxServer: @unchecked Sendable {
             pane.input(bytes, queued: queued, originatorID: candidate.inputOriginatorID)
             return
         }
+        if frame.tag == MuxFrameTag.fileChunk.rawValue {
+            guard candidate.attached, candidate.role == .control else { return }
+            let (transferID, offset, bytes) = try MuxFrameEncoder.decodeFileChunk(frame.payload)
+            handleControlFileChunk(transferID: transferID, offset: offset, bytes: bytes, from: candidate)
+            return
+        }
         guard frame.tag == MuxFrameTag.control.rawValue else { return }
         let message = try MuxFrameEncoder.decodeControl(frame.payload)
         if !candidate.greeted {
@@ -775,6 +790,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 MuxCapability.clipboard,
                 MuxCapability.queuedInput,
                 MuxCapability.tspWindow,
+                MuxCapability.fileTransfer,
             ]
             if ompForkServer != nil {
                 serverCapabilities.append(MuxCapability.ompFork)
@@ -2709,7 +2725,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
     }
 
     @discardableResult
-    private func enqueueLiveEvent(_ event: BufferedPaneEvent, to candidate: Client) -> Bool {
+    func enqueueLiveEvent(_ event: BufferedPaneEvent, to candidate: Client) -> Bool {
         guard !candidate.closed else { return false }
         let bytes = liveEventBytes(event)
         // The active transfer is bounded by retained-state limits and streamed
@@ -2885,6 +2901,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
             if candidate.outbound.isEmpty, candidate.liveEvents.isEmpty {
                 drainCheckpoint(for: candidate)
                 drainLazyTransfers(for: candidate)
+                drainFileDownloads(for: candidate)
             }
         }
         guard !candidate.outbound.isEmpty else {
@@ -2915,6 +2932,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
             if candidate.outbound.isEmpty, candidate.liveEvents.isEmpty {
                 drainCheckpoint(for: candidate)
                 drainLazyTransfers(for: candidate)
+                drainFileDownloads(for: candidate)
             }
         } else if count < 0, errno != EAGAIN, errno != EWOULDBLOCK, errno != EINTR {
             closeClient(candidate)
@@ -2932,6 +2950,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
         candidate.closed = true
         clientsByOriginatorID.removeValue(forKey: candidate.inputOriginatorID)
         candidate.discardLazyTspStates()
+        candidate.discardFileTransfers()
         if let pending = candidate.pendingSnapshot {
             if !candidate.supportsTspWindow {
                 panes[pending.paneID]?.cancelLegacyTsp(snapshotID: pending.snapshotID)

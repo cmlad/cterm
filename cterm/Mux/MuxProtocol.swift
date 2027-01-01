@@ -47,12 +47,15 @@ nonisolated enum MuxCapability {
     static let queuedInput = "queuedInput"
     static let tspWindow = "tspWindow"
     static let ompFork = "ompFork"
+    static let fileTransfer = "fileTransfer"
 }
 
 nonisolated enum MuxLimits {
     static let retainedBytes = 256 * 1024 * 1024
     static let frameBytes = 4 * 1024 * 1024
     static let dataChunkBytes = 1024 * 1024
+    static let fileChunkBytes = 512 * 1024
+    static let fileWindowBytes = 2 * 1024 * 1024
     static let screenReadBytes = 1024 * 1024
     static let tspMessageBytes = 24 * 1024 * 1024
     static let serverQueueBytes = 8 * 1024 * 1024
@@ -761,6 +764,31 @@ nonisolated enum MuxMessage: Codable, Sendable {
     case controlOutput(paneID: MuxPaneID, outputSeq: UInt64)
     case controlPromptStart(paneID: MuxPaneID)
     case controlPaneClosed(paneID: MuxPaneID, status: Int32?)
+    case controlFileUploadBegin(
+        requestID: UUID,
+        transferID: UUID,
+        path: String,
+        sourceName: String? = nil,
+        size: UInt64,
+        mode: UInt16? = nil,
+        overwrite: Bool
+    )
+    case controlFileUploadFinish(requestID: UUID, transferID: UUID)
+    case controlFileDownloadBegin(requestID: UUID, transferID: UUID, path: String)
+    case controlFileTransferReady(
+        requestID: UUID,
+        transferID: UUID,
+        resolvedPath: String,
+        size: UInt64,
+        mode: UInt16?,
+        chunkSize: Int,
+        windowBytes: Int
+    )
+    case controlFileChunkAck(transferID: UUID, receivedBytes: UInt64)
+    case controlFileUploadResult(requestID: UUID, path: String, bytesWritten: UInt64)
+    case controlFileDownloadComplete(transferID: UUID, bytesSent: UInt64)
+    case controlFileTransferFailed(transferID: UUID, error: MuxErrorPayload)
+    case controlFileTransferCancel(transferID: UUID)
     case controlError(requestID: UUID, error: MuxErrorPayload)
     case error(MuxErrorPayload)
 }
@@ -771,6 +799,7 @@ nonisolated enum MuxFrameTag: UInt8, Sendable {
     case paneDisplayLive = 3
     case paneCheckpoint = 4
     case paneInterrupt = 5
+    case fileChunk = 6
 }
 
 /// FIFO writes with an urgent lane. A framed stream must finish a partially sent
@@ -949,6 +978,32 @@ nonisolated enum MuxFrameEncoder {
         }
         let generation = payload.subdata(in: 16..<24).withUnsafeBytes { UInt64(bigEndian: $0.loadUnaligned(as: UInt64.self)) }
         return (MuxPaneID(rawValue: UUID(uuid: tuple)), generation, Data(payload.dropFirst(24)))
+    }
+
+    static func fileChunk(transferID: UUID, offset: UInt64, bytes: Data) throws -> Data {
+        guard bytes.count <= MuxLimits.fileChunkBytes else { throw MuxProtocolError.oversizedFrame(bytes.count) }
+        var payload = Data(capacity: 24 + bytes.count)
+        var uuid = transferID.uuid
+        withUnsafeBytes(of: &uuid) { payload.append(contentsOf: $0) }
+        var bigOffset = offset.bigEndian
+        withUnsafeBytes(of: &bigOffset) { payload.append(contentsOf: $0) }
+        payload.append(bytes)
+        return try encode(tag: MuxFrameTag.fileChunk.rawValue, payload: payload)
+    }
+
+    static func decodeFileChunk(_ payload: Data) throws -> (transferID: UUID, offset: UInt64, bytes: Data) {
+        guard payload.count >= 24 else { throw MuxProtocolError.malformedFrame("file chunk frame is truncated") }
+        let chunkByteCount = payload.count - 24
+        guard chunkByteCount <= MuxLimits.fileChunkBytes else {
+            throw MuxProtocolError.oversizedFrame(chunkByteCount)
+        }
+        let uuidBytes = payload.prefix(16)
+        let tuple: uuid_t = uuidBytes.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            return (b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15])
+        }
+        let offset = payload.subdata(in: 16..<24).withUnsafeBytes { UInt64(bigEndian: $0.loadUnaligned(as: UInt64.self)) }
+        return (UUID(uuid: tuple), offset, Data(payload.dropFirst(24)))
     }
 }
 

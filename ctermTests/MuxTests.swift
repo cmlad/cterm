@@ -4019,4 +4019,339 @@ final class MuxTests: XCTestCase {
         XCTAssertEqual(errBody["kind"] as? String, "not_found")
     }
 
+    func testFileChunkFrameRoundTripAndValidation() throws {
+        let transferID = UUID()
+        let payload = Data([0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff])
+        let encoded = try MuxFrameEncoder.fileChunk(transferID: transferID, offset: 0x0102_0304_0506_0708, bytes: payload)
+        var decoder = MuxFrameDecoder()
+        let frames = try decoder.append(encoded)
+        XCTAssertEqual(frames.count, 1)
+        XCTAssertEqual(frames[0].tag, MuxFrameTag.fileChunk.rawValue)
+
+        let decoded = try MuxFrameEncoder.decodeFileChunk(frames[0].payload)
+        XCTAssertEqual(decoded.transferID, transferID)
+        XCTAssertEqual(decoded.offset, 0x0102_0304_0506_0708)
+        XCTAssertEqual(decoded.bytes, payload)
+
+        // Truncated payload must throw
+        XCTAssertThrowsError(try MuxFrameEncoder.decodeFileChunk(Data(repeating: 0, count: 23)))
+
+        // Oversized chunk must throw
+        let oversized = Data(repeating: 0xaa, count: MuxLimits.fileChunkBytes + 1)
+        XCTAssertThrowsError(try MuxFrameEncoder.fileChunk(transferID: transferID, offset: 0, bytes: oversized))
+    }
+
+    func testFileTransferProtocolUploadDownloadAndCleanup() throws {
+        let daemon = try launchIsolatedDaemon()
+        defer {
+            stopIsolatedDaemonClosingPanes(socketPath: daemon.socketPath, process: daemon.process)
+            try? FileManager.default.removeItem(at: daemon.directory)
+        }
+
+        // Verify fileTransfer capability is advertised in serverHello
+        let fd = try connectUnixSocket(path: daemon.socketPath, timeout: 2)
+        defer { close(fd) }
+        var decoder = TestMuxReceiver()
+        try sendAll(try MuxFrameEncoder.control(.clientHello(major: MuxProtocolVersion.major)), fd: fd)
+        let helloMsgs = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .serverHello = $0 { return true }
+            return false
+        }
+        guard case .serverHello(_, _, _, let caps) = helloMsgs.last else {
+            return XCTFail("expected serverHello")
+        }
+        XCTAssertTrue(caps?.contains(MuxCapability.fileTransfer) == true)
+
+        let attachID = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlAttach(requestID: attachID)), fd: fd)
+        _ = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .controlOk(let id, _) = $0 { return id == attachID }
+            return false
+        }
+
+        // 1. Multi-chunk (> 2.5 MiB) upload with executable mode 0o755
+        let payloadSize = 2 * 1024 * 1024 + 600 * 1024
+        var sourceData = Data(count: payloadSize)
+        sourceData.withUnsafeMutableBytes { raw in
+            let buf = raw.bindMemory(to: UInt8.self)
+            for i in 0..<buf.count { buf[i] = UInt8((i &* 31 &+ 7) & 0xff) }
+        }
+        let remoteTarget = daemon.directory.appendingPathComponent("uploaded.bin").path
+        let uploadID = UUID()
+        let beginReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlFileUploadBegin(
+            requestID: beginReq,
+            transferID: uploadID,
+            path: remoteTarget,
+            sourceName: "uploaded.bin",
+            size: UInt64(sourceData.count),
+            mode: 0o755,
+            overwrite: true
+        )), fd: fd)
+        let readyMsgs = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .controlFileTransferReady(let id, _, _, _, _, _, _) = $0 { return id == beginReq }
+            return false
+        }
+        guard case .controlFileTransferReady(_, let readyTID, let resolvedPath, _, _, let chunkSize, _) = readyMsgs.last else {
+            return XCTFail("expected controlFileTransferReady")
+        }
+        XCTAssertEqual(readyTID, uploadID)
+        XCTAssertEqual(resolvedPath, remoteTarget)
+
+        var offset = 0
+        while offset < sourceData.count {
+            let end = min(offset + chunkSize, sourceData.count)
+            let chunk = sourceData.subdata(in: offset..<end)
+            try sendAll(try MuxFrameEncoder.fileChunk(transferID: uploadID, offset: UInt64(offset), bytes: chunk), fd: fd)
+            offset = end
+            let expectedAck = UInt64(offset)
+            _ = try receiveMessages(fd: fd, decoder: &decoder) {
+                if case .controlFileChunkAck(let id, let received) = $0 {
+                    return id == uploadID && received == expectedAck
+                }
+                return false
+            }
+        }
+        let finishReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlFileUploadFinish(requestID: finishReq, transferID: uploadID)), fd: fd)
+        let finishMsgs = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .controlFileUploadResult(let id, _, _) = $0 { return id == finishReq }
+            return false
+        }
+        guard case .controlFileUploadResult(_, let committedPath, let written) = finishMsgs.last else {
+            return XCTFail("expected controlFileUploadResult")
+        }
+        XCTAssertEqual(committedPath, remoteTarget)
+        XCTAssertEqual(written, UInt64(sourceData.count))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: remoteTarget)), sourceData)
+
+        var st = stat()
+        XCTAssertEqual(stat(remoteTarget, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o755)
+
+        // 2. overwrite: false must reject existing file with alreadyExists
+        let noClobberReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlFileUploadBegin(
+            requestID: noClobberReq,
+            transferID: UUID(),
+            path: remoteTarget,
+            sourceName: nil,
+            size: 3,
+            mode: 0o644,
+            overwrite: false
+        )), fd: fd)
+        let errMsgs = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .controlError(let id, _) = $0 { return id == noClobberReq }
+            return false
+        }
+        guard case .controlError(_, let errPayload) = errMsgs.last else {
+            return XCTFail("expected controlError for alreadyExists")
+        }
+        XCTAssertEqual(errPayload.code, "alreadyExists")
+
+        // 3. Multi-chunk download exercising sliding-window ACKs
+        let dlID = UUID()
+        let dlReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlFileDownloadBegin(
+            requestID: dlReq,
+            transferID: dlID,
+            path: remoteTarget
+        )), fd: fd)
+
+        var rawDecoder = MuxFrameDecoder()
+        var downloaded = Data()
+        var gotReady = false
+        var gotComplete = false
+        let deadline = Date().addingTimeInterval(10)
+        var readBuf = [UInt8](repeating: 0, count: 65536)
+        while !gotComplete && Date() < deadline {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            guard poll(&pfd, 1, 200) > 0 else { continue }
+            let n = recv(fd, &readBuf, readBuf.count, 0)
+            XCTAssertGreaterThan(n, 0)
+            let frames = try rawDecoder.append(Data(readBuf.prefix(n)))
+            for frame in frames {
+                if frame.tag == MuxFrameTag.fileChunk.rawValue {
+                    let (tid, chunkOffset, bytes) = try MuxFrameEncoder.decodeFileChunk(frame.payload)
+                    XCTAssertEqual(tid, dlID)
+                    XCTAssertEqual(chunkOffset, UInt64(downloaded.count))
+                    downloaded.append(bytes)
+                    try sendAll(try MuxFrameEncoder.control(.controlFileChunkAck(
+                        transferID: dlID,
+                        receivedBytes: UInt64(downloaded.count)
+                    )), fd: fd)
+                } else if frame.tag == MuxFrameTag.control.rawValue {
+                    let msg = try MuxFrameEncoder.decodeControl(frame.payload)
+                    switch msg {
+                    case .controlFileTransferReady(let reqID, let tid, _, let size, let mode, _, _):
+                        XCTAssertEqual(reqID, dlReq)
+                        XCTAssertEqual(tid, dlID)
+                        XCTAssertEqual(size, UInt64(sourceData.count))
+                        XCTAssertEqual(mode, 0o755)
+                        gotReady = true
+                    case .controlFileDownloadComplete(let tid, let bytesSent):
+                        XCTAssertEqual(tid, dlID)
+                        XCTAssertEqual(bytesSent, UInt64(sourceData.count))
+                        gotComplete = true
+                    default:
+                        XCTFail("unexpected control message during download: \(msg)")
+                    }
+                }
+            }
+        }
+        XCTAssertTrue(gotReady)
+        XCTAssertTrue(gotComplete)
+        XCTAssertEqual(downloaded, sourceData)
+
+        // 4. Mid-upload disconnect must clean up temp file
+        let orphanDir = daemon.directory.appendingPathComponent("orphan-check", isDirectory: true)
+        try FileManager.default.createDirectory(at: orphanDir, withIntermediateDirectories: true)
+        let (abortFD, abortDecInitial) = try openControlConnection(socketPath: daemon.socketPath)
+        var abortDec = abortDecInitial
+        let abortTID = UUID()
+        let abortReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlFileUploadBegin(
+            requestID: abortReq,
+            transferID: abortTID,
+            path: orphanDir.appendingPathComponent("partial.bin").path,
+            sourceName: "partial.bin",
+            size: 1024,
+            mode: 0o644,
+            overwrite: true
+        )), fd: abortFD)
+        _ = try receiveMessages(fd: abortFD, decoder: &abortDec) {
+            if case .controlFileTransferReady(let id, _, _, _, _, _, _) = $0 { return id == abortReq }
+            return false
+        }
+        try sendAll(try MuxFrameEncoder.fileChunk(transferID: abortTID, offset: 0, bytes: Data(repeating: 0x42, count: 100)), fd: abortFD)
+        _ = try receiveMessages(fd: abortFD, decoder: &abortDec) {
+            if case .controlFileChunkAck(let id, let received) = $0 { return id == abortTID && received == 100 }
+            return false
+        }
+        close(abortFD)
+
+        let cleanupDeadline = Date().addingTimeInterval(3)
+        var remainingFiles: [String] = ["pending"]
+        while Date() < cleanupDeadline {
+            remainingFiles = (try? FileManager.default.contentsOfDirectory(atPath: orphanDir.path)) ?? []
+            if remainingFiles.isEmpty { break }
+            usleep(20_000)
+        }
+        XCTAssertEqual(remainingFiles, [], "mid-upload disconnect should clean up temporary upload file")
+
+        // 5. Downloading a FIFO must fail immediately with notRegularFile without blocking the daemon
+        let fifoPath = daemon.directory.appendingPathComponent("test.fifo").path
+        XCTAssertEqual(mkfifo(fifoPath, 0o600), 0)
+        let fifoReq = UUID()
+        try sendAll(try MuxFrameEncoder.control(.controlFileDownloadBegin(
+            requestID: fifoReq,
+            transferID: UUID(),
+            path: fifoPath
+        )), fd: fd)
+        let fifoErrMsgs = try receiveMessages(fd: fd, decoder: &decoder) {
+            if case .controlError(let id, _) = $0 { return id == fifoReq }
+            return false
+        }
+        guard case .controlError(_, let fifoErr) = fifoErrMsgs.last else {
+            return XCTFail("expected controlError for FIFO download")
+        }
+        XCTAssertEqual(fifoErr.code, "notRegularFile")
+    }
+
+    func testCliFileUploadAndDownload() throws {
+        let products = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        let cliCandidates = [
+            products.appendingPathComponent("cterm-cli-products/cterm").path,
+            products.appendingPathComponent("cterm").path,
+            products.appendingPathComponent("cTerm.app/Contents/Helpers/cterm").path,
+        ]
+        guard let cliBin = cliCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            throw XCTSkip("cterm CLI binary not built in \(products.path)")
+        }
+
+        let daemon = try launchIsolatedDaemon()
+        defer {
+            stopIsolatedDaemonClosingPanes(socketPath: daemon.socketPath, process: daemon.process)
+            try? FileManager.default.removeItem(at: daemon.directory)
+        }
+        // Wait for the daemon socket to be ready before invoking the CLI.
+        let probeFD = try connectUnixSocket(path: daemon.socketPath, timeout: 2)
+        close(probeFD)
+
+        func runCli(_ args: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: cliBin)
+            proc.arguments = ["--socket", daemon.socketPath] + args
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+            proc.standardInput = FileHandle.nullDevice
+            try proc.run()
+            proc.waitUntilExit()
+            let out = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let err = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            return (proc.terminationStatus, out, err)
+        }
+
+        // Create a > 2.5 MiB executable local file + a zero-byte file
+        let localDir = daemon.directory.appendingPathComponent("local", isDirectory: true)
+        let remoteDir = daemon.directory.appendingPathComponent("remote", isDirectory: true)
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: remoteDir, withIntermediateDirectories: true)
+
+        let bigFile = localDir.appendingPathComponent("script.bin")
+        var bigData = Data(count: 2 * 1024 * 1024 + 333 * 1024)
+        bigData.withUnsafeMutableBytes { raw in
+            let buf = raw.bindMemory(to: UInt8.self)
+            for i in 0..<buf.count { buf[i] = UInt8((i &* 17 &+ 3) & 0xff) }
+        }
+        try bigData.write(to: bigFile)
+        XCTAssertEqual(chmod(bigFile.path, 0o755), 0)
+
+        let emptyFile = localDir.appendingPathComponent("empty.txt")
+        try Data().write(to: emptyFile)
+
+        // Upload into directory with trailing slash + --json
+        let up = try runCli(["upload", "--json", bigFile.path, remoteDir.path + "/"])
+        XCTAssertEqual(up.status, 0, "stderr: \(up.stderr)")
+        let upJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(up.stdout.utf8)) as? [String: Any])
+        XCTAssertEqual(upJSON["ok"] as? Bool, true)
+        XCTAssertEqual((upJSON["bytes"] as? NSNumber)?.intValue, bigData.count)
+        let remoteBig = remoteDir.appendingPathComponent("script.bin").path
+        XCTAssertEqual(upJSON["remotePath"] as? String, remoteBig)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: remoteBig)), bigData)
+
+        // --no-clobber rejects existing remote file
+        let upClobber = try runCli(["upload", "--no-clobber", emptyFile.path, remoteBig])
+        XCTAssertNotEqual(upClobber.status, 0)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: remoteBig)), bigData)
+
+        // Download to local path with --json
+        let dlDest = localDir.appendingPathComponent("downloaded.bin").path
+        let dl = try runCli(["download", "--json", remoteBig, dlDest])
+        XCTAssertEqual(dl.status, 0, "stderr: \(dl.stderr)")
+        let dlJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(dl.stdout.utf8)) as? [String: Any])
+        XCTAssertEqual(dlJSON["ok"] as? Bool, true)
+        XCTAssertEqual((dlJSON["bytes"] as? NSNumber)?.intValue, bigData.count)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: dlDest)), bigData)
+
+        var dlStat = stat()
+        XCTAssertEqual(stat(dlDest, &dlStat), 0)
+        XCTAssertEqual(dlStat.st_mode & 0o777, 0o755)
+
+        // Download --no-clobber rejects existing local file
+        let dlClobber = try runCli(["download", "--no-clobber", remoteBig, dlDest])
+        XCTAssertNotEqual(dlClobber.status, 0)
+
+        // Zero-byte upload & download
+        let remoteEmpty = remoteDir.appendingPathComponent("empty.txt").path
+        let upEmpty = try runCli(["upload", emptyFile.path, remoteEmpty])
+        XCTAssertEqual(upEmpty.status, 0, "stderr: \(upEmpty.stderr)")
+        let dlEmptyDest = localDir.appendingPathComponent("empty-dl.txt").path
+        let dlEmpty = try runCli(["download", remoteEmpty, dlEmptyDest])
+        XCTAssertEqual(dlEmpty.status, 0, "stderr: \(dlEmpty.stderr)")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: dlEmptyDest)), Data())
+    }
+
 }

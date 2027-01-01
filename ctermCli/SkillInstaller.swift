@@ -4,7 +4,7 @@ nonisolated enum SkillInstaller {
     static let skillContent = """
 ---
 name: cterm
-description: Control local and remote cterm terminal tabs, panes, and processes via the cterm CLI. Discover hosts (including paired cterm-net hosts reachable with no SSH), run one-shot commands with lossless output and exit codes, drive interactive/REPL sessions via linked stdio or turn-based send/wait/read, split panes, and focus or close panes without disturbing the user's GUI window.
+description: Control local and remote cterm terminal tabs, panes, and processes via the cterm CLI. Discover hosts (including paired cterm-net hosts reachable with no SSH), transfer single files over the mesh or SSH (upload/download), run one-shot commands with lossless output and exit codes, drive interactive/REPL sessions via linked stdio or turn-based send/wait/read, split panes, and focus or close panes without disturbing the user's GUI window.
 ---
 
 # cterm CLI
@@ -98,6 +98,30 @@ Useful `read` and `wait` flags:
 - `cterm read <pane> [--scrollback] [--lines N] [--ansi] [--json]`
 - `cterm wait <pane> [--until exit|prompt|output|idle=MS] [--since SEQ] [--timeout SEC] [--json]` (default: `--until exit`)
 
+## File Transfers (`cterm upload` / `cterm download`)
+
+Transfer individual files to or from any reachable host — including paired `cterm-net` mesh hosts with no SSH. Transfers are file-by-file (no globs or recursive directory copy), write atomically via a temporary file in the destination directory, and preserve file permissions:
+
+```sh
+# Upload a local file to a remote path (or into an existing remote directory)
+cterm -H gpu-box upload ./train.py /workspace/train.py
+cterm -H gpu-box upload ./config.yaml /workspace/
+
+# Download a remote file (omitting LOCAL saves into the current working directory)
+cterm -H gpu-box download /workspace/metrics.json ./metrics.json
+cterm -H gpu-box download /workspace/checkpoint.pt
+
+# Refuse to overwrite an existing destination file, or get machine-readable JSON
+cterm -H gpu-box upload --no-clobber ./notes.txt /workspace/notes.txt
+cterm -H gpu-box download --json /workspace/metrics.json ./metrics.json
+```
+
+Useful flags:
+- `-n` / `--no-clobber`: fail if the destination file already exists (default overwrites atomically)
+- `--timeout SEC`: overall transfer timeout in seconds
+- `--json`: emit `{"ok": true, "localPath": "...", "remotePath": "...", "bytes": N}`
+- Relative remote paths resolve against the remote user's `$HOME`; `~` and `~/...` expand on the remote host.
+
 ## Workspace Management
 
 ```sh
@@ -114,7 +138,7 @@ cterm close --tab <tab>
 - **Direct argv `PATH` (`--`)**: `cterm run -- <cmd> ...` executes directly using the daemon's `PATH` without sourcing shell profiles; on Linux hosts, tools installed only in `~/.local/bin`, conda, cargo, etc. need `-c` or absolute paths.
 - **Synchronizing turn-based `send` → `wait` → `read`**: `cterm send` acknowledges PTY enqueueing, not child execution. `--until output` without `--since` waits for future output after subscription; pass `seq=$(cterm send "$pane" --enter --json 'cmd' | jq -r .outputSeq)` then `cterm wait "$pane" --until output --since "$seq"` to catch responses that arrive before `wait` subscribes. `--until idle=MS` ignores standard canonical kernel PTY echo after `send` before timing silence, but raw PTY quiet is not proof of completion (very large pastes, custom line disciplines, userspace-echoing REPLs, or slow multi-stage commands can still satisfy quiet/output early) — use `--until exit`, a unique output sentinel, or `--until prompt` (`--until prompt` works only if your shell emits OSC 133).
 - **Direct SSH prerequisite**: `cterm -H ssh:<host>` uses a 1-RTT BatchMode SSH proxy and requires `~/.local/bin/cterm-mux` already installed on the host (connect once in cTerm.app if missing).
-- **Paired `cterm-net` daemon upgrades**: Remote `cterm-mux` daemons reached only over `cterm-net` cannot be restarted remotely; if `cterm` reports an older daemon lacking the `"control"` capability, update and restart `cterm-mux` on the host itself (`File > Restart Server` on macOS, or `cterm-mux stop` on Linux).
+- **Paired `cterm-net` daemon upgrades**: Remote `cterm-mux` daemons reached only over `cterm-net` cannot be restarted remotely; if `cterm` reports an older daemon lacking the `"control"` or `"fileTransfer"` capability, update and restart `cterm-mux` on the host itself (`File > Restart Server` on macOS, or `cterm-mux stop` on Linux).
 """
 
     static func defaultSkillDirectory() -> String {

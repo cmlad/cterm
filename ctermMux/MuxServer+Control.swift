@@ -1,3 +1,10 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 
 // MARK: - Control Plane
@@ -164,6 +171,25 @@ extension MuxServer {
             )
         case .controlSubscribe(let requestID, let paneID, let includeScreen):
             handleControlSubscribe(requestID: requestID, paneID: paneID, includeScreen: includeScreen, from: candidate)
+        case .controlFileUploadBegin(let requestID, let transferID, let path, let sourceName, let size, let mode, let overwrite):
+            handleControlFileUploadBegin(
+                requestID: requestID,
+                transferID: transferID,
+                path: path,
+                sourceName: sourceName,
+                size: size,
+                mode: mode,
+                overwrite: overwrite,
+                from: candidate
+            )
+        case .controlFileUploadFinish(let requestID, let transferID):
+            handleControlFileUploadFinish(requestID: requestID, transferID: transferID, from: candidate)
+        case .controlFileDownloadBegin(let requestID, let transferID, let path):
+            handleControlFileDownloadBegin(requestID: requestID, transferID: transferID, path: path, from: candidate)
+        case .controlFileChunkAck(let transferID, let receivedBytes):
+            handleControlFileChunkAck(transferID: transferID, receivedBytes: receivedBytes, from: candidate)
+        case .controlFileTransferCancel(let transferID):
+            handleControlFileTransferCancel(transferID: transferID, from: candidate)
         default:
             break
         }
@@ -1140,6 +1166,666 @@ extension MuxServer {
                     to: candidate
                 )
             }
+        }
+    }
+}
+
+// MARK: - File Transfers
+
+extension MuxServer {
+    private static let maxConcurrentFileTransfersPerClient = 8
+
+    final class ActiveFileUpload {
+        let transferID: UUID
+        let targetPath: String
+        let tempPath: String
+        var fd: Int32
+        let expectedSize: UInt64
+        let mode: UInt16?
+        let overwrite: Bool
+        var receivedBytes: UInt64 = 0
+
+        init(
+            transferID: UUID,
+            targetPath: String,
+            tempPath: String,
+            fd: Int32,
+            expectedSize: UInt64,
+            mode: UInt16?,
+            overwrite: Bool
+        ) {
+            self.transferID = transferID
+            self.targetPath = targetPath
+            self.tempPath = tempPath
+            self.fd = fd
+            self.expectedSize = expectedSize
+            self.mode = mode
+            self.overwrite = overwrite
+        }
+
+        func abort() {
+            if fd >= 0 {
+                _ = close(fd)
+                fd = -1
+            }
+            _ = unlink(tempPath)
+        }
+    }
+
+    final class ActiveFileDownload {
+        let transferID: UUID
+        let path: String
+        var fd: Int32
+        let totalSize: UInt64
+        let chunkSize: Int
+        let windowBytes: UInt64
+        var sentBytes: UInt64 = 0
+        var ackedBytes: UInt64 = 0
+        var readBuffer: [UInt8] = []
+
+        init(
+            transferID: UUID,
+            path: String,
+            fd: Int32,
+            totalSize: UInt64,
+            chunkSize: Int,
+            windowBytes: UInt64
+        ) {
+            self.transferID = transferID
+            self.path = path
+            self.fd = fd
+            self.totalSize = totalSize
+            self.chunkSize = chunkSize
+            self.windowBytes = windowBytes
+        }
+
+        func closeFile() {
+            if fd >= 0 {
+                _ = close(fd)
+                fd = -1
+            }
+            readBuffer.removeAll(keepingCapacity: false)
+        }
+    }
+
+    /// Expands leading `~`/`~/` and joins relative paths against `$HOME` without resolving symlinks
+    /// on the final path component (unlike `NSString.standardizingPath` on Linux).
+    private func resolveFileTransferPath(_ rawPath: String) -> String? {
+        guard !rawPath.isEmpty, !rawPath.utf8.contains(0) else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let expanded: String
+        if rawPath == "~" {
+            expanded = home
+        } else if rawPath.hasPrefix("~/") {
+            expanded = (home as NSString).appendingPathComponent(String(rawPath.dropFirst(2)))
+        } else if rawPath.hasPrefix("/") {
+            expanded = rawPath
+        } else {
+            expanded = (home as NSString).appendingPathComponent(rawPath)
+        }
+        // Trim trailing slashes except for root "/"
+        var result = expanded
+        while result.count > 1 && result.hasSuffix("/") {
+            result.removeLast()
+        }
+        return result
+    }
+
+    private func validBasename(_ name: String?) -> String? {
+        guard let name, !name.isEmpty, !name.utf8.contains(0),
+              !name.contains("/"), name != ".", name != ".." else {
+            return nil
+        }
+        return name
+    }
+
+    private func writeAllFileBytes(_ fd: Int32, _ data: Data) -> Int32 {
+        guard !data.isEmpty else { return 0 }
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return 0 }
+            var offset = 0
+            while offset < data.count {
+                let n = write(fd, base.advanced(by: offset), data.count - offset)
+                if n > 0 {
+                    offset += n
+                    continue
+                }
+                if n < 0, errno == EINTR { continue }
+                return errno != 0 ? errno : EIO
+            }
+            return 0
+        }
+    }
+
+    func handleControlFileUploadBegin(
+        requestID: UUID,
+        transferID: UUID,
+        path rawPath: String,
+        sourceName: String?,
+        size: UInt64,
+        mode: UInt16?,
+        overwrite: Bool,
+        from candidate: Client
+    ) {
+        guard candidate.activeFileUploads.count + candidate.activeFileDownloads.count
+                < Self.maxConcurrentFileTransfersPerClient else {
+            sendControlError(
+                requestID: requestID,
+                code: "busy",
+                message: "Too many concurrent file transfers on this connection.",
+                to: candidate
+            )
+            return
+        }
+        guard candidate.activeFileUploads[transferID] == nil,
+              candidate.activeFileDownloads[transferID] == nil else {
+            sendControlError(
+                requestID: requestID,
+                code: "invalidArgument",
+                message: "Duplicate file transfer ID.",
+                to: candidate
+            )
+            return
+        }
+        guard let resolvedBase = resolveFileTransferPath(rawPath) else {
+            sendControlError(
+                requestID: requestID,
+                code: "invalidPath",
+                message: "Invalid destination path.",
+                to: candidate
+            )
+            return
+        }
+
+        var targetPath = resolvedBase
+        var baseStat = stat()
+        let baseIsDir = rawPath.hasSuffix("/")
+            || (stat(resolvedBase, &baseStat) == 0 && (baseStat.st_mode & S_IFMT) == S_IFDIR)
+        if baseIsDir {
+            if let filename = validBasename(sourceName) {
+                targetPath = (resolvedBase as NSString).appendingPathComponent(filename)
+            } else {
+                sendControlError(
+                    requestID: requestID,
+                    code: "isDirectory",
+                    message: "Destination is a directory: \(resolvedBase)",
+                    to: candidate
+                )
+                return
+            }
+        }
+
+        var targetStat = stat()
+        if stat(targetPath, &targetStat) == 0, (targetStat.st_mode & S_IFMT) == S_IFDIR {
+            sendControlError(
+                requestID: requestID,
+                code: "isDirectory",
+                message: "Destination is a directory: \(targetPath)",
+                to: candidate
+            )
+            return
+        }
+        if !overwrite {
+            var existing = stat()
+            if lstat(targetPath, &existing) == 0 {
+                sendControlError(
+                    requestID: requestID,
+                    code: "alreadyExists",
+                    message: "File already exists: \(targetPath)",
+                    to: candidate
+                )
+                return
+            }
+        }
+
+        let rawParent = (targetPath as NSString).deletingLastPathComponent
+        let parentDir = rawParent.isEmpty ? "/" : rawParent
+        let tempName = ".cterm-upload-\(transferID.uuidString).tmp"
+        let tempPath = (parentDir as NSString).appendingPathComponent(tempName)
+        let fd = open(tempPath, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else {
+            let err = errno
+            sendControlError(
+                requestID: requestID,
+                code: err == ENOENT ? "notFound" : (err == EACCES || err == EPERM ? "permissionDenied" : "io"),
+                message: "Cannot create file at \(targetPath): \(String(cString: strerror(err)))",
+                to: candidate
+            )
+            return
+        }
+
+        let upload = ActiveFileUpload(
+            transferID: transferID,
+            targetPath: targetPath,
+            tempPath: tempPath,
+            fd: fd,
+            expectedSize: size,
+            mode: mode,
+            overwrite: overwrite
+        )
+        candidate.activeFileUploads[transferID] = upload
+        send(
+            .controlFileTransferReady(
+                requestID: requestID,
+                transferID: transferID,
+                resolvedPath: targetPath,
+                size: size,
+                mode: mode,
+                chunkSize: MuxLimits.fileChunkBytes,
+                windowBytes: MuxLimits.fileWindowBytes
+            ),
+            to: candidate
+        )
+    }
+
+    func handleControlFileChunk(
+        transferID: UUID,
+        offset: UInt64,
+        bytes: Data,
+        from candidate: Client
+    ) {
+        guard let upload = candidate.activeFileUploads[transferID] else { return }
+        guard offset == upload.receivedBytes,
+              UInt64(bytes.count) <= upload.expectedSize - upload.receivedBytes else {
+            candidate.activeFileUploads.removeValue(forKey: transferID)
+            upload.abort()
+            send(
+                .controlFileTransferFailed(
+                    transferID: transferID,
+                    error: MuxErrorPayload(
+                        code: "protocol",
+                        message: "Out-of-order or oversized file chunk (offset \(offset), expected \(upload.receivedBytes))."
+                    )
+                ),
+                to: candidate
+            )
+            return
+        }
+
+        let writeErr = writeAllFileBytes(upload.fd, bytes)
+        if writeErr != 0 {
+            candidate.activeFileUploads.removeValue(forKey: transferID)
+            upload.abort()
+            send(
+                .controlFileTransferFailed(
+                    transferID: transferID,
+                    error: MuxErrorPayload(
+                        code: "io",
+                        message: "Failed writing \(upload.targetPath): \(String(cString: strerror(writeErr)))"
+                    )
+                ),
+                to: candidate
+            )
+            return
+        }
+
+        upload.receivedBytes += UInt64(bytes.count)
+        send(.controlFileChunkAck(transferID: transferID, receivedBytes: upload.receivedBytes), to: candidate)
+    }
+
+    func handleControlFileUploadFinish(
+        requestID: UUID,
+        transferID: UUID,
+        from candidate: Client
+    ) {
+        guard let upload = candidate.activeFileUploads.removeValue(forKey: transferID) else {
+            sendControlError(
+                requestID: requestID,
+                code: "notFound",
+                message: "No active upload for transfer \(transferID.uuidString).",
+                to: candidate
+            )
+            return
+        }
+        guard upload.receivedBytes == upload.expectedSize else {
+            upload.abort()
+            sendControlError(
+                requestID: requestID,
+                code: "incomplete",
+                message: "Upload incomplete: expected \(upload.expectedSize) bytes, received \(upload.receivedBytes).",
+                to: candidate
+            )
+            return
+        }
+        if let mode = upload.mode {
+            _ = fchmod(upload.fd, mode_t(mode & 0o777))
+        }
+        let fd = upload.fd
+        upload.fd = -1
+        if close(fd) != 0 {
+            let err = errno
+            _ = unlink(upload.tempPath)
+            sendControlError(
+                requestID: requestID,
+                code: "io",
+                message: "Failed closing \(upload.targetPath): \(String(cString: strerror(err)))",
+                to: candidate
+            )
+            return
+        }
+
+        if upload.overwrite {
+            if rename(upload.tempPath, upload.targetPath) != 0 {
+                let err = errno
+                _ = unlink(upload.tempPath)
+                sendControlError(
+                    requestID: requestID,
+                    code: err == EACCES || err == EPERM ? "permissionDenied" : "io",
+                    message: "Failed committing \(upload.targetPath): \(String(cString: strerror(err)))",
+                    to: candidate
+                )
+                return
+            }
+        } else {
+            if link(upload.tempPath, upload.targetPath) == 0 {
+                _ = unlink(upload.tempPath)
+            } else {
+                let linkErr = errno
+                if linkErr == EEXIST {
+                    _ = unlink(upload.tempPath)
+                    sendControlError(
+                        requestID: requestID,
+                        code: "alreadyExists",
+                        message: "File already exists: \(upload.targetPath)",
+                        to: candidate
+                    )
+                    return
+                }
+                #if canImport(Darwin)
+                if linkErr == EXDEV || linkErr == EPERM || linkErr == ENOTSUP || linkErr == ENOSYS || linkErr == EOPNOTSUPP {
+                    if renamex_np(upload.tempPath, upload.targetPath, UInt32(RENAME_EXCL)) != 0 {
+                        let err = errno
+                        _ = unlink(upload.tempPath)
+                        sendControlError(
+                            requestID: requestID,
+                            code: err == EEXIST ? "alreadyExists" : (err == EACCES || err == EPERM ? "permissionDenied" : "io"),
+                            message: err == EEXIST
+                                ? "File already exists: \(upload.targetPath)"
+                                : "Failed committing \(upload.targetPath): \(String(cString: strerror(err)))",
+                            to: candidate
+                        )
+                        return
+                    }
+                } else {
+                    _ = unlink(upload.tempPath)
+                    sendControlError(
+                        requestID: requestID,
+                        code: linkErr == EACCES || linkErr == EPERM ? "permissionDenied" : "io",
+                        message: "Failed committing \(upload.targetPath): \(String(cString: strerror(linkErr)))",
+                        to: candidate
+                    )
+                    return
+                }
+                #else
+                _ = unlink(upload.tempPath)
+                sendControlError(
+                    requestID: requestID,
+                    code: linkErr == EACCES || linkErr == EPERM ? "permissionDenied" : "io",
+                    message: "Failed committing \(upload.targetPath) with --no-clobber: \(String(cString: strerror(linkErr)))",
+                    to: candidate
+                )
+                return
+                #endif
+            }
+        }
+
+        send(
+            .controlFileUploadResult(
+                requestID: requestID,
+                path: upload.targetPath,
+                bytesWritten: upload.receivedBytes
+            ),
+            to: candidate
+        )
+    }
+
+    func handleControlFileDownloadBegin(
+        requestID: UUID,
+        transferID: UUID,
+        path rawPath: String,
+        from candidate: Client
+    ) {
+        guard candidate.activeFileUploads.count + candidate.activeFileDownloads.count
+                < Self.maxConcurrentFileTransfersPerClient else {
+            sendControlError(
+                requestID: requestID,
+                code: "busy",
+                message: "Too many concurrent file transfers on this connection.",
+                to: candidate
+            )
+            return
+        }
+        guard candidate.activeFileUploads[transferID] == nil,
+              candidate.activeFileDownloads[transferID] == nil else {
+            sendControlError(
+                requestID: requestID,
+                code: "invalidArgument",
+                message: "Duplicate file transfer ID.",
+                to: candidate
+            )
+            return
+        }
+        guard let resolvedPath = resolveFileTransferPath(rawPath) else {
+            sendControlError(
+                requestID: requestID,
+                code: "invalidPath",
+                message: "Invalid source path.",
+                to: candidate
+            )
+            return
+        }
+
+        // Open with O_NONBLOCK so opening a FIFO cannot block the daemon's shared serial queue.
+        let fd = open(resolvedPath, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            let err = errno
+            sendControlError(
+                requestID: requestID,
+                code: err == ENOENT ? "notFound" : (err == EACCES || err == EPERM ? "permissionDenied" : "io"),
+                message: "Cannot open \(resolvedPath): \(String(cString: strerror(err)))",
+                to: candidate
+            )
+            return
+        }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let err = errno
+            _ = close(fd)
+            sendControlError(
+                requestID: requestID,
+                code: "io",
+                message: "Cannot stat \(resolvedPath): \(String(cString: strerror(err)))",
+                to: candidate
+            )
+            return
+        }
+        let fileType = st.st_mode & S_IFMT
+        if fileType == S_IFDIR {
+            _ = close(fd)
+            sendControlError(
+                requestID: requestID,
+                code: "isDirectory",
+                message: "Source is a directory: \(resolvedPath)",
+                to: candidate
+            )
+            return
+        }
+        guard fileType == S_IFREG else {
+            _ = close(fd)
+            sendControlError(
+                requestID: requestID,
+                code: "notRegularFile",
+                message: "Source is not a regular file: \(resolvedPath)",
+                to: candidate
+            )
+            return
+        }
+
+        let size = UInt64(max(0, st.st_size))
+        let mode = UInt16(st.st_mode & 0o777)
+        let download = ActiveFileDownload(
+            transferID: transferID,
+            path: resolvedPath,
+            fd: fd,
+            totalSize: size,
+            chunkSize: MuxLimits.fileChunkBytes,
+            windowBytes: UInt64(MuxLimits.fileWindowBytes)
+        )
+        candidate.activeFileDownloads[transferID] = download
+
+        send(
+            .controlFileTransferReady(
+                requestID: requestID,
+                transferID: transferID,
+                resolvedPath: resolvedPath,
+                size: size,
+                mode: mode,
+                chunkSize: download.chunkSize,
+                windowBytes: Int(download.windowBytes)
+            ),
+            to: candidate
+        )
+        drainFileDownloads(for: candidate)
+    }
+
+    func handleControlFileChunkAck(
+        transferID: UUID,
+        receivedBytes: UInt64,
+        from candidate: Client
+    ) {
+        guard let download = candidate.activeFileDownloads[transferID] else { return }
+        download.ackedBytes = max(download.ackedBytes, min(receivedBytes, download.sentBytes))
+        drainFileDownloads(for: candidate)
+    }
+
+    func handleControlFileTransferCancel(transferID: UUID, from candidate: Client) {
+        if let upload = candidate.activeFileUploads.removeValue(forKey: transferID) {
+            upload.abort()
+        }
+        if let download = candidate.activeFileDownloads.removeValue(forKey: transferID) {
+            download.closeFile()
+        }
+    }
+
+    func drainFileDownloads(for candidate: Client) {
+        guard !candidate.closed, !candidate.activeFileDownloads.isEmpty else { return }
+        let queueBudget = MuxLimits.serverQueueBytes / 2
+
+        while !candidate.closed,
+              !candidate.activeFileDownloads.isEmpty,
+              candidate.outbound.count + candidate.liveBudget.waitingBytes < queueBudget {
+            var progressed = false
+            for download in Array(candidate.activeFileDownloads.values) {
+                guard !candidate.closed else { return }
+                guard candidate.outbound.count + candidate.liveBudget.waitingBytes < queueBudget else {
+                    return
+                }
+                if download.totalSize == 0 {
+                    download.closeFile()
+                    candidate.activeFileDownloads.removeValue(forKey: download.transferID)
+                    send(
+                        .controlFileDownloadComplete(transferID: download.transferID, bytesSent: 0),
+                        to: candidate
+                    )
+                    progressed = true
+                    continue
+                }
+                guard download.sentBytes < download.totalSize else {
+                    download.closeFile()
+                    candidate.activeFileDownloads.removeValue(forKey: download.transferID)
+                    send(
+                        .controlFileDownloadComplete(
+                            transferID: download.transferID,
+                            bytesSent: download.sentBytes
+                        ),
+                        to: candidate
+                    )
+                    progressed = true
+                    continue
+                }
+                guard download.sentBytes - download.ackedBytes < download.windowBytes else {
+                    continue
+                }
+
+                let remaining = download.totalSize - download.sentBytes
+                let toRead = Int(min(UInt64(download.chunkSize), remaining))
+                if download.readBuffer.count < toRead {
+                    download.readBuffer = [UInt8](repeating: 0, count: toRead)
+                }
+
+                var bytesRead = 0
+                while true {
+                    let n = read(download.fd, &download.readBuffer, toRead)
+                    if n >= 0 {
+                        bytesRead = n
+                        break
+                    }
+                    if errno == EINTR { continue }
+                    let err = errno
+                    download.closeFile()
+                    candidate.activeFileDownloads.removeValue(forKey: download.transferID)
+                    send(
+                        .controlFileTransferFailed(
+                            transferID: download.transferID,
+                            error: MuxErrorPayload(
+                                code: "io",
+                                message: "Failed reading \(download.path): \(String(cString: strerror(err)))"
+                            )
+                        ),
+                        to: candidate
+                    )
+                    bytesRead = -1
+                    break
+                }
+                if bytesRead < 0 {
+                    progressed = true
+                    continue
+                }
+                if bytesRead == 0 {
+                    download.closeFile()
+                    candidate.activeFileDownloads.removeValue(forKey: download.transferID)
+                    send(
+                        .controlFileTransferFailed(
+                            transferID: download.transferID,
+                            error: MuxErrorPayload(
+                                code: "io",
+                                message: "Unexpected EOF while reading \(download.path)."
+                            )
+                        ),
+                        to: candidate
+                    )
+                    progressed = true
+                    continue
+                }
+
+                let offset = download.sentBytes
+                let chunkData = Data(download.readBuffer.prefix(bytesRead))
+                guard let frame = try? MuxFrameEncoder.fileChunk(
+                    transferID: download.transferID,
+                    offset: offset,
+                    bytes: chunkData
+                ) else {
+                    closeClient(candidate)
+                    return
+                }
+                guard enqueueLiveEvent(.control(frame), to: candidate) else { return }
+                download.sentBytes += UInt64(bytesRead)
+                progressed = true
+
+                if download.sentBytes >= download.totalSize {
+                    download.closeFile()
+                    candidate.activeFileDownloads.removeValue(forKey: download.transferID)
+                    send(
+                        .controlFileDownloadComplete(
+                            transferID: download.transferID,
+                            bytesSent: download.sentBytes
+                        ),
+                        to: candidate
+                    )
+                }
+            }
+            if !progressed { break }
         }
     }
 }
