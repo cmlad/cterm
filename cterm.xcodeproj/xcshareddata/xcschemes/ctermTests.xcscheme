@@ -3,6 +3,9 @@
    <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES" buildArchitectures="Automatic">
       <BuildActionEntries>
          <BuildActionEntry buildForTesting="YES" buildForRunning="NO" buildForProfiling="NO" buildForArchiving="NO" buildForAnalyzing="NO">
+            <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="A00000000000000000000503" BuildableName="cterm-mux" BlueprintName="cterm-mux" ReferencedContainer="container:cterm.xcodeproj"/>
+         </BuildActionEntry>
+         <BuildActionEntry buildForTesting="YES" buildForRunning="NO" buildForProfiling="NO" buildForArchiving="NO" buildForAnalyzing="NO">
             <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="A00000000000000000000502" BuildableName="ctermTests.xctest" BlueprintName="ctermTests" ReferencedContainer="container:cterm.xcodeproj"/>
          </BuildActionEntry>
       </BuildActionEntries>
