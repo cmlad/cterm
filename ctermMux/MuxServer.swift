@@ -57,6 +57,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
         let exitStatus: Int32?
         let shouldRetainInViewerOnExit: Bool
         var hasLegacyTsp: Bool
+        /// Number of `liveEvents` entries up through `.paneBootstrapGrid` that must move into
+        /// `outbound` before checkpoint chunks may be enqueued. Tracked explicitly so newer live
+        /// events appended behind the header cannot starve checkpoint draining.
+        var headerEventsRemaining: Int
         var waitingForLegacyTsp = false
         var tspExhausted = false
         var trailerSent = false
@@ -69,7 +73,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
             metadata: MuxProcessMetadata,
             exitStatus: Int32?,
             shouldRetainInViewerOnExit: Bool,
-            hasLegacyTsp: Bool
+            hasLegacyTsp: Bool,
+            headerEventsRemaining: Int
         ) {
             self.fd = fd
             self.paneID = paneID
@@ -79,6 +84,7 @@ nonisolated final class MuxServer: @unchecked Sendable {
             self.exitStatus = exitStatus
             self.shouldRetainInViewerOnExit = shouldRetainInViewerOnExit
             self.hasLegacyTsp = hasLegacyTsp
+            self.headerEventsRemaining = headerEventsRemaining
             self.tspExhausted = !hasLegacyTsp
         }
         func closeFile() {
@@ -1254,7 +1260,8 @@ nonisolated final class MuxServer: @unchecked Sendable {
                     metadata: snap.metadata,
                     exitStatus: snap.exitStatus,
                     shouldRetainInViewerOnExit: snap.shouldRetainInViewerOnExit,
-                    hasLegacyTsp: snap.hasLegacyTsp
+                    hasLegacyTsp: snap.hasLegacyTsp,
+                    headerEventsRemaining: candidate.liveEvents.count
                 )
                 self.drainCheckpoint(for: candidate)
             case .failure(let error):
@@ -1284,10 +1291,17 @@ nonisolated final class MuxServer: @unchecked Sendable {
     private func drainCheckpoint(for candidate: Client) {
         guard let spool = candidate.activeSpool,
               let pane = panes[spool.paneID],
-              candidate.liveEvents.isEmpty else { return }
+              spool.headerEventsRemaining == 0 else { return }
+        let hasWaitingLive = !candidate.liveEvents.isEmpty
+        // Reserve space already accounted for in `liveBudget.waitingBytes` so checkpoint chunks
+        // never consume capacity promised to queued live events and trigger spurious disconnects.
+        let budgetCeiling = max(0, MuxLimits.serverQueueBytes - candidate.liveBudget.waitingBytes)
         if spool.fd >= 0 {
-            while candidate.outbound.count + MuxLimits.dataChunkBytes + 64 <= MuxLimits.serverQueueBytes {
-                let count = read(spool.fd, &spool.readBuffer, spool.readBuffer.count)
+            while true {
+                let headroom = budgetCeiling - candidate.outbound.count - 64
+                guard headroom > 0 else { break }
+                let maxRead = min(spool.readBuffer.count, headroom)
+                let count = read(spool.fd, &spool.readBuffer, maxRead)
                 if count > 0 {
                     do {
                         enqueue(try MuxFrameEncoder.paneBytes(
@@ -1295,7 +1309,10 @@ nonisolated final class MuxServer: @unchecked Sendable {
                             generation: spool.generation,
                             bytes: Data(spool.readBuffer.prefix(count))
                         ), to: candidate)
-                    } catch { closeClient(candidate) }
+                    } catch { closeClient(candidate); return }
+                    // When other panes have live events waiting, yield after one chunk so
+                    // `pumpLiveEvents` interleaves cleanly instead of starving behind large spools.
+                    if hasWaitingLive { return }
                     continue
                 }
                 if count < 0, errno == EINTR { continue }
@@ -1327,12 +1344,30 @@ nonisolated final class MuxServer: @unchecked Sendable {
             }
             return
         }
-        spool.trailerSent = true
-        send(.paneProcessSnapshot(paneID: pane.id, metadata: spool.metadata), to: candidate)
-        if let status = spool.exitStatus {
-            send(.paneExit(paneID: pane.id, status: status, keepOpen: spool.shouldRetainInViewerOnExit ? true : nil), to: candidate)
+        if spool.hasLegacyTsp {
+            guard candidate.liveEvents.isEmpty else { return }
         }
-        send(.paneBootstrapEnd(paneID: pane.id, generation: spool.generation), to: candidate)
+        do {
+            var trailerFrames: [Data] = [
+                try MuxFrameEncoder.control(.paneProcessSnapshot(paneID: pane.id, metadata: spool.metadata)),
+            ]
+            if let status = spool.exitStatus {
+                trailerFrames.append(try MuxFrameEncoder.control(
+                    .paneExit(paneID: pane.id, status: status, keepOpen: spool.shouldRetainInViewerOnExit ? true : nil)
+                ))
+            }
+            trailerFrames.append(try MuxFrameEncoder.control(
+                .paneBootstrapEnd(paneID: pane.id, generation: spool.generation)
+            ))
+            let trailerBytes = trailerFrames.reduce(0) { $0 + $1.count }
+            guard candidate.outbound.count + trailerBytes <= budgetCeiling else { return }
+            spool.trailerSent = true
+            for frame in trailerFrames {
+                enqueue(frame, to: candidate)
+            }
+        } catch {
+            closeClient(candidate)
+        }
     }
 
     private func restartBootstrapAfterContinuation(for paneID: MuxPaneID) {
@@ -2701,7 +2736,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
         // Keep the current atomic unit if framing has started, including its pending chunk.
         let keepFirst = candidate.pendingLiveFrame != nil || candidate.liveEventOffset != 0 ||
             candidate.liveTspUpdateIndex != 0
+        let oldHeaderRemaining = candidate.activeSpool?.headerEventsRemaining ?? 0
         var retained = 0
+        var retainedHeader = 0
         for index in candidate.liveEvents.indices {
             let event = candidate.liveEvents[index]
             if case .tsp(let unit) = event, index != 0 || !keepFirst {
@@ -2709,9 +2746,11 @@ nonisolated final class MuxServer: @unchecked Sendable {
             } else {
                 if retained != index { candidate.liveEvents[retained] = event }
                 retained += 1
+                if index < oldHeaderRemaining { retainedHeader += 1 }
             }
         }
         candidate.liveEvents.removeLast(candidate.liveEvents.count - retained)
+        candidate.activeSpool?.headerEventsRemaining = retainedHeader
         candidate.liveBudget.rebuild(bytesList: candidate.liveEvents.map(liveEventBytes))
         for id in affected where panes[id] != nil { markLazyTspOverflow(paneID: id, for: candidate) }
         if candidate.outbound.isEmpty, candidate.liveEvents.isEmpty {
@@ -2807,6 +2846,13 @@ nonisolated final class MuxServer: @unchecked Sendable {
                 candidate.liveEvents.removeFirst()
                 candidate.liveTspUpdateIndex = 0
                 candidate.liveBudget.completeActive()
+                if let spool = candidate.activeSpool, spool.headerEventsRemaining > 0 {
+                    spool.headerEventsRemaining -= 1
+                    if spool.headerEventsRemaining == 0 {
+                        drainCheckpoint(for: candidate)
+                        if candidate.closed { return }
+                    }
+                }
             } else {
                 candidate.liveEventOffset += consumed
             }
@@ -2832,6 +2878,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
 
     private func writeReady(_ candidate: Client) {
         if candidate.outbound.isEmpty {
+            if let spool = candidate.activeSpool, !spool.trailerSent, spool.headerEventsRemaining == 0 {
+                drainCheckpoint(for: candidate)
+            }
             pumpLiveEvents(for: candidate)
             if candidate.outbound.isEmpty, candidate.liveEvents.isEmpty {
                 drainCheckpoint(for: candidate)
@@ -2858,6 +2907,9 @@ nonisolated final class MuxServer: @unchecked Sendable {
                     candidate.outboundFrameLengths.removeFirst()
                     candidate.outboundFrameIsPartial = false
                 }
+            }
+            if let spool = candidate.activeSpool, !spool.trailerSent, spool.headerEventsRemaining == 0 {
+                drainCheckpoint(for: candidate)
             }
             pumpLiveEvents(for: candidate)
             if candidate.outbound.isEmpty, candidate.liveEvents.isEmpty {

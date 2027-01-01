@@ -1189,8 +1189,10 @@ final class GhosttySurfaceView: NSView, NSTextInputClient, NSMenuItemValidation 
 
     func finishBootstrapTransport(generation: UInt64) -> Bool {
         runtime.drainPendingActionsBeforeExternalEnqueue()
-        guard bootstrapGeneration == generation else { return true }
-        guard let surface else { return true }
+        guard bootstrapGeneration == generation, let surface else {
+            muxClient.paneReady(paneID, generation: generation)
+            return true
+        }
         return ghostty_surface_external_barrier(surface, generation)
     }
     func queueInitialInput(_ input: String) {

@@ -6414,5 +6414,24 @@ f;{"sf":"s:2","s":1,"ops":[
         XCTAssertTrue(doc.askCardNodeIds.isEmpty)
     }
 
+    func testNormalizedBlobIDAndCollection() {
+        let lower = String(repeating: "a1b2c3d4", count: 8)
+        let upper = lower.uppercased()
+        XCTAssertEqual(TspValue.normalizedBlobID(from: lower), lower)
+        XCTAssertEqual(TspValue.normalizedBlobID(from: upper), lower)
+        XCTAssertNil(TspValue.normalizedBlobID(from: String(lower.dropLast())))
+        XCTAssertNil(TspValue.normalizedBlobID(from: lower + "0"))
+        XCTAssertNil(TspValue.normalizedBlobID(from: String(repeating: "g", count: 64)))
+        XCTAssertNil(TspValue.normalizedBlobID(from: String(repeating: "é", count: 64)))
+
+        var collected = Set<String>()
+        let tree = TspValue.object([
+            "text": .string("hello world"),
+            "nested": .array([.string(upper), .number(42), .object(["blob": .string(lower)])]),
+        ])
+        tree.collectReferencedBlobIDs(into: &collected)
+        XCTAssertEqual(collected, [lower])
+    }
+
 }
 

@@ -216,7 +216,10 @@ final class IosPaneModel: Identifiable {
     }
 
     func finishBootstrapTransport(generation: UInt64) {
-        guard generation == bootstrapGeneration else { return }
+        guard generation == bootstrapGeneration else {
+            onBootstrapReady?(generation)
+            return
+        }
         guard let terminal else {
             onFatalError?("Terminal emulator unavailable during bootstrap completion.")
             return

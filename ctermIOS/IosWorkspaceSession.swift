@@ -599,7 +599,11 @@ extension IosWorkspaceSession: MuxClientDelegate {
         case .paneBootstrapGrid(let paneID, let generation, let size):
             panes[paneID]?.applyBootstrapGrid(generation: generation, size: size)
         case .paneBootstrapEnd(let paneID, let generation):
-            panes[paneID]?.finishBootstrapTransport(generation: generation)
+            if let pane = panes[paneID] {
+                pane.finishBootstrapTransport(generation: generation)
+            } else {
+                client.paneReady(paneID, generation: generation)
+            }
         case .paneResizeApplied(let paneID, let size):
             panes[paneID]?.applyAuthoritativeResize(size)
         case .paneClearApplied(let paneID, let kind):

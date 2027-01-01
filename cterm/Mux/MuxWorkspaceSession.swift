@@ -1039,7 +1039,11 @@ final class MuxWorkspaceSession: MuxClientDelegate {
         case .paneBootstrapGrid(let paneID, let generation, let size):
             return surface(for: paneID)?.applyBootstrapGrid(generation: generation, size: size) ?? true
         case .paneBootstrapEnd(let paneID, let generation):
-            return surface(for: paneID)?.finishBootstrapTransport(generation: generation) ?? true
+            guard let surface = surface(for: paneID) else {
+                muxClient.paneReady(paneID, generation: generation)
+                return true
+            }
+            return surface.finishBootstrapTransport(generation: generation)
         case .paneResizeApplied(let paneID, let size):
             return surface(for: paneID)?.applyAuthoritativeResize(size) ?? true
         case .paneClearApplied(let paneID, let kind):

@@ -704,17 +704,7 @@ final class TspSession {
 
     private func referencedBlobIDs(in value: TspValue) -> Set<String> {
         var result = Set<String>()
-        func visit(_ value: TspValue) {
-            switch value {
-            case .string(let string):
-                let id = string.lowercased()
-                if id.count == 64, id.allSatisfy(\.isHexDigit) { result.insert(id) }
-            case .array(let values): values.forEach(visit)
-            case .object(let values): values.values.forEach(visit)
-            case .null, .bool, .number: break
-            }
-        }
-        visit(value)
+        value.collectReferencedBlobIDs(into: &result)
         return result
     }
 
@@ -1658,10 +1648,13 @@ final class TspSession {
             return
         }
 
-        let frameBlobs = referencedBlobIDs(in: .array(ops))
-        for id in frameBlobs where blobs[id] == nil {
-            if blobData(for: id) != nil, let blob = blobs[id] {
-                queueApplied(blobPayload(id: id, blob: blob), kind: .blob(id: id))
+        var frameBlobs: Set<String> = []
+        if role == .authoritative {
+            frameBlobs = referencedBlobIDs(in: .array(ops))
+            for id in frameBlobs where blobs[id] == nil {
+                if blobData(for: id) != nil, let blob = blobs[id] {
+                    queueApplied(blobPayload(id: id, blob: blob), kind: .blob(id: id))
+                }
             }
         }
         let result = surface.document.applyFrame(

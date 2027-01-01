@@ -433,16 +433,7 @@ final class TspDocument {
         }
 
         func collectBlobs(_ value: TspValue) {
-            switch value {
-            case .string(let string):
-                let normalized = string.lowercased()
-                if normalized.count == 64, normalized.allSatisfy(\.isHexDigit) {
-                    referencedBlobs.insert(normalized)
-                }
-            case .array(let values): values.forEach(collectBlobs)
-            case .object(let values): values.values.forEach(collectBlobs)
-            case .null, .bool, .number: break
-            }
+            value.collectReferencedBlobIDs(into: &referencedBlobs)
         }
 
         func restoredProps(_ node: TspNode) -> [String: TspValue] {
@@ -633,19 +624,11 @@ final class TspDocument {
 
     var referencedBlobIDs: Set<String> {
         var result = Set<String>()
-        func visit(_ value: TspValue) {
-            switch value {
-            case .string(let string):
-                let normalized = string.lowercased()
-                if normalized.count == 64, normalized.allSatisfy(\.isHexDigit) {
-                    result.insert(normalized)
-                }
-            case .array(let values): values.forEach(visit)
-            case .object(let values): values.values.forEach(visit)
-            case .null, .bool, .number: break
+        for node in nodes.values {
+            for value in node.props.values {
+                value.collectReferencedBlobIDs(into: &result)
             }
         }
-        for node in nodes.values { node.props.values.forEach(visit) }
         return result
     }
 
@@ -655,7 +638,7 @@ final class TspDocument {
         func contains(_ value: TspValue) -> Bool {
             switch value {
             case .string(let string):
-                return string.count == 64 && string.lowercased() == id
+                return TspValue.normalizedBlobID(from: string) == id
             case .array(let values):
                 return values.contains(where: contains)
             case .object(let values):
@@ -749,23 +732,9 @@ final class TspDocument {
 
     private func reclaimProtection(for operation: [TspValue]) -> TspReclaimProtection {
         var blobIDs = Set<String>()
-        func collect(_ value: TspValue) {
-            switch value {
-            case .string(let string):
-                let normalized = string.lowercased()
-                if normalized.count == 64,
-                   normalized.allSatisfy({ $0.isHexDigit }) {
-                    blobIDs.insert(normalized)
-                }
-            case .array(let values):
-                values.forEach(collect)
-            case .object(let values):
-                values.values.forEach(collect)
-            case .null, .bool, .number:
-                break
-            }
+        for value in operation {
+            value.collectReferencedBlobIDs(into: &blobIDs)
         }
-        operation.forEach(collect)
         return TspReclaimProtection(
             nodeIDsBySurface: [surfaceId: affectedNodeIDs(for: operation)],
             blobIDs: blobIDs

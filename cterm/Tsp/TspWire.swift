@@ -70,6 +70,43 @@ nonisolated enum TspValue: Equatable, Hashable, Sendable {
         }
     }
 
+    /// Returns the lowercased 64-character ASCII hex blob ID if `string` is a SHA-256 hex ID, else `nil`.
+    /// Checks `utf8.count == 64` and ASCII hex bytes first so non-ID strings never allocate.
+    static func normalizedBlobID(from string: String) -> String? {
+        let utf8 = string.utf8
+        guard utf8.count == 64 else { return nil }
+        var hasUppercase = false
+        for byte in utf8 {
+            if (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x66) {
+                continue
+            } else if byte >= 0x41 && byte <= 0x46 {
+                hasUppercase = true
+            } else {
+                return nil
+            }
+        }
+        return hasUppercase ? string.lowercased() : string
+    }
+
+    func collectReferencedBlobIDs(into result: inout Set<String>) {
+        switch self {
+        case let .string(string):
+            if let id = Self.normalizedBlobID(from: string) {
+                result.insert(id)
+            }
+        case let .array(values):
+            for value in values {
+                value.collectReferencedBlobIDs(into: &result)
+            }
+        case let .object(values):
+            for value in values.values {
+                value.collectReferencedBlobIDs(into: &result)
+            }
+        case .null, .bool, .number:
+            break
+        }
+    }
+
     static func parseJSON(_ data: Data) throws -> TspValue {
         let obj = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
         return fromFoundation(obj)
