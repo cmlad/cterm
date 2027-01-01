@@ -47,6 +47,7 @@ const USAGE: &str = "usage: cterm-net [--state-dir DIR] <command>
   swarm leave [--forget-only]       revoke this node and reset locally; --forget-only skips revocation
   swarm set-serves <true|false>
   swarm set-color <id> <0..15|auto>
+  swarm set-label <id|self> <label>
   swarm watch                      stream verified status JSON lines on membership changes
   use-relay <url> <ca>             set this machine's relay and its root (base64url, from `relay ca`)
   relay serve --ip IP [--port P] [--dir DIR]
@@ -72,6 +73,10 @@ impl Args {
                     switches.push(arg)
                 }
                 "-h" | "--help" => bail!("{USAGE}"),
+                "--" => {
+                    positional.extend(args);
+                    break;
+                }
                 flag if flag.starts_with("--") => {
                     let value = args.next().ok_or_else(|| anyhow!("{flag} needs a value"))?;
                     flags.push((flag[2..].to_string(), value));
@@ -508,6 +513,30 @@ async fn swarm_cmd(args: &Args) -> Result<ExitCode> {
             match client
                 .commit_with_rebase(&state, Duration::from_secs(10), |cur| {
                     swarm::propose_set_color(cur, &key, target, color)
+                })
+                .await
+            {
+                Ok(v) => println!("{}", swarm::status_json(&state, &v, false)?),
+                Err(ControlError::Revoked(msg)) => {
+                    eprintln!("cterm-net: {msg}");
+                    return Ok(ExitCode::from(2));
+                }
+                Err(err) => bail!("{err}"),
+            }
+        }
+        "set-label" => {
+            let raw_target = args.pos(2, "member id|self")?;
+            let label = args.pos(3, "label")?;
+            let key = state.node_key()?;
+            let target = if raw_target.eq_ignore_ascii_case("self") {
+                key.public()
+            } else {
+                raw_target.parse().context("member id")?
+            };
+            let client = ControlClient::from_state(&state)?;
+            match client
+                .commit_with_rebase(&state, Duration::from_secs(10), |cur| {
+                    swarm::propose_set_label(cur, &key, target, label)
                 })
                 .await
             {

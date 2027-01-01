@@ -157,11 +157,16 @@ extension AppDelegate {
                 let id = command["id"] as? String ?? ""
                 let status = try await access.kickMember(id: id)
                 return ["ok": true, "epoch": status.epoch ?? 0]
+            case "set_label":
+                let id = command["id"] as? String ?? "self"
+                let label = command["label"] as? String ?? ""
+                let status = try await access.setMemberLabel(id: id, label: label)
+                return ["ok": true, "epoch": status.epoch ?? 0]
             case "enable_linux_host":
                 let host = try await access.enableLinuxHost(sshHost: command["ssh_host"] as? String ?? "") { _ in }
                 return ["ok": true, "id": host.id, "name": host.name]
             default:
-                return ["ok": false, "error": "remote_access needs op: status, setup_relay, hosting, pair_offer, offer_decide, offer_cancel, pair_with, kick, leave_mesh, forget_mesh, enable_linux_host"]
+                return ["ok": false, "error": "remote_access needs op: status, setup_relay, hosting, pair_offer, offer_decide, offer_cancel, pair_with, kick, set_label, leave_mesh, forget_mesh, enable_linux_host"]
             }
         } catch {
             return ["ok": false, "error": error.localizedDescription]

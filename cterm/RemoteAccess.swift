@@ -973,6 +973,22 @@ final class RemoteAccess {
         return status
     }
 
+    func setMemberLabel(id: String, label: String) async throws -> SwarmStatus {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw RemoteAccessError("Label must not be empty.")
+        }
+        if id.lowercased() != "self" {
+            try Self.requireNodeID(id)
+        }
+        let output = try await net(["swarm", "set-label", "--", id, trimmed])
+        guard let status = try? JSONDecoder().decode(SwarmStatus.self, from: Data(output.utf8)) else {
+            throw RemoteAccessError("Unexpected reply from cterm-net swarm set-label: \(output)")
+        }
+        applySwarmStatus(status)
+        return status
+    }
+
     func memberColor(forPeerID id: String) -> Int? {
         latestSwarmStatus?.members?.first(where: { $0.id == id })?.color
     }

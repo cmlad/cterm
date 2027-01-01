@@ -506,6 +506,33 @@ pub fn propose_set_color(
     propose_entry(current, key, members.into_values(), current.revoked.iter().copied()).map(Some)
 }
 
+/// Proposes updating `label` for `target`. Returns `Ok(None)` if unchanged.
+pub fn propose_set_label(
+    current: &VerifiedSwarm,
+    key: &SecretKey,
+    target: EndpointId,
+    label: &str,
+) -> Result<Option<SignedEntry>> {
+    let signer = key.public();
+    if !current.is_admin(&signer) {
+        bail!("signer {signer} is not an active admin");
+    }
+    let clean: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        bail!("label must not be empty");
+    }
+    let mut members = current.members.clone();
+    let rec = members
+        .get_mut(&target)
+        .ok_or_else(|| anyhow!("node {target} is not a member of the swarm"))?;
+    if rec.label == clean {
+        return Ok(None);
+    }
+    rec.label = clean.to_string();
+    propose_entry(current, key, members.into_values(), current.revoked.iter().copied()).map(Some)
+}
+
 /// Loads and verifies this node's `swarm.log`. Returns `Ok(None)` if absent, `Err` if corrupt or
 /// unreadable.
 pub fn load_state_swarm(state: &StateDir) -> Result<Option<VerifiedSwarm>> {
@@ -1141,5 +1168,71 @@ mod tests {
         let e3 = propose_set_color(&s2_relabeled, &founder, linux.public(), None).unwrap().unwrap();
         let s3 = verify_next_entry(&s2_relabeled, &e3).unwrap();
         assert_eq!(s3.members.get(&linux.public()).unwrap().color, None);
+    }
+
+    #[test]
+    fn propose_set_label_validates_replicates_and_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::open(dir.path().join("remote")).unwrap();
+        let founder = state.node_key().unwrap();
+        let linux = SecretKey::generate();
+        let outsider = SecretKey::generate();
+        let s1 = create_genesis(
+            &founder,
+            "cMBP M2",
+            true,
+            test_relay(),
+            vec![MemberRecord {
+                id: linux.public(),
+                label: "swarmbox".into(),
+                role: Role::Member,
+                serves: true,
+                color: Some(10),
+            }],
+        )
+        .unwrap();
+
+        // Non-admin cannot relabel.
+        assert!(propose_set_label(&s1, &linux, linux.public(), "new-box").is_err());
+        // Non-member cannot be relabeled.
+        assert!(propose_set_label(&s1, &founder, outsider.public(), "ghost").is_err());
+        // Empty, whitespace-only, or control-only labels are rejected.
+        assert!(propose_set_label(&s1, &founder, founder.public(), "").is_err());
+        assert!(propose_set_label(&s1, &founder, founder.public(), "   \t\n").is_err());
+        assert!(propose_set_label(&s1, &founder, founder.public(), "\x00\x07").is_err());
+        // Unchanged label is a no-op.
+        assert!(propose_set_label(&s1, &founder, founder.public(), "cMBP M2").unwrap().is_none());
+
+        // Admin can relabel itself; role, serves, and color are preserved.
+        let e2 = propose_set_label(&s1, &founder, founder.public(), "  cMBPM2\n ").unwrap().unwrap();
+        let s2 = verify_next_entry(&s1, &e2).unwrap();
+        let self_rec = s2.members.get(&founder.public()).unwrap();
+        assert_eq!(self_rec.label, "cMBPM2");
+        assert_eq!(self_rec.role, Role::Admin);
+        assert!(self_rec.serves);
+
+        // Admin can relabel a peer; color is preserved and status_json projects the new name.
+        let e3 = propose_set_label(&s2, &founder, linux.public(), "swarmbox-2").unwrap().unwrap();
+        let s3 = verify_next_entry(&s2, &e3).unwrap();
+        let peer_rec = s3.members.get(&linux.public()).unwrap();
+        assert_eq!(peer_rec.label, "swarmbox-2");
+        assert_eq!(peer_rec.color, Some(10));
+
+        let json = status_json(&state, &s3, false).unwrap();
+        let linux_str = linux.public().to_string();
+        let member_label = json["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"].as_str() == Some(linux_str.as_str()))
+            .and_then(|m| m["label"].as_str());
+        assert_eq!(member_label, Some("swarmbox-2"));
+        let server_name = json["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"].as_str() == Some(linux_str.as_str()))
+            .and_then(|s| s["name"].as_str());
+        assert_eq!(server_name, Some("swarmbox-2"));
     }
 }
