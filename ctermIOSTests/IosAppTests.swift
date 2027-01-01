@@ -3333,6 +3333,25 @@ extension IosAppTests {
         XCTAssertEqual(menu.count, 1)
         XCTAssertEqual(menu[0].id, "tray.stop=agent-1")
         XCTAssertEqual(TspIosTrayView.encodeRefArrayJSON(["a1", "a2"]), #"["a1","a2"]"#)
+
+        let rollup = TspIosTrayCardDescriptor(
+            ref: "done", nodeID: "c_done", item: "done", status: "done",
+            tone: "muted", muted: true, switchModel: false, look: true,
+            hasStopMenuAction: false, menuActions: []
+        )
+        let running = TspIosTrayCardDescriptor(
+            ref: "a1", nodeID: "c1", item: "agent", status: "running",
+            tone: nil, muted: false, switchModel: false, look: true,
+            hasStopMenuAction: false, menuActions: []
+        )
+        let finished = TspIosTrayCardDescriptor(
+            ref: "a2", nodeID: "c2", item: "agent", status: "done",
+            tone: "success", muted: false, switchModel: false, look: true,
+            hasStopMenuAction: false, menuActions: []
+        )
+        XCTAssertFalse(rollup.isDismissible)
+        XCTAssertFalse(running.isDismissible)
+        XCTAssertTrue(finished.isDismissible)
     }
 
     @MainActor

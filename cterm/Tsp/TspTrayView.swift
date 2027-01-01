@@ -19,7 +19,7 @@ struct TspTrayCardDescriptor {
     }
 
     var isDismissible: Bool {
-        item == "done" || status == "done" || status == "failed" || status == "stopped"
+        item != "done" && (status == "done" || status == "failed" || status == "stopped")
     }
 }
 

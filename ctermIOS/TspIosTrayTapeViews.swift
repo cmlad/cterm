@@ -22,7 +22,7 @@ struct TspIosTrayCardDescriptor: Identifiable, Equatable {
     }
 
     var isDismissible: Bool {
-        item == "done" || status == "done" || status == "failed" || status == "stopped"
+        item != "done" && (status == "done" || status == "failed" || status == "stopped")
     }
 
     static func parseMenuActions(from card: TspNode) -> [(id: String, label: String, tone: String?)] {

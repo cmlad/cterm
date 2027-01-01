@@ -984,6 +984,37 @@ final class TspAgentTests: XCTestCase {
     }
 
     @MainActor
+    func testTrayClearDoneHiddenWhenOnlyDoneRollupRemains() throws {
+        let trayOps = #"""
+        ["add","tray","dock",null,{"id":"tray","k":"col","p":{"role":"omp.tray","hub":true,"main":"idle"},"c":[
+          {"id":"c_done","k":"col","p":{"role":"omp.tray.card","item":"done","ref":"done","status":"done","tone":"muted","count":4},"c":[
+            {"id":"c_done.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c_done.n","k":"text","p":{"role":"omp.tray.name","text":"4 more done"}}]}
+          ]}
+        ]}],
+        ["add","ed","dock",null,{"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+          {"id":"input","k":"editor","p":{"text":"","cursor":0}}
+        ]}]
+        """#
+        let (view, session) = makeView(trayOps, width: 640, height: 480)
+        _ = makeMountedWindow(for: view, width: 640, height: 480)
+
+        // Rollup-only tray: omp ignores tray.dismiss_all on item == "done", so Clear done stays hidden.
+        XCTAssertNil(labels(in: view).first { $0.stringValue == "Clear done" && !$0.isHiddenOrHasHiddenAncestor })
+
+        // Adding a running agent alongside the rollup still leaves nothing dismissible.
+        send(session, view, seq: 2, #"["add","c_run","tray","c_done",{"id":"c_run","k":"col","p":{"role":"omp.tray.card","item":"agent","ref":"a1","status":"running"},"c":[{"id":"c_run.h","k":"row","p":{"role":"omp.tray.head"},"c":[{"id":"c_run.n","k":"text","p":{"role":"omp.tray.name","text":"Worker"}}]}]}]"#)
+        XCTAssertNil(labels(in: view).first { $0.stringValue == "Clear done" && !$0.isHiddenOrHasHiddenAncestor })
+
+        // Once the individual agent finishes, Clear done appears.
+        send(session, view, seq: 3, #"["set","c_run",{"status":"done"}]"#)
+        XCTAssertNotNil(labels(in: view).first { $0.stringValue == "Clear done" && !$0.isHiddenOrHasHiddenAncestor })
+
+        // Removing the finished agent (leaving only the rollup again) hides Clear done.
+        send(session, view, seq: 4, #"["del","c_run"]"#)
+        XCTAssertNil(labels(in: view).first { $0.stringValue == "Clear done" && !$0.isHiddenOrHasHiddenAncestor })
+    }
+
+    @MainActor
     func testTrayRefreshPreservesStateAndEmptyReappearDoesNotReenterTrayMode() throws {
         let trayOps = #"""
         ["add","tray","dock",null,{"id":"tray","k":"col","p":{"role":"omp.tray","batch":true,"focus":1},"c":[
