@@ -258,6 +258,14 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
     var onNext: (() -> Void)?
     var onPrevious: (() -> Void)?
     var onClose: (() -> Void)?
+    var onVisibilityChanged: (() -> Void)?
+
+    override var isHidden: Bool {
+        didSet {
+            guard isHidden != oldValue else { return }
+            onVisibilityChanged?()
+        }
+    }
 
     let textField: NSTextField
     private let countLabel: NSTextField
@@ -817,17 +825,25 @@ final class PaneTree<Leaf: NSView> {
         func setAttention(_ state: AgentAttentionState?) {
             guard currentAttentionState != state else { return }
             currentAttentionState = state
-            switch state {
+            applyAttentionDot()
+        }
+
+        private func applyAttentionDot() {
+            switch currentAttentionState {
             case .waiting:
                 attentionDot.layer?.backgroundColor = NSColor(srgbRed: 0xe5 / 255.0, green: 0xa9 / 255.0, blue: 0x3c / 255.0, alpha: 1.0).cgColor
-                attentionDot.isHidden = false
+                attentionDot.setAccessibilityLabel("Waiting")
+                attentionDot.isHidden = !searchBar.isHidden
             case .failed:
                 attentionDot.layer?.backgroundColor = NSColor(srgbRed: 0xe0 / 255.0, green: 0x5a / 255.0, blue: 0x5a / 255.0, alpha: 1.0).cgColor
-                attentionDot.isHidden = false
+                attentionDot.setAccessibilityLabel("Failed")
+                attentionDot.isHidden = !searchBar.isHidden
             case .finished:
                 attentionDot.layer?.backgroundColor = NSColor(srgbRed: 0x4e / 255.0, green: 0xcb / 255.0, blue: 0x71 / 255.0, alpha: 1.0).cgColor
-                attentionDot.isHidden = false
+                attentionDot.setAccessibilityLabel("Finished")
+                attentionDot.isHidden = !searchBar.isHidden
             case .working, .idle, nil:
+                attentionDot.setAccessibilityLabel(nil)
                 attentionDot.isHidden = true
             }
         }
@@ -882,6 +898,8 @@ final class PaneTree<Leaf: NSView> {
             paneDot.translatesAutoresizingMaskIntoConstraints = false
             paneDot.wantsLayer = true
             paneDot.layer?.cornerRadius = 3.5
+            paneDot.setAccessibilityElement(true)
+            paneDot.setAccessibilityRole(.image)
             paneDot.isHidden = true
             container.addSubview(paneDot)
 
@@ -951,6 +969,9 @@ final class PaneTree<Leaf: NSView> {
             dictationHud = hud
             searchBarTrailingConstraint = searchTrailing
             super.init(viewController: controller)
+            searchBar.onVisibilityChanged = { [weak self] in
+                self?.applyAttentionDot()
+            }
         }
     }
 

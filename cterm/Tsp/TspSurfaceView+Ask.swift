@@ -584,7 +584,7 @@ extension TspSurfaceView {
         let fitHeight = scroll.heightAnchor.constraint(equalTo: documentView.heightAnchor)
         fitHeight.priority = .init(740)
         let minVisible = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 64)
-        minVisible.priority = .init(760)
+        minVisible.priority = .init(745)
         NSLayoutConstraint.activate([
             documentView.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
             documentView.topAnchor.constraint(equalTo: clip.topAnchor),

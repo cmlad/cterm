@@ -118,6 +118,7 @@ final class TspEditorTextView: NSTextView {
     var onExitTrayMode: (() -> Void)?
     var onForwardKey: ((NSEvent) -> Void)?
     var onSendRawPty: ((Data) -> Void)?
+    var onDismissOverlays: (() -> Void)?
     var onForwardTerminalAction: ((TspTerminalMenuAction) -> Void)?
     var onPasteTextToTerminal: ((String) -> Void)?
     var onForwardPasteAction: (() -> Void)?
@@ -1810,6 +1811,7 @@ final class TspEditorTextView: NSTextView {
             // Alt+P opens omp's session model picker. Ghostty encodes Option+P as `π` unless
             // option-as-alt is set, so send the meta sequence (ESC p) straight to the PTY.
             whenEditsAcknowledged { [weak self] in
+                self?.onDismissOverlays?()
                 self?.onSendRawPty?(Data([0x1B, 0x70]))
             }
             return
@@ -2140,9 +2142,13 @@ final class TspComposerBarRow: NSStackView {
                 }
             }
         }
-        // Account for flexSpacer's extra gap when present between left and right groups.
-        if flexSpacer != nil, items.count >= 2 {
-            sum += sp
+        // Account for flexSpacer's extra gap only when visible items sit on both sides of it.
+        if let flexSpacer, let spacerIdx = arrangedSubviews.firstIndex(where: { $0 === flexSpacer }) {
+            let hasLeading = arrangedSubviews[..<spacerIdx].contains { isContentVisible($0, includeContext: includeContext) }
+            let hasTrailing = arrangedSubviews[arrangedSubviews.index(after: spacerIdx)...].contains { isContentVisible($0, includeContext: includeContext) }
+            if hasLeading && hasTrailing {
+                sum += sp
+            }
         }
         return sum
     }
@@ -2167,6 +2173,8 @@ final class TspComposerBarRow: NSStackView {
                 let shouldHideContext = minNeededWithContext > avail
                 if contextView.isHidden != shouldHideContext {
                     contextView.isHidden = shouldHideContext
+                    invalidateIntrinsicContentSize()
+                    needsUpdateConstraints = true
                 }
             }
         }

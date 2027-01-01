@@ -574,7 +574,7 @@ final class TspUsageStatsGridView: NSView {
         guard !cards.isEmpty else { return 0 }
         let availW = width > 1 ? width : 680
         let cols: Int
-        if availW >= 500 {
+        if availW >= 620 {
             cols = min(cards.count, 4)
         } else if availW >= 260 {
             cols = min(cards.count, 2)
@@ -584,6 +584,8 @@ final class TspUsageStatsGridView: NSView {
         let colW = max(60, floor((availW - hSpacing * CGFloat(max(0, cols - 1))) / CGFloat(cols)))
         let totalRowW = colW * CGFloat(cols) + hSpacing * CGFloat(max(0, cols - 1))
         let extraW = max(0, availW - totalRowW)
+        let extraCount = Int(floor(extraW))
+        let remainder = extraW - CGFloat(extraCount)
 
         var y: CGFloat = 0
         var idx = 0
@@ -593,7 +595,7 @@ final class TspUsageStatsGridView: NSView {
             var widths: [CGFloat] = []
             for j in idx..<rowEnd {
                 let c = j - idx
-                let w = colW + (c == cols - 1 ? extraW : 0)
+                let w = colW + (c < extraCount ? 1 : 0) + (c == cols - 1 ? remainder : 0)
                 widths.append(w)
                 rowH = max(rowH, Self.measuredHeight(of: cards[j], atWidth: w))
             }
@@ -634,6 +636,8 @@ final class TspUsageStatsGridView: NSView {
 /// Borderless vertical scroll view for `omp.usage.body` that hugs its document height up to the
 /// modal's max height so short tabs (Overview) have no scrollbar and tall tabs (Details) scroll.
 private final class TspUsageBodyScrollView: NSScrollView {
+    private var lastDocumentHeight: CGFloat = -1
+
     override var intrinsicContentSize: NSSize {
         guard let doc = documentView else {
             return NSSize(width: NSView.noIntrinsicMetric, height: 0)
@@ -644,7 +648,60 @@ private final class TspUsageBodyScrollView: NSScrollView {
 
     override func layout() {
         super.layout()
-        invalidateIntrinsicContentSize()
+        let h = documentView.map { max(1, ceil($0.fittingSize.height)) } ?? 0
+        if abs(h - lastDocumentHeight) > 0.5 {
+            lastDocumentHeight = h
+            invalidateIntrinsicContentSize()
+        }
+    }
+}
+
+/// Responsive provider row that places the provider heading beside its windows on wide panes
+/// and stacks the heading above the windows on narrow panes to avoid horizontal clipping.
+private final class TspUsageProviderRowView: NSStackView {
+    private weak var headStack: NSView?
+    private var headWidthConstraint: NSLayoutConstraint?
+    private var headFillConstraint: NSLayoutConstraint?
+    private var windowsFillConstraint: NSLayoutConstraint?
+    private var isStacked = false
+
+    func configureHead(_ head: NSView, widthConstraint: NSLayoutConstraint, fillConstraint: NSLayoutConstraint) {
+        self.headStack = head
+        self.headWidthConstraint = widthConstraint
+        self.headFillConstraint = fillConstraint
+    }
+
+    func configureWindowsFill(_ fillConstraint: NSLayoutConstraint) {
+        self.windowsFillConstraint = fillConstraint
+    }
+
+    override func layout() {
+        super.layout()
+        guard bounds.width > 1 else { return }
+        let shouldStack = bounds.width < 560
+        if shouldStack != isStacked {
+            isStacked = shouldStack
+            if shouldStack {
+                headWidthConstraint?.isActive = false
+                orientation = .vertical
+                alignment = .leading
+                spacing = 6
+                headStack?.setContentHuggingPriority(.init(1), for: .horizontal)
+                headStack?.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                headFillConstraint?.isActive = true
+                windowsFillConstraint?.isActive = true
+            } else {
+                headFillConstraint?.isActive = false
+                windowsFillConstraint?.isActive = false
+                orientation = .horizontal
+                alignment = .top
+                spacing = 14
+                headStack?.setContentHuggingPriority(.required, for: .horizontal)
+                headStack?.setContentCompressionResistancePriority(.required, for: .horizontal)
+                headWidthConstraint?.isActive = true
+            }
+            invalidateIntrinsicContentSize()
+        }
     }
 }
 
@@ -1074,7 +1131,7 @@ extension TspSurfaceView {
     func buildChart(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
         let kind = node.props["kind"]?.stringValue ?? ""
         let token = node.props["token"]?.stringValue ?? "accent"
-        let tint = TspPalette.color(forTone: token)
+        let tint = TspPalette.tokenColor(token) ?? TspPalette.color(forTone: token)
 
         let marks: [TspChartMarkItem] = (node.props["marks"]?.arrayValue ?? []).compactMap { entry in
             guard let value = entry["value"]?.numberValue else { return nil }
@@ -1265,6 +1322,7 @@ extension TspSurfaceView {
         container.wantsLayer = true
         container.layer?.backgroundColor = TspPalette.overlayBg.cgColor
         container.layer?.cornerRadius = 12
+        container.layer?.masksToBounds = true
         container.layer?.borderWidth = 1
         container.layer?.borderColor = TspPalette.borderAccent.cgColor
 
@@ -1429,15 +1487,17 @@ extension TspSurfaceView {
 
     private static func usageStatValueString(_ node: TspNode, sans: Bool) -> NSAttributedString {
         let out = NSMutableAttributedString()
-        let bigFont = NSFont.monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
+        let bigFont = TspPalette.digitFont(size: 17, weight: .semibold)
         let smallFont = TspPalette.bodyFont(sans: sans, size: 11.5, weight: .regular)
         if let spans = node.props["spans"]?.arrayValue, !spans.isEmpty {
             for span in spans {
                 guard let t = span["t"]?.stringValue, !t.isEmpty else { continue }
                 let style = span["s"]?.stringValue ?? ""
-                let tokens = Set(style.split(separator: " ").map(String.init))
+                let styleTokens = style.split(separator: " ").map(String.init)
+                let tokens = Set(styleTokens)
                 let isSecondary = tokens.contains("dim") || tokens.contains("muted")
-                let color: NSColor = isSecondary ? TspPalette.muted : TspPalette.fg
+                let color: NSColor = styleTokens.compactMap { TspPalette.tokenColor($0) }.first
+                    ?? (isSecondary ? TspPalette.muted : TspPalette.fg)
                 let font = isSecondary ? smallFont : bigFont
                 out.append(NSAttributedString(string: t, attributes: [
                     .font: font,
@@ -1488,12 +1548,16 @@ extension TspSurfaceView {
                     .font: TspPalette.bodyFont(sans: sans, size: 12.5, weight: .semibold),
                     .foregroundColor: TspPalette.fg,
                 ]), selectable: true, wraps: false)
+                lbl.lineBreakMode = .byTruncatingTail
+                lbl.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
                 row.addArrangedSubview(lbl)
             } else if child.role == "omp.usage.section.meta" {
                 let lbl = makeLabel(NSAttributedString(string: plainText(of: child), attributes: [
                     .font: TspPalette.bodyFont(sans: sans, size: 11.5, weight: .regular),
                     .foregroundColor: TspPalette.muted,
                 ]), selectable: true, wraps: false)
+                lbl.lineBreakMode = .byTruncatingTail
+                lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                 if let tip = child.props["title"]?.stringValue, !tip.isEmpty {
                     lbl.tspDynamicToolTip = tip
                 }
@@ -1541,7 +1605,7 @@ extension TspSurfaceView {
         sans: Bool,
         nowMs: Double
     ) -> NSView {
-        let row = NSStackView()
+        let row = TspUsageProviderRowView()
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .top
@@ -1556,9 +1620,14 @@ extension TspSurfaceView {
                 headStack.orientation = .vertical
                 headStack.alignment = .leading
                 headStack.spacing = 2
-                headStack.widthAnchor.constraint(equalToConstant: 152).isActive = true
+                let headWidth = headStack.widthAnchor.constraint(equalToConstant: 152)
+                headWidth.priority = .init(999)
+                headWidth.isActive = true
                 headStack.setContentHuggingPriority(.required, for: .horizontal)
                 headStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+                let headFill = headStack.widthAnchor.constraint(equalTo: row.widthAnchor)
+                headFill.priority = .init(998)
+                row.configureHead(headStack, widthConstraint: headWidth, fillConstraint: headFill)
 
                 for hcid in child.children {
                     guard let hchild = doc.node(hcid), hasVisibleContent(hchild, in: doc) else { continue }
@@ -1600,6 +1669,9 @@ extension TspSurfaceView {
                 cv.setContentHuggingPriority(.init(1), for: .horizontal)
                 cv.setContentCompressionResistancePriority(.init(1), for: .horizontal)
                 row.addArrangedSubview(cv)
+                let winFill = cv.widthAnchor.constraint(equalTo: row.widthAnchor)
+                winFill.priority = .init(998)
+                row.configureWindowsFill(winFill)
             }
         }
         return row
@@ -1633,12 +1705,20 @@ extension TspSurfaceView {
                 if let tip = child.props["title"]?.stringValue, !tip.isEmpty {
                     lbl.tspDynamicToolTip = tip
                 }
-                lbl.widthAnchor.constraint(equalToConstant: 164).isActive = true
-                lbl.setContentHuggingPriority(.required, for: .horizontal)
-                lbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+                let preferredLabelW = lbl.widthAnchor.constraint(equalToConstant: 164)
+                preferredLabelW.priority = .init(600)
+                preferredLabelW.isActive = true
+                let minLabelW = lbl.widthAnchor.constraint(greaterThanOrEqualToConstant: 64)
+                minLabelW.priority = .init(500)
+                minLabelW.isActive = true
+                lbl.setContentHuggingPriority(.init(600), for: .horizontal)
+                lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                 row.addArrangedSubview(lbl)
             } else if child.kind == "meter" || child.kind == "progress" {
                 let meter = buildMeter(child, sans: sans)
+                let minMeterW = meter.widthAnchor.constraint(greaterThanOrEqualToConstant: 48)
+                minMeterW.priority = .init(700)
+                minMeterW.isActive = true
                 meter.setContentHuggingPriority(.init(1), for: .horizontal)
                 meter.setContentCompressionResistancePriority(.init(1), for: .horizontal)
                 row.addArrangedSubview(meter)
@@ -1654,7 +1734,7 @@ extension TspSurfaceView {
                 }
                 let lbl = makeLabel(attr, selectable: true, wraps: false)
                 lbl.alignment = .right
-                lbl.widthAnchor.constraint(equalToConstant: 62).isActive = true
+                lbl.widthAnchor.constraint(equalToConstant: 72).isActive = true
                 lbl.setContentHuggingPriority(.required, for: .horizontal)
                 lbl.setContentCompressionResistancePriority(.required, for: .horizontal)
                 row.addArrangedSubview(lbl)
@@ -1665,12 +1745,15 @@ extension TspSurfaceView {
                     .foregroundColor: TspPalette.dim,
                 ]), selectable: true, wraps: false)
                 lbl.alignment = .right
+                lbl.lineBreakMode = .byTruncatingTail
                 if let tip = child.props["title"]?.stringValue, !tip.isEmpty {
                     lbl.tspDynamicToolTip = tip
                 }
-                lbl.widthAnchor.constraint(equalToConstant: 96).isActive = true
+                let resetW = lbl.widthAnchor.constraint(equalToConstant: 96)
+                resetW.priority = .init(800)
+                resetW.isActive = true
                 lbl.setContentHuggingPriority(.required, for: .horizontal)
-                lbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+                lbl.setContentCompressionResistancePriority(.init(740), for: .horizontal)
                 row.addArrangedSubview(lbl)
             } else {
                 let cv = buildView(for: child, in: doc, surface: surface, sans: sans, nowMs: nowMs)
@@ -1682,10 +1765,12 @@ extension TspSurfaceView {
         if !hasReset {
             let placeholder = NSView()
             placeholder.translatesAutoresizingMaskIntoConstraints = false
-            placeholder.widthAnchor.constraint(equalToConstant: 96).isActive = true
+            let placeholderW = placeholder.widthAnchor.constraint(equalToConstant: 96)
+            placeholderW.priority = .init(800)
+            placeholderW.isActive = true
             placeholder.heightAnchor.constraint(equalToConstant: 1).isActive = true
             placeholder.setContentHuggingPriority(.required, for: .horizontal)
-            placeholder.setContentCompressionResistancePriority(.required, for: .horizontal)
+            placeholder.setContentCompressionResistancePriority(.init(740), for: .horizontal)
             row.addArrangedSubview(placeholder)
         }
         return row

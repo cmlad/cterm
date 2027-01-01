@@ -190,6 +190,10 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private var lastPreviewSignature: String = ""
     private var lastSans: Bool?
     private var lastFocusZone: String?
+    private var lastHighlightedRow: Int?
+    private var hoverTrackingArea: NSTrackingArea?
+    private var hoveredRow: Int?
+    private var chipsScrollHeightConstraint: NSLayoutConstraint?
 
     // Persistent view hierarchy (built once, updated in-place).
     private let headerStack = NSStackView()
@@ -452,11 +456,15 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         chipsScroll.translatesAutoresizingMaskIntoConstraints = false
         chipsScroll.drawsBackground = false
         chipsScroll.borderType = .noBorder
-        chipsScroll.hasHorizontalScroller = false
+        chipsScroll.hasHorizontalScroller = true
         chipsScroll.hasVerticalScroller = false
+        chipsScroll.autohidesScrollers = true
+        chipsScroll.scrollerStyle = .overlay
         chipsScroll.documentView = chipsRow
         chipsScroll.isHidden = true
-        chipsScroll.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        let chipsH = chipsScroll.heightAnchor.constraint(equalToConstant: 26)
+        chipsH.isActive = true
+        chipsScrollHeightConstraint = chipsH
         headerStack.addArrangedSubview(chipsScroll)
         let chipsScrollWidth = chipsScroll.widthAnchor.constraint(equalTo: headerStack.widthAnchor, constant: -24)
         chipsScrollWidth.isActive = true
@@ -750,6 +758,50 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         addSubview(footerContainer)
         rebuildBodyLayout(showScopes: false, showSidePreview: false)
         rebuildRootLayout(showStrip: false, showLevel: false, showFooter: false)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard !tableScroll.isHidden else {
+            setHoveredRow(nil)
+            return
+        }
+        let pt = tableView.convert(event.locationInWindow, from: nil)
+        let row = tableView.row(at: pt)
+        if entries.indices.contains(row), case .item = entries[row] {
+            setHoveredRow(row)
+        } else {
+            setHoveredRow(nil)
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        setHoveredRow(nil)
+    }
+
+    private func setHoveredRow(_ newRow: Int?) {
+        guard newRow != hoveredRow else { return }
+        if let oldRow = hoveredRow,
+           let oldCell = tableView.view(atColumn: 0, row: oldRow, makeIfNecessary: false) as? TspPickerRowCell {
+            oldCell.setHovered(false)
+        }
+        hoveredRow = newRow
+        if let newRow,
+           let newCell = tableView.view(atColumn: 0, row: newRow, makeIfNecessary: false) as? TspPickerRowCell {
+            newCell.setHovered(true)
+        }
     }
 
     override func layout() {
@@ -1222,7 +1274,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         // Horizontal chips bar: shows `tabs` when present, else `scopes` when sidebar is not used (e.g. Alt+P, @ mentions).
         let showChipsTabs = !tabItems.isEmpty
         let showChipsScopes = !showChipsTabs && !wantsScopesSidebar && !scopeItems.isEmpty
-        let chipsSig = "\(showChipsTabs ? tabItems : (showChipsScopes ? scopeItems : []))|\(String(describing: node.props["tab"]))|\(String(describing: node.props["scope"]))|\(sans)"
+        let chipsSig = "\(showChipsTabs ? tabItems : (showChipsScopes ? scopeItems : []))|\(String(describing: node.props["tab"]))|\(String(describing: node.props["scope"]))|\(sans)|\(sizeBump)"
         if chipsSig != lastChipsSignature {
             lastChipsSignature = chipsSig
             chipsRow.arrangedSubviews.forEach {
@@ -1270,7 +1322,9 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 }
                 chipsRow.layoutSubtreeIfNeeded()
                 let fit = chipsRow.fittingSize
-                chipsRow.frame = NSRect(x: 0, y: 0, width: max(1, fit.width), height: 26)
+                let chipH = max(26, ceil(fit.height))
+                chipsScrollHeightConstraint?.constant = chipH
+                chipsRow.frame = NSRect(x: 0, y: 0, width: max(1, fit.width), height: chipH)
             }
         }
 
@@ -1554,21 +1608,20 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             hasColumnHeaders = newHasHeaders
             currentIds = newCurrentIds
             hitsByItemId = Self.parseHits(hitsProp)
+            hoveredRow = nil
             rebuildEntries(itemsArray: itemsArray, orderArr: orderProp?.arrayValue, window: activeWindow)
 
-            let emptyText: String
-            if stateStr == "loading" {
-                emptyText = "Loading…"
+            if let newSelected, let selRow = rowByItemId[newSelected] {
+                lastHighlightedRow = selRow
             } else {
-                emptyText = node.props["message"]?.stringValue ?? node.props["empty"]?.stringValue ?? "No matching items"
+                lastHighlightedRow = entries.firstIndex { entry in
+                    if case let .item(_, item, _, _) = entry {
+                        return item["selected"]?.boolValue == true
+                    }
+                    return false
+                }
             }
-            emptyLabel.isHidden = !entries.isEmpty
-            tableScroll.isHidden = entries.isEmpty
-            if entries.isEmpty {
-                emptyLabel.font = TspPalette.bodyFont(sans: sans, size: 13)
-                emptyLabel.textColor = TspPalette.dim
-                emptyLabel.stringValue = emptyText
-            }
+
             tableView.reloadData()
             if activeWindow != nil && wasWindowed && !windowSizeChanged && oldSelected == newSelected {
                 // Preserve scroll position when a new slice of the same windowed list arrives.
@@ -1584,19 +1637,43 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             }
             requestVisiblePlaceholderRangeIfNeeded()
         } else if oldSelected != newSelected || focusChanged {
-            // O(1) arrow-key / focus-switch fast path: update ONLY the affected visible row cells.
+            // O(1) arrow-key / focus-switch fast path: clear any previously highlighted row & update the new one.
             let listFocused = (newFocusZone == nil || newFocusZone == "list")
-            if let oldSelected, let oldRow = rowByItemId[oldSelected],
-               let oldCell = tableView.view(atColumn: 0, row: oldRow, makeIfNecessary: false) as? TspPickerRowCell {
-                oldCell.setSelected(oldSelected == newSelected, listFocused: listFocused)
+            let selChanged = (oldSelected != newSelected)
+            let newRow = newSelected.flatMap { rowByItemId[$0] }
+            if selChanged {
+                if let prevRow = lastHighlightedRow, prevRow != newRow,
+                   let prevCell = tableView.view(atColumn: 0, row: prevRow, makeIfNecessary: false) as? TspPickerRowCell {
+                    prevCell.setSelected(false, listFocused: listFocused)
+                }
+                if let oldSelected, let oldRow = rowByItemId[oldSelected], oldRow != lastHighlightedRow, oldRow != newRow,
+                   let oldCell = tableView.view(atColumn: 0, row: oldRow, makeIfNecessary: false) as? TspPickerRowCell {
+                    oldCell.setSelected(false, listFocused: listFocused)
+                }
             }
-            if let newSelected, let newRow = rowByItemId[newSelected] {
+            if let newRow {
                 if let newCell = tableView.view(atColumn: 0, row: newRow, makeIfNecessary: false) as? TspPickerRowCell {
                     newCell.setSelected(true, listFocused: listFocused)
                 }
-                if oldSelected != newSelected {
+                lastHighlightedRow = newRow
+                if selChanged {
                     tableView.scrollRowToVisible(newRow)
                 }
+            } else if selChanged {
+                lastHighlightedRow = nil
+            }
+        }
+
+        emptyLabel.isHidden = !entries.isEmpty
+        tableScroll.isHidden = entries.isEmpty
+        if entries.isEmpty {
+            let emptyText = stateStr == "loading"
+                ? "Loading…"
+                : (node.props["message"]?.stringValue ?? node.props["empty"]?.stringValue ?? "No matching items")
+            if emptyLabel.stringValue != emptyText || dataChanged {
+                emptyLabel.font = TspPalette.bodyFont(sans: sans, size: 13)
+                emptyLabel.textColor = TspPalette.dim
+                emptyLabel.stringValue = emptyText
             }
         }
     }
@@ -1802,6 +1879,17 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         scopeRowById = map
     }
 
+    private static func orderIdKey(_ value: TspValue) -> String? {
+        switch value {
+        case let .string(s): return s
+        case let .number(n):
+            if n.isFinite, n.rounded() == n, let i = Int(exactly: n) { return String(i) }
+            return String(n)
+        case let .bool(b): return b ? "true" : "false"
+        default: return nil
+        }
+    }
+
     private func rebuildEntries(itemsArray: [TspValue], orderArr: [TspValue]?, window: (at: Int, size: Int)?) {
         var newEntries: [Entry] = []
         var newMap: [TspValue: Int] = [:]
@@ -1812,11 +1900,11 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
 
         if let window {
-            var itemById: [String: TspValue] = [:]
+            var itemById: [String: (id: TspValue, item: TspValue)] = [:]
             itemById.reserveCapacity(itemsArray.count)
             for item in itemsArray {
-                if let idStr = item["id"]?.stringValue {
-                    itemById[idStr] = item
+                if let rawId = item["id"], let idStr = Self.orderIdKey(rawId) {
+                    itemById[idStr] = (rawId, item)
                 }
             }
             let slice = orderArr ?? []
@@ -1832,11 +1920,13 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             for idx in 0 ..< total {
                 let offset = idx - start
                 if offset >= 0, offset < loaded,
-                   let idStr = slice[offset].stringValue,
-                   let item = itemById[idStr] {
-                    let idVal: TspValue = .string(idStr)
-                    newMap[idVal] = idx
-                    newEntries.append(makeItemEntry(id: idVal, item: item))
+                   let idStr = Self.orderIdKey(slice[offset]),
+                   let matched = itemById[idStr] {
+                    newMap[matched.id] = idx
+                    if slice[offset] != matched.id {
+                        newMap[slice[offset]] = idx
+                    }
+                    newEntries.append(makeItemEntry(id: matched.id, item: matched.item))
                 } else {
                     newEntries.append(.placeholder(index: idx))
                 }
@@ -1851,20 +1941,22 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         windowTotalSize = nil
 
         if let orderArr, !orderArr.isEmpty {
-            var itemById: [String: TspValue] = [:]
+            var itemById: [String: (id: TspValue, item: TspValue)] = [:]
             itemById.reserveCapacity(itemsArray.count)
             for item in itemsArray {
-                if let idStr = item["id"]?.stringValue {
-                    itemById[idStr] = item
+                if let rawId = item["id"], let idStr = Self.orderIdKey(rawId) {
+                    itemById[idStr] = (rawId, item)
                 }
             }
             newEntries.reserveCapacity(orderArr.count)
             newMap.reserveCapacity(itemsArray.count)
             for entry in orderArr {
-                if let idStr = entry.stringValue, let item = itemById[idStr] {
-                    let idVal: TspValue = .string(idStr)
-                    newMap[idVal] = newEntries.count
-                    newEntries.append(makeItemEntry(id: idVal, item: item))
+                if let idStr = Self.orderIdKey(entry), let matched = itemById[idStr] {
+                    newMap[matched.id] = newEntries.count
+                    if entry != matched.id {
+                        newMap[entry] = newEntries.count
+                    }
+                    newEntries.append(makeItemEntry(id: matched.id, item: matched.item))
                 } else if let obj = entry.objectValue, obj["group"] != nil {
                     newEntries.append(.group(label: obj["label"]?.stringValue ?? "", count: obj["count"]?.intValue))
                 }
@@ -2052,6 +2144,7 @@ final class TspPickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 sans: sans,
                 isSelected: isSelected,
                 listFocused: listFocused,
+                isHovered: row == hoveredRow,
                 isCurrent: isCurrent,
                 hits: hits,
                 snug: isSnug,
@@ -2704,6 +2797,9 @@ private final class TspPickerRowCell: NSView {
     private var hasChips = false
     private var isSnug = false
     private var alignedColumns = false
+    private var isSelected = false
+    private var isListFocused = true
+    private var isHovered = false
     private var columnDefs: [TspPickerView.ColumnDef] = []
     private var columnValues: [String: String] = [:]
     private var insetX: CGFloat = 12
@@ -2763,21 +2859,35 @@ private final class TspPickerRowCell: NSView {
     }
 
     func setSelected(_ selected: Bool, listFocused: Bool = true) {
-        if selected {
-            highlightBox.layer?.backgroundColor = (listFocused
+        isSelected = selected
+        isListFocused = listFocused
+        updateHighlight()
+    }
+
+    func setHovered(_ hovered: Bool) {
+        isHovered = hovered
+        updateHighlight()
+    }
+
+    private func updateHighlight() {
+        if isSelected {
+            highlightBox.layer?.backgroundColor = (isListFocused
                 ? TspPalette.selectedBg
                 : NSColor(white: 1, alpha: 0.05)).cgColor
             selectionBar.isHidden = false
             let activeColor = (currentIconName == "skill") ? TspPalette.skill : TspPalette.link
-            selectionBar.layer?.backgroundColor = (listFocused
+            selectionBar.layer?.backgroundColor = (isListFocused
                 ? activeColor
                 : TspPalette.borderAccent).cgColor
+        } else if isHovered {
+            highlightBox.layer?.backgroundColor = TspPalette.pillBg.cgColor
+            selectionBar.isHidden = true
         } else {
             highlightBox.layer?.backgroundColor = NSColor.clear.cgColor
             selectionBar.isHidden = true
         }
         if let iconName = currentIconName {
-            iconView.contentTintColor = TspPalette.iconTint(forIcon: iconName, isSelected: selected && listFocused)
+            iconView.contentTintColor = TspPalette.iconTint(forIcon: iconName, isSelected: isSelected && isListFocused)
         }
     }
 
@@ -2788,12 +2898,14 @@ private final class TspPickerRowCell: NSView {
         sans: Bool,
         isSelected: Bool,
         listFocused: Bool,
+        isHovered: Bool = false,
         isCurrent: Bool,
         hits: [(Int, Int)],
         snug: Bool = false,
         insetX: CGFloat = 12
     ) {
         isSnug = snug
+        self.isHovered = isHovered
         self.insetX = insetX
         self.columnDefs = columnDefs
         self.alignedColumns = alignedColumns

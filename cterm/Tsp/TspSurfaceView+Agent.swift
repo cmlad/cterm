@@ -380,14 +380,16 @@ final class TspJobDotView: NSView {
             layer?.borderColor = TspPalette.dim.cgColor
         } else {
             layer?.backgroundColor = TspPalette.accent.cgColor
-            let pulse = CABasicAnimation(keyPath: "opacity")
-            pulse.fromValue = 1
-            pulse.toValue = 0.4
-            pulse.duration = 0.8
-            pulse.autoreverses = true
-            pulse.repeatCount = .infinity
-            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            layer?.add(pulse, forKey: "tsp.job.pulse")
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                let pulse = CABasicAnimation(keyPath: "opacity")
+                pulse.fromValue = 1
+                pulse.toValue = 0.4
+                pulse.duration = 0.8
+                pulse.autoreverses = true
+                pulse.repeatCount = .infinity
+                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                layer?.add(pulse, forKey: "tsp.job.pulse")
+            }
         }
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -405,9 +407,17 @@ final class TspJobDotView: NSView {
 /// would cover the tree).
 final class TspJobLineView: NSView {
     var onHover: ((Bool) -> Void)?
+    var showsPointingHand = false
     private var hoverArea: NSTrackingArea?
 
     override var isFlipped: Bool { true }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if showsPointingHand {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -1039,8 +1049,10 @@ extension TspSurfaceView {
     func registerAgentClock(_ updater: @escaping (Int, Double) -> Void) {
         hasLiveClockNodes = true
         if isBuildingDock {
+            dockHasLiveClockNodes = true
             dockLiveClockUpdaters.append(updater)
         } else if let rootId = currentMainRootChildId {
+            mainHasLiveClockNodes = true
             mainLiveClockUpdaters[rootId, default: []].append(updater)
         }
     }
@@ -1164,14 +1176,16 @@ extension TspSurfaceView {
         case "running":
             glyph = TspGlyphView(.pulseDot, color: TspPalette.accent)
             glyph.wantsLayer = true
-            let pulse = CABasicAnimation(keyPath: "opacity")
-            pulse.fromValue = 1
-            pulse.toValue = 0.45
-            pulse.duration = 0.8
-            pulse.autoreverses = true
-            pulse.repeatCount = .infinity
-            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            glyph.layer?.add(pulse, forKey: "pulse")
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                let pulse = CABasicAnimation(keyPath: "opacity")
+                pulse.fromValue = 1
+                pulse.toValue = 0.45
+                pulse.duration = 0.8
+                pulse.autoreverses = true
+                pulse.repeatCount = .infinity
+                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                glyph.layer?.add(pulse, forKey: "pulse")
+            }
         case "done": glyph = TspGlyphView(.check, color: TspPalette.success)
         case "failed": glyph = TspGlyphView(.triangle, color: TspPalette.error)
         case "aborted": glyph = TspGlyphView(.square, color: TspPalette.dim)
@@ -1254,13 +1268,21 @@ extension TspSurfaceView {
         }
         let live = status == "running" || status == "pending"
         if live, let sentAge = s?["age"]?.numberValue {
-            let label = statLabel(TspTextFormatter.formatDuration(node.displayedAgeMs(key: "stats.age", nowMs: nowMs) ?? sentAge), color: TspAskStyle.secondaryText)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: TspPalette.digitFont(size: 12, weight: .regular),
+                .foregroundColor: TspAskStyle.secondaryText,
+            ]
+            let label = makeLabel(NSAttributedString(string: TspTextFormatter.formatDuration(node.displayedAgeMs(key: "stats.age", nowMs: nowMs) ?? sentAge), attributes: attrs), selectable: false, wraps: false)
+            label.setContentCompressionResistancePriority(.init(740), for: .horizontal)
+            label.setContentHuggingPriority(.required, for: .horizontal)
             stats.addArrangedSubview(label)
-            let attrs = label.attributedStringValue.attributes(at: 0, effectiveRange: nil)
             registerAgentClock { [weak label, weak node] _, tickNowMs in
                 guard let label, let node else { return }
                 let ms = node.displayedAgeMs(key: "stats.age", nowMs: tickNowMs) ?? sentAge
-                label.attributedStringValue = NSAttributedString(string: TspTextFormatter.formatDuration(ms), attributes: attrs)
+                let next = TspTextFormatter.formatDuration(ms)
+                if label.stringValue != next {
+                    label.attributedStringValue = NSAttributedString(string: next, attributes: attrs)
+                }
             }
         } else if !live, let took = s?["took"]?.numberValue ?? s?["age"]?.numberValue {
             stats.addArrangedSubview(statLabel(TspTextFormatter.formatDuration(took), color: TspPalette.dim))
@@ -1276,17 +1298,28 @@ extension TspSurfaceView {
             let max = retry["max"]?.intValue ?? 1
             let delay = retry["delay"]?.numberValue ?? 0
             let sentAge = retry["age"]?.numberValue ?? 0
+            let retryAnchorMs = node.displayedAgeMs(key: "retry.age", nowMs: nowMs) == nil ? (nowMs - sentAge) : nil
             func left(_ now: Double) -> String {
-                TspTextFormatter.formatDuration(Swift.max(0, delay - (node.displayedAgeMs(key: "retry.age", nowMs: now) ?? sentAge)))
+                let elapsed = node.displayedAgeMs(key: "retry.age", nowMs: now) ?? retryAnchorMs.map { Swift.max(0, now - $0) } ?? sentAge
+                return TspTextFormatter.formatDuration(Swift.max(0, delay - elapsed))
             }
             let row = agentStack(.horizontal, spacing: 0)
             row.addArrangedSubview(agentLabel("↻ retry \(attempt)/\(max) in ", sans: sans, size: 12, color: TspPalette.warning))
-            let timer = agentLabel(left(nowMs), sans: sans, size: 12, color: TspPalette.warning)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: TspPalette.digitFont(size: 12, weight: .regular),
+                .foregroundColor: TspPalette.warning,
+            ]
+            let timer = makeLabel(NSAttributedString(string: left(nowMs), attributes: attrs), selectable: false, wraps: false)
+            timer.setContentCompressionResistancePriority(.init(740), for: .horizontal)
+            timer.setContentHuggingPriority(.required, for: .horizontal)
             row.addArrangedSubview(timer)
             row.toolTip = retry["error"]?.stringValue
-            let attrs = timer.attributedStringValue.attributes(at: 0, effectiveRange: nil)
             registerAgentClock { [weak timer] _, tickNowMs in
-                timer?.attributedStringValue = NSAttributedString(string: left(tickNowMs), attributes: attrs)
+                guard let timer else { return }
+                let next = left(tickNowMs)
+                if timer.stringValue != next {
+                    timer.attributedStringValue = NSAttributedString(string: next, attributes: attrs)
+                }
             }
             return row
         }
@@ -1305,17 +1338,20 @@ extension TspSurfaceView {
         }
         row.addArrangedSubview(agentFlexSpacer(minWidth: 8))
         if let sentAge = tool["age"]?.numberValue {
-            let timer = makeLabel(NSAttributedString(string: TspTextFormatter.formatDuration(node.displayedAgeMs(key: "tool.age", nowMs: nowMs) ?? sentAge), attributes: [
-                .font: TspPalette.bodyFont(sans: sans, size: 12, weight: .regular),
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: TspPalette.digitFont(size: 12, weight: .regular),
                 .foregroundColor: TspPalette.dim,
-            ]), selectable: false, wraps: false)
+            ]
+            let timer = makeLabel(NSAttributedString(string: TspTextFormatter.formatDuration(node.displayedAgeMs(key: "tool.age", nowMs: nowMs) ?? sentAge), attributes: attrs), selectable: false, wraps: false)
             timer.setContentCompressionResistancePriority(.init(740), for: .horizontal)
             row.addArrangedSubview(timer)
-            let attrs = timer.attributedStringValue.attributes(at: 0, effectiveRange: nil)
             registerAgentClock { [weak timer, weak node] _, tickNowMs in
                 guard let timer, let node else { return }
                 let ms = node.displayedAgeMs(key: "tool.age", nowMs: tickNowMs) ?? sentAge
-                timer.attributedStringValue = NSAttributedString(string: TspTextFormatter.formatDuration(ms), attributes: attrs)
+                let next = TspTextFormatter.formatDuration(ms)
+                if timer.stringValue != next {
+                    timer.attributedStringValue = NSAttributedString(string: next, attributes: attrs)
+                }
             }
         }
         return row
@@ -1545,7 +1581,8 @@ extension TspSurfaceView {
     func checklistPopoverContent(_ node: TspNode, doc: TspDocument, sans: Bool) -> NSViewController {
         let list = buildChecklistFull(node, phases: Self.checklistPhases(node), doc: doc, sans: sans)
         let padded = askPadded(list, NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14))
-        padded.widthAnchor.constraint(equalToConstant: 360).isActive = true
+        let paddedWidth = padded.widthAnchor.constraint(equalToConstant: 360)
+        paddedWidth.isActive = true
         padded.layoutSubtreeIfNeeded()
         let height = min(420, max(40, padded.fittingSize.height))
         let controller = NSViewController()
@@ -1553,7 +1590,13 @@ extension TspSurfaceView {
             let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: height))
             scroll.drawsBackground = false
             scroll.hasVerticalScroller = true
-            let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: 360, height: padded.fittingSize.height))
+            scroll.autohidesScrollers = true
+            scroll.scrollerStyle = .overlay
+            scroll.layoutSubtreeIfNeeded()
+            let contentW = scroll.contentView.bounds.width > 0 ? scroll.contentView.bounds.width : 360
+            paddedWidth.constant = contentW
+            padded.layoutSubtreeIfNeeded()
+            let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: contentW, height: padded.fittingSize.height))
             doc.addSubview(padded)
             NSLayoutConstraint.activate([
                 padded.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
@@ -1688,8 +1731,10 @@ extension TspSurfaceView {
             } else if child.kind == "checklist" || child.role == "omp.hud.todo" {
                 view.setContentHuggingPriority(.required, for: .horizontal)
                 view.setContentCompressionResistancePriority(.init(250), for: .horizontal)
-                view.widthAnchor.constraint(lessThanOrEqualToConstant: 320).isActive = true
-                view.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor, multiplier: 0.5).isActive = true
+                view.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
+                if hasStatus {
+                    view.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor, multiplier: 0.5).isActive = true
+                }
             } else {
                 view.setContentHuggingPriority(.defaultHigh, for: .horizontal)
             }
@@ -1700,10 +1745,10 @@ extension TspSurfaceView {
 
     // MARK: - Job lines (`omp.hud.jobs`)
 
-    static let hudJobLineHeight: CGFloat = 20
+    static let hudJobLineHeight: CGFloat = 22
     /// The working row's spinner center from the dock's content edge: a hooked line's trunk drops
     /// from it, an unhooked line's dot sits in its column.
-    static let hudJobTrunkX: CGFloat = 4.5
+    static let hudJobTrunkX: CGFloat = floor(("⠋" as NSString).size(withAttributes: [.font: TspPalette.monoFont(size: 13)]).width / 2) + 0.5
 
     /// The background jobs under the activity line: one compact line per job (`omp.hud.job`) and
     /// `+N more` (`omp.hud.job.more`). A click sends the line's `jobs.open=<id>`; its context menu
@@ -1711,11 +1756,12 @@ extension TspSurfaceView {
     func buildHudJobs(_ node: TspNode, doc: TspDocument, surface: TspSurface, sans: Bool, nowMs: Double) -> NSView {
         let col = agentStack(.vertical, spacing: 0)
         let lines = node.children.compactMap { doc.node($0) }.filter { hasVisibleContent($0, in: doc) }
+        let lastJobIndex = lines.lastIndex { $0.role == "omp.hud.job" || $0.role == "omp.hud.job.more" }
         for (idx, line) in lines.enumerated() {
             let view: NSView
             if line.role == "omp.hud.job" || line.role == "omp.hud.job.more" {
                 view = attachActionsIfNeeded(
-                    buildHudJobLine(line, last: idx == lines.count - 1, doc: doc, sans: sans, nowMs: nowMs),
+                    buildHudJobLine(line, last: idx == lastJobIndex, doc: doc, sans: sans, nowMs: nowMs),
                     node: line,
                     surface: surface
                 )
@@ -1729,17 +1775,37 @@ extension TspSurfaceView {
         return col
     }
 
-    /// One job line: `[hook] dot · name · tail … time`, a single 20pt line whose tail truncates first.
+    /// One job line: `[hook] dot · name · tail … time`, a single 22pt line whose tail truncates first.
     func buildHudJobLine(_ node: TspNode, last: Bool, doc: TspDocument, sans: Bool, nowMs: Double) -> NSView {
         let row = agentStack(.horizontal, spacing: 8)
         let children = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
         let hooked = children.contains { $0.role == "omp.hud.job.hook" }
-        // Each label's resting and hovered colors.
-        var tints: [(label: NSTextField, rest: NSColor, hover: NSColor)] = []
+        // Each label's resting and hovered colors, plus ranges that use the unstyled base ink.
+        var tints: [(label: NSTextField, rest: NSColor, hover: NSColor, baseRanges: [NSRange]?)] = []
         func label(_ text: String, rest: NSColor, hover: NSColor, compression: Float) -> NSTextField {
             let field = agentLabel(text, sans: sans, size: 12, weight: .regular, color: rest, compression: compression)
-            tints.append((field, rest, hover))
+            tints.append((field, rest, hover, nil))
             return field
+        }
+        func styledLabel(_ child: TspNode, rest: NSColor, hover: NSColor, compression: Float) -> NSTextField? {
+            if let spans = child.props["spans"]?.arrayValue, !spans.isEmpty {
+                let attr = TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: 12, baseColor: rest)
+                guard attr.length > 0 else { return nil }
+                var baseRanges: [NSRange] = []
+                attr.enumerateAttribute(.foregroundColor, in: NSRange(location: 0, length: attr.length), options: []) { value, range, _ in
+                    if value == nil || (value as? NSColor) == rest {
+                        baseRanges.append(range)
+                    }
+                }
+                let field = makeLabel(attr, selectable: false, wraps: false)
+                field.setContentCompressionResistancePriority(.init(compression), for: .horizontal)
+                field.setContentHuggingPriority(.required, for: .horizontal)
+                tints.append((field, rest, hover, baseRanges))
+                return field
+            }
+            let text = plainText(of: child)
+            guard !text.isEmpty else { return nil }
+            return label(text, rest: rest, hover: hover, compression: compression)
         }
         var grows = false
         for child in children {
@@ -1752,13 +1818,11 @@ extension TspSurfaceView {
                 row.addArrangedSubview(label(plainText(of: child), rest: TspPalette.footerFg, hover: TspPalette.fg, compression: 300))
             case "omp.hud.job.tail":
                 grows = true
-                let text = plainText(of: child)
-                if text.isEmpty {
-                    row.addArrangedSubview(agentFlexSpacer())
-                } else {
-                    let tail = label(text, rest: TspPalette.dim, hover: TspPalette.muted, compression: 100)
+                if let tail = styledLabel(child, rest: TspPalette.dim, hover: TspPalette.muted, compression: 100) {
                     tail.setContentHuggingPriority(.init(1), for: .horizontal)
                     row.addArrangedSubview(tail)
+                } else {
+                    row.addArrangedSubview(agentFlexSpacer())
                 }
             default:
                 if child.kind == "elapsed" {
@@ -1766,35 +1830,46 @@ extension TspSurfaceView {
                         grows = true
                         row.addArrangedSubview(agentFlexSpacer())
                     }
-                    row.addArrangedSubview(buildHudJobTime(child, nowMs: nowMs))
-                } else if child.kind == "text" {
-                    let text = plainText(of: child)
-                    if !text.isEmpty {
-                        row.addArrangedSubview(label(text, rest: TspPalette.dim, hover: TspPalette.fg, compression: 300))
+                    let timeView = buildHudJobTime(child, nowMs: nowMs)
+                    if let timeLabel = timeView as? NSTextField {
+                        tints.append((timeLabel, TspPalette.dim, TspPalette.muted, nil))
                     }
+                    row.addArrangedSubview(timeView)
+                } else if child.kind == "text",
+                          let textLabel = styledLabel(child, rest: TspPalette.dim, hover: TspPalette.fg, compression: 300) {
+                    row.addArrangedSubview(textLabel)
                 }
             }
         }
 
         let box = TspJobLineView()
         box.translatesAutoresizingMaskIntoConstraints = false
+        box.showsPointingHand = node.props["actions"]?["click"]?.stringValue.map { !$0.isEmpty && $0 != "status.context" } ?? false
         box.addSubview(row)
         NSLayoutConstraint.activate([
             box.heightAnchor.constraint(equalToConstant: Self.hudJobLineHeight),
             row.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: hooked ? Self.hudJobTrunkX - 0.5 : Self.hudJobTrunkX - 3),
-            row.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -8),
+            row.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: 0),
             row.centerYAnchor.constraint(equalTo: box.centerYAnchor),
         ])
         box.onHover = { hovered in
             for tint in tints {
                 let color = hovered ? tint.hover : tint.rest
                 let restyled = NSMutableAttributedString(attributedString: tint.label.attributedStringValue)
-                restyled.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: restyled.length))
+                if let baseRanges = tint.baseRanges {
+                    for range in baseRanges where NSMaxRange(range) <= restyled.length {
+                        restyled.addAttribute(.foregroundColor, value: color, range: range)
+                    }
+                } else {
+                    restyled.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: restyled.length))
+                }
                 tint.label.attributedStringValue = restyled
             }
         }
         if let aria = node.props["aria"]?.stringValue, !aria.isEmpty {
             box.toolTip = aria
+            box.setAccessibilityLabel(aria)
+            box.setAccessibilityRole(.button)
         }
         return box
     }
@@ -1805,10 +1880,11 @@ extension TspSurfaceView {
             .font: TspPalette.digitFont(size: 11, weight: .regular),
             .foregroundColor: TspPalette.dim,
         ]
+        let clock = node.props["format"]?.stringValue == "clock"
         let stopped = node.props["stopped"]?.numberValue
         func text(_ now: Double) -> String {
             let ms = stopped ?? node.displayedAgeMs(nowMs: now) ?? max(0, node.props["age"]?.numberValue ?? 0)
-            return TspTextFormatter.formatDuration(ms)
+            return TspTextFormatter.formatDuration(ms, clock: clock)
         }
         let label = makeLabel(NSAttributedString(string: text(nowMs), attributes: attrs), selectable: false, wraps: false)
         label.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -1818,7 +1894,12 @@ extension TspSurfaceView {
             guard let label, node != nil else { return }
             let next = text(tickNowMs)
             if label.stringValue != next {
-                label.attributedStringValue = NSAttributedString(string: next, attributes: attrs)
+                let currentColor = label.attributedStringValue.length > 0
+                    ? (label.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor ?? TspPalette.dim)
+                    : TspPalette.dim
+                var nextAttrs = attrs
+                nextAttrs[.foregroundColor] = currentColor
+                label.attributedStringValue = NSAttributedString(string: next, attributes: nextAttrs)
             }
         }
         return label

@@ -144,6 +144,7 @@ final class TspSurfaceView: NSView {
     weak var focusedEditorView: NSView?
     var focusedCaretUpdater: ((Bool) -> Void)?
     var selectionObserver: NSObjectProtocol?
+    var windowResignObserver: NSObjectProtocol?
     var selectionKeyMonitor: Any?
     var editorOutsideClickMonitor: Any?
     var pendingEditorOutsideClick: (surfaceId: String, nodeId: String, rawAction: String, downPoint: NSPoint)?
@@ -169,6 +170,8 @@ final class TspSurfaceView: NSView {
     var activeOptionMenu: TspOptionMenuPopover?
     var optionMenuBackdrop: TspInteractiveBox?
     var optionMenuKeyMonitor: Any?
+    var activeOptionMenuAnchorNodeId: String?
+    var fullScreenPickerHeightConstraint: NSLayoutConstraint?
     /// The open click-to-enlarge image lightbox, if any, and its Escape monitor.
     var imageViewer: TspImageViewerView?
     var imageViewerKeyMonitor: Any?
@@ -391,6 +394,9 @@ final class TspSurfaceView: NSView {
         if let selectionObserver {
             NotificationCenter.default.removeObserver(selectionObserver)
         }
+        if let windowResignObserver {
+            NotificationCenter.default.removeObserver(windowResignObserver)
+        }
         if let selectionKeyMonitor {
             NSEvent.removeMonitor(selectionKeyMonitor)
         }
@@ -415,6 +421,17 @@ final class TspSurfaceView: NSView {
             guard let textView = notification.object as? NSTextView else { return }
             MainActor.assumeIsolated {
                 self?.handleFieldEditorSelectionChanged(textView)
+            }
+        }
+        windowResignObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let resignedWindow = notification.object as? NSWindow
+            MainActor.assumeIsolated {
+                guard let self, let win = self.window, resignedWindow === win else { return }
+                self.dismissActiveOptionMenu()
             }
         }
         selectionKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -1302,6 +1319,9 @@ final class TspSurfaceView: NSView {
         nativeEditorView.onSendRawPty = { [weak self] data in
             self?.session.sendRawPty(data)
         }
+        nativeEditorView.onDismissOverlays = { [weak self] in
+            self?.dismissActiveOptionMenu()
+        }
         nativeEditorView.onForwardTerminalAction = { [weak self] action in
             self?.onForwardTerminalAction?(action)
         }
@@ -1681,7 +1701,9 @@ final class TspSurfaceView: NSView {
                 setIfChanged(maxWidth, availW)
                 setIfChanged(prefWidth, min(560, availW))
                 setIfChanged(minWidth, min(280, availW))
-                setIfChanged(maxHeight, max(1, h * 0.48))
+                let dockH = dockContainer.isHidden ? 0 : dockContainer.bounds.height
+                let availAboveDock = dockH > 0 ? max(1, h - dockH - 14) : max(1, h * 0.48)
+                setIfChanged(maxHeight, min(max(1, h * 0.48), availAboveDock))
             case let .screenPicker(width, height):
                 setIfChanged(width, max(1, w))
                 setIfChanged(height, max(1, h))
@@ -3201,6 +3223,9 @@ final class TspSurfaceView: NSView {
             return true
         }
 
+        fullScreenPickerHeightConstraint?.isActive = false
+        fullScreenPickerHeightConstraint = nil
+
         for v in existingArranged {
             mainStack.removeArrangedSubview(v)
             v.removeFromSuperview()
@@ -3211,7 +3236,9 @@ final class TspSurfaceView: NSView {
             mainStack.addArrangedSubview(view)
             pinMainSlotWidth(view, inset: fillInset)
             if isFullScreenPicker {
-                view.heightAnchor.constraint(equalTo: mainScrollView.contentView.heightAnchor).isActive = true
+                let hc = view.heightAnchor.constraint(equalTo: mainScrollView.contentView.heightAnchor)
+                hc.isActive = true
+                fullScreenPickerHeightConstraint = hc
             }
         }
         configureSpacing()
@@ -3254,6 +3281,10 @@ final class TspSurfaceView: NSView {
         captureAskScrollOffset()
         captureTrayScrollOffset()
         agentUi.trayRenderedInCurrentDock = false
+        if let anchorId = activeOptionMenuAnchorNodeId,
+           doc.node(anchorId)?.isHidden != false {
+            dismissActiveOptionMenu()
+        }
         defer {
             if !agentUi.trayRenderedInCurrentDock {
                 agentUi.resetTrayState(preserveFocusCounter: true)
@@ -3340,6 +3371,9 @@ final class TspSurfaceView: NSView {
 
     @discardableResult
     func rebuildLayer(surface: TspSurface, doc: TspDocument, sans: Bool) -> Bool {
+        if !pickerViewCache.isEmpty {
+            pickerViewCache = pickerViewCache.filter { doc.node($0.key) != nil }
+        }
         guard let layer = doc.layerNode else {
             let had = !layerHost.subviews.isEmpty
             layerHost.subviews.forEach { $0.removeFromSuperview() }
@@ -3365,7 +3399,7 @@ final class TspSurfaceView: NSView {
         }
 
         // Prune stale cached Work Tape views before any fast-path early returns so switching
-        // directly from Work Tape to a picker never retains a stale `TspTapeView`.
+        // directly between overlays never retains stale views.
         let visibleLayerIds = Set(visibleChildren.map(\.id))
         if !tapeViewCache.isEmpty {
             tapeViewCache = tapeViewCache.filter { visibleLayerIds.contains($0.key) }
@@ -3376,7 +3410,17 @@ final class TspSurfaceView: NSView {
            visibleChildren[0].kind == "picker",
            let existingPicker = pickerViewCache[visibleChildren[0].id],
            layerHost.subviews.count == 1,
-           layerHost.subviews[0] === existingPicker {
+           layerHost.subviews[0] === existingPicker,
+           layerOverlayLayouts.count == 1,
+           visibleChildren[0].props["anchor"]?["caret"] == nil,
+           ({
+               let wantsScreen = visibleChildren[0].props["size"]?.stringValue == "screen"
+               switch layerOverlayLayouts[0] {
+               case .screenPicker: return wantsScreen
+               case .modalPicker: return !wantsScreen
+               default: return false
+               }
+           })() {
             let nowMs = ProcessInfo.processInfo.systemUptime * 1000
             TspPalette.withSizeBump(Self.layerSizeBump(visibleChildren[0])) {
                 _ = buildPicker(visibleChildren[0], doc: doc, surface: surface, sans: sans, nowMs: nowMs)
@@ -3604,10 +3648,15 @@ final class TspSurfaceView: NSView {
             return true
         case "elapsed":
             // A `stopped` timer is frozen.
-            if node.props["stopped"] == nil { return true }
+            if node.props["stopped"]?.numberValue == nil { return true }
         case "tool":
             let status = node.props["status"]?.stringValue
             if status == "running" || status == "pending" { return true }
+        case "agent":
+            if node.props["status"]?.stringValue == "running",
+               node.props["retry"]?.objectValue != nil {
+                return true
+            }
         default:
             if !node.ageStarts.isEmpty { return true }
         }

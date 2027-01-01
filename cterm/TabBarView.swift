@@ -242,7 +242,14 @@ final class TabBarView: NSView {
 
         while itemViews.count < items.count {
             let index = itemViews.count
-            let itemView = TabItemView()
+            let itemView = TabItemView(
+                frame: NSRect(
+                    x: 0,
+                    y: 0,
+                    width: max(36, floor(width)),
+                    height: max(28, bounds.height)
+                )
+            )
             itemView.tint = serverTint
             itemView.onMouseDown = { [weak self] event in
                 self?.trackDrag(from: index, downEvent: event)

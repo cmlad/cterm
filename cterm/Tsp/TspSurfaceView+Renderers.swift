@@ -130,7 +130,7 @@ extension TspSurfaceView {
 
             content = buildMeter(node, sans: sans)
         case "effort":
-            content = buildEffort(node)
+            content = buildEffort(node, sans: sans)
         case "editor", "input":
             content = buildEditor(node, doc: doc, surface: surface, sans: sans)
         case "button":
@@ -168,6 +168,7 @@ extension TspSurfaceView {
         // control takes no clicks. The git seg's own chip copies the branch; its counts stay inert.
         if node.role == "omp.composer.context" || node.kind == "tabs" || node.kind == "menu"
             || node.props["disabled"]?.boolValue == true
+            || node.props["disabled"]?.stringValue != nil
             || (node.kind == "seg" && Self.isGitBranchSeg(node)) {
             if content.identifier == nil {
                 content.identifier = NSUserInterfaceItemIdentifier("tsp:\(node.id)")
@@ -893,10 +894,15 @@ extension TspSurfaceView {
             labelText = aria
         } else if let countChild {
             let raw = plainText(of: countChild).trimmingCharacters(in: .whitespacesAndNewlines)
-            if iconChild?.props["name"]?.stringValue == "job" {
-                labelText = raw == "1" ? "1 job running" : "\(raw) jobs running"
-            } else if iconChild?.props["name"]?.stringValue == "users" {
-                labelText = raw == "1" ? "1 agent running" : "\(raw) agents running"
+            if let iconName = iconChild?.props["name"]?.stringValue {
+                switch TspPalette.iconKey(iconName) {
+                case "job":
+                    labelText = raw == "1" ? "1 job running" : "\(raw) jobs running"
+                case "agent", "agents", "user", "users":
+                    labelText = raw == "1" ? "1 agent running" : "\(raw) agents running"
+                default:
+                    labelText = raw
+                }
             } else {
                 labelText = raw
             }
@@ -1546,10 +1552,11 @@ extension TspSurfaceView {
                 && $0.role != "omp.composer.rate"
                 && $0.role != "omp.composer.extras"
                 && $0.role != "omp.composer.usage"
+                && $0.role != "omp.composer.context"
                 && $0.role != "omp.composer.dictation"
         }
 
-        let contextNode: TspNode? = {
+        let contextNode: TspNode? = visible.first { $0.role == "omp.composer.context" } ?? {
             guard let parentId = node.parentId, let parent = doc.node(parentId) else { return nil }
             return parent.children.compactMap { doc.node($0) }.first { $0.role == "omp.composer.context" && !$0.isHidden }
         }()
@@ -1611,7 +1618,7 @@ extension TspSurfaceView {
             row.modelView = mv
         }
         // 2. Effort (when sibling node — sits right after model name without a dot)
-        if let effortNode {
+        if let effortNode, !resolvedComposerEffortLabel(effortNode, in: doc).isEmpty {
             let ev = buildView(for: effortNode, in: doc, surface: surface, sans: sans, nowMs: nowMs)
             addField(ev, separated: false)
             row.effortView = ev
@@ -1727,11 +1734,12 @@ extension TspSurfaceView {
             )
             rateLbl.toolTip = rateNode.props["title"]?.stringValue
             if isBuildingDock && !rateNode.id.isEmpty {
-                dockTextUpdaters[rateNode.id] = { [weak rateLbl] updatedNode in
+                dockTextUpdaters[rateNode.id] = { [weak self, weak rateLbl] updatedNode in
                     guard let rateLbl else { return }
                     let next = Self.formattedRate(updatedNode)
                     if rateLbl.stringValue != next {
                         rateLbl.attributedStringValue = NSAttributedString(string: next, attributes: rateAttrs)
+                        self?.nativeDictationBarRow?.invalidateNaturalWidth(of: rateLbl)
                     }
                 }
             }
@@ -1739,7 +1747,7 @@ extension TspSurfaceView {
         }
 
         // 5. Context (% / total) — display-only (non-clickable), hidden completely when horizontal space is tight
-        if let ctx = contextNode, let ctxView = buildContextSummary(ctx, sans: sans) {
+        if let ctx = contextNode, let ctxView = buildContextSummary(ctx, in: doc, sans: sans) {
             addField(ctxView)
             row.contextView = ctxView
         }
@@ -1756,19 +1764,23 @@ extension TspSurfaceView {
                 if let tooltip = usageNode.props["title"]?.stringValue, !tooltip.isEmpty {
                     usageLbl.toolTip = tooltip
                 }
+                let usageView = attachActionsIfNeeded(usageLbl, node: usageNode, surface: surface)
                 if isBuildingDock && !usageNode.id.isEmpty {
-                    dockTextUpdaters[usageNode.id] = { [weak self, weak usageLbl] updatedNode in
+                    dockTextUpdaters[usageNode.id] = { [weak self, weak usageLbl, weak usageView] updatedNode in
                         guard let self, let usageLbl else { return }
                         let nextAttr = TspTextFormatter.costUsageAttributedString(self.plainText(of: updatedNode), attributes: usageAttrs)
                         if !usageLbl.attributedStringValue.isEqual(to: nextAttr) {
                             usageLbl.attributedStringValue = nextAttr
+                            if let usageView {
+                                self.nativeDictationBarRow?.invalidateNaturalWidth(of: usageView)
+                            }
                         }
                         if let tip = updatedNode.props["title"]?.stringValue, !tip.isEmpty {
                             usageLbl.toolTip = tip
                         }
                     }
                 }
-                addField(attachActionsIfNeeded(usageLbl, node: usageNode, surface: surface))
+                addField(usageView, compression: 250)
             }
         }
         // 7. Active dictation block (recording waveform + clock + Stop, or downloading/starting/finalizing) pinned far right.
@@ -1921,8 +1933,20 @@ extension TspSurfaceView {
         return box
     }
 
-    func buildContextSummary(_ node: TspNode, sans: Bool) -> NSView? {
-        let label = node.props["label"]?.textValue ?? ""
+    func buildContextSummary(_ node: TspNode, in doc: TspDocument? = nil, sans: Bool) -> NSView? {
+        var label = node.props["label"]?.textValue ?? ""
+        if label.isEmpty {
+            let own = plainText(of: node).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !own.isEmpty {
+                label = own
+            } else if let doc {
+                label = node.children
+                    .compactMap { doc.node($0) }
+                    .filter { !$0.isHidden }
+                    .map { plainText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty } ?? ""
+            }
+        }
         let total = node.props["total"]?.textValue
         guard !label.isEmpty else { return nil }
         let text = total.map { "\(label) / \($0)" } ?? label
@@ -1968,7 +1992,7 @@ extension TspSurfaceView {
             row.addArrangedSubview(lbl)
         }
         for effortNode in effortNodes {
-            let v = buildEffort(effortNode)
+            let v = buildEffort(effortNode, sans: sans)
             let chip = attachActionsIfNeeded(v, node: effortNode, surface: surface)
             chip.identifier = NSUserInterfaceItemIdentifier("tsp:\(effortNode.id)")
             if let tooltip = effortNode.props["title"]?.stringValue, !tooltip.isEmpty {
@@ -1983,13 +2007,17 @@ extension TspSurfaceView {
         return chip
     }
 
-    /// Effort chip in composer bar: understated non-bold level text (no loud colored dot).
-    func buildComposerEffort(_ node: TspNode, doc: TspDocument, sans: Bool) -> NSView {
+    func resolvedComposerEffortLabel(_ node: TspNode, in doc: TspDocument) -> String {
         let children = node.children.compactMap { doc.node($0) }.filter { !$0.isHidden }
         // `persistent` arrives as the glyph alone (omp sends no level text beside it).
-        let textLabel = children.first(where: { $0.kind == "text" }).map(plainText)
+        return children.first(where: { $0.kind == "text" }).map(plainText)
             ?? children.first(where: { $0.kind == "effort" })?.props["level"]?.stringValue.map(Self.effortGlyphText)
             ?? ""
+    }
+
+    /// Effort chip in composer bar: understated non-bold level text (no loud colored dot).
+    func buildComposerEffort(_ node: TspNode, doc: TspDocument, sans: Bool) -> NSView {
+        let textLabel = resolvedComposerEffortLabel(node, in: doc)
         return makeLabel(NSAttributedString(string: textLabel, attributes: [
             .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
             .foregroundColor: TspPalette.accent,
@@ -4167,10 +4195,10 @@ extension TspSurfaceView {
         return (levelText ?? "", levels(node))
     }
 
-    func buildEffort(_ node: TspNode) -> NSView {
+    func buildEffort(_ node: TspNode, sans: Bool = false) -> NSView {
         let level = Self.effortGlyphText(node.props["level"]?.stringValue ?? "")
         return makeLabel(NSAttributedString(string: level, attributes: [
-            .font: TspPalette.bodyFont(size: Self.composerFooterFontSize),
+            .font: TspPalette.bodyFont(sans: sans, size: Self.composerFooterFontSize),
             .foregroundColor: TspPalette.accent,
         ]), selectable: false, wraps: false)
     }
@@ -4419,7 +4447,9 @@ extension TspSurfaceView {
             doc: doc,
             sans: sans
         )
-        guard node.props["actions"] == nil, node.props["disabled"]?.boolValue != true else { return plate }
+        guard node.props["actions"] == nil,
+              node.props["disabled"]?.boolValue != true,
+              node.props["disabled"]?.stringValue == nil else { return plate }
         let box = TspInteractiveBox()
         box.translatesAutoresizingMaskIntoConstraints = false
         box.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
@@ -5538,6 +5568,7 @@ extension TspSurfaceView {
         }
         activeOptionMenu?.removeFromSuperview()
         activeOptionMenu = nil
+        activeOptionMenuAnchorNodeId = nil
         optionMenuBackdrop?.removeFromSuperview()
         optionMenuBackdrop = nil
         let cb = activeOptionMenuDismissCallback
@@ -5578,11 +5609,22 @@ extension TspSurfaceView {
         addSubview(popover)
 
         let anchorRect = convert(anchor.bounds, from: anchor)
-        let menuW: CGFloat = 152
+        let labelFont = TspPalette.unscaledBodyFont(size: 13, weight: .medium)
+        let widestLabel = items.reduce(CGFloat(0)) { acc, opt in
+            max(acc, (opt.label as NSString).size(withAttributes: [.font: labelFont]).width)
+        }
+        let chromeW = TspOptionMenuStyle.containerPad * 2
+            + TspOptionMenuStyle.contentLeftPadding
+            + TspOptionMenuStyle.contentRightPadding
+            + TspOptionMenuStyle.iconSlotWidth
+        let maxAllowedW = max(136, min(280, bounds.width - 16))
+        let menuW = min(maxAllowedW, max(136, ceil(widestLabel + chromeW)))
         let clampedX = max(8, min(anchorRect.minX, max(8, bounds.width - menuW - 8)))
         // The menu opens upward from the chip: its bottom sits 6pt above the chip's visual top.
         let anchorTopFromBottom = isFlipped ? bounds.height - anchorRect.minY : anchorRect.maxY
         let bottomOffset = max(8, anchorTopFromBottom + 6)
+        let topLimit = popover.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 8)
+        topLimit.priority = .init(999)
 
         NSLayoutConstraint.activate([
             backdrop.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -5591,11 +5633,13 @@ extension TspSurfaceView {
             backdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
             popover.leadingAnchor.constraint(equalTo: leadingAnchor, constant: clampedX),
             popover.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -bottomOffset),
+            topLimit,
             popover.widthAnchor.constraint(equalToConstant: menuW),
         ])
 
         optionMenuBackdrop = backdrop
         activeOptionMenu = popover
+        activeOptionMenuAnchorNodeId = node.id
         optionMenuKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak popover] event in
             guard let self, let popover, self.activeOptionMenu === popover else { return event }
             guard event.window === self.window else { return event }

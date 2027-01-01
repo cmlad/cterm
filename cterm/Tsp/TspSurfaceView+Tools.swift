@@ -1231,7 +1231,12 @@ extension TspSurfaceView {
         var pushed = false
         for cid in node.children {
             guard let child = doc.node(cid), hasVisibleContent(child, in: doc) else { continue }
-            let trailingRole = child.role == "omp.tool.eval.status.facts" || child.role == "omp.tool.eval.status.progress"
+            if child.kind == "spacer" {
+                pushed = true
+            }
+            let trailingRole = child.role == "omp.tool.eval.status.facts"
+                || child.role == "omp.tool.eval.status.progress"
+                || (node.role == "omp.run.foot" && (child.role == "omp.run.time" || child.role == "omp.run.facts"))
             if trailingRole && !pushed {
                 let spacer = NSView()
                 spacer.translatesAutoresizingMaskIntoConstraints = false
