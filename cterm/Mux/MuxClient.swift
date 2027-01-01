@@ -79,6 +79,7 @@ final class MuxClient {
         return nil
     }
     private var instance: UUID?
+    private var hasCompletedAttachForInstance = false
     /// Build tag of the daemon actually serving this client; `nil` for daemons that predate reporting it.
     private(set) var serverBuild: String?
     #if os(macOS)
@@ -150,7 +151,7 @@ final class MuxClient {
     }
 
     func connect(allowTakeover: Bool = true) {
-        guard !intentionallyDisconnected else { return }
+        guard !intentionallyDisconnected, !isBackgroundSuspended else { return }
         switch state {
         case .connecting, .bootstrapping, .attached, .displaced:
             return
@@ -197,6 +198,7 @@ final class MuxClient {
 
     func retryConnect() {
         guard !intentionallyDisconnected, state != .displaced else { return }
+        isBackgroundSuspended = false
         disconnectTransport()
         didStartDefault = false
         startupAttemptsRemaining = 0
@@ -210,6 +212,7 @@ final class MuxClient {
         isBackgroundSuspended = false
         disconnectTransport()
         instance = nil
+        hasCompletedAttachForInstance = false
         didStartDefault = false
         startupAttemptsRemaining = 0
         reconnectDelayMilliseconds = 100
@@ -224,6 +227,7 @@ final class MuxClient {
             isBackgroundSuspended = true
             disconnectTransport()
             state = .disconnected
+            delegate?.muxClientTransportClosed(self)
         case .disconnected:
             if reconnectTask != nil {
                 isBackgroundSuspended = true
@@ -243,7 +247,61 @@ final class MuxClient {
         case .displaced, .failed:
             return
         case .disconnected, .connecting, .bootstrapping, .attached:
-            connect(allowTakeover: false)
+            reconnectDelayMilliseconds = 100
+            connect(allowTakeover: instance == nil)
+        }
+    }
+
+    /// Immediately retries or recycles the transport after a network path restoration or
+    /// interface switch (e.g. offline → online or Wi-Fi ↔ Cellular). Never overrides
+    /// `.displaced`, `.failed`, intentional disconnects, or background suspension.
+    func reconnectNowIfNeeded(forceIfAttached: Bool = false) {
+        guard !intentionallyDisconnected, !isBackgroundSuspended else { return }
+        switch state {
+        case .displaced, .failed:
+            return
+        case .disconnected:
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            reconnectDelayMilliseconds = 100
+            #if os(iOS)
+            connect(allowTakeover: instance == nil)
+            #else
+            connect(allowTakeover: true)
+            #endif
+        case .connecting:
+            disconnectTransport()
+            state = .disconnected
+            reconnectDelayMilliseconds = 100
+            #if os(iOS)
+            connect(allowTakeover: instance == nil)
+            #else
+            connect(allowTakeover: true)
+            #endif
+        case .bootstrapping:
+            disconnectTransport()
+            if !hasCompletedAttachForInstance {
+                instance = nil
+            }
+            state = .disconnected
+            delegate?.muxClientTransportClosed(self)
+            reconnectDelayMilliseconds = 100
+            #if os(iOS)
+            connect(allowTakeover: instance == nil)
+            #else
+            connect(allowTakeover: true)
+            #endif
+        case .attached:
+            guard forceIfAttached else { return }
+            disconnectTransport()
+            state = .disconnected
+            delegate?.muxClientTransportClosed(self)
+            reconnectDelayMilliseconds = 100
+            #if os(iOS)
+            connect(allowTakeover: instance == nil)
+            #else
+            connect(allowTakeover: true)
+            #endif
         }
     }
 
@@ -571,7 +629,7 @@ final class MuxClient {
             }
             if errno == EAGAIN || errno == EWOULDBLOCK { return }
             if errno == EINTR { continue }
-            fail(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))
+            transportClosed()
             return
         }
     }
@@ -670,13 +728,14 @@ final class MuxClient {
             serverSupportsOmpFork = capabilities?.contains(MuxCapability.ompFork) == true
             let allowTakeover = allowTakeoverOnNextAttach
             allowTakeoverOnNextAttach = false
-            let sameInstance = instance == serverInstance
+            let sameInstance = hasCompletedAttachForInstance && instance == serverInstance
             if sameInstance {
                 replacedServerInstance = false
                 send(.attach(kind: .resume, token: token))
-            } else if allowTakeover {
+            } else if allowTakeover || serverSupportsMultiClient {
                 replacedServerInstance = instance != nil
                 instance = serverInstance
+                hasCompletedAttachForInstance = false
                 token = UUID()
                 send(.attach(kind: .newOrReplace, token: token))
             } else {
@@ -686,6 +745,7 @@ final class MuxClient {
             }
             return true
         case .attachManifest(let attached, let revision):
+            hasCompletedAttachForInstance = true
             manifest = attached
             manifestRevision = revision ?? 0
             state = .bootstrapping
@@ -862,7 +922,10 @@ final class MuxClient {
     }
 
     private func transportClosed() {
-        let hadAttachedInstance = instance != nil
+        let hadAttachedInstance = hasCompletedAttachForInstance && instance != nil
+        if !hasCompletedAttachForInstance {
+            instance = nil
+        }
         let peerErr = peerTakeError?()
         #if os(macOS)
         flushSshStderrPartialLine()
@@ -889,9 +952,16 @@ final class MuxClient {
                 #endif
                 return
             case .peer(let host):
+                #if os(iOS)
+                let detail = peerErr?.message ?? ""
+                if !detail.isEmpty {
+                    onConnectionStatus?(detail)
+                }
+                #else
                 let detail = peerErr?.message ?? stderrText.replacingOccurrences(of: "cterm-net: ", with: "")
                 fail(MuxPeerError.dialFailed(host: host.name, detail: detail))
                 return
+                #endif
             case .unixSocket:
                 break
             }
@@ -910,7 +980,7 @@ final class MuxClient {
                   state == .disconnected else { return }
             self.reconnectTask = nil
             #if os(iOS)
-            connect(allowTakeover: false)
+            connect(allowTakeover: instance == nil)
             #else
             connect(allowTakeover: true)
             #endif

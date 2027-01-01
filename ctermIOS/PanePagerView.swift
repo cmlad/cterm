@@ -101,6 +101,26 @@ struct PanePagerView: View {
                     Spacer()
                 }
                 .transition(.opacity)
+            } else if (session.isReconnecting || session.isNetworkOffline) && session.activePane != nil && session.errorMessage == nil && !session.isDisplaced {
+                VStack {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(TspIosPalette.fg)
+                        Text(session.isNetworkOffline ? "Waiting for network…" : "Reconnecting…")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(TspIosPalette.fg)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(TspIosPalette.overlayBg.opacity(0.95))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(TspIosPalette.border, lineWidth: 1))
+                    .padding(.top, 42)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
 
             if session.isDisplaced {
@@ -393,7 +413,7 @@ struct PanePagerView: View {
                 }
                 .buttonStyle(.bordered)
                 Button("Retry") {
-                    session.connect()
+                    session.reconnect()
                 }
                 .buttonStyle(.borderedProminent)
             }

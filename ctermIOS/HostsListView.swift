@@ -12,17 +12,55 @@ final class HostsRefreshController {
 
     @ObservationIgnored private let loader: Loader
     @ObservationIgnored private let onStatusUpdated: (SwarmStatus) -> Void
+    @ObservationIgnored private let networkMonitor: IosNetworkMonitor
+    @ObservationIgnored private var networkListenerID: UUID?
+    @ObservationIgnored private var isActive = false
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var activeTask: Task<Void, Never>?
 
     init(
         initialStatus: SwarmStatus,
         onStatusUpdated: @escaping (SwarmStatus) -> Void,
-        loader: @escaping Loader = { try await CtermNetBridge.swarmState(refresh: true) }
+        loader: @escaping Loader = { try await CtermNetBridge.swarmState(refresh: true) },
+        networkMonitor: IosNetworkMonitor = .shared
     ) {
         self.status = initialStatus
         self.onStatusUpdated = onStatusUpdated
         self.loader = loader
+        self.networkMonitor = networkMonitor
+    }
+
+    deinit {
+        if let id = networkListenerID {
+            let monitor = networkMonitor
+            Task { @MainActor in
+                monitor.removeListener(id)
+            }
+        }
+    }
+
+    func startObservingNetwork() {
+        isActive = true
+        guard networkListenerID == nil else { return }
+        networkListenerID = networkMonitor.addListener { [weak self] isSatisfied, pathRestoredOrChanged in
+            guard let self, self.isActive, isSatisfied, pathRestoredOrChanged else { return }
+            if self.status.stale || self.errorBanner != nil || self.isRefreshing {
+                self.triggerRefresh()
+            }
+        }
+    }
+
+    func stopObservingNetwork() {
+        isActive = false
+        if let id = networkListenerID {
+            networkMonitor.removeListener(id)
+            networkListenerID = nil
+        }
+    }
+
+    func handleSceneActive() {
+        guard isActive else { return }
+        triggerRefresh()
     }
 
     func refresh() async {
@@ -158,14 +196,18 @@ struct HostsListView: View {
             await controller.refresh()
         }
         .onAppear {
+            controller.startObservingNetwork()
             controller.triggerRefresh()
         }
         .onDisappear {
+            controller.stopObservingNetwork()
             controller.cancel()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
                 controller.cancel()
+            } else if newPhase == .active {
+                controller.handleSceneActive()
             }
         }
     }

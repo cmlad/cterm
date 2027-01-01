@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 nonisolated struct SwarmServer: Decodable, Identifiable, Equatable, Sendable {
     let id: String
@@ -258,5 +259,82 @@ nonisolated enum CtermNetBridge {
         } onCancel: {
             cterm_net_cancel_op(opID)
         }
+    }
+}
+
+/// Observes system network path transitions (offline ↔ online and interface handoffs such as
+/// Wi-Fi ↔ Cellular) so active workspace sessions and host refreshes auto-recover immediately.
+@MainActor
+final class IosNetworkMonitor {
+    typealias Listener = (_ isSatisfied: Bool, _ pathRestoredOrChanged: Bool) -> Void
+
+    static let shared = IosNetworkMonitor()
+
+    private(set) var isSatisfied: Bool = true
+    private var lastInterfaceSignature: [NWInterface.InterfaceType]?
+    private var hasReceivedInitialPath = false
+    private var listeners: [UUID: Listener] = [:]
+    private var monitor: NWPathMonitor?
+    private let queue = DispatchQueue(label: "com.cmlad.cterm.ios.network-monitor")
+    private let autoStartSystemMonitor: Bool
+
+    init(autoStartSystemMonitor: Bool = true) {
+        self.autoStartSystemMonitor = autoStartSystemMonitor
+    }
+
+    @discardableResult
+    func addListener(_ listener: @escaping Listener) -> UUID {
+        let id = UUID()
+        listeners[id] = listener
+        if autoStartSystemMonitor, monitor == nil {
+            startSystemMonitor()
+        }
+        return id
+    }
+
+    func removeListener(_ id: UUID) {
+        listeners.removeValue(forKey: id)
+    }
+
+    func handlePathUpdate(isSatisfied: Bool, interfaces: [NWInterface.InterfaceType]) {
+        let wasSatisfied = self.isSatisfied
+        let previousInterfaces = self.lastInterfaceSignature
+        let hadInitial = self.hasReceivedInitialPath
+
+        self.isSatisfied = isSatisfied
+        self.lastInterfaceSignature = interfaces
+        self.hasReceivedInitialPath = true
+
+        guard hadInitial else {
+            if !isSatisfied {
+                for listener in listeners.values {
+                    listener(false, false)
+                }
+            }
+            return
+        }
+
+        let restoredFromOffline = !wasSatisfied && isSatisfied
+        let switchedInterface = isSatisfied && previousInterfaces != nil && previousInterfaces != interfaces
+        let pathRestoredOrChanged = restoredFromOffline || switchedInterface
+        guard pathRestoredOrChanged || wasSatisfied != isSatisfied else { return }
+
+        for listener in listeners.values {
+            listener(isSatisfied, pathRestoredOrChanged)
+        }
+    }
+
+    private func startSystemMonitor() {
+        let pathMonitor = NWPathMonitor()
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            let orderedTypes: [NWInterface.InterfaceType] = [.wifi, .cellular, .wiredEthernet, .other]
+            let activeInterfaces = orderedTypes.filter { path.usesInterfaceType($0) }
+            Task { @MainActor [weak self] in
+                self?.handlePathUpdate(isSatisfied: satisfied, interfaces: activeInterfaces)
+            }
+        }
+        pathMonitor.start(queue: queue)
+        monitor = pathMonitor
     }
 }

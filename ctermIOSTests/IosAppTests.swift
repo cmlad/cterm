@@ -3381,4 +3381,237 @@ extension IosAppTests {
             "Explicit Send button (submit) must still submit"
         )
     }
+
+    @MainActor
+    func testIosInitialTransientDialFailureAutoRecoversWithoutErrorDialog() async throws {
+        let host = MuxPeerHost(id: "peer-initial-retry", name: "Offline Mac", addrs: [], sshHost: nil)
+        let instance = UUID()
+        let monitor = IosNetworkMonitor(autoStartSystemMonitor: false)
+        var dialCount = 0
+        var secondHarness: SocketPairHarness?
+        let client = MuxClient(peer: host)
+        client.peerDialer = { _ in
+            dialCount += 1
+            if dialCount == 1 {
+                // Simulate cterm-net async dial failing with transient Unreachable (not denied):
+                // socketpair closes immediately with an unreachable dial error.
+                let failedHarness = try SocketPairHarness()
+                let base = failedHarness.clientDialResult()
+                return MuxClient.PeerDialResult(
+                    socketFD: base.socketFD,
+                    cancel: base.cancel,
+                    takeError: { (denied: false, message: "host unreachable") }
+                )
+            }
+            let h = try SocketPairHarness()
+            secondHarness = h
+            return h.clientDialResult()
+        }
+
+        let session = IosWorkspaceSession(host: host, client: client, networkMonitor: monitor)
+        session.connect()
+
+        // First dial fails transiently -> must auto-reconnect (no errorMessage, not displaced).
+        try await waitUntil { dialCount >= 2 && secondHarness != nil }
+        XCTAssertNil(session.errorMessage, "Transient dial failure must not show blocking error dialog")
+        XCTAssertFalse(session.isDisplaced)
+
+        let h2 = try XCTUnwrap(secondHarness)
+        _ = try await h2.readControl() // clientHello
+        try h2.sendControl(.serverHello(
+            major: MuxProtocolVersion.major,
+            instance: instance,
+            build: "test",
+            capabilities: [MuxCapability.workspaceSync, MuxCapability.multiClient]
+        ))
+        let attach = try await h2.readControl()
+        guard case .attach(let kind, _) = attach else {
+            return XCTFail("Expected attach, got \(attach)")
+        }
+        XCTAssertEqual(kind, .newOrReplace, "First successful attach after transient retry must use .newOrReplace")
+        try h2.sendControl(.attachManifest(.empty, revision: 1))
+        try h2.sendControl(.attachReady)
+        try await waitUntil { session.isReady }
+        XCTAssertNil(session.errorMessage)
+        XCTAssertFalse(session.isReconnecting)
+
+        session.detachAndClose()
+    }
+
+    @MainActor
+    func testIosRetryAfterPermanentErrorAndPullToRefreshWork() async throws {
+        let host = MuxPeerHost(id: "peer-retry-fix", name: "Retry Fix Mac", addrs: [], sshHost: nil)
+        let instance = UUID()
+        let monitor = IosNetworkMonitor(autoStartSystemMonitor: false)
+        var dialCount = 0
+        var harnesses: [SocketPairHarness] = []
+        let client = MuxClient(peer: host)
+        client.peerDialer = { _ in
+            dialCount += 1
+            if dialCount == 1 {
+                throw MuxPeerError.dialFailed(host: host.name, detail: "device revoked")
+            }
+            let h = try SocketPairHarness()
+            harnesses.append(h)
+            return h.clientDialResult()
+        }
+
+        let session = IosWorkspaceSession(host: host, client: client, networkMonitor: monitor)
+        session.connect()
+        XCTAssertNotNil(session.errorMessage)
+        XCTAssertFalse(session.isConnected)
+        XCTAssertEqual(dialCount, 1)
+
+        // Retry via reconnect() (and connect()) must actually re-dial and recover.
+        session.reconnect()
+        XCTAssertEqual(dialCount, 2)
+        XCTAssertNil(session.errorMessage)
+        let h2 = try XCTUnwrap(harnesses.last)
+        _ = try await h2.readControl()
+        try h2.sendControl(.serverHello(
+            major: MuxProtocolVersion.major,
+            instance: instance,
+            build: "test",
+            capabilities: [MuxCapability.workspaceSync, MuxCapability.multiClient]
+        ))
+        _ = try await h2.readControl()
+        try h2.sendControl(.attachManifest(.empty, revision: 1))
+        try h2.sendControl(.attachReady)
+        try await waitUntil { session.isReady }
+
+        // Pull-to-refresh (refresh()) forces a fresh reconnect and awaits readiness.
+        let refreshTask = Task { @MainActor in
+            await session.refresh()
+        }
+        try await waitUntil { dialCount == 3 }
+        let h3 = try XCTUnwrap(harnesses.last)
+        _ = try await h3.readControl()
+        try h3.sendControl(.serverHello(
+            major: MuxProtocolVersion.major,
+            instance: instance,
+            build: "test",
+            capabilities: [MuxCapability.workspaceSync, MuxCapability.multiClient]
+        ))
+        _ = try await h3.readControl()
+        try h3.sendControl(.attachManifest(.empty, revision: 2))
+        try h3.sendControl(.attachReady)
+        await refreshTask.value
+        XCTAssertTrue(session.isReady)
+        XCTAssertNil(session.errorMessage)
+
+        session.detachAndClose()
+    }
+
+    @MainActor
+    func testIosNetworkPathRestoreAndMultiClientBackgroundRestartAutoRecover() async throws {
+        let host = MuxPeerHost(id: "peer-net-restore", name: "Roaming Mac", addrs: [], sshHost: nil)
+        let instance1 = UUID()
+        let instance2 = UUID()
+        let monitor = IosNetworkMonitor(autoStartSystemMonitor: false)
+        var harnesses: [SocketPairHarness] = []
+        let client = MuxClient(peer: host)
+        client.peerDialer = { _ in
+            let h = try SocketPairHarness()
+            harnesses.append(h)
+            return h.clientDialResult()
+        }
+
+        let session = IosWorkspaceSession(host: host, client: client, networkMonitor: monitor)
+        session.connect()
+        let h1 = try XCTUnwrap(harnesses.last)
+        _ = try await h1.readControl()
+        try h1.sendControl(.serverHello(
+            major: MuxProtocolVersion.major,
+            instance: instance1,
+            build: "test",
+            capabilities: [MuxCapability.workspaceSync, MuxCapability.multiClient]
+        ))
+        _ = try await h1.readControl()
+        try h1.sendControl(.attachManifest(.empty, revision: 1))
+        try h1.sendControl(.attachReady)
+        try await waitUntil { session.isReady }
+
+        // 1. Network goes offline -> online: must proactively recycle transport and auto-recover.
+        monitor.handlePathUpdate(isSatisfied: true, interfaces: [.wifi])
+        monitor.handlePathUpdate(isSatisfied: false, interfaces: [])
+        XCTAssertTrue(session.isNetworkOffline)
+        monitor.handlePathUpdate(isSatisfied: true, interfaces: [.cellular])
+        XCTAssertFalse(session.isNetworkOffline)
+        try await waitUntil { harnesses.count == 2 }
+        XCTAssertTrue(session.isReconnecting)
+        XCTAssertNil(session.errorMessage)
+
+        let h2 = try XCTUnwrap(harnesses.last)
+        _ = try await h2.readControl()
+        try h2.sendControl(.serverHello(
+            major: MuxProtocolVersion.major,
+            instance: instance1,
+            build: "test",
+            capabilities: [MuxCapability.workspaceSync, MuxCapability.multiClient]
+        ))
+        let attach2 = try await h2.readControl()
+        guard case .attach(let kind2, _) = attach2 else {
+            return XCTFail("Expected resume attach, got \(attach2)")
+        }
+        XCTAssertEqual(kind2, .resume)
+        try h2.sendControl(.attachManifest(.empty, revision: 1))
+        try h2.sendControl(.attachReady)
+        try await waitUntil { session.isReady && !session.isReconnecting }
+
+        // 2. App background -> foreground when multi-client server restarted: auto-reattaches without displaced dialog.
+        session.handleScenePhase(.background)
+        session.handleScenePhase(.active)
+        try await waitUntil { harnesses.count == 3 }
+        let h3 = try XCTUnwrap(harnesses.last)
+        _ = try await h3.readControl()
+        try h3.sendControl(.serverHello(
+            major: MuxProtocolVersion.major,
+            instance: instance2,
+            build: "test",
+            capabilities: [MuxCapability.workspaceSync, MuxCapability.multiClient]
+        ))
+        let attach3 = try await h3.readControl()
+        guard case .attach(let kind3, _) = attach3 else {
+            return XCTFail("Expected newOrReplace attach on multi-client restart, got \(attach3)")
+        }
+        XCTAssertEqual(kind3, .newOrReplace)
+        try h3.sendControl(.attachManifest(.empty, revision: 1))
+        try h3.sendControl(.attachReady)
+        try await waitUntil { session.isReady }
+        XCTAssertFalse(session.isDisplaced)
+        XCTAssertNil(session.errorMessage)
+
+        session.detachAndClose()
+    }
+
+    @MainActor
+    func testHostsRefreshControllerAutoRefreshesOnNetworkRestoreWhenStale() async throws {
+        let staleStatus = SwarmStatus(stale: true, swarm_id: "s1", epoch: 1, self_id: "ios", servers: [])
+        let freshStatus = SwarmStatus(stale: false, swarm_id: "s1", epoch: 2, self_id: "ios", servers: [
+            SwarmServer(id: "host-1", name: "Mac Studio", addrs: [])
+        ])
+        let monitor = IosNetworkMonitor(autoStartSystemMonitor: false)
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            var count: Int { lock.withLock { value } }
+        }
+        let loads = Counter()
+        let controller = HostsRefreshController(
+            initialStatus: staleStatus,
+            onStatusUpdated: { _ in },
+            loader: {
+                loads.increment()
+                return .joined(freshStatus)
+            },
+            networkMonitor: monitor
+        )
+        controller.startObservingNetwork()
+        monitor.handlePathUpdate(isSatisfied: false, interfaces: [])
+        monitor.handlePathUpdate(isSatisfied: true, interfaces: [.wifi])
+        try await waitUntil { loads.count == 1 && !controller.status.stale }
+        XCTAssertEqual(controller.status.servers.count, 1)
+        controller.stopObservingNetwork()
+    }
 }

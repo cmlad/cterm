@@ -27,6 +27,8 @@ final class IosWorkspaceSession {
     }
 
     private(set) var isReady = false
+    private(set) var isReconnecting = false
+    private(set) var isNetworkOffline = false
     private(set) var isDisplaced = false
     private(set) var isCreatingTab = false
     private(set) var isMutatingStructure = false
@@ -34,6 +36,8 @@ final class IosWorkspaceSession {
     private(set) var inputRejectedBanner: String?
 
     @ObservationIgnored let client: MuxClient
+    @ObservationIgnored private let networkMonitor: IosNetworkMonitor
+    @ObservationIgnored private var networkListenerID: UUID?
     @ObservationIgnored private var lastMeasuredSize: MuxPaneSize?
     @ObservationIgnored private var tspTransfers: [String: Data] = [:]
     @ObservationIgnored private var inputBannerTask: Task<Void, Never>?
@@ -44,7 +48,8 @@ final class IosWorkspaceSession {
     convenience init(
         host: MuxPeerHost,
         client: MuxClient? = nil,
-        stateDir: URL? = nil
+        stateDir: URL? = nil,
+        networkMonitor: IosNetworkMonitor = .shared
     ) {
         self.init(
             host: host,
@@ -52,7 +57,8 @@ final class IosWorkspaceSession {
             initialPaneID: nil,
             hasExplicitTabSelection: false,
             client: client,
-            stateDir: stateDir
+            stateDir: stateDir,
+            networkMonitor: networkMonitor
         )
     }
 
@@ -62,12 +68,15 @@ final class IosWorkspaceSession {
         initialPaneID: MuxPaneID?,
         hasExplicitTabSelection: Bool = true,
         client: MuxClient? = nil,
-        stateDir: URL? = nil
+        stateDir: URL? = nil,
+        networkMonitor: IosNetworkMonitor = .shared
     ) {
         self.host = host
         self.selectedTabID = initialTabID
         self.hasExplicitTabSelection = hasExplicitTabSelection
         self.activePaneID = initialPaneID
+        self.networkMonitor = networkMonitor
+        self.isNetworkOffline = !networkMonitor.isSatisfied
 
         let muxClient = client ?? MuxClient(peer: host)
         if muxClient.peerDialer == nil {
@@ -82,6 +91,18 @@ final class IosWorkspaceSession {
         }
         self.client = muxClient
         self.client.delegate = self
+        self.networkListenerID = networkMonitor.addListener { [weak self] isSatisfied, pathRestoredOrChanged in
+            self?.handleNetworkPathChange(isSatisfied: isSatisfied, pathRestoredOrChanged: pathRestoredOrChanged)
+        }
+    }
+
+    deinit {
+        if let id = networkListenerID {
+            let monitor = networkMonitor
+            Task { @MainActor in
+                monitor.removeListener(id)
+            }
+        }
     }
 
     var currentTab: MuxTabManifest? {
@@ -159,7 +180,17 @@ final class IosWorkspaceSession {
     // MARK: - Lifecycle
 
     func connect() {
-        guard !isConnected else { return }
+        if isConnected {
+            switch client.state {
+            case .connecting, .bootstrapping, .attached, .displaced:
+                return
+            case .disconnected:
+                client.reconnectNowIfNeeded(forceIfAttached: false)
+                return
+            case .failed:
+                break
+            }
+        }
         isConnected = true
         errorMessage = nil
         isDisplaced = false
@@ -168,12 +199,45 @@ final class IosWorkspaceSession {
     }
 
     func reconnect() {
-        isConnected = false
-        connect()
+        tspTransfers.removeAll()
+        pendingMutation = nil
+        isCreatingTab = false
+        isMutatingStructure = false
+        isConnected = true
+        isReady = false
+        errorMessage = nil
+        tabDismissedByServer = false
+        if client.state == .displaced {
+            isDisplaced = false
+            isReconnecting = !manifest.windows.isEmpty
+            client.reattach()
+        } else {
+            isDisplaced = false
+            isReconnecting = !manifest.windows.isEmpty
+            client.retryConnect()
+        }
+    }
+
+    /// Forces a fresh reconnect/resync (used by pull-to-refresh on `TabsListView`) and awaits
+    /// readiness, a terminal error, displacement, detach, or cancellation.
+    func refresh() async {
+        reconnect()
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !Task.isCancelled && ContinuousClock.now < deadline {
+            if isReady || errorMessage != nil || isDisplaced || !isConnected {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
     }
 
     func detachAndClose() {
         isConnected = false
+        isReconnecting = false
+        if let id = networkListenerID {
+            networkMonitor.removeListener(id)
+            networkListenerID = nil
+        }
         inputBannerTask?.cancel()
         inputBannerTask = nil
         pendingMutation = nil
@@ -203,14 +267,30 @@ final class IosWorkspaceSession {
             client.disconnectForBackground()
         case .active:
             client.resumeFromBackground()
+            if isConnected && !isDisplaced && errorMessage == nil && client.state == .disconnected {
+                client.reconnectNowIfNeeded(forceIfAttached: false)
+            }
         default:
             break
         }
     }
 
+    private func handleNetworkPathChange(isSatisfied: Bool, pathRestoredOrChanged: Bool) {
+        isNetworkOffline = !isSatisfied
+        guard isSatisfied, pathRestoredOrChanged, isConnected, !isDisplaced, errorMessage == nil else {
+            return
+        }
+        client.reconnectNowIfNeeded(forceIfAttached: true)
+    }
+
     func reattach() {
+        tspTransfers.removeAll()
+        pendingMutation = nil
+        isCreatingTab = false
+        isMutatingStructure = false
         isDisplaced = false
         errorMessage = nil
+        isReconnecting = !manifest.windows.isEmpty
         client.reattach()
     }
 
@@ -543,6 +623,7 @@ extension IosWorkspaceSession: MuxClientDelegate {
         isCreatingTab = false
         isMutatingStructure = false
         isReady = false
+        isReconnecting = false
         isDisplaced = false
         errorMessage = nil
         reconcileWorkspace(manifest)
@@ -553,6 +634,8 @@ extension IosWorkspaceSession: MuxClientDelegate {
 
     func muxClientReady(_ client: MuxClient) {
         isReady = true
+        isReconnecting = false
+        errorMessage = nil
         if let activePaneID {
             publishActivePaneState(activePaneID)
         }
@@ -651,6 +734,8 @@ extension IosWorkspaceSession: MuxClientDelegate {
         pendingMutation = nil
         isCreatingTab = false
         isMutatingStructure = false
+        isConnected = false
+        isReconnecting = false
         isReady = false
         errorMessage = error.localizedDescription
     }
@@ -660,6 +745,7 @@ extension IosWorkspaceSession: MuxClientDelegate {
         pendingMutation = nil
         isCreatingTab = false
         isMutatingStructure = false
+        isReconnecting = false
         isReady = false
         isDisplaced = true
     }
@@ -670,5 +756,8 @@ extension IosWorkspaceSession: MuxClientDelegate {
         isCreatingTab = false
         isMutatingStructure = false
         isReady = false
+        if isConnected && !isDisplaced && errorMessage == nil {
+            isReconnecting = true
+        }
     }
 }

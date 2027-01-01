@@ -177,10 +177,26 @@ struct TabsListView: View {
                         }
                     }
 
+                    if (workspaceSession.isReconnecting || workspaceSession.isNetworkOffline) && !tabs.isEmpty && workspaceSession.errorMessage == nil {
+                        Section {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(workspaceSession.isNetworkOffline
+                                     ? "Waiting for network…"
+                                     : "Reconnecting to \(host.name)…")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
                     if !workspaceSession.isReady && tabs.isEmpty && workspaceSession.errorMessage == nil {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text("Connecting to \(host.name)…")
+                            Text(workspaceSession.isNetworkOffline
+                                 ? "Waiting for network…"
+                                 : "Connecting to \(host.name)…")
                                 .foregroundStyle(.secondary)
                         }
                     } else if !tabs.isEmpty {
@@ -216,6 +232,9 @@ struct TabsListView: View {
                     }
                 }
             }
+        }
+        .refreshable {
+            await workspaceSession.refresh()
         }
         .navigationTitle(host.name)
         .toolbar {
