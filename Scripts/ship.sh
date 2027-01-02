@@ -16,6 +16,9 @@ set -euo pipefail
 #   --universal        build universal macOS cterm-net and allow non-active archs in Xcode.
 #   --skip-tests       bypass the path-aware pre-ship test gate (non-code or emergency ships only).
 #   --no-install       skip installing to /Applications and iPhone (for benchmarking / dry builds).
+#   --deploy           also deploy the built macOS cTerm.app to remote Macs via Scripts/deploy-mac.sh
+#                      (uses CTERM_DEPLOY_PEERS or ~/.config/cterm/deploy-peers).
+#   --deploy=<h1,h2>   deploy to specific comma-separated remote Mac host(s).
 
 ship_start=$SECONDS
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -42,6 +45,8 @@ build_ios=0
 build_macos=1
 ios_device=""
 no_install=0
+deploy_mac=0
+deploy_hosts=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -m) message="${2:?commit message required}"; shift 2 ;;
@@ -53,6 +58,8 @@ while [ $# -gt 0 ]; do
     --universal) universal=1; shift ;;
     --skip-tests) skip_tests=1; shift ;;
     --no-install) no_install=1; shift ;;
+    --deploy) deploy_mac=1; shift ;;
+    --deploy=*) deploy_mac=1; deploy_hosts="${1#--deploy=}"; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -579,13 +586,33 @@ if [ -n "$push_pid" ]; then
   fi
 fi
 
+deploy_secs=0
+if [ "$deploy_mac" = 1 ]; then
+  if [ "$build_macos" = 0 ] || [ "$no_install" = 1 ]; then
+    echo "==> Skipping --deploy (macOS build/install disabled)"
+  else
+    deploy_t0=$SECONDS
+    deploy_args=(--app "$INSTALL")
+    if [ -n "$deploy_hosts" ]; then
+      IFS=',' read -r -a split_deploy_hosts <<<"$deploy_hosts"
+      for dh in "${split_deploy_hosts[@]+"${split_deploy_hosts[@]}"}"; do
+        [ -n "$dh" ] && deploy_args+=("$dh")
+      done
+    fi
+    "$ROOT/Scripts/deploy-mac.sh" "${deploy_args[@]}"
+    deploy_secs=$((SECONDS - deploy_t0))
+  fi
+fi
+
 mac_build_secs="$(cat "$LOG_DIR/ship-build-mac.secs" 2>/dev/null || echo 0)"
 ios_build_secs="$(cat "$LOG_DIR/ship-build-ios.secs" 2>/dev/null || echo 0)"
 mac_inst_secs="$(cat "$LOG_DIR/ship-install-mac.secs" 2>/dev/null || echo 0)"
 ios_inst_secs="$(cat "$LOG_DIR/ship-install-ios.secs" 2>/dev/null || echo 0)"
 total_secs=$((SECONDS - ship_start))
 
-echo "==> Shipped $(git rev-parse --short HEAD) ($branch) in ${total_secs}s (rebase ${rebase_secs}s, stage ${stage_secs}s, tests ${test_secs}s, mac ${mac_build_secs}s+${mac_inst_secs}s, ios ${ios_build_secs}s+${ios_inst_secs}s)"
+deploy_summary=""
+[ "$deploy_mac" = 1 ] && deploy_summary=", deploy ${deploy_secs}s"
+echo "==> Shipped $(git rev-parse --short HEAD) ($branch) in ${total_secs}s (rebase ${rebase_secs}s, stage ${stage_secs}s, tests ${test_secs}s, mac ${mac_build_secs}s+${mac_inst_secs}s, ios ${ios_build_secs}s+${ios_inst_secs}s${deploy_summary})"
 if [ "$build_macos" = 1 ] && [ "$no_install" = 0 ]; then
   echo "==> Relaunch cTerm on macOS to use it"
 fi
