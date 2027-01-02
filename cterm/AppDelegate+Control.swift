@@ -822,6 +822,9 @@ extension AppDelegate {
         ) else {
             return ["ok": false, "error": "failed to construct NSEvent"]
         }
+        if mods.contains(.command), window.performKeyEquivalent(with: down) {
+            return ["ok": true, "handled_key_equivalent": true]
+        }
         window.sendEvent(down)
         if (command["send_key_up"] as? Bool) == true,
            let up = NSEvent.keyEvent(

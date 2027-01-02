@@ -19,6 +19,55 @@ enum QuickOmp {
         let omp = resume ? "omp -r" : "omp"
         return " cd \(OmpForkCommand.shellQuote(directory.path)) && \(omp); exit\n"
     }
+
+    @MainActor
+    static func makeButtons(newAction: Selector?, historyAction: Selector?) -> [NSButton] {
+        [
+            makeButton(
+                title: "New", shortcut: "⌘N", symbol: "plus", toolTip: "Start a new omp session (⌘N)",
+                action: newAction
+            ),
+            makeButton(
+                title: "History", shortcut: "⌘H", symbol: "clock.arrow.circlepath", toolTip: "Resume a previous omp session (⌘H)",
+                action: historyAction
+            ),
+        ]
+    }
+
+    @MainActor
+    private static func makeButton(
+        title: String,
+        shortcut: String,
+        symbol: String,
+        toolTip: String,
+        action: Selector?
+    ) -> NSButton {
+        let button = NSButton(title: title, target: nil, action: action)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        button.imagePosition = .imageLeading
+        button.isBordered = false
+        button.contentTintColor = .secondaryLabelColor
+        let font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        button.font = font
+        let attributed = NSMutableAttributedString(
+            string: title,
+            attributes: [
+                .font: font,
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+        )
+        attributed.append(NSAttributedString(
+            string: " \(shortcut)",
+            attributes: [
+                .font: font,
+                .foregroundColor: NSColor.tertiaryLabelColor,
+            ]
+        ))
+        button.attributedTitle = attributed
+        button.toolTip = toolTip
+        button.sizeToFit()
+        return button
+    }
 }
 
 /// Regular window hosting the quick omp pane: it stays open when focus moves elsewhere and takes
@@ -27,9 +76,31 @@ final class QuickOmpWindow: NSWindow {
     var keepsOffscreen = false
     /// Escape without modifiers; return true when it was handled (the window was hidden).
     var onEscape: (() -> Bool)?
+    /// ⌘N without other modifiers; return true when handled (starts a new quick omp session).
+    var onNewSession: (() -> Bool)?
+    /// ⌘H without other modifiers; return true when handled (opens quick omp session history).
+    var onHistory: (() -> Bool)?
 
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         keepsOffscreen ? frameRect : super.constrainFrameRect(frameRect, to: screen)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown,
+           event.modifierFlags.intersection([.shift, .control, .option, .command]) == .command,
+           let key = event.charactersIgnoringModifiers?.lowercased() {
+            switch key {
+            case "n":
+                if event.isARepeat { return true }
+                if onNewSession?() == true { return true }
+            case "h":
+                if event.isARepeat { return true }
+                if onHistory?() == true { return true }
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     override func sendEvent(_ event: NSEvent) {
@@ -45,6 +116,7 @@ final class QuickOmpWindow: NSWindow {
 
 /// System-wide ⌃⌥O via Carbon `RegisterEventHotKey`: no Accessibility permission, and the
 /// keystroke is consumed instead of reaching the frontmost app.
+@MainActor
 enum QuickOmpHotKey {
     private static var hotKeyRef: EventHotKeyRef?
     private static var handlerRef: EventHandlerRef?

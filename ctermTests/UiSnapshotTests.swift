@@ -1578,6 +1578,76 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tabbar_states", view: tabBar, window: window)
     }
 
+    func testSnapshotQuickOmpTitlebarButtonsAndShortcuts() throws {
+        let buttons = QuickOmp.makeButtons(newAction: nil, historyAction: nil)
+        XCTAssertEqual(buttons.count, 2)
+        XCTAssertEqual(buttons[0].attributedTitle.string, "New ⌘N")
+        XCTAssertEqual(buttons[1].attributedTitle.string, "History ⌘H")
+        XCTAssertEqual(buttons[0].toolTip, "Start a new omp session (⌘N)")
+        XCTAssertEqual(buttons[1].toolTip, "Resume a previous omp session (⌘H)")
+
+        let height: CGFloat = 28
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: height))
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor(srgbRed: 0.12, green: 0.12, blue: 0.13, alpha: 1).cgColor
+        var x: CGFloat = 12
+        for button in buttons {
+            button.setFrameOrigin(NSPoint(x: x, y: floor((height - button.frame.height) / 2)))
+            container.addSubview(button)
+            x += button.frame.width + 12
+        }
+        container.frame = NSRect(x: 0, y: 0, width: x, height: height)
+        let window = makeOffscreenWindow(width: x, height: height, contentView: container)
+        try renderAndAudit(name: "quick_omp_titlebar_buttons", view: container, window: window)
+
+        let quickWindow = QuickOmpWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        quickWindow.keepsOffscreen = true
+        var newCount = 0
+        var historyCount = 0
+        quickWindow.onNewSession = { newCount += 1; return true }
+        quickWindow.onHistory = { historyCount += 1; return true }
+
+        func keyEvent(_ chars: String, mods: NSEvent.ModifierFlags, isRepeat: Bool = false) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: mods,
+                timestamp: 1,
+                windowNumber: quickWindow.windowNumber,
+                context: nil,
+                characters: chars,
+                charactersIgnoringModifiers: chars,
+                isARepeat: isRepeat,
+                keyCode: 0
+            ))
+        }
+
+        XCTAssertTrue(quickWindow.performKeyEquivalent(with: try keyEvent("n", mods: [.command])))
+        XCTAssertEqual(newCount, 1)
+        XCTAssertEqual(historyCount, 0)
+
+        // Repeat events are swallowed without spawning additional sessions.
+        XCTAssertTrue(quickWindow.performKeyEquivalent(with: try keyEvent("n", mods: [.command], isRepeat: true)))
+        XCTAssertEqual(newCount, 1)
+
+        XCTAssertTrue(quickWindow.performKeyEquivalent(with: try keyEvent("h", mods: [.command])))
+        XCTAssertEqual(historyCount, 1)
+
+        XCTAssertTrue(quickWindow.performKeyEquivalent(with: try keyEvent("h", mods: [.command], isRepeat: true)))
+        XCTAssertEqual(historyCount, 1)
+
+        // Extra modifiers must not trigger quick omp shortcuts (e.g. ⌥⌘H Hide Others).
+        XCTAssertFalse(quickWindow.performKeyEquivalent(with: try keyEvent("n", mods: [.command, .shift])))
+        XCTAssertFalse(quickWindow.performKeyEquivalent(with: try keyEvent("h", mods: [.command, .option])))
+        XCTAssertEqual(newCount, 1)
+        XCTAssertEqual(historyCount, 1)
+    }
+
     func testSnapshotTabBarRemoteServer() throws {
         XCTAssertEqual(TabBarPalette.tintCount, 16)
         XCTAssertNotEqual(

@@ -641,11 +641,33 @@ final class ControlServerTests: XCTestCase {
         XCTAssertEqual((afterMutations.window["tabs"] as? [Any])?.count, 1)
         XCTAssertEqual(paneIDs(afterMutations.window), originalPanes)
 
-        try act(first, ["cmd": "action", "name": "quick_omp_history", "window": created.index])
+        let windowCountBeforeShortcuts = try windows(first).count
+
+        let cmdNResp = try Self.sendControl(socketPath: first, command: ["cmd": "key", "chars": "n", "modifiers": ["command"], "window": afterMutations.index])
+        XCTAssertEqual(cmdNResp["ok"] as? Bool, true, "\(cmdNResp)")
+        XCTAssertEqual(cmdNResp["handled_key_equivalent"] as? Bool, true, "Cmd+N was not handled by QuickOmpWindow.performKeyEquivalent: \(cmdNResp)")
+        XCTAssertEqual(try Self.sendControl(socketPath: first, command: ["cmd": "wait_idle", "timeout_ms": 4000])["ok"] as? Bool, true)
+        let afterCmdN = try XCTUnwrap(try quickWindow(first))
+        let cmdNPanes = paneIDs(afterCmdN.window)
+        XCTAssertEqual(cmdNPanes.count, 1)
+        XCTAssertNotEqual(cmdNPanes, originalPanes, "Cmd+N did not start a new quick session pane")
+        XCTAssertEqual(try windows(first).count, windowCountBeforeShortcuts, "Cmd+N in quick window must not open a new window")
+
+        let cmdHResp = try Self.sendControl(socketPath: first, command: ["cmd": "key", "chars": "h", "modifiers": ["command"], "window": afterCmdN.index])
+        XCTAssertEqual(cmdHResp["ok"] as? Bool, true, "\(cmdHResp)")
+        XCTAssertEqual(cmdHResp["handled_key_equivalent"] as? Bool, true, "Cmd+H was not handled by QuickOmpWindow.performKeyEquivalent: \(cmdHResp)")
+        XCTAssertEqual(try Self.sendControl(socketPath: first, command: ["cmd": "wait_idle", "timeout_ms": 4000])["ok"] as? Bool, true)
+        let afterCmdH = try XCTUnwrap(try quickWindow(first))
+        let cmdHPanes = paneIDs(afterCmdH.window)
+        XCTAssertEqual(cmdHPanes.count, 1)
+        XCTAssertNotEqual(cmdHPanes, cmdNPanes, "Cmd+H did not start a history pane")
+        XCTAssertEqual(afterCmdH.window["is_visible"] as? Bool, true)
+
+        try act(first, ["cmd": "action", "name": "quick_omp_history", "window": afterCmdH.index])
         let afterHistory = try XCTUnwrap(try quickWindow(first))
         let historyPanes = paneIDs(afterHistory.window)
         XCTAssertEqual(historyPanes.count, 1)
-        XCTAssertNotEqual(historyPanes, originalPanes, "History did not start a new pane")
+        XCTAssertNotEqual(historyPanes, cmdHPanes, "History did not start a new pane")
 
         try act(first, ["cmd": "key", "key_code": 0x35, "chars": "\u{1b}", "window": afterHistory.index])
         let hidden = try XCTUnwrap(try quickWindow(first), "Escape closed instead of hiding")

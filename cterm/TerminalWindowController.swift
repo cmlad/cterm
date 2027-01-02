@@ -498,6 +498,16 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
         if let quickWindow = window as? QuickOmpWindow {
             quickWindow.onEscape = { [weak self] in self?.hideQuickOmpOnEscape() ?? false }
+            quickWindow.onNewSession = { [weak self] in
+                guard let self else { return false }
+                self.replaceQuickOmpSession(resume: false)
+                return true
+            }
+            quickWindow.onHistory = { [weak self] in
+                guard let self else { return false }
+                self.replaceQuickOmpSession(resume: true)
+                return true
+            }
         }
         for button in quickOmpButtons {
             button.target = self
@@ -598,28 +608,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate, NSMe
     // MARK: - Quick omp window
 
     private static func makeQuickOmpButtons() -> [NSButton] {
-        [
-            makeQuickOmpButton(
-                title: "New", symbol: "plus", toolTip: "Start a new omp session",
-                action: #selector(newQuickOmpSession(_:))
-            ),
-            makeQuickOmpButton(
-                title: "History", symbol: "clock.arrow.circlepath", toolTip: "Resume a previous omp session",
-                action: #selector(showQuickOmpHistory(_:))
-            ),
-        ]
-    }
-
-    private static func makeQuickOmpButton(title: String, symbol: String, toolTip: String, action: Selector) -> NSButton {
-        let button = NSButton(title: title, target: nil, action: action)
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
-        button.imagePosition = .imageLeading
-        button.isBordered = false
-        button.contentTintColor = .secondaryLabelColor
-        button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        button.toolTip = toolTip
-        button.sizeToFit()
-        return button
+        QuickOmp.makeButtons(
+            newAction: #selector(newQuickOmpSession(_:)),
+            historyAction: #selector(showQuickOmpHistory(_:))
+        )
     }
 
     @objc func newQuickOmpSession(_ sender: Any?) {
