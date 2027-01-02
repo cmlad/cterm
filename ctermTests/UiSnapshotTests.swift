@@ -3205,7 +3205,7 @@ final class UiSnapshotTests: XCTestCase {
                 {"id":"bar/m","k":"row","p":{"role":"omp.composer.model"},"c":[{"id":"bar/m/t","k":"text","p":{"spans":[{"t":"Gemini 4 Neon"}]}}]},
                 {"id":"bar/e","k":"row","p":{"role":"omp.composer.effort"},"c":[{"id":"bar/e/t","k":"text","p":{"text":"high"}}]},
                 {"id":"bar/ex","k":"row","p":{"role":"omp.composer.extras"},"c":[{"id":"bar/ex/g","k":"seg","p":{"icon":"branch","text":"feature/background-multiplexer"}},{"id":"bar/ex/c","k":"seg","p":{"icon":"collab","spans":[{"t":" collab:1 "}]}}]},
-                {"id":"bar/u","k":"text","p":{"role":"omp.composer.usage","text":"$13.31"}}
+                {"id":"bar/u","k":"text","p":{"role":"omp.composer.usage","text":"$13.74 + \uEA70 0.70"}}
               ]}
             ]}
           ]}]

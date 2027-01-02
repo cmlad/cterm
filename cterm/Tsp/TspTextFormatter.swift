@@ -2926,9 +2926,114 @@ extension TspTextFormatter {
 
     static let subscriptionDollarScalar: UInt32 = 0xF067A
     static let nerdDollarScalar: UInt32 = 0xF155
+    static let advisorNerdScalar: UInt32 = 0xEA70
+    static let advisorUnicodeScalar: UInt32 = 0x1F441
 
     static func containsCurrencyGlyph(_ raw: String) -> Bool {
         raw.unicodeScalars.contains { $0.value == subscriptionDollarScalar || $0.value == nerdDollarScalar }
+    }
+
+    private static func containsAdvisorMarker(_ raw: String) -> Bool {
+        raw.unicodeScalars.contains { $0.value == advisorNerdScalar || $0.value == advisorUnicodeScalar }
+            || raw.contains(" (adv)")
+    }
+
+    /// Rewrites `omp` advisor spend readouts from eye/parenthesized markers
+    /// (`$13.74 + \u{EA70} 0.70`, `$13.74 + 👁 0.70`, `$13.74 + 0.70 (adv)`)
+    /// into explicit `$13.74 + adv $0.70` (preserving subscription strikethrough via `U+F067A`
+    /// when the advisor spend is subscription-covered).
+    private static func formatAdvisorCost(_ raw: String) -> String {
+        guard containsAdvisorMarker(raw) else { return raw }
+
+        let subPrefix = "\(UnicodeScalar(subscriptionDollarScalar)!) "
+        let mainHasSubscription: (Substring) -> Bool = { prefix in
+            prefix.unicodeScalars.contains { $0.value == subscriptionDollarScalar }
+        }
+
+        if let iconIdx = raw.indices.first(where: { idx in
+            guard let first = raw[idx].unicodeScalars.first?.value else { return false }
+            return first == advisorNerdScalar || first == advisorUnicodeScalar
+        }) {
+            let prefix = raw[..<iconIdx]
+            var after = raw.index(after: iconIdx)
+            while after < raw.endIndex, raw[after] == " " {
+                after = raw.index(after: after)
+            }
+            guard after < raw.endIndex else { return raw }
+            let rest = raw[after...]
+            let firstScalar = rest.unicodeScalars.first?.value
+
+            let replacement: String
+            if firstScalar == subscriptionDollarScalar || firstScalar == nerdDollarScalar || rest.first == "$" {
+                replacement = "adv "
+            } else if rest.first == "S",
+                      rest.index(after: rest.startIndex) < rest.endIndex,
+                      rest[rest.index(after: rest.startIndex)].isASCII,
+                      rest[rest.index(after: rest.startIndex)].isNumber {
+                after = rest.index(after: rest.startIndex)
+                replacement = "adv \(subPrefix)"
+            } else if rest.first == "<" {
+                let afterLt = rest.index(after: rest.startIndex)
+                guard afterLt < rest.endIndex, rest[afterLt].isASCII, rest[afterLt].isNumber else { return raw }
+                if mainHasSubscription(prefix) {
+                    replacement = "adv \(subPrefix)"
+                } else {
+                    after = afterLt
+                    replacement = "adv <$"
+                }
+            } else if rest.first?.isASCII == true && rest.first!.isNumber {
+                let inherited = mainHasSubscription(prefix) ? subPrefix : "$"
+                replacement = "adv \(inherited)"
+            } else {
+                return raw
+            }
+            return String(prefix) + replacement + String(raw[after...])
+        }
+
+        if let advRange = raw.range(of: " (adv)") {
+            let before = raw[..<advRange.lowerBound]
+            let tail = raw[advRange.upperBound...]
+            var tokenStart = before.endIndex
+            while tokenStart > before.startIndex {
+                let prev = before.index(before: tokenStart)
+                if before[prev] == " " {
+                    if prev > before.startIndex {
+                        let beforeSpace = before.index(before: prev)
+                        if let v = before[beforeSpace].unicodeScalars.first?.value,
+                           v == subscriptionDollarScalar || v == nerdDollarScalar {
+                            tokenStart = beforeSpace
+                        }
+                    }
+                    break
+                }
+                tokenStart = prev
+            }
+            let amount = before[tokenStart...]
+            let prefix = before[..<tokenStart]
+            guard !amount.isEmpty else { return raw }
+            let firstScalar = amount.unicodeScalars.first?.value
+            let formattedAmount: String
+            if firstScalar == subscriptionDollarScalar || firstScalar == nerdDollarScalar || amount.first == "$" {
+                formattedAmount = String(amount)
+            } else if amount.first == "S",
+                      amount.index(after: amount.startIndex) < amount.endIndex,
+                      amount[amount.index(after: amount.startIndex)].isASCII,
+                      amount[amount.index(after: amount.startIndex)].isNumber {
+                formattedAmount = subPrefix + String(amount.dropFirst())
+            } else if amount.first == "<" {
+                let afterLt = amount.index(after: amount.startIndex)
+                guard afterLt < amount.endIndex, amount[afterLt].isASCII, amount[afterLt].isNumber else { return raw }
+                formattedAmount = mainHasSubscription(prefix) ? "\(subPrefix)\(amount)" : "<$\(amount[afterLt...])"
+            } else if amount.first?.isASCII == true && amount.first!.isNumber {
+                let inherited = mainHasSubscription(prefix) ? subPrefix : "$"
+                formattedAmount = inherited + String(amount)
+            } else {
+                return raw
+            }
+            return String(prefix) + "adv " + formattedAmount + String(tail)
+        }
+
+        return raw
     }
 
     /// Translates Nerd Font PUA currency glyphs emitted by `omp`:
@@ -3067,12 +3172,13 @@ extension TspTextFormatter {
     }
 
     /// Formats currency delta costs such as `$24.77(+100.15)` as `$24.77(+$100.15)`,
+    /// rewrites advisor spend markers (`$13.74 + \u{EA70} 0.70` → `$13.74 + adv $0.70`),
     /// and trims the redundant `" this turn"` suffix on turn cost readouts (`$0.05 this turn` → `$0.05`).
     static func formatCostUsageText(_ raw: String) -> String {
-        guard raw.contains("$") || containsCurrencyGlyph(raw) else {
+        guard raw.contains("$") || containsCurrencyGlyph(raw) || containsAdvisorMarker(raw) else {
             return raw
         }
-        var text = raw
+        var text = formatAdvisorCost(raw)
         if text.contains(" this turn") {
             text = text.replacingOccurrences(of: " this turn", with: "")
         }

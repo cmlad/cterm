@@ -1325,7 +1325,7 @@ extension TspSurfaceView {
                 let usageAttr = TspTextFormatter.costUsageAttributedString(rawUsage, attributes: usageAttrs)
                 let usageLbl = makeLabel(usageAttr, selectable: false, wraps: false)
                 if let tooltip = usageNode.props["title"]?.stringValue, !tooltip.isEmpty {
-                    usageLbl.toolTip = tooltip
+                    usageLbl.toolTip = TspTextFormatter.costUsageAttributedString(tooltip, attributes: [:]).string
                 }
                 let usageView = attachActionsIfNeeded(usageLbl, node: usageNode, surface: surface)
                 if isBuildingDock && !usageNode.id.isEmpty {
@@ -1339,7 +1339,7 @@ extension TspSurfaceView {
                             }
                         }
                         if let tip = updatedNode.props["title"]?.stringValue, !tip.isEmpty {
-                            usageLbl.toolTip = tip
+                            usageLbl.toolTip = TspTextFormatter.costUsageAttributedString(tip, attributes: [:]).string
                         }
                     }
                 }

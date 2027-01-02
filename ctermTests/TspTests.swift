@@ -6456,6 +6456,18 @@ f;{"sf":"s:2","s":1,"ops":[
         XCTAssertEqual(TspTextFormatter.formatCostUsageText("11.7s · 3.6K tok · $0.05 this turn"), "11.7s · 3.6K tok · $0.05")
         XCTAssertEqual(TspTextFormatter.formatCostUsageText("\u{F067A} 0.05 this turn"), "\u{F067A} 0.05")
         XCTAssertEqual(TspTextFormatter.formatCostUsageText("saved this turn"), "saved this turn")
+        // Advisor spend readouts (`\u{EA70}`, `\u{1F441}`, `(adv)`) → `+ adv $...`
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("$13.74 + \u{EA70} 0.70"), "$13.74 + adv $0.70")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("$13.74 + \u{EA70} $0.70"), "$13.74 + adv $0.70")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("$13.74 (+1.20) + \u{EA70} 0.70"), "$13.74 (+$1.20) + adv $0.70")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("\u{F067A} 13.74 + \u{EA70} 0.70"), "\u{F067A} 13.74 + adv \u{F067A} 0.70")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("\u{F067A} 13.74 + \u{EA70} $0.70"), "\u{F067A} 13.74 + adv $0.70")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("$13.74 + \u{EA70} \u{F067A} 0.70"), "$13.74 + adv \u{F067A} 0.70")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("$13.74 + \u{1F441} 0.70"), "$13.74 + adv $0.70")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("$13.74 + \u{1F441}\u{FE0F} 0.70"), "$13.74 + adv $0.70")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("$13.74 + 0.70 (adv)"), "$13.74 + adv $0.70")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("\u{EA70} $0.70"), "adv $0.70")
+        XCTAssertEqual(TspTextFormatter.formatCostUsageText("Session cost $13.74 + \u{EA70} 0.70"), "Session cost $13.74 + adv $0.70")
     }
 
     @MainActor
@@ -6533,6 +6545,37 @@ f;{"sf":"s:2","s":1,"ops":[
         view.renderNow()
         let apiLbl = try XCTUnwrap(findLabel("$24.84", in: view))
         XCTAssertNil(apiLbl.attributedStringValue.attribute(.strikethroughStyle, at: 0, effectiveRange: nil))
+
+        let advPatch = #"""
+        f;{"sf":"s:1","s":5,"ops":[
+          ["set","bar/u",{"text":"$13.74 + \#("\u{EA70}") 0.70","title":"Session cost $13.74 + \#("\u{EA70}") 0.70"}]
+        ]}
+        """#
+        session.handleApcPayload(Data(advPatch.utf8))
+        view.renderNow()
+        let advLbl = try XCTUnwrap(findLabel("$13.74 + adv $0.70", in: view))
+        XCTAssertEqual(advLbl.toolTip, "Session cost $13.74 + adv $0.70")
+
+        let subAdvPatch = #"""
+        f;{"sf":"s:1","s":6,"ops":[
+          ["set","bar/u",{"text":"\#("\u{F067A}") 13.74 + \#("\u{EA70}") 0.70"}]
+        ]}
+        """#
+        session.handleApcPayload(Data(subAdvPatch.utf8))
+        view.renderNow()
+        let subAdvLbl = try XCTUnwrap(findLabel("$13.74 + adv $0.70", in: view))
+        var advRange = NSRange(location: 0, length: 0)
+        XCTAssertEqual(
+            subAdvLbl.attributedStringValue.attribute(.strikethroughStyle, at: 0, effectiveRange: &advRange) as? Int,
+            NSUnderlineStyle.single.rawValue
+        )
+        XCTAssertEqual(advRange, NSRange(location: 0, length: "$13.74".utf16.count))
+        let advAmountOffset = "$13.74 + adv ".utf16.count
+        XCTAssertEqual(
+            subAdvLbl.attributedStringValue.attribute(.strikethroughStyle, at: advAmountOffset, effectiveRange: &advRange) as? Int,
+            NSUnderlineStyle.single.rawValue
+        )
+        XCTAssertEqual(advRange, NSRange(location: advAmountOffset, length: "$0.70".utf16.count))
     }
 
     func testCurrencyRunsAndStrikethroughTranslation() {
