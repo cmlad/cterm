@@ -4,7 +4,7 @@ import UIKit
 @MainActor
 final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
     let surfaceID: String
-    let surfaceIncarnation: UInt64?
+    private(set) var surfaceIncarnation: UInt64?
     let nodeID: String
     private weak var session: TspSession?
     weak var pane: IosPaneModel?
@@ -44,6 +44,23 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         return session
     }
 
+    var isAttached: Bool {
+        activeSession != nil
+    }
+
+    func updateSurfaceIncarnation(_ incarnation: UInt64, forceNodeResync: Bool = false) {
+        if surfaceIncarnation != incarnation {
+            surfaceIncarnation = incarnation
+            lastProgramNodeVersion = nil
+            inFlightDraft = nil
+            pendingEditTimeout?.cancel()
+            pendingEditTimeout = nil
+            pendingEditRetries = 0
+        } else if forceNodeResync {
+            lastProgramNodeVersion = nil
+        }
+    }
+
     func applyProgramNode(_ node: TspNode) {
         guard lastProgramNodeVersion != node.version else { return }
         lastProgramNodeVersion = node.version
@@ -51,6 +68,45 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
             node.props["text"]?.stringValue ?? node.props["value"]?.stringValue ?? "",
             cursor: node.props["cursor"]?.intValue
         )
+    }
+
+    func restoreSavedDraftIfNeeded(_ saved: (text: String, cursor: Int)?) {
+        guard let saved,
+              !saved.text.isEmpty,
+              !Self.sameText(saved.text, lastSyncedProgramText) else { return }
+        currentLocalText = saved.text
+        currentLocalCursor = max(0, min(saved.cursor, saved.text.utf16.count))
+        pane?.saveUnsentComposerDraft(
+            surfaceID: surfaceID,
+            incarnation: surfaceIncarnation,
+            nodeID: nodeID,
+            text: currentLocalText,
+            cursor: currentLocalCursor
+        )
+        if let textView {
+            isUpdatingTextView = true
+            textView.text = currentLocalText
+            textView.selectedRange = NSRange(location: currentLocalCursor, length: 0)
+            isUpdatingTextView = false
+            notifyContentHeight(for: textView)
+        }
+        onLocalTextPresenceChanged?(true)
+        advanceDraft()
+    }
+
+    func handleConnectionReady() {
+        guard activeSession != nil else { return }
+        let needsSync = inFlightDraft != nil
+            || pendingSubmit
+            || !Self.sameText(lastSyncedProgramText, currentLocalText)
+        guard needsSync else { return }
+        pendingEditTimeout?.cancel()
+        pendingEditTimeout = nil
+        pendingEditRetries = 0
+        if let inFlight = inFlightDraft, !Self.sameText(inFlight.text, currentLocalText) {
+            inFlightDraft = nil
+        }
+        advanceDraft()
     }
 
     func detach() {
@@ -87,6 +143,7 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         currentLocalText = programText
         let length = programText.utf16.count
         currentLocalCursor = max(0, min(cursor ?? length, length))
+        pane?.clearUnsentComposerDraft(surfaceID: surfaceID, incarnation: surfaceIncarnation, nodeID: nodeID)
         if let textView {
             isUpdatingTextView = true
             textView.text = programText
@@ -106,6 +163,17 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
         let presenceChanged = currentLocalText.isEmpty != text.isEmpty
         currentLocalText = text
         currentLocalCursor = max(0, min(cursor, text.utf16.count))
+        if Self.sameText(currentLocalText, lastSyncedProgramText) || currentLocalText.isEmpty {
+            pane?.clearUnsentComposerDraft(surfaceID: surfaceID, incarnation: surfaceIncarnation, nodeID: nodeID)
+        } else {
+            pane?.saveUnsentComposerDraft(
+                surfaceID: surfaceID,
+                incarnation: surfaceIncarnation,
+                nodeID: nodeID,
+                text: currentLocalText,
+                cursor: currentLocalCursor
+            )
+        }
         if presenceChanged {
             onLocalTextPresenceChanged?(!text.isEmpty)
         }
@@ -132,9 +200,16 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
                 bytes.append(0x0D)
                 session.sendRawPty(bytes)
             }
+            pane?.clearUnsentComposerDraft(surfaceID: surfaceID, incarnation: surfaceIncarnation, nodeID: nodeID)
             return
         }
 
+        if let inFlight = inFlightDraft, !Self.sameText(inFlight.text, currentLocalText) {
+            inFlightDraft = nil
+            pendingEditTimeout?.cancel()
+            pendingEditTimeout = nil
+            pendingEditRetries = 0
+        }
         pendingSubmit = true
         advanceDraft()
     }
@@ -204,10 +279,13 @@ final class TspIosComposerCoordinator: NSObject, UITextViewDelegate {
             let draft = (text: currentLocalText, cursor: currentLocalCursor)
             inFlightDraft = draft
             sendEdit(toward: draft)
-        } else if pendingSubmit {
-            pendingSubmit = false
-            if !session.acceptSelectedAutocomplete() {
-                session.sendRawPty(Data([0x0D]))
+        } else {
+            pane?.clearUnsentComposerDraft(surfaceID: surfaceID, incarnation: surfaceIncarnation, nodeID: nodeID)
+            if pendingSubmit && (pane == nil || pane?.isConnectionReady == true) {
+                pendingSubmit = false
+                if !session.acceptSelectedAutocomplete() {
+                    session.sendRawPty(Data([0x0D]))
+                }
             }
         }
     }
@@ -319,19 +397,13 @@ struct TspIosComposerView: View {
             editorField
         } else {
             HStack(alignment: .bottom, spacing: 8) {
-                editorField
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 2)
-                    .background(TspIosPalette.editorBg)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(TspIosPalette.border, lineWidth: 1)
-                    )
-
                 if isBusy {
                     Button {
-                        coordinator?.interrupt()
+                        if let coordinator, coordinator.isAttached {
+                            coordinator.interrupt()
+                        } else {
+                            session.interrupt()
+                        }
                     } label: {
                         Image(systemName: "stop.fill")
                             .font(.system(size: 13, weight: .semibold))
@@ -344,8 +416,22 @@ struct TspIosComposerView: View {
                     .accessibilityLabel("Interrupt")
                 }
 
+                editorField
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+                    .background(TspIosPalette.editorBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(TspIosPalette.border, lineWidth: 1)
+                    )
+
                 Button {
-                    coordinator?.submit()
+                    if let coordinator, coordinator.isAttached {
+                        coordinator.submit()
+                    } else if canSend {
+                        session.sendRawPty(Data([0x0D]))
+                    }
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 15, weight: .semibold))
@@ -383,7 +469,7 @@ struct TspIosComposerView: View {
                 onCoordinatorReady: onCoordinatorReady,
                 onHasTextChanged: onHasTextChanged
             )
-            .id("\(surfaceID):\(session.activeSurface?.incarnation ?? 0):\(nodeID)")
+            .id("\(surfaceID):\(nodeID)")
             .frame(height: editorHeight)
         }
     }

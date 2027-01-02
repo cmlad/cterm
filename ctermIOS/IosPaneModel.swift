@@ -29,7 +29,10 @@ final class IosPaneModel: Identifiable {
     @ObservationIgnored private var pendingBootstrapGrid: MuxPaneSize?
     @ObservationIgnored private var pendingBootstrapCheckpoints: [Data] = []
     @ObservationIgnored private var pendingBootstrapTspUpdates: [(MuxTspApplied, Data)] = []
+    @ObservationIgnored private var pendingLazyHeaderUpdates: [(MuxTspApplied, Data)] = []
+    @ObservationIgnored private var deferredLazyTspResetTask: Task<Void, Never>?
     @ObservationIgnored private var pendingBootstrapExitStatus: Int32?
+    @ObservationIgnored private(set) var isConnectionReady = false
     @ObservationIgnored nonisolated(unsafe) private(set) var terminal: GhosttyTerminal?
     @ObservationIgnored nonisolated(unsafe) private(set) var renderState: GhosttyRenderState?
     @ObservationIgnored let tspSession: TspSession
@@ -37,6 +40,8 @@ final class IosPaneModel: Identifiable {
         weak var coordinator: TspIosComposerCoordinator?
     }
     @ObservationIgnored private var composers: [ObjectIdentifier: ComposerReference] = [:]
+    @ObservationIgnored private var unsentComposerDrafts: [String: (text: String, cursor: Int)] = [:]
+    static let deferredLazyTspResetGraceSeconds: TimeInterval = 1.5
 
     @ObservationIgnored var onBootstrapReady: ((UInt64) -> Void)?
     @ObservationIgnored var onSendInput: ((Data) -> Bool)?
@@ -93,6 +98,7 @@ final class IosPaneModel: Identifiable {
     }
 
     deinit {
+        deferredLazyTspResetTask?.cancel()
         if let rs = renderState {
             ghostty_render_state_free(rs)
         }
@@ -179,10 +185,13 @@ final class IosPaneModel: Identifiable {
         isBootstrapping = true
         isApplyingLazyHeader = false
         isBootstrapped = false
+        deferredLazyTspResetTask?.cancel()
+        deferredLazyTspResetTask = nil
         pendingBootstrapReset = false
         pendingBootstrapGrid = nil
         pendingBootstrapCheckpoints.removeAll(keepingCapacity: false)
         pendingBootstrapTspUpdates.removeAll(keepingCapacity: false)
+        pendingLazyHeaderUpdates.removeAll(keepingCapacity: false)
         pendingBootstrapExitStatus = nil
     }
 
@@ -215,7 +224,7 @@ final class IosPaneModel: Identifiable {
         }
     }
 
-    func finishBootstrapTransport(generation: UInt64) {
+    func finishBootstrapTransport(generation: UInt64, expectLazyTsp: Bool = false) {
         guard generation == bootstrapGeneration else {
             onBootstrapReady?(generation)
             return
@@ -237,6 +246,7 @@ final class IosPaneModel: Identifiable {
         pendingBootstrapGrid = nil
         pendingBootstrapCheckpoints.removeAll(keepingCapacity: false)
         pendingBootstrapTspUpdates.removeAll(keepingCapacity: false)
+        pendingLazyHeaderUpdates.removeAll(keepingCapacity: false)
         pendingBootstrapExitStatus = nil
 
         if hadReset {
@@ -263,23 +273,49 @@ final class IosPaneModel: Identifiable {
             }
         }
 
-        isApplyingAtomicBootstrap = true
-        tspSession.handleFullReset()
-        for (update, payload) in tspUpdates {
-            applyTspUpdate(update, payload: payload)
-        }
-        if let exitStatus {
-            exitedStatus = exitStatus
-            tspSession.handleProcessExit()
+        // When the server supports lazy TSP (`tspWindow`), it sends the TSP restore header
+        // asynchronously after `paneBootstrapReady` rather than inline inside the bootstrap.
+        // Keep the existing TSP surface mounted until that header lands so reconnecting never
+        // flickers back to the underlying terminal or destroys the composer. If the server has
+        // no TSP state (e.g. omp exited to shell while disconnected), clear the stale surface
+        // once the grace window elapses with no TSP update.
+        let deferTspResetForLazyHeader = expectLazyTsp && tspUpdates.isEmpty && exitStatus == nil && hasActiveTspSurface
+        deferredLazyTspResetTask?.cancel()
+        deferredLazyTspResetTask = nil
+        if !deferTspResetForLazyHeader {
+            isApplyingAtomicBootstrap = true
+            tspSession.handleFullReset()
+            for (update, payload) in tspUpdates {
+                applyTspUpdate(update, payload: payload)
+            }
+            if let exitStatus {
+                exitedStatus = exitStatus
+                unsentComposerDrafts.removeAll()
+                tspSession.handleProcessExit()
+            } else {
+                exitedStatus = nil
+            }
+            isApplyingAtomicBootstrap = false
+            syncActiveTspSurfaceFlag()
+            tspRevision &+= 1
         } else {
             exitedStatus = nil
+            let gen = generation
+            deferredLazyTspResetTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(Self.deferredLazyTspResetGraceSeconds))
+                guard let self, !Task.isCancelled, self.bootstrapGeneration == gen else { return }
+                self.deferredLazyTspResetTask = nil
+                self.isApplyingAtomicBootstrap = true
+                self.tspSession.handleFullReset()
+                self.isApplyingAtomicBootstrap = false
+                self.unsentComposerDrafts.removeAll()
+                self.syncActiveTspSurfaceFlag()
+                self.tspRevision &+= 1
+            }
         }
-        isApplyingAtomicBootstrap = false
 
-        syncActiveTspSurfaceFlag()
         isBootstrapped = true
         terminalRevision &+= 1
-        tspRevision &+= 1
         onBootstrapReady?(generation)
     }
 
@@ -336,22 +372,46 @@ final class IosPaneModel: Identifiable {
             pendingBootstrapExitStatus = status
             return
         }
+        deferredLazyTspResetTask?.cancel()
+        deferredLazyTspResetTask = nil
+        isApplyingLazyHeader = false
+        pendingLazyHeaderUpdates.removeAll(keepingCapacity: false)
+        unsentComposerDrafts.removeAll()
         exitedStatus = status
         tspSession.handleProcessExit()
+        syncActiveTspSurfaceFlag()
         tspRevision &+= 1
     }
 
     func handleTspApplied(_ update: MuxTspApplied, payload: Data) {
-        if update.lazyHeader == true {
-            isApplyingLazyHeader = true
-        }
+        deferredLazyTspResetTask?.cancel()
+        deferredLazyTspResetTask = nil
         if isBootstrapping {
             pendingBootstrapTspUpdates.append((update, payload))
             return
         }
+        // Buffer the entire lazy restore header + initial window and apply it atomically on
+        // `tspWindow` so `tspSession.activeSurface` is never nil mid-transfer.
+        if update.lazyHeader == true {
+            isApplyingLazyHeader = true
+            pendingLazyHeaderUpdates = [(update, payload)]
+            return
+        }
+        if isApplyingLazyHeader {
+            if update.reset == true {
+                // Non-lazy reset supersedes any in-progress lazy header so buffering can never wedge.
+                isApplyingLazyHeader = false
+                pendingLazyHeaderUpdates.removeAll(keepingCapacity: false)
+            } else {
+                pendingLazyHeaderUpdates.append((update, payload))
+                return
+            }
+        }
+        if update.reset == true && update.lazyHeader != true {
+            unsentComposerDrafts.removeAll()
+        }
         let revBefore = tspRevision
         applyTspUpdate(update, payload: payload)
-        guard !isApplyingLazyHeader else { return }
         syncActiveTspSurfaceFlag()
         if tspRevision == revBefore {
             tspRevision &+= 1
@@ -359,15 +419,40 @@ final class IosPaneModel: Identifiable {
     }
 
     func handleTspWindow(_ window: MuxTspWindow) {
-        isApplyingLazyHeader = false
-        tspSession.applyWindowState(
-            surfaceID: window.surfaceID, incarnation: window.incarnation, olderCount: window.olderCount
-        )
+        deferredLazyTspResetTask?.cancel()
+        deferredLazyTspResetTask = nil
+        if isApplyingLazyHeader {
+            let buffered = pendingLazyHeaderUpdates
+            pendingLazyHeaderUpdates.removeAll(keepingCapacity: false)
+            isApplyingLazyHeader = false
+            isApplyingAtomicBootstrap = true
+            for (update, payload) in buffered {
+                applyTspUpdate(update, payload: payload, notifyComposers: false)
+            }
+            tspSession.applyWindowState(
+                surfaceID: window.surfaceID, incarnation: window.incarnation, olderCount: window.olderCount
+            )
+            isApplyingAtomicBootstrap = false
+            if !composers.isEmpty, let surface = tspSession.activeSurface {
+                for reference in composers.values {
+                    if let composer = reference.coordinator {
+                        syncComposer(composer, with: surface, forceNodeResync: true)
+                        if isConnectionReady {
+                            composer.handleConnectionReady()
+                        }
+                    }
+                }
+            }
+        } else {
+            tspSession.applyWindowState(
+                surfaceID: window.surfaceID, incarnation: window.incarnation, olderCount: window.olderCount
+            )
+        }
         syncActiveTspSurfaceFlag()
         tspRevision &+= 1
     }
 
-    private func applyTspUpdate(_ update: MuxTspApplied, payload: Data) {
+    private func applyTspUpdate(_ update: MuxTspApplied, payload: Data, notifyComposers: Bool = true) {
         let applied = TspAppliedUpdate(
             payload: payload,
             surfaceID: update.surfaceID,
@@ -381,7 +466,7 @@ final class IosPaneModel: Identifiable {
         tspSession.handleAppliedPayload(applied)
         // Consume editor echoes at ingress. SwiftUI can defer or coalesce dock updates
         // while the transcript is streaming; neither should delay releasing queued edits.
-        guard !composers.isEmpty, let surface = tspSession.activeSurface,
+        guard notifyComposers, !composers.isEmpty, let surface = tspSession.activeSurface,
               update.surfaceID == surface.id else { return }
         for reference in composers.values {
             if let composer = reference.coordinator {
@@ -411,18 +496,54 @@ final class IosPaneModel: Identifiable {
     func registerComposer(_ composer: TspIosComposerCoordinator) {
         composer.pane = self
         composers[ObjectIdentifier(composer)] = ComposerReference(coordinator: composer)
+        let savedDraft = unsentComposerDraft(
+            surfaceID: composer.surfaceID,
+            incarnation: composer.surfaceIncarnation,
+            nodeID: composer.nodeID
+        )
         if let surface = tspSession.activeSurface {
             syncComposer(composer, with: surface)
         }
+        composer.restoreSavedDraftIfNeeded(savedDraft)
     }
 
     func unregisterComposer(_ composer: TspIosComposerCoordinator) {
         composers.removeValue(forKey: ObjectIdentifier(composer))
     }
 
-    private func syncComposer(_ composer: TspIosComposerCoordinator, with surface: TspSurface) {
-        guard surface.id == composer.surfaceID, surface.incarnation == composer.surfaceIncarnation,
+    func setConnectionReady(_ ready: Bool) {
+        isConnectionReady = ready
+        guard ready else { return }
+        for reference in composers.values {
+            reference.coordinator?.handleConnectionReady()
+        }
+    }
+
+    private func composerDraftKey(surfaceID: String, incarnation: UInt64?, nodeID: String) -> String {
+        "\(surfaceID):\(incarnation ?? 0):\(nodeID)"
+    }
+
+    func saveUnsentComposerDraft(surfaceID: String, incarnation: UInt64?, nodeID: String, text: String, cursor: Int) {
+        let key = composerDraftKey(surfaceID: surfaceID, incarnation: incarnation, nodeID: nodeID)
+        if text.isEmpty {
+            unsentComposerDrafts.removeValue(forKey: key)
+        } else {
+            unsentComposerDrafts[key] = (text, cursor)
+        }
+    }
+
+    func clearUnsentComposerDraft(surfaceID: String, incarnation: UInt64?, nodeID: String) {
+        unsentComposerDrafts.removeValue(forKey: composerDraftKey(surfaceID: surfaceID, incarnation: incarnation, nodeID: nodeID))
+    }
+
+    func unsentComposerDraft(surfaceID: String, incarnation: UInt64?, nodeID: String) -> (text: String, cursor: Int)? {
+        unsentComposerDrafts[composerDraftKey(surfaceID: surfaceID, incarnation: incarnation, nodeID: nodeID)]
+    }
+
+    private func syncComposer(_ composer: TspIosComposerCoordinator, with surface: TspSurface, forceNodeResync: Bool = false) {
+        guard surface.id == composer.surfaceID,
               let node = surface.document.node(composer.nodeID) else { return }
+        composer.updateSurfaceIncarnation(surface.incarnation, forceNodeResync: forceNodeResync)
         composer.applyProgramNode(node)
     }
 

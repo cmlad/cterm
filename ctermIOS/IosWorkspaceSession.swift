@@ -266,8 +266,8 @@ final class IosWorkspaceSession {
         case .background:
             client.disconnectForBackground()
         case .active:
-            client.resumeFromBackground()
-            if isConnected && !isDisplaced && errorMessage == nil && client.state == .disconnected {
+            let resumed = client.resumeFromBackground()
+            if !resumed && isConnected && !isDisplaced && errorMessage == nil && client.state == .disconnected {
                 client.reconnectNowIfNeeded(forceIfAttached: false)
             }
         default:
@@ -626,6 +626,9 @@ extension IosWorkspaceSession: MuxClientDelegate {
         isReconnecting = false
         isDisplaced = false
         errorMessage = nil
+        for pane in panes.values {
+            pane.setConnectionReady(false)
+        }
         reconcileWorkspace(manifest)
         if let activePaneID {
             publishActivePaneState(activePaneID)
@@ -638,6 +641,9 @@ extension IosWorkspaceSession: MuxClientDelegate {
         errorMessage = nil
         if let activePaneID {
             publishActivePaneState(activePaneID)
+        }
+        for pane in panes.values {
+            pane.setConnectionReady(true)
         }
     }
 
@@ -683,7 +689,10 @@ extension IosWorkspaceSession: MuxClientDelegate {
             panes[paneID]?.applyBootstrapGrid(generation: generation, size: size)
         case .paneBootstrapEnd(let paneID, let generation):
             if let pane = panes[paneID] {
-                pane.finishBootstrapTransport(generation: generation)
+                pane.finishBootstrapTransport(
+                    generation: generation,
+                    expectLazyTsp: client.serverSupportsTspWindow
+                )
             } else {
                 client.paneReady(paneID, generation: generation)
             }
@@ -756,6 +765,9 @@ extension IosWorkspaceSession: MuxClientDelegate {
         isCreatingTab = false
         isMutatingStructure = false
         isReady = false
+        for pane in panes.values {
+            pane.setConnectionReady(false)
+        }
         if isConnected && !isDisplaced && errorMessage == nil {
             isReconnecting = true
         }

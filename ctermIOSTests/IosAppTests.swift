@@ -660,7 +660,7 @@ final class IosAppTests: XCTestCase {
         let client = MuxClient(peer: host)
         client.peerDialer = { _ in
             dialCount += 1
-            throw MuxPeerError.dialFailed(host: host.name, detail: "offline")
+            throw CtermNetError.denied("device revoked")
         }
 
         client.connect(allowTakeover: true)
@@ -3632,5 +3632,214 @@ extension IosAppTests {
         try await waitUntil { loads.count == 1 && !controller.status.stale }
         XCTAssertEqual(controller.status.servers.count, 1)
         controller.stopObservingNetwork()
+    }
+
+    @MainActor
+    func testLazyTspBootstrapAndHeaderDoNotFlickerToTerminalOrLoseDraft() async throws {
+        let pane = IosPaneModel(id: MuxPaneID(rawValue: UUID()))
+        var emittedInteractions: [Data] = []
+        pane.onTspInteraction = { _, _, payload in
+            emittedInteractions.append(payload)
+        }
+        var emittedPty: [Data] = []
+        pane.onSendInput = { data in
+            emittedPty.append(data)
+            return true
+        }
+
+        // Initial active omp TSP surface.
+        let helloPayload = Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8)
+        let openPayload = Data(#"o;{"id":"main","mode":"screen","listen":true,"chat":true,"title":"omp"}"#.utf8)
+        let framePayload = Data(#"f;{"sf":"main","s":1,"ops":[["add","ed","main",null,{"id":"ed","k":"editor","p":{"text":""}}]]}"#.utf8)
+
+        pane.handleTspApplied(MuxTspApplied(
+            paneID: pane.id, surfaceID: nil, incarnation: nil, producerSequence: nil,
+            updateSequence: 0, offset: 0, final: true, transient: false,
+            payload: helloPayload, reset: nil, removedBlobIDs: nil
+        ), payload: helloPayload)
+        pane.handleTspApplied(MuxTspApplied(
+            paneID: pane.id, surfaceID: "main", incarnation: 1, producerSequence: nil,
+            updateSequence: 1, offset: 0, final: true, transient: false,
+            payload: openPayload, reset: nil, removedBlobIDs: nil
+        ), payload: openPayload)
+        pane.handleTspApplied(MuxTspApplied(
+            paneID: pane.id, surfaceID: "main", incarnation: 1, producerSequence: 1,
+            updateSequence: 2, offset: 0, final: true, transient: false,
+            payload: framePayload, reset: nil, removedBlobIDs: nil
+        ), payload: framePayload)
+
+        XCTAssertTrue(pane.hasActiveTspSurface)
+        XCTAssertNotNil(pane.tspSession.activeSurface)
+
+        // User types an unsent prompt draft.
+        let textView = UITextView()
+        let composer = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: pane.tspSession)
+        composer.textView = textView
+        pane.registerComposer(composer)
+        textView.text = "keep this prompt"
+        textView.selectedRange = NSRange(location: 16, length: 0)
+        composer.textViewDidChange(textView)
+
+        // Simulate reconnect bootstrap from a `tspWindow`-capable server (0 inline TSP updates).
+        let grid = MuxPaneSize(rows: 24, columns: 80, cellWidthPixels: 8, cellHeightPixels: 16, cellWidthPoints: 8, cellHeightPoints: 16)
+        pane.beginBootstrap(generation: 2)
+        pane.applyBootstrapReset(generation: 2)
+        pane.applyBootstrapGrid(generation: 2, size: grid)
+        pane.applyCheckpoint(generation: 2, data: Data("$ omp\r\n".utf8))
+        pane.finishBootstrapTransport(generation: 2, expectLazyTsp: true)
+
+        // Must NEVER flicker back to terminal!
+        XCTAssertTrue(pane.hasActiveTspSurface)
+        XCTAssertNotNil(pane.tspSession.activeSurface)
+
+        // Now server streams lazyHeader (reset: true, lazyHeader: true) + hello + open + frame.
+        pane.handleTspApplied(MuxTspApplied(
+            paneID: pane.id, surfaceID: nil, incarnation: nil, producerSequence: nil,
+            updateSequence: 10, offset: 0, final: true, transient: false,
+            payload: Data(), reset: true, removedBlobIDs: nil, lazyHeader: true
+        ), payload: Data())
+        // Mid-header: activeSurface MUST still be non-nil (no blank flash / no unmount).
+        XCTAssertTrue(pane.hasActiveTspSurface)
+        XCTAssertNotNil(pane.tspSession.activeSurface)
+
+        pane.handleTspApplied(MuxTspApplied(
+            paneID: pane.id, surfaceID: nil, incarnation: nil, producerSequence: nil,
+            updateSequence: 11, offset: 0, final: true, transient: false,
+            payload: helloPayload, reset: nil, removedBlobIDs: nil
+        ), payload: helloPayload)
+        pane.handleTspApplied(MuxTspApplied(
+            paneID: pane.id, surfaceID: "main", incarnation: 1, producerSequence: nil,
+            updateSequence: 12, offset: 0, final: true, transient: false,
+            payload: openPayload, reset: nil, removedBlobIDs: nil
+        ), payload: openPayload)
+        pane.handleTspApplied(MuxTspApplied(
+            paneID: pane.id, surfaceID: "main", incarnation: 1, producerSequence: 1,
+            updateSequence: 13, offset: 0, final: true, transient: false,
+            payload: framePayload, reset: nil, removedBlobIDs: nil
+        ), payload: framePayload)
+        pane.handleTspWindow(MuxTspWindow(paneID: pane.id, surfaceID: "main", incarnation: 1, olderCount: 0))
+
+        XCTAssertTrue(pane.hasActiveTspSurface)
+        XCTAssertNotNil(pane.tspSession.activeSurface)
+        XCTAssertEqual(textView.text, "keep this prompt")
+
+        // Even if the composer view is detached and recreated, the unsent draft is restored from pane.
+        composer.detach()
+        let recreatedTextView = UITextView()
+        let recreatedComposer = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: pane.tspSession)
+        recreatedComposer.textView = recreatedTextView
+        pane.registerComposer(recreatedComposer)
+        XCTAssertEqual(recreatedTextView.text, "keep this prompt")
+
+        // Non-lazy reset (e.g. omp exited to shell) cleanly transitions back to terminal.
+        pane.handleTspApplied(MuxTspApplied(
+            paneID: pane.id, surfaceID: nil, incarnation: nil, producerSequence: nil,
+            updateSequence: 14, offset: 0, final: true, transient: false,
+            payload: Data(), reset: true, removedBlobIDs: nil, lazyHeader: nil
+        ), payload: Data())
+        XCTAssertFalse(pane.hasActiveTspSurface)
+        XCTAssertNil(pane.tspSession.activeSurface)
+    }
+
+    @MainActor
+    func testTransientDialFailureAndMultiClientTokenRejectionAutoRecoverWithoutDialog() async throws {
+        let host = MuxPeerHost(id: "peer-auto-recover", name: "AutoRecover Mac", addrs: [], sshHost: nil)
+        let instance1 = UUID()
+        var attempt = 0
+        var harnesses: [SocketPairHarness] = []
+        let client = MuxClient(peer: host)
+        client.peerDialer = { _ in
+            attempt += 1
+            if attempt == 2 {
+                // Simulate transient failure right when returning from iOS background.
+                throw CtermNetError.unreachable("network waking up")
+            }
+            let h = try SocketPairHarness()
+            harnesses.append(h)
+            return h.clientDialResult()
+        }
+
+        let session = IosWorkspaceSession(host: host, client: client)
+        session.connect()
+        try await waitUntil { harnesses.count == 1 }
+        let h1 = try XCTUnwrap(harnesses.last)
+        _ = try await h1.readControl()
+        try h1.sendControl(.serverHello(
+            major: MuxProtocolVersion.major,
+            instance: instance1,
+            build: "test",
+            capabilities: [MuxCapability.workspaceSync, MuxCapability.multiClient, MuxCapability.tspWindow]
+        ))
+        _ = try await h1.readControl()
+        try h1.sendControl(.attachManifest(.empty, revision: 1))
+        try h1.sendControl(.attachReady)
+        try await waitUntil { session.isReady }
+
+        // Background -> foreground: attempt 2 throws CtermNetError.unreachable.
+        // Must NOT show blocking errorMessage; must auto-retry to attempt 3 and recover on its own!
+        session.handleScenePhase(.background)
+        session.handleScenePhase(.active)
+        try await waitUntil { harnesses.count == 2 }
+        XCTAssertNil(session.errorMessage)
+        XCTAssertFalse(session.isDisplaced)
+
+        let h2 = try XCTUnwrap(harnesses.last)
+        _ = try await h2.readControl()
+        try h2.sendControl(.serverHello(
+            major: MuxProtocolVersion.major,
+            instance: instance1,
+            build: "test",
+            capabilities: [MuxCapability.workspaceSync, MuxCapability.multiClient, MuxCapability.tspWindow]
+        ))
+        _ = try await h2.readControl()
+        try h2.sendControl(.attachManifest(.empty, revision: 1))
+        try h2.sendControl(.attachReady)
+        try await waitUntil { session.isReady }
+        XCTAssertNil(session.errorMessage)
+        XCTAssertFalse(session.isDisplaced)
+
+        session.detachAndClose()
+    }
+
+    @MainActor
+    func testComposerSubmitResendsUpdatedDraftAndFlushesOnConnectionReady() {
+        var sentRawPty: [Data] = []
+        var sentEdits: [String] = []
+        let session = makeNativeComposerSession(writePty: { sentRawPty.append($0) })
+        session.onMirrorInteraction = { _, _, payload in
+            sentEdits.append(String(decoding: payload, as: UTF8.self))
+        }
+
+        let coordinator = TspIosComposerCoordinator(surfaceID: "main", nodeID: "ed", session: session)
+        let textView = UITextView()
+        coordinator.textView = textView
+
+        // Start typing while disconnected (first edit goes in flight).
+        textView.text = "first"
+        textView.selectedRange = NSRange(location: 5, length: 0)
+        coordinator.textViewDidChange(textView)
+        XCTAssertEqual(sentEdits.count, 1)
+
+        // User edits text further and taps Submit while old inFlightDraft hasn't echoed.
+        textView.text = "first and second"
+        textView.selectedRange = NSRange(location: 16, length: 0)
+        coordinator.textViewDidChange(textView)
+        coordinator.submit()
+
+        // Submit must immediately send the updated draft instead of staying stuck on "first".
+        XCTAssertTrue(sentEdits.last?.contains("first and second") == true)
+        XCTAssertTrue(sentRawPty.isEmpty)
+
+        // Simulate retries exhausting during disconnect, then connection becoming ready.
+        for _ in 0..<8 {
+            coordinator.retryPendingEdit()
+        }
+        let editsBeforeReconnect = sentEdits.count
+        coordinator.handleConnectionReady()
+        XCTAssertGreaterThan(sentEdits.count, editsBeforeReconnect, "Reconnect must flush stuck pending edit")
+
+        // Server echoes the full draft -> pendingSubmit releases CR immediately.
+        coordinator.applyProgramText("first and second")
+        XCTAssertEqual(sentRawPty, [Data([0x0D])])
     }
 }

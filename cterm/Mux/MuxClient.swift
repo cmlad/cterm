@@ -191,10 +191,51 @@ final class MuxClient {
                     #endif
                 }
             } catch {
+                #if os(iOS)
+                if !Self.isPermanentPeerConnectError(error) {
+                    onConnectionStatus?(error.localizedDescription)
+                    schedulePeerReconnectAfterConnectFailure()
+                    return
+                }
+                #endif
                 fail(error)
             }
         }
     }
+
+    #if os(iOS)
+    private static func isPermanentPeerConnectError(_ error: Error) -> Bool {
+        if let netError = error as? CtermNetError {
+            switch netError {
+            case .unreachable, .cancelled, .io:
+                return false
+            case .denied, .invalidCode:
+                return true
+            }
+        }
+        return true
+    }
+
+    private func schedulePeerReconnectAfterConnectFailure() {
+        disconnectTransport()
+        guard !intentionallyDisconnected, !isBackgroundSuspended, state != .displaced else { return }
+        delegate?.muxClientTransportClosed(self)
+        state = .disconnected
+        let delay = reconnectDelayMilliseconds
+        reconnectDelayMilliseconds = min(2_000, reconnectDelayMilliseconds * 2)
+        reconnectTask?.cancel()
+        reconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delay))
+            guard let self,
+                  !Task.isCancelled,
+                  !self.intentionallyDisconnected,
+                  !self.isBackgroundSuspended,
+                  self.state == .disconnected else { return }
+            self.reconnectTask = nil
+            self.connect(allowTakeover: self.instance == nil)
+        }
+    }
+    #endif
 
     func retryConnect() {
         guard !intentionallyDisconnected, state != .displaced else { return }
@@ -239,16 +280,18 @@ final class MuxClient {
         }
     }
 
-    func resumeFromBackground() {
-        guard isBackgroundSuspended else { return }
+    @discardableResult
+    func resumeFromBackground() -> Bool {
+        guard isBackgroundSuspended else { return false }
         isBackgroundSuspended = false
-        guard !intentionallyDisconnected else { return }
+        guard !intentionallyDisconnected else { return true }
         switch state {
         case .displaced, .failed:
-            return
+            return true
         case .disconnected, .connecting, .bootstrapping, .attached:
             reconnectDelayMilliseconds = 100
             connect(allowTakeover: instance == nil)
+            return true
         }
     }
 

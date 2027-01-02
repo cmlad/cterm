@@ -989,7 +989,7 @@ private struct TspIosNoticeView: View {
 /// - 2pt context hairline along the top edge (like `tern` phone)
 /// - Optional mode badges & attachment chips
 /// - Growing multiline UITextView
-/// - Clean single bottom toolbar row inside the card: [Model] [Effort] [Rate] … [Context%] [Cost] [Stop] [Send]
+/// - Clean single bottom toolbar row inside the card: [Stop] [Model] [Effort] … [Rate] [Context%] [Cost] [Send]
 /// Suppresses duplicate `omp.composer.send` (`Send ↵`) and desktop `kbd` hints (`⇧⇥`).
 private struct TspIosComposerCardView: View {
     let node: TspNode
@@ -1114,6 +1114,25 @@ private struct TspIosComposerCardView: View {
         let usageNode = barChildren.first { $0.role == "omp.composer.usage" }
 
         HStack(alignment: .center, spacing: 8) {
+            if isBusy {
+                Button {
+                    if let coordinator, coordinator.isAttached {
+                        coordinator.interrupt()
+                    } else {
+                        session.interrupt()
+                    }
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(TspIosPalette.error)
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Interrupt")
+            }
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .center, spacing: 6) {
                     if let modelNode {
@@ -1176,23 +1195,12 @@ private struct TspIosComposerCardView: View {
                     .lineLimit(1)
                 }
 
-                if isBusy {
-                    Button {
-                        coordinator?.interrupt()
-                    } label: {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 30, height: 30)
-                            .background(TspIosPalette.error)
-                            .clipShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Interrupt")
-                }
-
                 Button {
-                    coordinator?.submit()
+                    if let coordinator, coordinator.isAttached {
+                        coordinator.submit()
+                    } else if canSend {
+                        session.sendRawPty(Data([0x0D]))
+                    }
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 14, weight: .semibold))
