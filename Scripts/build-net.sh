@@ -13,9 +13,10 @@ set -euo pipefail
 #   .build/net/cterm-net-linux-arm64
 #   .build/net/<binary>.source   (hash of the sources it was built from)
 #
-# Usage: Scripts/build-net.sh [--fast] [--universal] [macos] [x86_64] [arm64] [ios]
+# Usage: Scripts/build-net.sh [--fast] [--universal] [macos] [x86_64] [arm64] [ios] [ios-device]
 #                                                        (default: macos x86_64 arm64;
-#                                                         with --fast: native macos only)
+#                                                         with --fast: native macos only;
+#                                                         ios-device builds arm64 device slice only)
 #        Scripts/build-net.sh --source-hash              (print the hash of the current sources)
 # Needs: rustup (missing targets are added; auto-detects .build/rust), zig for the Linux targets.
 
@@ -68,6 +69,7 @@ targets=()
 linux_builds=()
 has_macos=0
 has_ios=0
+has_ios_device=0
 needs_zig=0
 for build in "${builds[@]}"; do
   case "$build" in
@@ -83,6 +85,10 @@ for build in "${builds[@]}"; do
       has_ios=1
       targets+=("aarch64-apple-ios" "aarch64-apple-ios-sim")
       ;;
+    ios-device)
+      has_ios_device=1
+      targets+=("aarch64-apple-ios")
+      ;;
     x86_64)
       linux_builds+=("x86_64")
       targets+=("x86_64-unknown-linux-musl")
@@ -93,7 +99,7 @@ for build in "${builds[@]}"; do
       targets+=("aarch64-unknown-linux-musl")
       needs_zig=1
       ;;
-    *) echo "Unknown build '$build' (expected macos, ios, x86_64, arm64)" >&2; exit 1 ;;
+    *) echo "Unknown build '$build' (expected macos, ios, ios-device, x86_64, arm64)" >&2; exit 1 ;;
   esac
 done
 
@@ -171,19 +177,57 @@ if [[ "$has_macos" == 1 ]]; then
   echo "$net_version" >"$out_dir/$name.version"
 fi
 
+sync_headers_preserving_mtime() {
+  local src_dir="$1" dst_dir="$2"
+  mkdir -p "$dst_dir"
+  local f base dst
+  for f in "$src_dir"/*; do
+    [[ -f "$f" ]] || continue
+    base="$(basename "$f")"
+    dst="$dst_dir/$base"
+    if [[ ! -f "$dst" ]] || ! cmp -s "$f" "$dst"; then
+      cp -f "$f" "$dst"
+    fi
+  done
+}
+
 if [[ "$has_ios" == 1 ]]; then
   echo "==> cterm-net for iOS (CtermNet.xcframework)"
   IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo_build --no-default-features --features ios-ffi --lib \
     --target aarch64-apple-ios --target aarch64-apple-ios-sim
   xcfw="$out_dir/CtermNet.xcframework"
-  rm -rf "$xcfw"
-  xcodebuild -create-xcframework \
-    -library "$CARGO_TARGET_DIR/aarch64-apple-ios/$cargo_profile/libcterm_net.a" \
-    -headers "$crate_dir/include" \
-    -library "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/$cargo_profile/libcterm_net.a" \
-    -headers "$crate_dir/include" \
-    -output "$xcfw"
+  if [[ -f "$xcfw/Info.plist" && -f "$xcfw/ios-arm64/libcterm_net.a" && -f "$xcfw/ios-arm64-simulator/libcterm_net.a" ]]; then
+    cp -f "$CARGO_TARGET_DIR/aarch64-apple-ios/$cargo_profile/libcterm_net.a" "$xcfw/ios-arm64/libcterm_net.a"
+    cp -f "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/$cargo_profile/libcterm_net.a" "$xcfw/ios-arm64-simulator/libcterm_net.a"
+    sync_headers_preserving_mtime "$crate_dir/include" "$xcfw/ios-arm64/Headers"
+    sync_headers_preserving_mtime "$crate_dir/include" "$xcfw/ios-arm64-simulator/Headers"
+  else
+    rm -rf "$xcfw"
+    xcodebuild -create-xcframework \
+      -library "$CARGO_TARGET_DIR/aarch64-apple-ios/$cargo_profile/libcterm_net.a" \
+      -headers "$crate_dir/include" \
+      -library "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/$cargo_profile/libcterm_net.a" \
+      -headers "$crate_dir/include" \
+      -output "$xcfw"
+  fi
   echo "$source_stamp" >"$xcfw.source"
+  echo "$source_stamp" >"$xcfw.device.source"
+elif [[ "$has_ios_device" == 1 ]]; then
+  echo "==> cterm-net for iOS device (aarch64-apple-ios)"
+  IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo_build --no-default-features --features ios-ffi --lib \
+    --target aarch64-apple-ios
+  xcfw="$out_dir/CtermNet.xcframework"
+  if [[ -f "$xcfw/Info.plist" && -f "$xcfw/ios-arm64/libcterm_net.a" ]]; then
+    cp -f "$CARGO_TARGET_DIR/aarch64-apple-ios/$cargo_profile/libcterm_net.a" "$xcfw/ios-arm64/libcterm_net.a"
+    sync_headers_preserving_mtime "$crate_dir/include" "$xcfw/ios-arm64/Headers"
+  else
+    rm -rf "$xcfw"
+    xcodebuild -create-xcframework \
+      -library "$CARGO_TARGET_DIR/aarch64-apple-ios/$cargo_profile/libcterm_net.a" \
+      -headers "$crate_dir/include" \
+      -output "$xcfw"
+  fi
+  echo "$source_stamp" >"$xcfw.device.source"
 fi
 
 if [[ ${#linux_builds[@]} -gt 0 ]]; then

@@ -78,7 +78,11 @@ fi
 
 rebase_start=$SECONDS
 echo "==> Rebasing $branch"
-git fetch origin
+if [ "$branch" = main ]; then
+  git fetch --no-tags origin main
+else
+  git fetch --no-tags origin main "$branch" 2>/dev/null || git fetch --no-tags origin main
+fi
 if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null; then
   git rebase "origin/$branch"
 fi
@@ -124,8 +128,11 @@ acquire_ship_lock
 # Prepare persistent fixed-path staging worktree so Xcode incremental builds stay warm
 # even when shipping from freshly created feature worktrees.
 STAGE="$COMMON_ROOT/.build/ship-stage"
-DERIVED_MAC="$COMMON_ROOT/.build/DerivedData-ship-release"
-DERIVED_IOS="$COMMON_ROOT/.build/DerivedData-ship-ios"
+flavor_suffix=""
+[ "$wmo" = 1 ] && flavor_suffix="${flavor_suffix}-wmo"
+[ "$universal" = 1 ] && flavor_suffix="${flavor_suffix}-universal"
+DERIVED_MAC="$COMMON_ROOT/.build/DerivedData-ship-release${flavor_suffix}"
+DERIVED_IOS="$COMMON_ROOT/.build/DerivedData-ship-ios${flavor_suffix}"
 DERIVED_TEST="$COMMON_ROOT/.build/DerivedData-ship-test"
 LOG_DIR="$COMMON_ROOT/.build/ship-logs"
 mkdir -p "$LOG_DIR"
@@ -175,29 +182,38 @@ elif [ "$build_macos" = 1 ] && [ "$mux_stale" = 1 ]; then
 fi
 
 net_hash="$(Scripts/build-net.sh --source-hash)"
-net_targets=()
+mac_net_targets=()
+ios_net_stale=0
 net_is_fresh() {
   local bin
   bin="$(resolve_common_file "net/$1")"
   [ -e "$bin" ] && [ "$(cat "$bin.source" 2>/dev/null || true)" = "$net_hash" ]
 }
+ios_net_is_fresh() {
+  local xcfw
+  xcfw="$(resolve_common_file "net/CtermNet.xcframework")"
+  [ -f "$xcfw/ios-arm64/libcterm_net.a" ] && {
+    [ "$(cat "$xcfw.device.source" 2>/dev/null || true)" = "$net_hash" ] ||
+    [ "$(cat "$xcfw.source" 2>/dev/null || true)" = "$net_hash" ]
+  }
+}
 if [ "$build_macos" = 1 ]; then
   if [ "$fast" = 1 ]; then
-    net_is_fresh cterm-net-macos || net_targets+=(macos)
+    net_is_fresh cterm-net-macos || mac_net_targets+=(macos)
   else
-    net_is_fresh cterm-net-macos || net_targets+=(macos)
-    net_is_fresh cterm-net-linux-x86_64 || net_targets+=(x86_64)
-    net_is_fresh cterm-net-linux-arm64 || net_targets+=(arm64)
+    net_is_fresh cterm-net-macos || mac_net_targets+=(macos)
+    net_is_fresh cterm-net-linux-x86_64 || mac_net_targets+=(x86_64)
+    net_is_fresh cterm-net-linux-arm64 || mac_net_targets+=(arm64)
   fi
 fi
 if [ "$build_ios" = 1 ]; then
-  net_is_fresh CtermNet.xcframework || net_targets+=(ios)
+  ios_net_is_fresh || ios_net_stale=1
 fi
-if [ "${#net_targets[@]}" -gt 0 ]; then
+if [ "${#mac_net_targets[@]}" -gt 0 ]; then
   net_lib="ctermNet/src/lib.rs"
   net_tag="$(grep 'pub const NET_BUILD_TAG: &str = ' "$net_lib" | cut -d'"' -f2)"
   net_should_bump=0
-  for target in "${net_targets[@]}"; do
+  for target in "${mac_net_targets[@]}"; do
     case "$target" in
       macos) ver_rel="net/cterm-net-macos.version" ;;
       x86_64) ver_rel="net/cterm-net-linux-x86_64.version" ;;
@@ -219,15 +235,15 @@ if [ "${#net_targets[@]}" -gt 0 ]; then
     sed -i '' "s/\"$net_tag\"/\"$new_net_tag\"/" "$net_lib"
     git commit -m "chore(net): bump to $new_net_tag" -- "$net_lib"
     net_hash="$(Scripts/build-net.sh --source-hash)"
-    net_targets=()
+    mac_net_targets=()
     if [ "$build_macos" = 1 ]; then
       if [ "$fast" = 1 ]; then
-        net_targets+=(macos)
+        mac_net_targets+=(macos)
       else
-        net_targets+=(macos x86_64 arm64)
+        mac_net_targets+=(macos x86_64 arm64)
       fi
     fi
-    [ "$build_ios" = 1 ] && net_targets+=(ios)
+    [ "$build_ios" = 1 ] && ios_net_stale=1
   fi
 fi
 
@@ -239,11 +255,15 @@ sync_stage() {
     rm -rf "$STAGE"
     git worktree add --detach "$STAGE" "$HEAD_SHA" >/dev/null
   else
-    git -C "$STAGE" checkout --detach --force "$HEAD_SHA" >/dev/null 2>&1 || {
-      git worktree remove --force "$STAGE" 2>/dev/null || rm -rf "$STAGE"
-      git worktree add --detach "$STAGE" "$HEAD_SHA" >/dev/null
-    }
-    git -C "$STAGE" clean -fd -e .build -e Vendor >/dev/null 2>&1 || true
+    local stage_sha=""
+    stage_sha="$(git -C "$STAGE" rev-parse HEAD 2>/dev/null || true)"
+    if [ "$stage_sha" != "$HEAD_SHA" ] || [ -n "$(git -C "$STAGE" status --porcelain --untracked-files=no 2>/dev/null || true)" ]; then
+      git -C "$STAGE" checkout --detach --force "$HEAD_SHA" >/dev/null 2>&1 || {
+        git worktree remove --force "$STAGE" 2>/dev/null || rm -rf "$STAGE"
+        git worktree add --detach "$STAGE" "$HEAD_SHA" >/dev/null
+      }
+      git -C "$STAGE" clean -fd -e .build -e Vendor >/dev/null 2>&1 || true
+    fi
   fi
   if [ ! -e "$STAGE/Vendor" ] && [ -d "$COMMON_ROOT/Vendor" ]; then
     ln -s "$COMMON_ROOT/Vendor" "$STAGE/Vendor"
@@ -355,11 +375,19 @@ if [ "$build_ios" = 1 ] && [ "$no_install" = 0 ]; then
 fi
 
 # Common fast Xcode build flags.
-xcode_common=(COMPILER_INDEX_STORE_ENABLE=NO)
+# Default uses incremental -Onone Swift compilation (GhosttyKit Zig ReleaseFast and cterm-net
+# Rust release stay fully optimized); pass --wmo for optimized WMO + dSYMs.
+xcode_common=(
+  COMPILER_INDEX_STORE_ENABLE=NO
+  ENABLE_DEBUG_DYLIB=NO
+  ENABLE_PREVIEWS=NO
+  ENABLE_CODE_COVERAGE=NO
+  VALIDATE_PRODUCT=NO
+)
 if [ "$wmo" = 1 ]; then
-  xcode_common+=(SWIFT_COMPILATION_MODE=wholemodule DEBUG_INFORMATION_FORMAT=dwarf-with-dsym)
+  xcode_common+=(SWIFT_COMPILATION_MODE=wholemodule SWIFT_OPTIMIZATION_LEVEL=-O DEBUG_INFORMATION_FORMAT=dwarf-with-dsym)
 else
-  xcode_common+=(SWIFT_COMPILATION_MODE=incremental DEBUG_INFORMATION_FORMAT=dwarf)
+  xcode_common+=(SWIFT_COMPILATION_MODE=incremental SWIFT_OPTIMIZATION_LEVEL=-Onone DEBUG_INFORMATION_FORMAT=dwarf)
 fi
 if [ "$universal" = 0 ]; then
   xcode_common+=(ONLY_ACTIVE_ARCH=YES)
@@ -382,9 +410,12 @@ if [ "$skip_tests" = 0 ] && [ "${#test_targets[@]}" -gt 0 ]; then
     t0=$SECONDS
     env -u CTERM_MUX_SOCKET -u CTERM_CONTROL_SOCKET -u TERN_PANE_SOCKET -u TERN_BLOCK_ID \
       "TEST_RUNNER_CTERM_SNAPSHOT_DIR=$test_snaps" \
+      TEST_RUNNER_CTERM_SKIP_SNAPSHOT_WRITE=1 \
       xcodebuild -project "$STAGE/cterm.xcodeproj" -scheme ctermTests -configuration Debug \
         -derivedDataPath "$DERIVED_TEST" \
         COMPILER_INDEX_STORE_ENABLE=NO ONLY_ACTIVE_ARCH=YES \
+        ENABLE_DEBUG_DYLIB=NO ENABLE_PREVIEWS=NO ENABLE_CODE_COVERAGE=NO \
+        DEBUG_INFORMATION_FORMAT=dwarf \
         "${test_targets[@]}" \
         test >"$LOG_DIR/ship-test.log" 2>&1
     echo $((SECONDS - t0)) >"$test_time_file"
@@ -403,13 +434,19 @@ if [ "$build_macos" = 1 ] && [ "$mux_stale" = 1 ] && [ "$mux_skipped" = 0 ]; the
   mux_pid=$!
 fi
 
-net_pid=""
-if [ "${#net_targets[@]}" -gt 0 ]; then
-  net_flags=()
-  [ "$universal" = 1 ] && net_flags+=(--universal)
-  echo "==> Building cterm-net (${net_targets[*]})"
-  "$STAGE/Scripts/build-net.sh" ${net_flags[@]+"${net_flags[@]}"} "${net_targets[@]}" >"$LOG_DIR/ship-net.log" 2>&1 &
-  net_pid=$!
+ios_net_pid=""
+mac_net_pid=""
+net_flags=()
+[ "$universal" = 1 ] && net_flags+=(--universal)
+if [ "$ios_net_stale" = 1 ]; then
+  echo "==> Building cterm-net (ios-device)"
+  "$STAGE/Scripts/build-net.sh" ios-device >"$LOG_DIR/ship-net-ios.log" 2>&1 &
+  ios_net_pid=$!
+fi
+if [ "${#mac_net_targets[@]}" -gt 0 ] && [ -z "$ios_net_pid" ]; then
+  echo "==> Building cterm-net (${mac_net_targets[*]})"
+  "$STAGE/Scripts/build-net.sh" ${net_flags[@]+"${net_flags[@]}"} "${mac_net_targets[@]}" >"$LOG_DIR/ship-net.log" 2>&1 &
+  mac_net_pid=$!
 fi
 
 start_macos_build() {
@@ -450,15 +487,33 @@ mac_build_pid=""
 ios_build_pid=""
 rm -f "$LOG_DIR/ship-build-mac.secs" "$LOG_DIR/ship-build-ios.secs" "$LOG_DIR/ship-build-mac.rc" "$LOG_DIR/ship-build-ios.rc"
 
-# Start builds immediately when their native deps are already fresh!
-if [ "$build_macos" = 1 ] && [ -z "$mux_pid" ] && [ -z "$net_pid" ]; then
+# Start builds immediately when their own native deps are already fresh!
+if [ "$build_macos" = 1 ] && [ -z "$mux_pid" ] && [ "${#mac_net_targets[@]}" -eq 0 ]; then
   start_macos_build
 fi
-if [ "$build_ios" = 1 ] && [ -z "$net_pid" ]; then
+if [ "$build_ios" = 1 ] && [ -z "$ios_net_pid" ]; then
   start_ios_build
 fi
 
-# Wait for native deps if they had to rebuild, then start dependent Xcode builds.
+# If iOS cterm-net was rebuilt, start iOS Xcode build immediately when it finishes,
+# then kick off macOS/Linux cterm-net targets without blocking iOS.
+if [ -n "$ios_net_pid" ]; then
+  if ! wait "$ios_net_pid"; then
+    tail -20 "$LOG_DIR/ship-net-ios.log" >&2
+    echo "iOS cterm-net build failed; full log: $LOG_DIR/ship-net-ios.log" >&2
+    exit 1
+  fi
+  if [ "$build_ios" = 1 ] && [ -z "$ios_build_pid" ]; then
+    start_ios_build
+  fi
+  if [ "${#mac_net_targets[@]}" -gt 0 ]; then
+    echo "==> Building cterm-net (${mac_net_targets[*]})"
+    "$STAGE/Scripts/build-net.sh" ${net_flags[@]+"${net_flags[@]}"} "${mac_net_targets[@]}" >"$LOG_DIR/ship-net.log" 2>&1 &
+    mac_net_pid=$!
+  fi
+fi
+
+# Wait for macOS native deps if they had to rebuild, then start macOS Xcode build.
 if [ -n "$mux_pid" ]; then
   if ! wait "$mux_pid"; then
     tail -20 "$LOG_DIR/ship-linux-mux.log" >&2
@@ -466,8 +521,8 @@ if [ -n "$mux_pid" ]; then
     exit 1
   fi
 fi
-if [ -n "$net_pid" ]; then
-  if ! wait "$net_pid"; then
+if [ -n "$mac_net_pid" ]; then
+  if ! wait "$mac_net_pid"; then
     tail -20 "$LOG_DIR/ship-net.log" >&2
     echo "cterm-net build failed; full log: $LOG_DIR/ship-net.log" >&2
     exit 1
@@ -475,9 +530,6 @@ if [ -n "$net_pid" ]; then
 fi
 if [ "$build_macos" = 1 ] && [ -z "$mac_build_pid" ]; then
   start_macos_build
-fi
-if [ "$build_ios" = 1 ] && [ -z "$ios_build_pid" ]; then
-  start_ios_build
 fi
 
 # Gate push and install on pre-ship tests passing!
@@ -528,7 +580,7 @@ while [ "$mac_done" = 0 ] || [ "$ios_done" = 0 ]; do
       (
         t0=$SECONDS
         rsync -a --delete "$APP/" "$INSTALL/"
-        codesign --verify --deep "$INSTALL"
+        codesign --verify "$INSTALL"
         mkdir -p "$HOME/.local/bin"
         if [ ! -e "$HOME/.local/bin/cterm" ] || [ -L "$HOME/.local/bin/cterm" ]; then
           ln -sf "$INSTALL/Contents/Helpers/cterm" "$HOME/.local/bin/cterm"

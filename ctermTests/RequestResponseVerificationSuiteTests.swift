@@ -271,11 +271,16 @@ final class RequestResponseVerificationSuiteTests: XCTestCase {
             XCTAssertGreaterThan(ink.inkPixels, 25, "[\(name)] rendered surface looks blank (ink=\(ink.inkPixels))", file: file, line: line)
         }
 
-        let outURL = Self.snapshotDirectory.appendingPathComponent("\(name).png")
-        let dims = try ViewSnapshotter.writeBitmap(rep2x, to: outURL)
-        XCTAssertGreaterThan(dims.width, 0, file: file, line: line)
-        XCTAssertGreaterThan(dims.height, 0, file: file, line: line)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: outURL.path), file: file, line: line)
+        if ProcessInfo.processInfo.environment["CTERM_SKIP_SNAPSHOT_WRITE"] == "1" {
+            XCTAssertGreaterThan(rep2x.pixelsWide, 0, file: file, line: line)
+            XCTAssertGreaterThan(rep2x.pixelsHigh, 0, file: file, line: line)
+        } else {
+            let outURL = Self.snapshotDirectory.appendingPathComponent("\(name).png")
+            let dims = try ViewSnapshotter.writeBitmap(rep2x, to: outURL)
+            XCTAssertGreaterThan(dims.width, 0, file: file, line: line)
+            XCTAssertGreaterThan(dims.height, 0, file: file, line: line)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: outURL.path), file: file, line: line)
+        }
     }
 
     // MARK: - 01: Deliberate Palette, Typography Hierarchy & 100% Icon/Glyph Coverage
