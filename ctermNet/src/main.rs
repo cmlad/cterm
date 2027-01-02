@@ -27,6 +27,7 @@ const USAGE: &str = "usage: cterm-net [--state-dir DIR] <command>
   serve [--mux PATH] [--port P]    accept swarm members (runs `cterm-mux proxy` per connection; default UDP 40002..40016)
   dial [--addr IP:PORT]... <id>    connect stdin/stdout to a swarm host's mux
   peer-info <id>                   query a swarm host's OS, arch, and cterm-{net,mux} versions
+  peer-info-batch <id>...          query multiple swarm hosts over one shared endpoint (NDJSON)
   peer-install <id> <mux|net> <path>
                                    atomically install a Linux binary on a swarm host (admin only)
   peer-restart <id> <mux|net>      restart cterm-mux or cterm-net on a swarm host (admin only)
@@ -187,6 +188,16 @@ async fn run() -> Result<ExitCode> {
                     })
                 }
             });
+        }
+        "peer-info-batch" => {
+            if args.positional.len() < 2 {
+                bail!("missing host id\n{USAGE}");
+            }
+            let hosts = args.positional[1..]
+                .iter()
+                .map(|raw| raw.parse().context("host id"))
+                .collect::<Result<Vec<EndpointId>>>()?;
+            admin::peer_info_batch(args.state()?, &hosts, Duration::from_secs(15)).await?;
         }
         "peer-install" => {
             let host: EndpointId = args.pos(1, "host id")?.parse().context("host id")?;

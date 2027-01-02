@@ -2943,6 +2943,27 @@ final class ControlServerTests: XCTestCase {
           sleep 60
           exit 0
         fi
+        if [ "$1" = "peer-info-batch" ]; then
+          shift
+          [ "$1" = "--" ] && shift
+          for id in "$@"; do
+            case "$id" in
+              \(currentBoxID))
+                printf '{"id":"%s","info":{"os":"linux","arch":"x86_64","net_version":"\(currentVer)","mux_version":null,"can_upgrade":true}}\\n' "$id"
+                ;;
+              \(outdatedBoxID))
+                printf '{"id":"%s","info":{"os":"linux","arch":"x86_64","net_version":"\(oldVer)","mux_version":null,"can_upgrade":true}}\\n' "$id"
+                ;;
+              \(legacyBoxID))
+                printf '{"id":"%s","error":"peer does not support any known protocol (ALPN)"}\\n' "$id"
+                ;;
+              \(offlineBoxID))
+                printf '{"id":"%s","error":"timed out dialing peer"}\\n' "$id"
+                ;;
+            esac
+          done
+          exit 0
+        fi
         if [ "$1" = "peer-info" ]; then
           case "$2" in
             \(currentBoxID))
@@ -3109,6 +3130,30 @@ final class ControlServerTests: XCTestCase {
           cat "$STATE/status.json"
           printf '\\n'
           sleep 60
+          exit 0
+        fi
+        if [ "$1" = "peer-info-batch" ]; then
+          shift
+          [ "$1" = "--" ] && shift
+          for id in "$@"; do
+            case "$id" in
+              \(currentBoxID))
+                printf '{"id":"%s","info":{"os":"linux","arch":"x86_64","net_version":"\(currentNetVer)","mux_version":"\(currentMuxVer)","can_upgrade":true}}\\n' "$id"
+                ;;
+              \(muxBehindBoxID))
+                printf '{"id":"%s","info":{"os":"linux","arch":"x86_64","net_version":"\(currentNetVer)","mux_version":"\(oldMuxVer)","can_upgrade":true}}\\n' "$id"
+                ;;
+              \(bothBehindBoxID))
+                printf '{"id":"%s","info":{"os":"linux","arch":"x86_64","net_version":"\(oldNetVer)","mux_version":"\(oldMuxVer)","can_upgrade":true}}\\n' "$id"
+                ;;
+              \(macBehindID))
+                printf '{"id":"%s","info":{"os":"macos","arch":"arm64","net_version":"\(oldNetVer)","mux_version":"\(oldMuxVer)","can_upgrade":false}}\\n' "$id"
+                ;;
+              \(offlineBoxID))
+                printf '{"id":"%s","error":"timed out dialing peer"}\\n' "$id"
+                ;;
+            esac
+          done
           exit 0
         fi
         if [ "$1" = "peer-info" ]; then

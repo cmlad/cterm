@@ -124,7 +124,7 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
     private var outdatedMuxVersions: [String: String] = [:]
     private var probedMemberIDs: Set<String> = []
     private var versionProbeGeneration: UInt64 = 0
-    private var versionProbeTask: Task<Void, Never>?
+    private var versionProbeTasks: [UUID: Task<Void, Never>] = [:]
     private var relayUpdated = false
 
     private init() {
@@ -440,7 +440,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         probedMemberIDs.formIntersection(hostingSet)
 
         if forceAll {
-            versionProbeTask?.cancel()
+            for task in versionProbeTasks.values { task.cancel() }
+            versionProbeTasks.removeAll()
             versionProbeGeneration &+= 1
             probedMemberIDs.removeAll()
         }
@@ -457,13 +458,13 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         guard !toProbe.isEmpty else { return }
 
         let gen = versionProbeGeneration
+        let token = UUID()
         let task = Task<Void, Never> { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.versionProbeTasks.removeValue(forKey: token) }
             await self.runMemberUpdateProbes(toProbe, generation: gen)
         }
-        if forceAll {
-            versionProbeTask = task
-        }
+        versionProbeTasks[token] = task
     }
 
     private func probeMemberUpdatesAsync(forceAll: Bool) async {
@@ -476,40 +477,38 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         let access = self.access
         let bundled = await access.ensureBundledNetVersion(forceRefresh: true)
         guard self.versionProbeGeneration == gen, !Task.isCancelled else { return }
-        await withTaskGroup(of: (String, Bool, String?).self) { group in
-            for target in toProbe {
-                group.addTask {
-                    do {
-                        let info = try await access.fetchPeerInfo(peerID: target.id)
-                        let netNeedsUpdate = target.isLinux
-                            && info.can_upgrade
-                            && (bundled.map { !$0.isEmpty && MuxPeerAdmin.isNetBuildOutdated(info.net_version, comparedTo: $0) } ?? false)
-                        let outdatedMux: String? = if let muxVer = info.mux_version, MuxProtocolVersion.isBuildOutdated(muxVer) {
-                            muxVer
-                        } else {
-                            nil
-                        }
-                        return (target.id, netNeedsUpdate, outdatedMux)
-                    } catch {
-                        return (target.id, target.isLinux && RemoteAccess.isAdminUnsupportedError(error), nil)
-                    }
-                }
-            }
-            for await (id, netNeedsUpdate, outdatedMux) in group {
-                guard self.versionProbeGeneration == gen, !Task.isCancelled else { return }
-                var changed = false
-                if netNeedsUpdate {
-                    changed = self.outdatedMemberIDs.insert(id).inserted || changed
+        let isLinuxByID = Dictionary(uniqueKeysWithValues: toProbe.map { ($0.id, $0.isLinux) })
+        await access.fetchPeerInfoBatch(peerIDs: toProbe.map(\.id)) { [weak self] id, result in
+            guard let self, self.versionProbeGeneration == gen, !Task.isCancelled else { return }
+            let isLinux = isLinuxByID[id] ?? false
+            let netNeedsUpdate: Bool
+            let outdatedMux: String?
+            switch result {
+            case let .success(info):
+                netNeedsUpdate = isLinux
+                    && info.can_upgrade
+                    && (bundled.map { !$0.isEmpty && MuxPeerAdmin.isNetBuildOutdated(info.net_version, comparedTo: $0) } ?? false)
+                outdatedMux = if let muxVer = info.mux_version, MuxProtocolVersion.isBuildOutdated(muxVer) {
+                    muxVer
                 } else {
-                    changed = (self.outdatedMemberIDs.remove(id) != nil) || changed
+                    nil
                 }
-                if self.outdatedMuxVersions[id] != outdatedMux {
-                    self.outdatedMuxVersions[id] = outdatedMux
-                    changed = true
-                }
-                if changed {
-                    self.refreshMembersOnly(probeNewMembers: false)
-                }
+            case let .failure(error):
+                netNeedsUpdate = isLinux && RemoteAccess.isAdminUnsupportedError(error)
+                outdatedMux = nil
+            }
+            var changed = false
+            if netNeedsUpdate {
+                changed = self.outdatedMemberIDs.insert(id).inserted || changed
+            } else {
+                changed = (self.outdatedMemberIDs.remove(id) != nil) || changed
+            }
+            if self.outdatedMuxVersions[id] != outdatedMux {
+                self.outdatedMuxVersions[id] = outdatedMux
+                changed = true
+            }
+            if changed {
+                self.refreshMembersOnly(probeNewMembers: false)
             }
         }
     }
@@ -1196,8 +1195,8 @@ final class RemoteAccessWindowController: NSWindowController, NSWindowDelegate {
         isWindowOpen = false
         offerGeneration &+= 1
         versionProbeGeneration &+= 1
-        versionProbeTask?.cancel()
-        versionProbeTask = nil
+        for task in versionProbeTasks.values { task.cancel() }
+        versionProbeTasks.removeAll()
         pairingTask?.cancel()
         pairingTask = nil
         let closingSecret = pairingCode.flatMap(Self.parseSecret)

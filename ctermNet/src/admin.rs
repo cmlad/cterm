@@ -10,18 +10,22 @@ use std::{
     time::Duration,
 };
 
+use std::io::Write;
+
 use anyhow::{Context, Result, anyhow, bail};
-use iroh::{EndpointId, endpoint::{Connection, RecvStream, SendStream}};
+use iroh::{Endpoint, EndpointId, endpoint::{Connection, RecvStream, SendStream}};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
+    sync::OnceCell,
+    task::JoinSet,
 };
 
 use crate::{
     control::{ControlClient, LeaseConfig},
     dial::{self, DialError},
-    endpoint::ADMIN_ALPN,
+    endpoint::{self, ADMIN_ALPN, Relay},
     serve::{CLOSE_NOT_AUTHORIZED, SessionGate},
     state::StateDir,
     swarm::load_state_swarm,
@@ -451,40 +455,31 @@ async fn send_admin_request(
     req: &AdminRequest,
     payload_file: Option<&Path>,
     timeout: Duration,
+    fallback_endpoint: Option<&OnceCell<Endpoint>>,
 ) -> Result<AdminResponse, DialError> {
     let mut header = serde_json::to_vec(req)
         .map_err(|err| DialError::Unreachable(format!("encoding admin request: {err}")))?;
     header.push(b'\n');
 
-    let response_bytes =
-        if let Some(res) = dial::exchange_via_proxy(&state, host, ADMIN_ALPN, timeout, &header, payload_file).await {
-            res?
-        } else {
-            let stream = dial::connect_alpn(state, host, timeout, ADMIN_ALPN).await?;
-            let dial::MuxStream { endpoint, conn, mut send, mut recv, _lease, .. } = stream;
-            send.write_all(&header)
-                .await
-                .map_err(|err| DialError::Unreachable(format!("writing admin request: {err}")))?;
-            if let Some(path) = payload_file {
-                let mut file = tokio::fs::File::open(path).await.map_err(|err| {
-                    DialError::Unreachable(format!("opening {}: {err}", path.display()))
-                })?;
-                tokio::io::copy(&mut file, &mut send)
+    let response_bytes = if let Some(res) =
+        dial::exchange_via_proxy(&state, host, ADMIN_ALPN, timeout, &header, payload_file).await
+    {
+        res?
+    } else if let Some(cell) = fallback_endpoint {
+        let ep = cell
+            .get_or_try_init(|| async {
+                endpoint::bind(&state, &[], Relay::Configured)
                     .await
-                    .map_err(|err| DialError::Unreachable(format!("streaming binary: {err}")))?;
-            }
-            send.finish()
-                .map_err(|err| DialError::Unreachable(format!("finishing admin request: {err}")))?;
-
-            let resp = tokio::time::timeout(timeout, recv.read_to_end(1024 * 1024))
-                .await
-                .map_err(|_| DialError::Unreachable("timed out waiting for admin response".into()))?
-                .map_err(|err| DialError::Unreachable(format!("reading admin response: {err}")))?;
-            conn.close(0u32.into(), b"");
-            endpoint.close().await;
-            drop(_lease);
-            resp
-        };
+                    .map_err(DialError::from)
+            })
+            .await?
+            .clone();
+        let stream = dial::connect_alpn_on_endpoint(ep, state, host, timeout, ADMIN_ALPN).await?;
+        exchange_on_stream(stream, &header, payload_file, timeout, false).await?
+    } else {
+        let stream = dial::connect_alpn(state, host, timeout, ADMIN_ALPN).await?;
+        exchange_on_stream(stream, &header, payload_file, timeout, true).await?
+    };
 
     serde_json::from_slice::<AdminResponse>(&response_bytes).map_err(|err| {
         DialError::Unreachable(format!(
@@ -494,12 +489,47 @@ async fn send_admin_request(
     })
 }
 
-pub async fn peer_info(
+async fn exchange_on_stream(
+    stream: dial::MuxStream,
+    header: &[u8],
+    payload_file: Option<&Path>,
+    timeout: Duration,
+    close_endpoint: bool,
+) -> Result<Vec<u8>, DialError> {
+    let dial::MuxStream { endpoint, conn, mut send, mut recv, _lease, .. } = stream;
+    send.write_all(header)
+        .await
+        .map_err(|err| DialError::Unreachable(format!("writing admin request: {err}")))?;
+    if let Some(path) = payload_file {
+        let mut file = tokio::fs::File::open(path).await.map_err(|err| {
+            DialError::Unreachable(format!("opening {}: {err}", path.display()))
+        })?;
+        tokio::io::copy(&mut file, &mut send)
+            .await
+            .map_err(|err| DialError::Unreachable(format!("streaming binary: {err}")))?;
+    }
+    send.finish()
+        .map_err(|err| DialError::Unreachable(format!("finishing admin request: {err}")))?;
+
+    let resp = tokio::time::timeout(timeout, recv.read_to_end(1024 * 1024))
+        .await
+        .map_err(|_| DialError::Unreachable("timed out waiting for admin response".into()))?
+        .map_err(|err| DialError::Unreachable(format!("reading admin response: {err}")))?;
+    conn.close(0u32.into(), b"");
+    if close_endpoint {
+        endpoint.close().await;
+    }
+    drop(_lease);
+    Ok(resp)
+}
+
+async fn peer_info_impl(
     state: Arc<StateDir>,
     host: EndpointId,
     timeout: Duration,
+    fallback_endpoint: Option<&OnceCell<Endpoint>>,
 ) -> Result<AdminInfo, DialError> {
-    let resp = send_admin_request(state, host, &AdminRequest::Info, None, timeout).await?;
+    let resp = send_admin_request(state, host, &AdminRequest::Info, None, timeout, fallback_endpoint).await?;
     if !resp.ok {
         return Err(DialError::Unreachable(
             resp.error.unwrap_or_else(|| "remote info failed".into()),
@@ -507,6 +537,70 @@ pub async fn peer_info(
     }
     resp.info
         .ok_or_else(|| DialError::Unreachable("remote info response missing info payload".into()))
+}
+
+pub async fn peer_info(
+    state: Arc<StateDir>,
+    host: EndpointId,
+    timeout: Duration,
+) -> Result<AdminInfo, DialError> {
+    peer_info_impl(state, host, timeout, None).await
+}
+
+#[derive(Serialize)]
+struct PeerInfoBatchItem {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    info: Option<AdminInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Probes multiple peers concurrently without opening competing relay connections for this
+/// machine's `EndpointId`: uses the local `cterm-net serve` dial proxy when available, or
+/// binds a single shared `Endpoint` across all probes. Streams one NDJSON line per peer.
+pub async fn peer_info_batch(
+    state: Arc<StateDir>,
+    hosts: &[EndpointId],
+    timeout: Duration,
+) -> Result<()> {
+    if hosts.is_empty() {
+        return Ok(());
+    }
+    let fallback_endpoint = Arc::new(OnceCell::new());
+
+    let mut set = JoinSet::new();
+    for &host in hosts {
+        let state = state.clone();
+        let fallback = fallback_endpoint.clone();
+        set.spawn(async move {
+            let res = peer_info_impl(state, host, timeout, Some(fallback.as_ref())).await;
+            (host, res)
+        });
+    }
+
+    while let Some(joined) = set.join_next().await {
+        let (host, res) = joined.context("peer-info-batch task panicked")?;
+        let item = match res {
+            Ok(info) => PeerInfoBatchItem {
+                id: host.to_string(),
+                info: Some(info),
+                error: None,
+            },
+            Err(err) => PeerInfoBatchItem {
+                id: host.to_string(),
+                info: None,
+                error: Some(err.to_string()),
+            },
+        };
+        println!("{}", serde_json::to_string(&item)?);
+        let _ = std::io::stdout().flush();
+    }
+
+    if let Some(ep) = fallback_endpoint.get() {
+        ep.close().await;
+    }
+    Ok(())
 }
 
 pub async fn peer_install(
@@ -536,7 +630,7 @@ pub async fn peer_install(
     let digest = hasher.finalize().to_hex().to_string();
 
     let req = AdminRequest::Install { target, size, blake3: digest };
-    let resp = send_admin_request(state, host, &req, Some(local_path), timeout).await?;
+    let resp = send_admin_request(state, host, &req, Some(local_path), timeout, None).await?;
     if !resp.ok {
         return Err(DialError::Unreachable(
             resp.error.unwrap_or_else(|| "remote install failed".into()),
@@ -552,7 +646,7 @@ pub async fn peer_restart(
     timeout: Duration,
 ) -> Result<(), DialError> {
     let req = AdminRequest::Restart { target };
-    let resp = send_admin_request(state, host, &req, None, timeout).await?;
+    let resp = send_admin_request(state, host, &req, None, timeout, None).await?;
     if !resp.ok {
         return Err(DialError::Unreachable(
             resp.error.unwrap_or_else(|| "remote restart failed".into()),

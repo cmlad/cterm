@@ -1062,6 +1062,235 @@ final class RemoteAccess {
         )
     }
 
+    private nonisolated struct PeerInfoBatchItem: Decodable, Sendable {
+        let id: String
+        let info: RemotePeerInfo?
+        let error: String?
+    }
+
+    private nonisolated final class BatchProcessGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private let process: Process
+        private var cancelled = false
+        private var started = false
+        private var finished = false
+
+        init(_ process: Process) {
+            self.process = process
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func start() throws -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled { return false }
+            try process.run()
+            started = true
+            return true
+        }
+
+        func markFinished() {
+            lock.lock()
+            finished = true
+            lock.unlock()
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let shouldTerminate = started && !finished
+            lock.unlock()
+            if shouldTerminate {
+                process.terminate()
+            }
+        }
+    }
+
+    /// Probes multiple peers via a single `cterm-net peer-info-batch` invocation (which reuses the
+    /// local `serve` dial proxy or binds one shared iroh endpoint, avoiding relay eviction when
+    /// probing several hosts concurrently). Streams each result to `onResult` as soon as it arrives
+    /// and retries transient non-ALPN failures once in a single follow-up batch.
+    func fetchPeerInfoBatch(
+        peerIDs: [String],
+        onResult: @escaping @MainActor (String, Result<RemotePeerInfo, Error>) -> Void
+    ) async {
+        guard !peerIDs.isEmpty else { return }
+        var validIDs: [String] = []
+        validIDs.reserveCapacity(peerIDs.count)
+        for id in peerIDs {
+            do {
+                try Self.requireNodeID(id)
+                validIDs.append(id)
+            } catch {
+                guard !Task.isCancelled else { return }
+                onResult(id, .failure(error))
+            }
+        }
+        guard !validIDs.isEmpty, !Task.isCancelled else { return }
+
+        if validIDs.count == 1 {
+            let id = validIDs[0]
+            do {
+                let info = try await fetchPeerInfoWithRetry(peerID: id)
+                guard !Task.isCancelled else { return }
+                onResult(id, .success(info))
+            } catch {
+                guard !Task.isCancelled else { return }
+                onResult(id, .failure(error))
+            }
+            return
+        }
+
+        let retryIDs = await runPeerInfoBatchOnce(
+            peerIDs: validIDs,
+            emitFailureImmediately: false,
+            onResult: onResult
+        )
+        guard !retryIDs.isEmpty, !Task.isCancelled else { return }
+        try? await Task.sleep(for: .seconds(1))
+        guard !Task.isCancelled else { return }
+        _ = await runPeerInfoBatchOnce(
+            peerIDs: retryIDs,
+            emitFailureImmediately: true,
+            onResult: onResult
+        )
+    }
+
+    private nonisolated struct BatchRunOutcome: Sendable {
+        let retryIDs: [String]
+        let unseenIDs: [String]
+        let fallbackError: Error?
+        let deliveryTasks: [Task<Void, Never>]
+    }
+
+    private nonisolated static func runPeerInfoBatchBlocking(
+        process: Process,
+        out: Pipe,
+        err: Pipe,
+        gate: BatchProcessGate,
+        peerIDs: [String],
+        emitFailureImmediately: Bool,
+        onResult: @escaping @MainActor (String, Result<RemotePeerInfo, Error>) -> Void
+    ) -> BatchRunOutcome {
+        do {
+            guard try gate.start() else {
+                return BatchRunOutcome(retryIDs: [], unseenIDs: [], fallbackError: nil, deliveryTasks: [])
+            }
+        } catch {
+            if gate.isCancelled {
+                return BatchRunOutcome(retryIDs: [], unseenIDs: [], fallbackError: nil, deliveryTasks: [])
+            }
+            return BatchRunOutcome(
+                retryIDs: emitFailureImmediately ? [] : peerIDs,
+                unseenIDs: emitFailureImmediately ? peerIDs : [],
+                fallbackError: emitFailureImmediately ? error : nil,
+                deliveryTasks: []
+            )
+        }
+
+        let errData = LockedBytes()
+        let errDrained = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            errData.set(err.fileHandleForReading.readDataToEndOfFile())
+            errDrained.signal()
+        }
+
+        var deliveryTasks: [Task<Void, Never>] = []
+        var seen = Set<String>()
+        var retry: [String] = []
+        readLinesUnbuffered(from: out.fileHandleForReading) { line in
+            guard !gate.isCancelled,
+                  let data = line.data(using: .utf8),
+                  let item = try? JSONDecoder().decode(PeerInfoBatchItem.self, from: data) else {
+                return
+            }
+            seen.insert(item.id)
+            if let info = item.info {
+                deliveryTasks.append(Task { @MainActor in
+                    guard !gate.isCancelled else { return }
+                    onResult(item.id, .success(info))
+                })
+            } else {
+                let error = RemoteAccessError(item.error ?? "peer-info failed")
+                if emitFailureImmediately || isAdminUnsupportedError(error) {
+                    deliveryTasks.append(Task { @MainActor in
+                        guard !gate.isCancelled else { return }
+                        onResult(item.id, .failure(error))
+                    })
+                } else {
+                    retry.append(item.id)
+                }
+            }
+        }
+        process.waitUntilExit()
+        gate.markFinished()
+        errDrained.wait()
+
+        if gate.isCancelled {
+            return BatchRunOutcome(retryIDs: [], unseenIDs: [], fallbackError: nil, deliveryTasks: deliveryTasks)
+        }
+        let unseen = peerIDs.filter { !seen.contains($0) }
+        let fallbackError: Error? = unseen.isEmpty
+            ? nil
+            : RemoteAccessError(netMessage(errData.get(), status: process.terminationStatus))
+        if !emitFailureImmediately {
+            retry.append(contentsOf: unseen)
+        }
+        return BatchRunOutcome(
+            retryIDs: retry,
+            unseenIDs: emitFailureImmediately ? unseen : [],
+            fallbackError: emitFailureImmediately ? fallbackError : nil,
+            deliveryTasks: deliveryTasks
+        )
+    }
+
+    private func runPeerInfoBatchOnce(
+        peerIDs: [String],
+        emitFailureImmediately: Bool,
+        onResult: @escaping @MainActor (String, Result<RemotePeerInfo, Error>) -> Void
+    ) async -> [String] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: MuxPeerTransport.executablePath())
+        process.arguments = ["--state-dir", MuxPeerTransport.stateDirectory, "peer-info-batch", "--"] + peerIDs
+        let out = Pipe()
+        let err = Pipe()
+        process.standardOutput = out
+        process.standardError = err
+        process.standardInput = FileHandle.nullDevice
+        let gate = BatchProcessGate(process)
+
+        let outcome = await withTaskCancellationHandler {
+            await Task.detached {
+                Self.runPeerInfoBatchBlocking(
+                    process: process,
+                    out: out,
+                    err: err,
+                    gate: gate,
+                    peerIDs: peerIDs,
+                    emitFailureImmediately: emitFailureImmediately,
+                    onResult: onResult
+                )
+            }.value
+        } onCancel: {
+            gate.cancel()
+        }
+
+        for task in outcome.deliveryTasks {
+            await task.value
+        }
+        if !gate.isCancelled, let error = outcome.fallbackError {
+            for id in outcome.unseenIDs {
+                onResult(id, .failure(error))
+            }
+        }
+        return gate.isCancelled ? [] : outcome.retryIDs
+    }
+
     nonisolated static func isAdminUnsupportedError(_ error: Error) -> Bool {
         MuxPeerAdmin.isAdminUnsupportedError(error)
     }

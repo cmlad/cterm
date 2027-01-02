@@ -127,6 +127,28 @@ pub async fn connect_alpn(
     connect_with_endpoint(DialEndpoint::BindFresh, state, host, &[], timeout, LeaseConfig::default(), None, alpn).await
 }
 
+/// Connects to `host` on an explicit ALPN reusing an existing `Endpoint` so concurrent
+/// admin probes share one relay connection for this `EndpointId`.
+pub async fn connect_alpn_on_endpoint(
+    endpoint: Endpoint,
+    state: Arc<StateDir>,
+    host: EndpointId,
+    timeout: Duration,
+    alpn: &'static [u8],
+) -> Result<MuxStream, DialError> {
+    connect_with_endpoint(
+        DialEndpoint::Borrowed(endpoint),
+        state,
+        host,
+        &[],
+        timeout,
+        LeaseConfig::default(),
+        None,
+        alpn,
+    )
+    .await
+}
+
 /// Connects to `host` reusing an existing `Endpoint` (e.g. `cterm-net serve`'s endpoint) so
 /// outbound dials never open a second relay connection with the same `EndpointId`.
 pub async fn connect_on_endpoint(
@@ -872,8 +894,36 @@ pub async fn dial_stdio_via_proxy(
     Some(outcome)
 }
 
+/// Returns `true` when a local `cterm-net serve` reporting `serve_ready` understands
+/// `ProxyDialRequest.alpn` (every monotonic `cterm-net <major>.<build>` with `major >= 1`,
+/// or an exact match with `current_version`).
+pub(crate) fn proxy_supports_alpn(serve_ready: &str, current_version: &str) -> bool {
+    let ready = serve_ready.trim();
+    if ready.is_empty() {
+        return false;
+    }
+    if ready == current_version.trim() {
+        return true;
+    }
+    let Some(rest) = ready.strip_prefix("cterm-net ") else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let (Some(major), Some(build), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if major.is_empty()
+        || build.is_empty()
+        || !major.bytes().all(|b| b.is_ascii_digit())
+        || !build.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    major.parse::<u64>().ok().is_some_and(|m| m >= 1)
+}
+
 /// Runs a single request/response exchange on `alpn` through the local `cterm-net serve`
-/// dial proxy when it is running the same `cterm-net` build (so it understands `alpn`).
+/// dial proxy when it is running a build that understands `alpn`.
 /// Returns `None` when the local proxy is unavailable or older, so the caller can bind its
 /// own endpoint.
 pub(crate) async fn exchange_via_proxy(
@@ -888,7 +938,7 @@ pub(crate) async fn exchange_via_proxy(
         return Some(Err(err));
     }
     let ready = std::fs::read_to_string(state.path("serve-ready")).ok()?;
-    if ready.trim() != crate::build_version() {
+    if !proxy_supports_alpn(&ready, &crate::build_version()) {
         return None;
     }
     let sock_path = state.dial_proxy_socket_path();
@@ -963,8 +1013,17 @@ pub(crate) async fn exchange_via_proxy(
     }
 
     let mut response = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        match read_proxy_frame(&mut read_half).await {
+        let frame = match tokio::time::timeout_at(deadline, read_proxy_frame(&mut read_half)).await {
+            Ok(res) => res,
+            Err(_) => {
+                return Some(Err(DialError::Unreachable(
+                    "timed out waiting for admin response".into(),
+                )));
+            }
+        };
+        match frame {
             Ok(Some((PROXY_TAG_DATA, payload))) => {
                 if response.len() + payload.len() > 1024 * 1024 {
                     return Some(Err(DialError::Unreachable("admin response too large".into())));
@@ -988,5 +1047,24 @@ pub(crate) async fn exchange_via_proxy(
             }
             Ok(Some(_)) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_supports_alpn_accepts_older_monotonic_serve_builds() {
+        assert!(proxy_supports_alpn("cterm-net 1.1\n", "cterm-net 1.3"));
+        assert!(proxy_supports_alpn("cterm-net 1.3", "cterm-net 1.3"));
+        assert!(proxy_supports_alpn("cterm-net 2.0", "cterm-net 1.3"));
+        assert!(!proxy_supports_alpn("cterm-net 0.1.0 89ba97c9eda8", "cterm-net 1.3"));
+        assert!(proxy_supports_alpn(
+            "cterm-net 0.1.0 89ba97c9eda8",
+            "cterm-net 0.1.0 89ba97c9eda8"
+        ));
+        assert!(!proxy_supports_alpn("", "cterm-net 1.3"));
+        assert!(!proxy_supports_alpn("cterm-net 0.1", "cterm-net 1.3"));
     }
 }
