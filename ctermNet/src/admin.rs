@@ -156,7 +156,7 @@ pub(crate) async fn serve_admin(
             return Ok(());
         }
     };
-    if !gate.merge_and_admit_admin(verified, remote, sent_at, lease.ttl) {
+    if !gate.merge_and_admit(verified, remote, sent_at, lease.ttl) {
         eprintln!("cterm-net: refused admin RPC from {remote}: not an active swarm admin");
         conn.close(CLOSE_NOT_AUTHORIZED.into(), b"admin authorization required");
         return Ok(());

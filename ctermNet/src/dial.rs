@@ -159,22 +159,7 @@ async fn connect_with_endpoint(
             .max(Duration::from_millis(1))
     };
 
-    let local = load_state_swarm(&state)
-        .map_err(|err| DialError::Denied(format!("swarm state unavailable: {err:#}")))?
-        .ok_or_else(|| DialError::Denied("this machine is not enrolled in a swarm".into()))?;
-    let self_id = state
-        .node_key()
-        .map_err(|err| DialError::Denied(format!("node key unavailable: {err:#}")))?
-        .public();
-    if !local.is_member(&self_id) {
-        return Err(DialError::Denied("this device was removed from the swarm".into()));
-    }
-    if !local.is_member(&host) {
-        return Err(DialError::Denied(format!("host {host} is not an active swarm member")));
-    }
-    if host == self_id {
-        return Err(DialError::Unreachable("cannot dial this machine's own node id".into()));
-    }
+    let local = check_local_dial_allowed(&state, host)?;
     let client = ControlClient::from_swarm(&state, &local)
         .map_err(|err| DialError::Unreachable(format!("relay control init: {err:#}")))?;
     let relay = state
@@ -761,6 +746,34 @@ pub(crate) async fn serve_dial_proxy_stream(
     }
 }
 
+fn check_local_dial_allowed(
+    state: &StateDir,
+    host: EndpointId,
+) -> Result<crate::swarm::VerifiedSwarm, DialError> {
+    let local = load_state_swarm(state)
+        .map_err(|err| DialError::Denied(format!("swarm state unavailable: {err:#}")))?
+        .ok_or_else(|| DialError::Denied("this machine is not enrolled in a swarm".into()))?;
+    let self_id = state
+        .node_key()
+        .map_err(|err| DialError::Denied(format!("node key unavailable: {err:#}")))?
+        .public();
+    if !local.is_member(&self_id) {
+        return Err(DialError::Denied("this device was removed from the swarm".into()));
+    }
+    if !local.is_admin(&self_id) {
+        return Err(DialError::Denied(
+            "only admin devices can initiate mesh connections".into(),
+        ));
+    }
+    if !local.is_member(&host) {
+        return Err(DialError::Denied(format!("host {host} is not an active swarm member")));
+    }
+    if host == self_id {
+        return Err(DialError::Unreachable("cannot dial this machine's own node id".into()));
+    }
+    Ok(local)
+}
+
 /// Attempts to dial `host` through a locally running `cterm-net serve` daemon's Unix socket.
 /// Returns `None` if `serve` is not running (so caller can fall back to binding its own endpoint).
 pub async fn dial_stdio_via_proxy(
@@ -769,6 +782,9 @@ pub async fn dial_stdio_via_proxy(
     extra: &[SocketAddr],
     timeout: Duration,
 ) -> Option<Result<(), DialError>> {
+    if let Err(err) = check_local_dial_allowed(state, host) {
+        return Some(Err(err));
+    }
     let sock_path = state.dial_proxy_socket_path();
     let stream = match tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(&sock_path)).await {
         Ok(Ok(stream)) => stream,
@@ -868,6 +884,9 @@ pub(crate) async fn exchange_via_proxy(
     request_header: &[u8],
     payload_file: Option<&std::path::Path>,
 ) -> Option<Result<Vec<u8>, DialError>> {
+    if let Err(err) = check_local_dial_allowed(state, host) {
+        return Some(Err(err));
+    }
     let ready = std::fs::read_to_string(state.path("serve-ready")).ok()?;
     if ready.trim() != crate::build_version() {
         return None;

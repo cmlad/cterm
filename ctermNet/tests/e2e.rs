@@ -950,7 +950,7 @@ async fn swarm_relay_init_cleans_legacy_and_enforces_locks_and_fail_closed() {
             swarm::propose_add_member(
                 cur,
                 &key1,
-                MemberRecord { id: id(&peer), label: "peer".into(), role: Role::Member, serves: false, color: None },
+                MemberRecord { id: id(&peer), label: "peer".into(), role: Role::Admin, serves: false, color: None },
             )
         })
         .await
@@ -1859,4 +1859,99 @@ async fn stalled_shared_dial_recovers_on_first_attempt_and_preserves_active_sess
     let _ = a_to_c.kill().await;
     drop(a_in);
     let _ = tokio::time::timeout(Duration::from_secs(5), a_to_b.wait()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linux_member_cannot_dial_mac_or_other_linux() {
+    let world = World::new().await;
+    let mac = world.machine("mac", false);
+    let linux1 = world.machine("linux1", false);
+    let linux2 = world.machine("linux2", false);
+    world.init_swarm(
+        &mac,
+        "mac",
+        vec![
+            MemberRecord { id: id(&linux1), label: "linux1".into(), role: Role::Member, serves: true, color: None },
+            MemberRecord { id: id(&linux2), label: "linux2".into(), role: Role::Member, serves: true, color: None },
+        ],
+    );
+    let log_bytes = swarm::serialize_log(&swarm::load_state_swarm(&mac).unwrap().unwrap().entries).unwrap();
+    swarm::install_verified_log(&linux1, &log_bytes).unwrap();
+    swarm::install_verified_log(&linux2, &log_bytes).unwrap();
+
+    let linux2_marker = world.host(linux2.clone()).await;
+
+    // 1. Admin (Mac) can still dial Linux destination host.
+    let mut stream = dial::connect(mac.clone(), id(&linux2), &[], Duration::from_secs(10))
+        .await
+        .expect("admin Mac must be able to dial Linux destination");
+    stream.send.write_all(b"hello-linux\n").await.unwrap();
+    let mut buf = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(5), stream.recv.read_exact(&mut buf))
+        .await
+        .expect("echo timeout")
+        .unwrap();
+    assert_eq!(&buf, b"hello-linux\n");
+    assert!(linux2_marker.exists(), "Linux host should spawn mux proxy for admin Mac");
+    stream.conn.close(0u32.into(), b"");
+    stream.endpoint.close().await;
+    drop(stream);
+    let _ = std::fs::remove_file(&linux2_marker);
+
+    // Now bring Mac online as a serving host for the unauthorized-dial checks.
+    let mac_marker = world.host(mac.clone()).await;
+
+    // 2. Linux (Role::Member) is rejected client-side by dial::connect against both Mac and Linux2.
+    for target in [id(&mac), id(&linux2)] {
+        let err = dial::connect(linux1.clone(), target, &[], Duration::from_secs(10))
+            .await
+            .err()
+            .expect("Role::Member must be denied by dial::connect");
+        assert!(
+            matches!(&err, DialError::Denied(msg) if msg.contains("admin")),
+            "expected admin role denial, got {err:?}"
+        );
+    }
+
+    // 3. Even if a compromised Linux host bypasses dial.rs and connects directly via raw iroh
+    //    using its node.key, serve_mux on both Mac and Linux2 must reject it with
+    //    CLOSE_NOT_AUTHORIZED and never spawn mux.
+    let raw_ep = endpoint::bind(&linux1, &[], Relay::Configured).await.unwrap();
+    for (name, target_id, marker) in [
+        ("mac", id(&mac), &mac_marker),
+        ("linux2", id(&linux2), &linux2_marker),
+    ] {
+        let addr = EndpointAddr::new(target_id).with_relay_url(world.relay_url.clone());
+        let conn = tokio::time::timeout(Duration::from_secs(10), raw_ep.connect(addr, MUX_ALPN))
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"compromised\n").await.unwrap();
+        let _ = send.finish();
+        let mut out = [0u8; 32];
+        let res = tokio::time::timeout(Duration::from_secs(5), recv.read(&mut out))
+            .await
+            .expect("serve_mux must close unauthorized Role::Member stream promptly");
+        match res {
+            Ok(Some(n)) => panic!("{name} served {n} bytes to Role::Member"),
+            Ok(None) | Err(_) => {}
+        }
+        tokio::time::timeout(Duration::from_secs(5), conn.closed())
+            .await
+            .expect("serve_mux must close unauthorized connection promptly");
+        let closed = dial::closed_error(&conn);
+        assert!(
+            matches!(
+                &closed,
+                Some(DialError::Denied(msg)) if msg.contains("device not authorized")
+            ),
+            "{name} should reject Role::Member with CLOSE_NOT_AUTHORIZED, got {closed:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "{name} must not spawn cterm-mux proxy for Role::Member"
+        );
+    }
+    raw_ep.close().await;
 }

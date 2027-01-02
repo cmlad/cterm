@@ -25,7 +25,7 @@ use crate::{
     endpoint::{self, ADMIN_ALPN, MUX_ALPN, Relay},
     sleep::{DEFAULT_KEEP_AWAKE, SleepInhibitor, WakeMonitor},
     state::{StateDir, write_private},
-    swarm::{Role, VerifiedSwarm, load_state_swarm},
+    swarm::{VerifiedSwarm, load_state_swarm},
 };
 
 /// Application close code: the device is not authorized or was revoked.
@@ -68,33 +68,12 @@ impl SessionGate {
         ConnGuard { gate: self.clone(), id }
     }
 
-    fn merge_and_admit(
+    pub(crate) fn merge_and_admit(
         &self,
         verified: VerifiedSwarm,
         remote: EndpointId,
         sent_at: Instant,
         ttl: Duration,
-    ) -> bool {
-        self.merge_and_admit_with_role(verified, remote, sent_at, ttl, false)
-    }
-
-    pub(crate) fn merge_and_admit_admin(
-        &self,
-        verified: VerifiedSwarm,
-        remote: EndpointId,
-        sent_at: Instant,
-        ttl: Duration,
-    ) -> bool {
-        self.merge_and_admit_with_role(verified, remote, sent_at, ttl, true)
-    }
-
-    fn merge_and_admit_with_role(
-        &self,
-        verified: VerifiedSwarm,
-        remote: EndpointId,
-        sent_at: Instant,
-        ttl: Duration,
-        require_admin: bool,
     ) -> bool {
         let mut g = self.inner.lock().expect("session gate lock");
         let should_replace = match g.latest.as_ref() {
@@ -111,11 +90,7 @@ impl SessionGate {
             return false;
         };
         let self_serves = latest.members.get(&self.self_id).is_some_and(|m| m.serves);
-        let peer_allowed = if require_admin {
-            latest.members.get(&remote).is_some_and(|m| m.role == Role::Admin)
-        } else {
-            latest.is_member(&remote)
-        };
+        let peer_allowed = latest.is_admin(&remote);
         self_serves && peer_allowed && sent_at + ttl > Instant::now()
     }
 
@@ -136,7 +111,7 @@ impl SessionGate {
                     let list = g
                         .active
                         .values()
-                        .filter(|(peer, _)| !self_serves || !latest.is_member(peer))
+                        .filter(|(peer, _)| !self_serves || !latest.is_admin(peer))
                         .map(|(_, conn)| {
                             let reason: &'static [u8] = if !self_serves {
                                 b"host disabled serving"
@@ -742,7 +717,7 @@ async fn serve_mux(
         }
     };
     if !gate.merge_and_admit(verified, remote, sent_at, lease.ttl) {
-        eprintln!("cterm-net: refused {remote}: not active in committed swarm");
+        eprintln!("cterm-net: refused {remote}: not an active swarm admin");
         conn.close(CLOSE_NOT_AUTHORIZED.into(), b"device not authorized");
         return Ok(());
     }
@@ -838,5 +813,53 @@ mod tests {
             Instant::now(),
             Duration::from_secs(30)
         ));
+    }
+
+    #[test]
+    fn session_gate_denies_non_admin_member() {
+        let host_key = SecretKey::generate();
+        let admin_key = SecretKey::generate();
+        let linux_key = SecretKey::generate();
+        let relay = RelayInfo::from_der("https://127.0.0.1:40000".parse().unwrap(), &[1, 2, 3]);
+        let swarm = create_genesis(
+            &host_key,
+            "host",
+            true,
+            relay,
+            vec![
+                MemberRecord {
+                    id: admin_key.public(),
+                    label: "mac".into(),
+                    role: Role::Admin,
+                    serves: true,
+                    color: None,
+                },
+                MemberRecord {
+                    id: linux_key.public(),
+                    label: "linux".into(),
+                    role: Role::Member,
+                    serves: true,
+                    color: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        let gate = SessionGate::new(host_key.public(), Some(swarm.clone()));
+        assert!(gate.merge_and_admit(
+            swarm.clone(),
+            admin_key.public(),
+            Instant::now(),
+            Duration::from_secs(30)
+        ));
+        assert!(
+            !gate.merge_and_admit(
+                swarm,
+                linux_key.public(),
+                Instant::now(),
+                Duration::from_secs(30)
+            ),
+            "Role::Member (Linux destination host) must not be admitted on MUX_ALPN"
+        );
     }
 }
