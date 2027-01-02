@@ -150,8 +150,8 @@ mux_skipped=0
 if [ "$build_macos" = 1 ] && [ "$fast" = 1 ] && [ "$mux_stale" = 1 ]; then
   echo "==> Fast mode; skipping Linux cterm-mux rebuild"
   mux_skipped=1
-elif [ "$build_macos" = 1 ] && [ "$mux_stale" = 1 ] && ! command -v docker >/dev/null 2>&1; then
-  echo "==> Docker is unavailable; continuing without bundled Linux cterm-mux"
+elif [ "$build_macos" = 1 ] && [ "$mux_stale" = 1 ] && ! "$ROOT/Scripts/build-linux-mux.sh" --can-build; then
+  echo "==> Neither swiftly nor Docker is available; continuing without bundled Linux cterm-mux"
   mux_skipped=1
 elif [ "$build_macos" = 1 ] && [ "$mux_stale" = 1 ]; then
   protocol="cterm/Mux/MuxProtocol.swift"
