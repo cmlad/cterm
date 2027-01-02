@@ -6791,5 +6791,92 @@ f;{"sf":"s:2","s":1,"ops":[
         XCTAssertEqual(collected, [lower])
     }
 
+    @MainActor
+    func testComposerBarGenericSegOmitsUnmappedIconAndTrimsWhitespace() {
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","font":"sans"}"#.utf8))
+        let frame = #"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"ed","k":"col","p":{"role":"omp.editor"},"c":[
+              {"id":"line","k":"row","p":{"role":"omp.composer.line"},"c":[
+                {"id":"input","k":"editor","p":{"text":"","cursor":0,"placeholder":"Ask"}}
+              ]},
+              {"id":"bar","k":"row","p":{"role":"omp.composer.bar"},"c":[
+                {"id":"bar/model","k":"row","p":{"role":"omp.composer.model"},"c":[
+                  {"id":"bar/model/name","k":"text","p":{"spans":[{"t":"Gemini 4 Neon"}]}}
+                ]},
+                {"id":"bar/extras","k":"status","p":{"role":"omp.composer.extras"},"c":[
+                  {"id":"bar/extras/git","k":"seg","p":{"icon":"branch","spans":[{"t":"main"}]}},
+                  {"id":"bar/extras/collab","k":"seg","p":{"icon":"collab","spans":[{"t":" collab:1 "}]}},
+                  {"id":"bar/extras/text","k":"seg","p":{"icon":"unknown-icon","text":"  extra  "}}
+                ]},
+                {"id":"bar/usage","k":"text","p":{"role":"omp.composer.usage","text":"$0.24"}}
+              ]}
+            ]}
+          ]}],
+          ["add","layer","s:1",null,{"id":"layer","k":"col"}],
+          ["focus","input"]
+        ]}
+        """#
+        session.handleApcPayload(Data(frame.utf8))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 860, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TspSurfaceView(session: session)
+        view.workingDirectoryProvider = { "~/src/cterm" }
+        view.frame = window.contentView!.bounds
+        view.autoresizingMask = [.width, .height]
+        window.contentView?.addSubview(view)
+        view.renderNow()
+        view.layoutSubtreeIfNeeded()
+
+        func findBarRow(_ root: NSView) -> TspComposerBarRow? {
+            if let r = root as? TspComposerBarRow { return r }
+            for sub in root.subviews { if let f = findBarRow(sub) { return f } }
+            return nil
+        }
+        func findLabel(containing needle: String, in root: NSView) -> NSTextField? {
+            if let l = root as? NSTextField, l.stringValue.contains(needle) { return l }
+            for sub in root.subviews { if let f = findLabel(containing: needle, in: sub) { return f } }
+            return nil
+        }
+
+        let barRow = try! XCTUnwrap(findBarRow(view))
+        let collabLabel = try! XCTUnwrap(findLabel(containing: "collab:1", in: barRow))
+        XCTAssertEqual(collabLabel.stringValue, "collab:1", "Generic seg spans must trim leading/trailing whitespace")
+        let collabColor = collabLabel.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        XCTAssertEqual(collabColor, TspPalette.footerFg, "Generic footer seg spans must use footerFg instead of bright fg")
+
+        let collabRow = try! XCTUnwrap(collabLabel.superview as? NSStackView)
+        XCTAssertEqual(collabRow.arrangedSubviews.count, 1, "Unmapped icon must not insert a 0-width spacer into seg NSStackView")
+
+        let extraLabel = try! XCTUnwrap(findLabel(containing: "extra", in: barRow))
+        XCTAssertEqual(extraLabel.stringValue, "extra", "Generic seg plain text must trim leading/trailing whitespace")
+        let extraRow = try! XCTUnwrap(extraLabel.superview as? NSStackView)
+        XCTAssertEqual(extraRow.arrangedSubviews.count, 1, "Unmapped icon must not insert a 0-width spacer into plain-text seg NSStackView")
+
+        // Verify symmetric spacing around `collab:1` between its surrounding `·` separators.
+        guard let collabIdx = barRow.arrangedSubviews.firstIndex(where: { $0 === collabRow }),
+              collabIdx > 0,
+              collabIdx + 1 < barRow.arrangedSubviews.count else {
+            return XCTFail("Expected collab seg between two dot separators")
+        }
+        let leftDot = barRow.arrangedSubviews[collabIdx - 1]
+        let rightDot = barRow.arrangedSubviews[collabIdx + 1]
+        let leftDotRect = leftDot.convert(leftDot.bounds, to: barRow)
+        let collabLabelRect = collabLabel.convert(collabLabel.bounds, to: barRow)
+        let rightDotRect = rightDot.convert(rightDot.bounds, to: barRow)
+        let leftGap = collabLabelRect.minX - leftDotRect.maxX
+        let rightGap = rightDotRect.minX - collabLabelRect.maxX
+        XCTAssertEqual(leftGap, rightGap, accuracy: 0.5, "collab:1 must have symmetric horizontal gaps (left=\(leftGap), right=\(rightGap))")
+    }
+
 }
 

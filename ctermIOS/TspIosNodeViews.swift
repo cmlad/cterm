@@ -1857,13 +1857,16 @@ private struct TspIosSegView: View {
             if let spans = node.props["spans"]?.arrayValue, !spans.isEmpty {
                 TspIosPalette.styledSpansText(spans, baseSize: 12.5, baseColor: TspIosPalette.footerFg)
                     .lineLimit(1)
-            } else if let text = node.props["text"]?.textValue ?? node.props["label"]?.textValue, !text.isEmpty {
-                TspIosPalette.richText(
-                    text,
-                    font: TspIosPalette.bodyFont(size: 12.5, weight: .regular),
-                    color: TspIosPalette.color(forTone: node.props["tone"]?.stringValue ?? "muted")
-                )
-                .lineLimit(1)
+            } else if let raw = node.props["text"]?.textValue ?? node.props["label"]?.textValue {
+                let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    TspIosPalette.richText(
+                        text,
+                        font: TspIosPalette.bodyFont(size: 12.5, weight: .regular),
+                        color: TspIosPalette.color(forTone: node.props["tone"]?.stringValue ?? "muted")
+                    )
+                    .lineLimit(1)
+                }
             }
         }
 

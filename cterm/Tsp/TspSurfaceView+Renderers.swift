@@ -938,8 +938,10 @@ extension TspSurfaceView {
 
         if let iconChild {
             let iconView = buildIcon(iconChild, pointSize: 11)
-            (iconView as? TspAlignedIconView)?.verticalNudge = 0
-            row.addArrangedSubview(iconView)
+            if iconView is NSImageView {
+                (iconView as? TspAlignedIconView)?.verticalNudge = 0
+                row.addArrangedSubview(iconView)
+            }
         }
         if !labelText.isEmpty {
             let label = makeLabel(NSAttributedString(string: labelText, attributes: [
@@ -4878,14 +4880,20 @@ extension TspSurfaceView {
         let spans = node.props["spans"]?.arrayValue ?? []
         let isGitBranch = Self.isGitBranchSeg(node)
 
+        let baseColor = (isFooterFact || isBuildingDock) ? TspPalette.footerFg : TspPalette.muted
         let displayAttr: NSAttributedString
         if !spans.isEmpty {
-            displayAttr = TspTextFormatter.attributedString(forSpans: spans, sans: sans, baseSize: fontSize)
+            displayAttr = TspTextFormatter.attributedString(
+                forSpans: spans,
+                sans: sans,
+                baseSize: fontSize,
+                baseColor: baseColor
+            )
         } else {
             let text = node.props["text"]?.stringValue ?? ""
             displayAttr = NSAttributedString(string: text, attributes: [
                 .font: TspPalette.bodyFont(sans: sans, size: fontSize),
-                .foregroundColor: TspPalette.muted,
+                .foregroundColor: baseColor,
             ])
         }
 
@@ -4946,18 +4954,39 @@ extension TspSurfaceView {
             row.setClippingResistancePriority(.init(999), for: .horizontal)
             row.setContentCompressionResistancePriority(.init(130), for: .horizontal)
         }
-        if let iconName = node.props["icon"]?.stringValue, !iconName.isEmpty {
+        if let iconName = node.props["icon"]?.stringValue,
+           !iconName.isEmpty,
+           TspPalette.symbolName(forIcon: iconName) != nil {
             let iconNode = TspNode(id: "", kind: "icon", props: ["name": .string(iconName)], parentId: nil, version: 0, nowMs: 0)
-            row.addArrangedSubview(buildIcon(iconNode))
+            let iconView = buildIcon(iconNode)
+            if iconView is NSImageView {
+                row.addArrangedSubview(iconView)
+            }
         }
-        if displayAttr.length > 0 {
-            let lbl = makeLabel(displayAttr, selectable: false, wraps: false)
+        let trimmedAttr = Self.trimmingWhitespace(displayAttr)
+        if trimmedAttr.length > 0 {
+            let lbl = makeLabel(trimmedAttr, selectable: false, wraps: false)
             if isBuildingDock {
                 lbl.setContentCompressionResistancePriority(.init(100), for: .horizontal)
             }
             row.addArrangedSubview(lbl)
         }
         return row
+    }
+
+    private static func trimmingWhitespace(_ attr: NSAttributedString) -> NSAttributedString {
+        let s = attr.string as NSString
+        let ws = CharacterSet.whitespacesAndNewlines
+        var start = 0
+        var end = s.length
+        while start < end, let scalar = UnicodeScalar(s.character(at: start)), ws.contains(scalar) {
+            start += 1
+        }
+        while end > start, let scalar = UnicodeScalar(s.character(at: end - 1)), ws.contains(scalar) {
+            end -= 1
+        }
+        if start == 0 && end == s.length { return attr }
+        return attr.attributedSubstring(from: NSRange(location: start, length: end - start))
     }
 
     // MARK: - Actions & Labels
