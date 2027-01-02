@@ -951,13 +951,43 @@ enum TspTextFormatter {
                 plainStart = i
                 continue
             } else if ch == "`" {
-                let next = text.index(after: i)
-                if let close = text[next..<end].firstIndex(of: "`") {
+                var openEnd = text.index(after: i)
+                var tickCount = 1
+                while openEnd < end && text[openEnd] == "`" {
+                    openEnd = text.index(after: openEnd)
+                    tickCount += 1
+                }
+                var scan = openEnd
+                var closeStart: String.Index?
+                var closeEnd: String.Index?
+                while scan < end {
+                    if text[scan] == "`" {
+                        var runEnd = text.index(after: scan)
+                        var runCount = 1
+                        while runEnd < end && text[runEnd] == "`" {
+                            runEnd = text.index(after: runEnd)
+                            runCount += 1
+                        }
+                        if runCount == tickCount {
+                            closeStart = scan
+                            closeEnd = runEnd
+                            break
+                        }
+                        scan = runEnd
+                    } else {
+                        scan = text.index(after: scan)
+                    }
+                }
+                if let closeStart, let closeEnd {
                     appendPlain(text[plainStart..<i])
-                    let code = restoringMarkPlaceholders(String(text[next..<close]))
+                    var raw = text[openEnd..<closeStart]
+                    if raw.count >= 2 && raw.first == " " && raw.last == " " && raw.contains(where: { $0 != " " }) {
+                        raw = raw[raw.index(after: raw.startIndex)..<raw.index(before: raw.endIndex)]
+                    }
+                    let code = restoringMarkPlaceholders(String(raw))
                     if let location = markdownLocation(code) {
                         out.append(locationChip(code, location: location, size: size))
-                        i = text.index(after: close)
+                        i = closeEnd
                         plainStart = i
                         continue
                     }
@@ -973,10 +1003,12 @@ enum TspTextFormatter {
                     ))
                     applyDetectedURLs(to: codeAttr, color: TspPalette.hyperlink, useMarkdownContext: true)
                     out.append(codeAttr)
-                    i = text.index(after: close)
+                    i = closeEnd
                     plainStart = i
                     continue
                 }
+                i = openEnd
+                continue
             } else if ch == "*", text.index(after: i) < end, text[text.index(after: i)] == "*" {
                 let contentStart = text.index(i, offsetBy: 2)
                 if let closeRange = text[contentStart..<end].range(of: "**") {

@@ -1136,4 +1136,28 @@ final class TspMarkdownTests: XCTestCase {
         XCTAssertEqual(color("`€0.9851/GPU-h`"), TspPalette.code)
         XCTAssertEqual(color("`let x = 1`"), TspPalette.code)
     }
+
+    func testMultiBacktickInlineCodeSpansFollowCommonMark() {
+        func render(_ md: String) -> NSAttributedString {
+            TspTextFormatter.inlineMarkdown(md, sans: true, size: 13, weight: .regular, color: TspPalette.fg)
+        }
+
+        let singleBacktick = render("Layer 1 + `` ` `` for left")
+        XCTAssertEqual(singleBacktick.string, "Layer 1 + ` for left")
+        let tickPos = ("Layer 1 + " as NSString).length
+        XCTAssertEqual(singleBacktick.attribute(.foregroundColor, at: tickPos, effectiveRange: nil) as? NSColor, TspPalette.code)
+
+        let nestedDouble = render("``` ``code`` ```")
+        XCTAssertEqual(nestedDouble.string, "``code``")
+        XCTAssertEqual(nestedDouble.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, TspPalette.code)
+
+        let unclosedRun = render("a `` b `c` d")
+        XCTAssertEqual(unclosedRun.string, "a `` b c d")
+        let cPos = ("a `` b " as NSString).length
+        XCTAssertEqual(unclosedRun.attribute(.foregroundColor, at: cPos, effectiveRange: nil) as? NSColor, TspPalette.code)
+
+        XCTAssertEqual(render("` `").string, " ")
+        XCTAssertEqual(render("`  `").string, "  ")
+        XCTAssertEqual(render("` foo `").string, "foo")
+    }
 }
