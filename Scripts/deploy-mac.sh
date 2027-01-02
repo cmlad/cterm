@@ -8,7 +8,6 @@ set -euo pipefail
 # Usage: Scripts/deploy-mac.sh [options] [host ...]
 #   --app <path>       path to cTerm.app bundle (default: /Applications/cTerm.app)
 #   --no-relaunch      replace /Applications/cTerm.app without relaunching a running cTerm
-#   --restart-net      force detached restart of com.cmlad.cterm.net LaunchAgent (auto when binary changes)
 #   --restart-mux      schedule detached `cterm-mux stop` on target (WARNING: closes all remote terminals)
 #   --timeout <sec>    upload timeout in seconds per host (default: 300)
 #   -h, --help         show this help
@@ -24,7 +23,6 @@ usage() {
 
 APP="/Applications/cTerm.app"
 relaunch=1
-force_restart_net=0
 restart_mux=0
 upload_timeout=300
 hosts=()
@@ -33,7 +31,6 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --app) APP="${2:?--app requires a path}"; shift 2 ;;
     --no-relaunch) relaunch=0; shift ;;
-    --restart-net) force_restart_net=1; shift ;;
     --restart-mux) restart_mux=1; shift ;;
     --timeout) upload_timeout="${2:?--timeout requires seconds}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -123,7 +120,7 @@ echo "==> Deploying $zip_size bundle to ${#hosts[@]} Mac(s): ${hosts[*]}"
 
 # Remote install script executed via `cterm -H <host> run -- /bin/sh -c ...`.
 # Positional args: $1=remote_zip $2=expected_sha $3=new_net_sha $4=new_mux_sha
-#                  $5=relaunch $6=force_restart_net $7=restart_mux
+#                  $5=relaunch $6=restart_mux
 REMOTE_SCRIPT='
 set -eu
 remote_zip="$1"
@@ -131,8 +128,7 @@ expected_sha="$2"
 new_net_sha="$3"
 new_mux_sha="$4"
 relaunch="$5"
-force_restart_net="$6"
-restart_mux="$7"
+restart_mux="$6"
 
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "Target host is not macOS ($(uname -s))" >&2
@@ -223,17 +219,11 @@ else
   echo "DEPLOY_APP=installed_not_running"
 fi
 
-net_changed=0
-if [ "$force_restart_net" = 1 ]; then
-  net_changed=1
-elif [ -n "$new_net_sha" ] && [ "$new_net_sha" != "$old_net_sha" ]; then
-  net_changed=1
-fi
-
-uid="$(id -u)"
-if [ "$net_changed" = 1 ] && launchctl print "gui/$uid/com.cmlad.cterm.net" >/dev/null 2>&1; then
-  nohup /bin/sh -c "sleep 1; launchctl kickstart -k gui/$uid/com.cmlad.cterm.net" >/dev/null 2>&1 </dev/null &
-  echo "DEPLOY_NET=restart_scheduled"
+# Never `launchctl kickstart -k` com.cmlad.cterm.net after swapping cTerm.app:
+# SMAppService caches the binary CDHash, so launchd fails to respawn with EX_CONFIG
+# until cTerm.app re-registers it via SMAppService. Leave the running daemon alive.
+if [ -n "$new_net_sha" ] && [ "$new_net_sha" != "$old_net_sha" ]; then
+  echo "DEPLOY_NET=changed"
 else
   echo "DEPLOY_NET=unchanged"
 fi
@@ -265,15 +255,16 @@ deploy_one() {
   local remote_zip="/tmp/cterm-update-${run_id}.zip"
   local t0=$SECONDS
   local rc=0
-  {
-    echo "[$host] Uploading $zip_size..."
-    "$CTERM_BIN" -H "$host" upload --timeout "$upload_timeout" "$ZIP_PATH" "$remote_zip"
-    echo "[$host] Installing..."
+  : >"$log_file"
+  echo "[$host] Uploading $zip_size..." >>"$log_file"
+  "$CTERM_BIN" -H "$host" upload --timeout "$upload_timeout" "$ZIP_PATH" "$remote_zip" >>"$log_file" 2>&1 || rc=$?
+  if [ "$rc" = 0 ]; then
+    echo "[$host] Installing..." >>"$log_file"
     "$CTERM_BIN" -H "$host" run -- /bin/sh -c "$REMOTE_SCRIPT" _ \
       "$remote_zip" "$zip_sha" "$local_net_sha" "$local_mux_sha" \
-      "$relaunch" "$force_restart_net" "$restart_mux"
-    echo "DEPLOY_SECS=$((SECONDS - t0))"
-  } >"$log_file" 2>&1 || rc=$?
+      "$relaunch" "$restart_mux" >>"$log_file" 2>&1 || rc=$?
+  fi
+  echo "DEPLOY_SECS=$((SECONDS - t0))" >>"$log_file"
   echo "$rc" >"$rc_file"
   return "$rc"
 }
@@ -306,8 +297,14 @@ for i in "${!hosts[@]}"; do
     net_state="$(tr -d '\r' <"$log_file" | grep '^DEPLOY_NET=' | tail -1 | cut -d= -f2 || true)"
     mux_state="$(tr -d '\r' <"$log_file" | grep '^DEPLOY_MUX=' | tail -1 | cut -d= -f2 || true)"
     host_secs="$(tr -d '\r' <"$log_file" | grep '^DEPLOY_SECS=' | tail -1 | cut -d= -f2 || echo '?')"
-    summary="OK   [$host] (${host_secs}s): app=${app_state:-ok}"
-    [ "$net_state" = "restart_scheduled" ] && summary="$summary, cterm-net=restarting"
+    if [ -z "$app_state" ]; then
+      failed=1
+      echo "FAIL [$host] (incomplete remote output):" >&2
+      sed 's/^/  /' "$log_file" >&2
+      continue
+    fi
+    summary="OK   [$host] (${host_secs}s): app=$app_state"
+    [ "$net_state" = "changed" ] && summary="$summary, cterm-net=updated_on_disk"
     if [ "$mux_state" = "restart_required" ]; then
       summary="$summary, cterm-mux=RESTART REQUIRED"
       mux_restart_hosts+=("$host")
