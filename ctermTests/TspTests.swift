@@ -4821,6 +4821,62 @@ f;{"sf":"s:2","s":1,"ops":[
         XCTAssertGreaterThan(terminalFocusRequests, 0)
     }
 
+    /// Regression: dock widgets such as autoresearch render keybind hints using `role: "omp.overlay.hints"`
+    /// inside `dock`. That non-prompt role must NOT be treated as an active inline ask/prompt or disable
+    /// the dock composer with "Answer the question above".
+    @MainActor
+    func testDockWidgetOverlayHintsDoesNotDisableComposer() throws {
+        _ = NSApplication.shared
+        let session = TspSession(role: .authoritative) { _ in }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:1","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:1","s":1,"ops":[
+          ["add","main","s:1",null,{"id":"main","k":"col"}],
+          ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
+            {"id":"w.ar","k":"row","p":{"gap":"sm"},"c":[
+              {"id":"w.ar/txt","k":"text","p":{"spans":[{"t":"autoresearch 46 runs"}]}},
+              {"id":"w.ar/hints","k":"row","p":{"role":"omp.overlay.hints","gap":"md"},"c":[
+                {"id":"w.ar/hints/0","k":"row","p":{"gap":"xs"},"c":[
+                  {"id":"w.ar/hints/0/k","k":"kbd","p":{"keys":"^x"}},
+                  {"id":"w.ar/hints/0/l","k":"text","p":{"spans":[{"t":"expand"}]}}
+                ]}
+              ]}
+            ]},
+            {"id":"k.input","k":"editor","p":{"text":"","cursor":0}}
+          ]}],
+          ["focus","k.input"]
+        ]}
+        """#.utf8))
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: true)
+        let view = TspSurfaceView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        window.contentView = view
+        view.isActivePaneProvider = { true }
+        view.renderNow()
+
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+
+        XCTAssertTrue(view.isUsingNativeEditor, "omp.overlay.hints in dock widget must not disable native editor")
+        XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.dockContainer), "dock composer must remain mounted")
+        XCTAssertTrue(window.firstResponder === view.nativeEditorView, "dock composer must retain keyboard focus")
+        XCTAssertNil(find("tsp:ask.esc.cancel", in: view), "disabled ask composer placeholder must not appear")
+        XCTAssertFalse(TspDocument.isInlinePromptRole("omp.overlay.hints"))
+        XCTAssertFalse(TspDocument.isInlinePromptRole("omp.overlay.autoresearch"))
+        XCTAssertTrue(TspDocument.isInlinePromptRole("omp.overlay.hook-select"))
+        XCTAssertTrue(TspDocument.isInlinePromptRole("omp.overlay.hook-confirm"))
+        XCTAssertTrue(TspDocument.isInlinePromptRole("omp.overlay.hook-input"))
+        XCTAssertTrue(TspDocument.isInlinePromptRole("omp.overlay.hook-editor"))
+        XCTAssertTrue(TspDocument.isInlinePromptRole("omp.overlay.permission"))
+        XCTAssertTrue(TspDocument.isInlinePromptRole("omp.overlay.ask"))
+        XCTAssertTrue(TspDocument.isInlinePromptRole("omp.overlay.planReview"))
+    }
+
     /// Regression: selecting `Other…` in an `omp.ask.card` adds an `editor` child under the `item`
     /// node while `omp.ask.card` keeps focus. The embedded editor must mount `nativeEditorBox`, take
     /// keyboard focus (even when `dock` also rebuilds), accept clicks through the option's

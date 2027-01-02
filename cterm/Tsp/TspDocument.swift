@@ -182,7 +182,8 @@ final class TspDocument {
     private(set) var totalEstimatedBytes: Int = 0
     private(set) var focusedId: String?
     private(set) var suspended: Bool = false
-    /// Node IDs matching `isInlinePromptRole` (`omp.ask.card`, `omp.editor.ask`, `omp.overlay.*`)
+    /// Node IDs matching `isInlinePromptRole` (`omp.ask.card`, `omp.editor.ask`,
+    /// `omp.overlay.hook-*`, `omp.overlay.permission`, `omp.overlay.ask`, `omp.overlay.planReview`)
     /// for O(1) `activeAskNode` fast-exit.
     private(set) var askCardNodeIds: Set<String> = []
     var pendingReveal: (id: String, align: String)?
@@ -726,7 +727,10 @@ final class TspDocument {
         guard let role else { return false }
         return role == "omp.ask.card"
             || role == "omp.editor.ask"
-            || role.hasPrefix("omp.overlay.")
+            || role.hasPrefix("omp.overlay.hook-")
+            || role == "omp.overlay.permission"
+            || role == "omp.overlay.ask"
+            || role == "omp.overlay.planReview"
     }
 
     private func subtree(_ id: String) -> [String] {
