@@ -1075,6 +1075,8 @@ final class UiSnapshotTests: XCTestCase {
         XCTAssertEqual(texts(in: skipBtn), ["s", "Pass"], "omit button disambiguates when no is labeled Skip")
         XCTAssertEqual(texts(in: cancelBtn), ["esc", "Cancel"])
         XCTAssertEqual(texts(in: submitBtn), ["↵", "Submit"])
+        XCTAssertFalse(submitBtn is TspInteractiveBox, "Submit stays disabled until all swipe deck cards are done")
+        XCTAssertLessThan(submitBtn.alphaValue, 0.5, "Disabled Submit dims instead of showing primary accent")
     }
 
     /// Done screen (`omp.swipe.done`): plain text summary with margin below the title (no bubble),
@@ -1167,6 +1169,9 @@ final class UiSnapshotTests: XCTestCase {
         let doneTexts = allTexts(in: view).joined(separator: " ")
         XCTAssertFalse(doneTexts.contains("sends your answers"), "done instruction hints are hidden")
         XCTAssertFalse(doneTexts.contains("goes back to a card"), "done instruction hints are hidden")
+        let submitBtn = try XCTUnwrap(find("tsp:t.actions/submit", in: view))
+        XCTAssertTrue(submitBtn is TspInteractiveBox, "Submit enables once swipe deck reaches done screen")
+        XCTAssertEqual(submitBtn.alphaValue, 1.0, accuracy: 0.01)
     }
 
     /// Inline normal question (`omp.ask.card` in `main`) disables the dock composer and shows `esc Cancel`.
@@ -1253,6 +1258,195 @@ final class UiSnapshotTests: XCTestCase {
         try renderAndAudit(name: "tsp_inline_ask_other_selected", view: view, window: window)
         XCTAssertTrue(view.isUsingNativeEditor, "Other… embedded editor must own native editor")
         XCTAssertTrue(view.nativeEditorBox.isDescendant(of: view.mainScrollView), "Other… editor must mount inside ask card")
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+        let submitBtn = try XCTUnwrap(find("tsp:t.act/submit", in: view))
+        XCTAssertTrue(submitBtn is TspInteractiveBox, "Single-question ask keeps Submit enabled immediately")
+        XCTAssertEqual(submitBtn.alphaValue, 1.0, accuracy: 0.01)
+    }
+
+    /// Multi-question ask cards (`omp.ask.open` + `omp.ask.fold`, progress-only `N of M`, and docked
+    /// `omp.ask.questions` tabs) keep Submit disabled and dimmed until every question has been visited.
+    func testSnapshotTspMultiQuestionAskSubmitGating() throws {
+        var sentPayloads: [String] = []
+        let session = TspSession(role: .authoritative) { data in
+            sentPayloads.append(String(decoding: data, as: UTF8.self))
+        }
+        session.handleApcPayload(Data(#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","send"]}"#.utf8))
+        session.handleApcPayload(Data(#"o;{"id":"s:multiask","mode":"inline","title":"omp","role":"omp.session"}"#.utf8))
+
+        func makeFoldCardFrame(seq: Int, openIndex: Int) -> String {
+            let questions = [
+                ("Which storage backend should we use?", "SQLite", "Postgres"),
+                ("Which retry policy should we use?", "Exponential backoff", "Fixed delay"),
+                ("Should we ship with a feature flag?", "Yes, off by default", "No, on immediately"),
+            ]
+            let slots: [String] = questions.enumerated().map { idx, q in
+                if idx == openIndex {
+                    return """
+                    {"id":"t.q\(idx)","k":"col","p":{"role":"omp.ask.open"},"c":[
+                      {"id":"t.q\(idx).q","k":"md","p":{"role":"omp.ask.question","text":"\(q.0)"}},
+                      {"id":"t.q\(idx).opts","k":"list","p":{"role":"omp.ask.options","selected":"t.q\(idx).opts/0"},"c":[
+                        {"id":"t.q\(idx).opts/0","k":"item","p":{"role":"omp.ask.option","label":[{"t":"\(q.1)"}],"value":[{"t":"Recommended"}],"tone":"accent"}},
+                        {"id":"t.q\(idx).opts/1","k":"item","p":{"role":"omp.ask.option","label":[{"t":"\(q.2)"}]}}
+                      ]}
+                    ]}
+                    """
+                } else {
+                    return """
+                    {"id":"t.q\(idx)","k":"col","p":{"role":"omp.ask.fold","actions":{"click":"open:\(idx)"}},"c":[
+                      {"id":"t.q\(idx).head","k":"row","p":{"role":"omp.ask.fold.head","gap":"xs","align":"center"},"c":[
+                        {"id":"t.q\(idx).mark","k":"text","p":{"role":"omp.ask.fold.mark","text":"·"}},
+                        {"id":"t.q\(idx).title","k":"text","p":{"role":"omp.ask.fold.question","text":"\(q.0)"}}
+                      ]},
+                      {"id":"t.q\(idx).ans","k":"text","p":{"role":"omp.ask.fold.answer","text":"\(q.1)"}}
+                    ]}
+                    """
+                }
+            }
+            return """
+            f;{"sf":"s:multiask","s":\(seq),"ops":[
+              ["del","t"],
+              ["add","t","main",null,{"id":"t","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
+                {"id":"t.head","k":"row","p":{"role":"omp.ask.card.head","gap":"sm"},"c":[
+                  {"id":"t.head/0","k":"text","p":{"role":"omp.ask.card.tag","spans":[{"t":"ask","s":"accent"}]}},
+                  {"id":"t.head/1","k":"text","p":{"role":"omp.ask.card.progress","spans":[{"t":"\(openIndex + 1) of 3","s":"muted"}]}}
+                ]},
+                \(slots.joined(separator: ",")),
+                {"id":"t.act","k":"row","p":{"role":"omp.actions","gap":"sm","align":"center"},"c":[
+                  {"id":"t.act/sp","k":"spacer","p":{"grow":1}},
+                  {"id":"t.act/cancel","k":"button","p":{"label":"Cancel","actions":{"click":"cancel"}}},
+                  {"id":"t.act/submit","k":"button","p":{"label":"Submit","tone":"accent","actions":{"click":"submit"}}}
+                ]}
+              ]}]
+            ]}
+            """
+        }
+
+        func find(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for sub in root.subviews { if let hit = find(id, in: sub) { return hit } }
+            return nil
+        }
+
+        func texts(in root: NSView) -> [String] {
+            ((root as? NSTextField).map { [$0.stringValue] } ?? []) + root.subviews.flatMap { texts(in: $0) }
+        }
+
+        // Initial frame: mount main + Q1 open (1 of 3). Submit renders as Next and opens Q2.
+        session.handleApcPayload(Data(#"f;{"sf":"s:multiask","s":1,"ops":[["add","main","s:multiask",null,{"id":"main","k":"col"}]]}"#.utf8))
+        session.handleApcPayload(Data(makeFoldCardFrame(seq: 2, openIndex: 0).utf8))
+
+        let view = TspSurfaceView(session: session)
+        view.isActivePaneProvider = { true }
+        let window = makeOffscreenWindow(width: 680, height: 480, contentView: view)
+        view.renderNow()
+        try renderAndAudit(name: "tsp_ask_multi_question_next", view: view, window: window)
+
+        let next1 = try XCTUnwrap(find("tsp:t.act/submit", in: view) as? TspInteractiveBox, "Before all questions are visited, Submit becomes clickable Next")
+        XCTAssertEqual(texts(in: next1), ["Next"])
+        XCTAssertEqual(next1.subviews.first?.alphaValue ?? 0, 1.0, accuracy: 0.01)
+        sentPayloads.removeAll()
+        next1.onClick?(NSEvent())
+        XCTAssertTrue(sentPayloads.contains { $0.contains("open:1") }, "Clicking Next on Q1 must open Q2: \(sentPayloads)")
+        XCTAssertFalse(sentPayloads.contains { $0.contains("submit") }, "Clicking Next must never submit early")
+
+        // Jump straight to Q3 (skipping Q2): button stays Next and wraps around to unvisited Q2.
+        session.handleApcPayload(Data(makeFoldCardFrame(seq: 3, openIndex: 2).utf8))
+        view.renderNow()
+        let next3 = try XCTUnwrap(find("tsp:t.act/submit", in: view) as? TspInteractiveBox, "Skipping Q2 keeps button as Next")
+        XCTAssertEqual(texts(in: next3), ["Next"])
+        sentPayloads.removeAll()
+        next3.onClick?(NSEvent())
+        XCTAssertTrue(sentPayloads.contains { $0.contains("open:1") }, "Clicking Next on Q3 must jump to unvisited Q2: \(sentPayloads)")
+
+        // Visit Q2: now all 3 questions have been visited -> button becomes Submit.
+        session.handleApcPayload(Data(makeFoldCardFrame(seq: 4, openIndex: 1).utf8))
+        view.renderNow()
+        try renderAndAudit(name: "tsp_ask_multi_question_submit_enabled", view: view, window: window)
+        let submitAll = try XCTUnwrap(find("tsp:t.act/submit", in: view) as? TspInteractiveBox, "Submit must appear once all 3 questions are visited")
+        XCTAssertEqual(texts(in: submitAll), ["↵", "Submit"])
+        XCTAssertEqual(submitAll.subviews.first?.alphaValue ?? 0, 1.0, accuracy: 0.01)
+
+        // Going back to Q1 keeps button as Submit.
+        session.handleApcPayload(Data(makeFoldCardFrame(seq: 5, openIndex: 0).utf8))
+        view.renderNow()
+        let submitBack = try XCTUnwrap(find("tsp:t.act/submit", in: view) as? TspInteractiveBox, "Revisiting Q1 must keep Submit enabled")
+        XCTAssertEqual(texts(in: submitBack), ["↵", "Submit"])
+        sentPayloads.removeAll()
+        submitBack.onClick?(NSEvent())
+        XCTAssertTrue(sentPayloads.contains { $0.contains("submit") }, "Clicking enabled Submit must emit submit action")
+
+        // Dismissing the ask and starting a fresh ask with the same node ID resets visited state.
+        session.handleApcPayload(Data(#"f;{"sf":"s:multiask","s":6,"ops":[["del","t"]]}"#.utf8))
+        view.renderNow()
+        session.handleApcPayload(Data(makeFoldCardFrame(seq: 7, openIndex: 0).utf8))
+        view.renderNow()
+        let resetBtn = try XCTUnwrap(find("tsp:t.act/submit", in: view) as? TspInteractiveBox)
+        XCTAssertEqual(texts(in: resetBtn), ["Next"], "New ask reusing node ID must reset back to Next")
+
+        // Progress-only card ("1 of 2" -> "2 of 2") without folded rows.
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:multiask","s":8,"ops":[
+          ["del","t"],
+          ["add","p","main",null,{"id":"p","k":"col","p":{"role":"omp.ask.card","gap":"md"},"c":[
+            {"id":"p.head","k":"row","p":{"role":"omp.ask.card.head","gap":"sm"},"c":[
+              {"id":"p.head/0","k":"text","p":{"role":"omp.ask.card.tag","spans":[{"t":"ask","s":"accent"}]}},
+              {"id":"p.head/1","k":"text","p":{"role":"omp.ask.card.progress","spans":[{"t":"1 of 2","s":"muted"}]}}
+            ]},
+            {"id":"p.open","k":"col","p":{"role":"omp.ask.open"},"c":[
+              {"id":"p.q","k":"md","p":{"role":"omp.ask.question","text":"First question?"}}
+            ]},
+            {"id":"p.act","k":"row","p":{"role":"omp.actions","gap":"sm","align":"center"},"c":[
+              {"id":"p.act/sp","k":"spacer","p":{"grow":1}},
+              {"id":"p.act/submit","k":"button","p":{"label":"Submit","tone":"accent","actions":{"click":"submit"}}}
+            ]}
+          ]}]
+        ]}
+        """#.utf8))
+        view.renderNow()
+        XCTAssertFalse(try XCTUnwrap(find("tsp:p.act/submit", in: view)) is TspInteractiveBox, "Progress 1 of 2 disables Submit")
+
+        session.handleApcPayload(Data(#"f;{"sf":"s:multiask","s":9,"ops":[["set","p.head/1",{"spans":[{"t":"2 of 2","s":"muted"}]}]]}"#.utf8))
+        view.renderNow()
+        XCTAssertTrue(try XCTUnwrap(find("tsp:p.act/submit", in: view)) is TspInteractiveBox, "Progress 2 of 2 enables Submit")
+
+        // Docked ask (`omp.editor.ask`) with `omp.ask.questions` tabs.
+        session.handleApcPayload(Data(#"""
+        f;{"sf":"s:multiask","s":10,"ops":[
+          ["del","p"],
+          ["add","dock","s:multiask",null,{"id":"dock","k":"col","c":[
+            {"id":"d","k":"col","p":{"role":"omp.editor.ask","gap":"md"},"c":[
+              {"id":"d.head","k":"row","p":{"role":"omp.ask.head","align":"center"},"c":[
+                {"id":"d.tabs","k":"tabs","p":{"role":"omp.ask.questions","active":"0","items":[
+                  {"id":"0","label":[{"t":"Q1"}]},
+                  {"id":"1","label":[{"t":"Q2"}]},
+                  {"id":"submit","label":[{"t":"Review"}]}
+                ]}}
+              ]},
+              {"id":"d.q","k":"md","p":{"role":"omp.ask.question","text":"Docked Q1?"}},
+              {"id":"d.act","k":"row","p":{"role":"omp.actions","gap":"sm","align":"center"},"c":[
+                {"id":"d.act/sp","k":"spacer","p":{"grow":1}},
+                {"id":"d.act/submit","k":"button","p":{"role":"omp.btn","text":"Submit","tone":"accent","actions":{"click":"submit"}}}
+              ]}
+            ]}
+          ]}]
+        ]}
+        """#.utf8))
+        view.renderNow()
+        let dockedNext = try XCTUnwrap(find("tsp:d.act/submit", in: view) as? TspInteractiveBox, "Docked ask turns Submit into Next before all tabs are visited")
+        XCTAssertEqual(texts(in: dockedNext), ["Next"])
+        sentPayloads.removeAll()
+        dockedNext.onClick?(NSEvent())
+        XCTAssertTrue(sentPayloads.contains { $0.contains("d.tabs") && $0.contains("\"1\"") }, "Clicking docked Next must select tab 1: \(sentPayloads)")
+
+        session.handleApcPayload(Data(#"f;{"sf":"s:multiask","s":11,"ops":[["set","d.tabs",{"active":"1"}]]}"#.utf8))
+        view.renderNow()
+        let dockedSubmit = try XCTUnwrap(find("tsp:d.act/submit", in: view) as? TspInteractiveBox, "Docked ask restores Submit once all question tabs are visited")
+        XCTAssertEqual(texts(in: dockedSubmit), ["↵", "Submit"])
     }
 
     /// Docked `omp.ask.card` with `Other…` editor below `omp.tray` in a short pane scrolls cleanly

@@ -1229,6 +1229,209 @@ extension TspSurfaceView {
         return parsed
     }
 
+    /// Returns the enclosing `omp.ask.card` or `omp.editor.ask` root for `node`, if any.
+    func enclosingAskRoot(for node: TspNode, in doc: TspDocument) -> TspNode? {
+        var cursor: TspNode? = node
+        while let current = cursor {
+            if current.role == "omp.ask.card" || current.role == "omp.editor.ask" {
+                return current
+            }
+            cursor = current.parentId.flatMap { doc.node($0) }
+        }
+        return nil
+    }
+
+    /// True when `node` is the footer Submit button of an ask (`omp.ask.card` or `omp.editor.ask`).
+    func isAskSubmitButton(_ node: TspNode, in doc: TspDocument) -> Bool {
+        guard node.parentId.flatMap({ doc.node($0) })?.role == "omp.actions",
+              enclosingAskRoot(for: node, in: doc) != nil else { return false }
+        let clickAction = node.props["actions"]?["click"]?.stringValue
+        return node.id.hasSuffix("/submit") || clickAction == "submit"
+    }
+
+    enum AskNextTarget {
+        case action(nodeId: String, rawAction: String)
+        case select(nodeId: String, item: TspValue)
+    }
+
+    enum AskSubmitState {
+        case submit
+        case next(AskNextTarget)
+        case disabled
+    }
+
+    private enum AskProgressState {
+        case ready
+        case swipeDeck(isDone: Bool)
+        case multiQuestion(allKeys: [String], currentKey: String?, nextTargets: [String: AskNextTarget])
+    }
+
+    private static func foldClickTarget(for fold: TspNode, in doc: TspDocument) -> AskNextTarget? {
+        if let click = fold.props["actions"]?["click"]?.stringValue, !click.isEmpty {
+            return .action(nodeId: fold.id, rawAction: click)
+        }
+        for cid in fold.children {
+            guard let child = doc.node(cid), !child.isHidden else { continue }
+            if let click = child.props["actions"]?["click"]?.stringValue, !click.isEmpty {
+                return .action(nodeId: child.id, rawAction: click)
+            }
+        }
+        return nil
+    }
+
+    private static func askTabIdentifier(_ value: TspValue?) -> String? {
+        if let s = value?.stringValue, !s.isEmpty { return s }
+        if let n = value?.numberValue { return String(Int(n)) }
+        return nil
+    }
+
+    private static func parseAskProgress(_ node: TspNode) -> (current: Int, total: Int)? {
+        let raw: String
+        if let spans = node.props["spans"]?.arrayValue {
+            raw = spans.compactMap { $0["t"]?.stringValue }.joined()
+        } else {
+            raw = node.props["text"]?.stringValue ?? ""
+        }
+        let pattern = #"(\d+)\s*(?:of|/)\s*(\d+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+              let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+              let currentRange = Range(match.range(at: 1), in: raw),
+              let totalRange = Range(match.range(at: 2), in: raw),
+              let current = Int(raw[currentRange]),
+              let total = Int(raw[totalRange]),
+              total > 0 else {
+            return nil
+        }
+        return (current, total)
+    }
+
+    private func askQuestionProgress(for askRoot: TspNode, in doc: TspDocument) -> AskProgressState {
+        var hasSwipeDeck = false
+        var hasSwipeDone = false
+        var questionTabs: TspNode?
+        var questionSlots: [TspNode] = []
+        var progressNode: TspNode?
+
+        func walk(_ node: TspNode, inSwipeDeck: Bool) {
+            if node.isHidden { return }
+            let role = node.role
+            let nowInSwipeDeck = inSwipeDeck || role == "omp.swipe.deck"
+            if role == "omp.swipe.deck" {
+                hasSwipeDeck = true
+            } else if nowInSwipeDeck && role == "omp.swipe.done" {
+                hasSwipeDone = true
+            } else if questionTabs == nil && node.kind == "tabs" && role == "omp.ask.questions" {
+                questionTabs = node
+            } else if role == "omp.ask.open" || role == "omp.ask.fold" {
+                questionSlots.append(node)
+            } else if progressNode == nil && role == "omp.ask.card.progress" {
+                progressNode = node
+            }
+            for cid in node.children {
+                if let child = doc.node(cid) {
+                    walk(child, inSwipeDeck: nowInSwipeDeck)
+                }
+            }
+        }
+        walk(askRoot, inSwipeDeck: false)
+
+        if hasSwipeDeck {
+            return .swipeDeck(isDone: hasSwipeDone)
+        }
+        if let tabs = questionTabs {
+            let items = tabs.props["items"]?.arrayValue ?? []
+            var questionIds: [String] = []
+            var nextTargets: [String: AskNextTarget] = [:]
+            for (idx, item) in items.enumerated() {
+                let rawValue = item["id"] ?? item["value"] ?? .number(Double(idx))
+                let id = Self.askTabIdentifier(item["id"]) ?? Self.askTabIdentifier(item["value"]) ?? String(idx)
+                guard id != "submit" else { continue }
+                let key = "tab:\(id)"
+                questionIds.append(id)
+                nextTargets[key] = .select(nodeId: tabs.id, item: rawValue)
+            }
+            if questionIds.count > 1 {
+                let activeId = Self.askTabIdentifier(tabs.props["active"] ?? tabs.props["selected"])
+                let currentKey = activeId.flatMap { questionIds.contains($0) ? "tab:\($0)" : nil }
+                return .multiQuestion(allKeys: questionIds.map { "tab:\($0)" }, currentKey: currentKey, nextTargets: nextTargets)
+            }
+            return .ready
+        }
+        if questionSlots.count > 1 {
+            let allKeys = (0..<questionSlots.count).map { "slot:\($0)" }
+            let openIdx = questionSlots.firstIndex { $0.role == "omp.ask.open" }
+            var nextTargets: [String: AskNextTarget] = [:]
+            for (idx, slot) in questionSlots.enumerated() where slot.role == "omp.ask.fold" {
+                if let target = Self.foldClickTarget(for: slot, in: doc) {
+                    nextTargets["slot:\(idx)"] = target
+                }
+            }
+            return .multiQuestion(allKeys: allKeys, currentKey: openIdx.map { "slot:\($0)" }, nextTargets: nextTargets)
+        }
+        if let progressNode, let (current, total) = Self.parseAskProgress(progressNode), total > 1 {
+            let allKeys = (1...total).map { "page:\($0)" }
+            let currentKey = (1...total).contains(current) ? "page:\(current)" : nil
+            return .multiQuestion(allKeys: allKeys, currentKey: currentKey, nextTargets: [:])
+        }
+        return .ready
+    }
+
+    /// Records the currently visible question for each active ask root and prunes finished asks.
+    func updateAskVisitedQuestions(in doc: TspDocument) {
+        if !askVisitedQuestions.isEmpty {
+            let liveIds = doc.askCardNodeIds
+            askVisitedQuestions = askVisitedQuestions.filter { id, _ in
+                liveIds.contains(id) && doc.node(id).map { !$0.isHidden } == true
+            }
+        }
+        for id in doc.askCardNodeIds {
+            guard let askRoot = doc.node(id),
+                  !askRoot.isHidden,
+                  askRoot.role == "omp.ask.card" || askRoot.role == "omp.editor.ask" else { continue }
+            if case let .multiQuestion(_, currentKey, _) = askQuestionProgress(for: askRoot, in: doc),
+               let currentKey {
+                askVisitedQuestions[askRoot.id, default: []].insert(currentKey)
+            }
+        }
+    }
+
+    /// Returns whether an ask Submit button should act as `Submit`, act as `Next` (advancing to
+    /// the next unvisited question), or stay disabled until all questions are gone through.
+    func askSubmitState(for node: TspNode, in doc: TspDocument) -> AskSubmitState {
+        guard isAskSubmitButton(node, in: doc),
+              let askRoot = enclosingAskRoot(for: node, in: doc) else { return .submit }
+        switch askQuestionProgress(for: askRoot, in: doc) {
+        case .ready:
+            return .submit
+        case let .swipeDeck(isDone):
+            return isDone ? .submit : .disabled
+        case let .multiQuestion(allKeys, currentKey, nextTargets):
+            var visited = askVisitedQuestions[askRoot.id] ?? []
+            if let currentKey {
+                visited.insert(currentKey)
+            }
+            if allKeys.allSatisfy({ visited.contains($0) }) {
+                return .submit
+            }
+            let startIdx = currentKey.flatMap { allKeys.firstIndex(of: $0) } ?? -1
+            let orderedIndices = Array((startIdx + 1)..<allKeys.count) + Array(0..<max(0, startIdx))
+            for idx in orderedIndices {
+                let key = allKeys[idx]
+                if !visited.contains(key), let target = nextTargets[key] {
+                    return .next(target)
+                }
+            }
+            return .disabled
+        }
+    }
+
+    /// True when `node` is an ask Submit button that should stay disabled until all questions
+    /// in its enclosing ask have been gone through.
+    func isAskSubmitDisabled(_ node: TspNode, in doc: TspDocument) -> Bool {
+        if case .disabled = askSubmitState(for: node, in: doc) { return true }
+        return false
+    }
+
     /// Leading shortcut glyph for ask footer actions (`Cancel` → `esc`, `Submit` → `↵`).
     func askActionShortcut(_ node: TspNode, doc: TspDocument) -> String? {
         guard node.parentId.flatMap({ doc.node($0) })?.role == "omp.actions",
@@ -1276,7 +1479,8 @@ extension TspSurfaceView {
         let deckKind = isDeckChoice ? SwipeActionKind(node: node) : nil
         let isDeckPrimary = deckKind?.isPrimary == true
         let isDeckSecondary = isDeckChoice && !isDeckPrimary
-        let isPrimary = !isPill && (variant == "primary" || (tone == "accent" && !isDeckChoice))
+        let askSubmitGated = isAskSubmitDisabled(node, in: doc)
+        let isPrimary = !isPill && !askSubmitGated && (variant == "primary" || (tone == "accent" && !isDeckChoice))
         let isDanger = variant == "danger" || (tone == "error" && !isDeckChoice)
         // The ask's Hide steps back from the answer actions.
         let isQuiet = variant == "quiet" || variant == "bare"
@@ -1387,7 +1591,8 @@ extension TspSurfaceView {
         plate.addSubview(row)
         // omp sends `disabled` as a reason string ("This is the first card") as well as a bool.
         let disabled = node.props["disabled"]
-        plate.alphaValue = disabled?.boolValue == true || disabled?.stringValue != nil ? 0.4 : 1
+        let isDisabled = askSubmitGated || disabled?.boolValue == true || disabled?.stringValue != nil
+        plate.alphaValue = isDisabled ? 0.4 : 1
         plate.setContentHuggingPriority(isDeckPrimary ? .defaultLow : .required, for: .horizontal)
         let height: CGFloat = isDeckPrimary ? 28 : (isDeckSecondary ? 24 : (isSmall ? 24 : 28))
         let hPad: CGFloat = isDeckPrimary ? 10 : (isDeckSecondary ? 8 : (isSmall ? 9 : 10))

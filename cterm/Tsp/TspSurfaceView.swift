@@ -108,6 +108,9 @@ final class TspSurfaceView: NSView {
     var askLastRevealedHighlightId: String?
     var lastActiveAskNodeId: String?
     var lastAutoFocusedAskNodeId: String?
+    /// Tracks visited question keys per active ask root ID so Submit stays disabled
+    /// until the user has gone through every question in a multi-question ask.
+    var askVisitedQuestions: [String: Set<String>] = [:]
     var lastRenderedComposerCwd: String?
     var lastRenderedComposerSessionName: String?
     var renderScheduled = false
@@ -2211,6 +2214,7 @@ final class TspSurfaceView: NSView {
         let dockVer = doc.dockNode?.subtreeVersion ?? 0
         let focusChanged = lastFocusedId != doc.focusedId || lastPreeditText != preeditText
         let currentActiveAsk = activeAskNode(in: doc)
+        updateAskVisitedQuestions(in: doc)
         let currentActiveAskId = currentActiveAsk?.id
         let activeAskChanged = (currentActiveAskId != lastActiveAskNodeId)
         lastActiveAskNodeId = currentActiveAskId

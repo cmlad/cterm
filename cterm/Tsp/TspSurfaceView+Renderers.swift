@@ -166,9 +166,50 @@ extension TspSurfaceView {
 
         // A tab click selects its tab (the strip's `actions.click` names that event); a disabled
         // control takes no clicks. The git seg's own chip copies the branch; its counts stay inert.
+        let submitState = askSubmitState(for: node, in: doc)
+        let askSubmitDisabled: Bool
+        if case .disabled = submitState {
+            askSubmitDisabled = true
+            if content.toolTip == nil, content.tspDynamicToolTip == nil {
+                let hint = "Go through all questions to submit"
+                if isBuildingDock {
+                    content.toolTip = hint
+                } else {
+                    content.tspDynamicToolTip = hint
+                }
+            }
+        } else {
+            askSubmitDisabled = false
+        }
+        if case let .next(target) = submitState,
+           node.props["disabled"]?.boolValue != true,
+           node.props["disabled"]?.stringValue == nil {
+            let wrapper = TspInteractiveBox()
+            wrapper.translatesAutoresizingMaskIntoConstraints = false
+            wrapper.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
+            wrapper.onClick = { [weak self] _ in
+                switch target {
+                case let .action(nodeId, rawAction):
+                    self?.session.sendAction(surfaceId: surface.id, nodeId: nodeId, rawAction: rawAction)
+                case let .select(nodeId, item):
+                    self?.session.sendSelect(surfaceId: surface.id, nodeId: nodeId, item: item)
+                }
+            }
+            content.translatesAutoresizingMaskIntoConstraints = false
+            wrapper.addSubview(content)
+            NSLayoutConstraint.activate([
+                content.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
+                content.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
+                content.topAnchor.constraint(equalTo: wrapper.topAnchor),
+                content.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor),
+            ])
+            wrapper.identifier = NSUserInterfaceItemIdentifier("tsp:\(node.id)")
+            return wrapper
+        }
         if node.role == "omp.composer.context" || node.kind == "tabs" || node.kind == "menu"
             || node.props["disabled"]?.boolValue == true
             || node.props["disabled"]?.stringValue != nil
+            || askSubmitDisabled
             || (node.kind == "seg" && Self.isGitBranchSeg(node)) {
             if content.identifier == nil {
                 content.identifier = NSUserInterfaceItemIdentifier("tsp:\(node.id)")
@@ -3950,8 +3991,11 @@ extension TspSurfaceView {
         // A card deck's button shows only its leading shortcut key and worded answer; ask footer
         // Cancel/Submit also show their leading shortcut key (`esc` / `↵`).
         let choice = swipeChoice(node, doc: doc)
-        let leadingKey = choice?.key ?? askActionShortcut(node, doc: doc)
-        let text = choice?.label ?? node.props["label"]?.stringValue ?? node.props["text"]?.stringValue
+        let submitState = askSubmitState(for: node, in: doc)
+        let isAskNext: Bool
+        if case .next = submitState { isAskNext = true } else { isAskNext = false }
+        let leadingKey = choice?.key ?? (isAskNext ? nil : askActionShortcut(node, doc: doc))
+        let text = isAskNext ? "Next" : (choice?.label ?? node.props["label"]?.stringValue ?? node.props["text"]?.stringValue)
         let icon = (choice == nil && leadingKey == nil) ? node.props["icon"]?.stringValue : nil
         let label = (text?.isEmpty == false || icon == nil) ? (text ?? "Action") : nil
         let plate = buildOmpButtonPlate(
@@ -3963,9 +4007,15 @@ extension TspSurfaceView {
             doc: doc,
             sans: sans
         )
+        let isGated: Bool
+        switch submitState {
+        case .submit: isGated = false
+        case .next, .disabled: isGated = true
+        }
         guard node.props["actions"] == nil,
               node.props["disabled"]?.boolValue != true,
-              node.props["disabled"]?.stringValue == nil else { return plate }
+              node.props["disabled"]?.stringValue == nil,
+              !isGated else { return plate }
         let box = TspInteractiveBox()
         box.translatesAutoresizingMaskIntoConstraints = false
         box.onFocusTerminal = { [weak self] in self?.restoreAppropriateFirstResponder() }
